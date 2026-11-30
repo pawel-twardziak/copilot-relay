@@ -5067,7 +5067,7 @@ export const checks = [
     },
   },
   {
-    // the session id beside the folder: shown in full, a pointer over it, a click copies it
+    // the session id beside the folder: shown in full, a pointer over it, a click copies it and shows a toast under it
     name: "header-session-id",
     scenario: HEADER_SCENARIO,
     modes: ["off"],
@@ -5077,11 +5077,14 @@ export const checks = [
       assert.ok(id, "the view has a session id");
       assert.equal(await app.ev(`${V}.el.querySelector(".head .session-id").textContent`), id, "the id in the header");
       assert.equal(await app.ev(`getComputedStyle(${V}.idEl).cursor`), "pointer", "a pointer over it");
+      const toastUnderId = `(() => { const t = document.querySelector(".toast"); if (!t || t.textContent !== "Session id copied") return false; return t.getBoundingClientRect().top >= ${V}.idEl.getBoundingClientRect().bottom; })()`;
       await app.click(".session-view.active .head .session-id");
-      await app.check(`${V}.statusEl.textContent === "Session id copied to the clipboard."`, "the copy note");
+      await app.check(toastUnderId, "a toast under the id");
       assert.equal(await app.ev(`navigator.clipboard.readText()`), id, "the id on the clipboard");
-      await app.ev(`(${V}.statusEl.textContent = "", ${V}.idEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })), true)`);
-      await app.check(`${V}.statusEl.textContent === "Session id copied to the clipboard."`, "Enter copies it too");
+      await app.check(`!document.querySelector(".toast")`, "the toast goes by itself");
+      await app.ev(`(${V}.idEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })), true)`);
+      await app.check(toastUnderId, "Enter copies it too");
+      assert.equal(await app.ev(`document.querySelectorAll(".toast").length`), 1, "one toast at a time");
     },
   },
   {
