@@ -5067,6 +5067,24 @@ export const checks = [
     },
   },
   {
+    // the session id beside the folder: shown in full, a pointer over it, a click copies it
+    name: "header-session-id",
+    scenario: HEADER_SCENARIO,
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const id = await app.ev(`${V}.sessionId`);
+      assert.ok(id, "the view has a session id");
+      assert.equal(await app.ev(`${V}.el.querySelector(".head .session-id").textContent`), id, "the id in the header");
+      assert.equal(await app.ev(`getComputedStyle(${V}.idEl).cursor`), "pointer", "a pointer over it");
+      await app.click(".session-view.active .head .session-id");
+      await app.check(`${V}.statusEl.textContent === "Session id copied to the clipboard."`, "the copy note");
+      assert.equal(await app.ev(`navigator.clipboard.readText()`), id, "the id on the clipboard");
+      await app.ev(`(${V}.statusEl.textContent = "", ${V}.idEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })), true)`);
+      await app.check(`${V}.statusEl.textContent === "Session id copied to the clipboard."`, "Enter copies it too");
+    },
+  },
+  {
     // message hits under the title/folder list: the filter field also searches the sessions' histories
     name: "content-search-sidebar",
     modes: ["off"],

@@ -121,6 +121,11 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .title-rename { display: block; width: 100%; font-weight: bold; }
 .head .title a { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; cursor: pointer; text-decoration: none; }
 .head .title a:hover { text-decoration: underline; }
+/* the folder and the session id on one line: the folder gives way first */
+.head .title-sub { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.head .title-sub a { min-width: 0; flex-shrink: 100; }
+.head .session-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
+.head .session-id:hover { text-decoration: underline; }
 .head .selects { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; } /* a narrow window wraps them, not clips */
 /* one height for the header's controls and chips */
 .head select, .head button, .head .usage-chip, .head .keeper-chip { height: 26px; font-size: 12px; }
