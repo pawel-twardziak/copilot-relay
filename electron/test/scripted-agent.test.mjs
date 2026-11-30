@@ -272,7 +272,9 @@ test("a checkpoint step writes a usage checkpoint", async (t) => {
   assert.equal(state.modelId, "claude-opus-5.5");
   assert.equal(state.cacheTtlSeconds, 9);
   const expires = Date.parse(state.cacheExpiresAt);
-  assert.ok(expires >= before + 9000 && expires <= after + 9000, `expires ${expires - before} ms after the prompt`);
+  // the agent's clock is another process's: on Windows it can read a few ms behind this one (seen: 1 ms)
+  const SKEW = 50;
+  assert.ok(expires >= before + 9000 - SKEW && expires <= after + 9000 + SKEW, `expires ${expires - before} ms after the prompt`);
   assert.ok(Math.abs(Date.parse(first.timestamp) + 9000 - expires) < 5, "about 9 s after the step ran");
 });
 
