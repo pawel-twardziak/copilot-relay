@@ -490,6 +490,17 @@ class SessionView {
     for (const b of this.moreMenu.querySelectorAll("button")) b.setAttribute("role", "menuitem");
     this.moreBtn = h("button", { class: "more-btn", title: "More actions", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => this.toggleMore() }, "⋯");
     this.bindMoreMenu();
+    // the session id beside the folder: a click (or Enter/Space) copies it
+    this.idEl = h(
+      "span",
+      { class: "session-id", role: "button", tabindex: "0", title: "Copy the session id", onclick: () => this.copyId() },
+      this.sessionId,
+    );
+    this.idEl.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      this.copyId();
+    });
 
     this.el = h(
       "section",
@@ -497,7 +508,17 @@ class SessionView {
       h(
         "div",
         { class: "head" },
-        h("div", { class: "title" }, this.titleEl, h("a", { title: "Open folder", onclick: () => api.openPath(this.cwd).catch((e) => this.error(e.message)) }, cwd)),
+        h(
+          "div",
+          { class: "title" },
+          this.titleEl,
+          h(
+            "div",
+            { class: "title-sub" },
+            h("a", { title: "Open folder", onclick: () => api.openPath(this.cwd).catch((e) => this.error(e.message)) }, cwd),
+            this.idEl,
+          ),
+        ),
         this.relayChip,
         this.usageChip,
         this.keeperChip,
@@ -2787,6 +2808,16 @@ class SessionView {
       this.setAgent(previous);
       this.statusEl.textContent = "Agent change failed: " + e.message;
       return false;
+    }
+  }
+
+  /** The session id to the clipboard (the header's id). */
+  async copyId() {
+    try {
+      await api.copy(this.sessionId);
+      this.statusEl.textContent = "Session id copied to the clipboard.";
+    } catch (e) {
+      this.error(`Could not copy the session id: ${e.message}`);
     }
   }
 
