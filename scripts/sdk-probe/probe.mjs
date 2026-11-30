@@ -18,7 +18,7 @@ import { llmScenarios } from "./scenarios-llm.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // discovery runs before the inventory, so the inventory session already uses the best discovery options
-const ORDER = ["env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "models", "modes", "turn", "agents", "prompts", "permissions", "mcp", "abort", "queue", "resume", "history", "attachments", "subagents", "ask-user", "crash", "cleanup"];
+const ORDER = ["env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "models", "modes", "turn", "agents", "prompts", "permissions", "mcp", "abort", "queue", "resume", "history", "attachments", "subagents", "ask-user", "crash", "model-overflow", "cleanup"];
 const ALL = [...freeScenarios, ...llmScenarios].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
 
 const HELP = `SDK probe for copilot-relay
@@ -37,10 +37,13 @@ const HELP = `SDK probe for copilot-relay
   --keep                keep the probe's sessions and temporary folders
   --out <dir>           where to write the results (default: ./results/<time>)
   --turn-timeout <s>    seconds to wait for one turn (default: 180)
+  --overflow            also run "model-overflow" (expensive: it fills a conversation up to a model's whole window)
+  --overflow-target <id>, --overflow-source <id>, --overflow-tokens <n>
+                        models and size for "model-overflow" (default: smallest window, a cheap bigger one, its limit)
   --list                list the scenarios and exit
 
 Scenarios:
-${ALL.map((x) => `  ${x.id.padEnd(17)}${x.llm ? "[llm] " : "      "}${x.title}`).join("\n")}
+${ALL.map((x) => `  ${x.id.padEnd(17)}${x.llm ? "[llm] " : "      "}${x.optIn ? "(only with --overflow) " : ""}${x.title}`).join("\n")}
 `;
 
 const { values: opt } = parseArgs({
@@ -56,6 +59,10 @@ const { values: opt } = parseArgs({
     keep: { type: "boolean", default: false },
     out: { type: "string" },
     "turn-timeout": { type: "string", default: "180" },
+    overflow: { type: "boolean", default: false },
+    "overflow-target": { type: "string" },
+    "overflow-source": { type: "string" },
+    "overflow-tokens": { type: "string" },
     list: { type: "boolean", default: false },
     help: { type: "boolean", short: "h", default: false },
     "variant-check": { type: "string" },
@@ -136,6 +143,8 @@ const outDir = path.resolve(opt.out ?? path.join(here, "results", stamp));
 fs.mkdirSync(path.join(outDir, "events"), { recursive: true });
 
 const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim())) : null;
+// every scenario needs a chosen runtime, and whatever ran must be cleaned up
+if (only) for (const id of ["runtime-variants", "cleanup"]) only.add(id);
 const skipIds = new Set((opt.skip ?? "").split(",").map((x) => x.trim()).filter(Boolean));
 const unknown = [...(only ?? []), ...skipIds].filter((id) => !ALL.some((x) => x.id === id));
 if (unknown.length) {
@@ -209,6 +218,7 @@ for (const sc of selected) {
   let reason = null;
   if (skipIds.has(sc.id)) reason = "--skip";
   else if (sc.llm && opt["no-llm"]) reason = "--no-llm";
+  else if (sc.optIn && !opt.overflow && !only?.has(sc.id)) reason = "runs only on request: add --overflow";
   else if (interrupted && sc.id !== "cleanup") reason = "interrupted";
   process.stdout.write(`[${String(index).padStart(2)}/${selected.length}] ${sc.id.padEnd(17)}`);
   const t0 = Date.now();
