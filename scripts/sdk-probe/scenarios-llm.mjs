@@ -2,7 +2,7 @@
 // resume, truncate, fork, attachments, sub-agents, questions to the user, crash recovery. Cleanup comes last.
 import fs from "node:fs";
 import path from "node:path";
-import { Acp, cleanText, errorInfo, rmrf, sanitize, sleep, solidPng, startMcpStub, withTimeout } from "./lib.mjs";
+import { Acp, cleanText, errorInfo, rmrf, sanitize, sleep, solidPng, startMcpStub, summarizeConfigOptions, withTimeout } from "./lib.mjs";
 import { G, Skip, cleanupTmp, close, getClient, idle, open, resumeOptions, sessionFiles, stopClient, turn, watcher, workspace } from "./core.mjs";
 
 const LONG_PROMPT = "Write the numbers from 1 to 250, one per line, and nothing else. Do not use any tools.";
@@ -16,6 +16,23 @@ const attempt = async (label, fn, ms = 30_000) => {
   }
 };
 /** Waits for the model to start answering (first streamed chunk), or 4 s. */
+const WORDS = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu".split(" ");
+/** About `chars` characters of meaningless but ordinary text (numbered lines of common words). */
+function filler(chars, seed) {
+  const lines = [];
+  let size = 0;
+  let x = seed * 7919 + 1;
+  while (size < chars) {
+    let line = `${seed}-${lines.length}:`;
+    for (let k = 0; k < 9; k++) {
+      x = (x * 1103515245 + 12345) & 0x7fffffff;
+      line += ` ${WORDS[x % WORDS.length]}`;
+    }
+    lines.push(line);
+    size += line.length + 1;
+  }
+  return lines.join("\n");
+}
 const started = (w, from) => w.waitFor((e) => /^assistant\.(message_delta|reasoning_delta|streaming_delta)$/.test(e.type), 25_000, from).catch(() => sleep(4000));
 
 export const llmScenarios = [
@@ -607,6 +624,209 @@ export const llmScenarios = [
         await close(session);
       } finally {
         await stopClient(client2);
+      }
+    },
+  },
+
+  {
+    id: "model-overflow",
+    title: "Model switch when the conversation is bigger than the target model's window (ACP gives no way to answer)",
+    llm: true,
+    optIn: true,
+    async run(s) {
+      const client = await getClient();
+      const dir = workspace("overflow");
+      const { session, w } = await open(client, { cwd: dir });
+      const tokensNow = () => w.of("session.usage_info").at(-1)?.data?.currentTokens ?? 0;
+      const current = async (sess = session) => (await sess.rpc.model.getCurrent().catch(() => null)) ?? {};
+      const switchTo = async (sess, label, params) => {
+        try {
+          const r = await withTimeout(sess.rpc.model.switchTo(params), 300_000, label);
+          return { ok: true, r, result: sanitize(r, { depth: 4, max: 200 }) };
+        } catch (e) {
+          return { ok: false, error: cleanText(e?.message ?? String(e), 500) };
+        }
+      };
+      const keep = (x) => ({ ok: x.ok, result: x.result, error: x.error });
+      try {
+        // 1. models and their limits; pick the smallest window as the target and a cheap, bigger one as the source
+        const res = await withTimeout(session.rpc.model.list({}), 30_000, "model.list");
+        const price = Object.fromEntries((res?.modelPriceCategories ?? []).map((p) => [p.id, p.priceCategory]));
+        const models = (res?.list ?? res?.models ?? []).map((m) => ({
+          id: m.id,
+          limit: m.capabilities?.limits?.max_prompt_tokens ?? m.capabilities?.limits?.max_context_window_tokens ?? 0,
+          window: m.capabilities?.limits?.max_context_window_tokens ?? 0,
+          longContext: /long_context|contextTier|context_tier/i.test(JSON.stringify(m)),
+          price: price[m.id] ?? null,
+        }));
+        s.data.models = models;
+        const real = models.filter((m) => m.limit > 0 && !/^(auto|fusion)$/i.test(m.id));
+        const forcedTokens = Number(G.opt["overflow-tokens"]) || 0;
+        const target = G.opt["overflow-target"] ? (models.find((m) => m.id === G.opt["overflow-target"]) ?? { id: G.opt["overflow-target"], limit: 0 }) : [...real].sort((a, b) => a.limit - b.limit)[0];
+        const need = forcedTokens || Math.ceil((target?.limit ?? 0) * 1.06);
+        if (!target || !need) throw new Skip(`needs a target model with a known context limit; this account lists: ${models.map((m) => `${m.id} (${m.limit})`).join(", ") || "nothing"}. To run the calls anyway: --overflow-target <id> --overflow-tokens <n>`);
+        const rank = { low: 0, medium: 1, high: 2 };
+        const source = G.opt["overflow-source"]
+          ? (models.find((m) => m.id === G.opt["overflow-source"]) ?? { id: G.opt["overflow-source"], limit: 0 })
+          : real.filter((m) => m.id !== target.id && m.limit >= need * 1.25).sort((a, b) => (rank[a.price] ?? 1) - (rank[b.price] ?? 1) || b.limit - a.limit)[0];
+        if (!source && !forcedTokens) throw new Skip(`no model has a window big enough to hold ${need} tokens (target ${target.id}: ${target.limit}); name one with --overflow-source <id>`);
+        s.data.plan = { target, source: source ?? "(the session's default model)", needTokens: need };
+        console.log(`      target ${target.id} (limit ${target.limit}), source ${source?.id ?? "session default"}, filling to ${need} tokens`);
+        if (source) {
+          const first = await switchTo(session, "switch to the source model", { modelId: source.id });
+          s.data.toSource = keep(first);
+          if (!first.ok) throw new Error(`cannot select the source model ${source.id}: ${first.error}`);
+        }
+
+        // 2. fill the conversation above the target's limit; the first filler turn calibrates characters per token
+        await turn(session, w, "Reply with exactly: BASE. Do not use any tools.");
+        const base = tokensNow();
+        const fills = [];
+        let charsPerToken = 4;
+        for (let i = 1; i <= 5 && tokensNow() <= need; i++) {
+          const missing = need - tokensNow();
+          const part = i === 1 ? Math.max(Math.min(missing, 15_000), Math.ceil(missing / 2)) : missing + 1500;
+          const text = filler(Math.ceil(part * charsPerToken), i);
+          const before = tokensNow();
+          const r = await turn(session, w, `The block below is filler data for a context-size test. Do not analyse it and do not use any tools. Reply with exactly: FILLED-${i}.\n<filler>\n${text}\n</filler>`, { timeout: G.opt.turnTimeout * 2 });
+          const added = tokensNow() - before;
+          if (added > 1000) charsPerToken = text.length / added;
+          fills.push({ chars: text.length, tokensAdded: added, tokensNow: tokensNow(), reply: cleanText(r.text, 40) });
+          console.log(`      filler ${i}: +${added} tokens, now ${tokensNow()}`);
+        }
+        const usage = w.of("session.usage_info").at(-1)?.data;
+        s.data.context = { baseTokens: base, tokens: tokensNow(), tokenLimit: usage?.tokenLimit ?? null, charsPerToken: Number(charsPerToken.toFixed(2)), fills, lastCallInputTokens: w.of("assistant.usage").at(-1)?.data?.inputTokens ?? null };
+        const filled = tokensNow() > need;
+        s.check("Conversation is bigger than the target model's limit", filled, `${tokensNow()} tokens, target ${target.id} limit ${target.limit || "unknown"}`);
+        if (!filled) return;
+        const sourceId = (await current()).modelId ?? source?.id;
+
+        // 3. the switch without a decision: the runtime should ask instead of switching
+        const plain = await switchTo(session, "switchTo without a decision", { modelId: target.id });
+        s.data.plain = keep(plain);
+        s.data.afterPlain = await current();
+        const confirmation = plain.r?.confirmation;
+        const asked = plain.ok && plain.r?.status === "confirmation_required" && Boolean(confirmation);
+        s.check("SDK says the switch needs a decision (status confirmation_required with the token numbers)", asked, plain.ok ? `status: ${plain.r?.status}; ${confirmation ? `currentTokens ${confirmation.currentTokens}, targetLimit ${confirmation.targetLimit}, longContextLimit ${confirmation.longContextLimit ?? "not offered"}` : `no confirmation; model now ${s.data.afterPlain.modelId}`}` : plain.error);
+        // without the question the later answers prove nothing: they become facts to read, not verdicts
+        const verdict = (pass) => (asked ? pass : null);
+        if (!asked) s.note("The runtime did not ask for a decision, so the checks on cancel, long_context and compact are INFO only. Either the conversation was not over the limit the runtime uses, or the limit of the target model is unknown to it.");
+        if (!asked && s.data.afterPlain.modelId === target.id) {
+          // it switched without asking: go back and ask for the preflight explicitly
+          s.data.backToSource = keep(await switchTo(session, "back to the source model", { modelId: sourceId }));
+          const forced = await switchTo(session, "switchTo with runCompactionPreflight", { modelId: target.id, runCompactionPreflight: true });
+          s.data.withPreflightFlag = keep(forced);
+          s.check("… with runCompactionPreflight: true", null, forced.ok ? `status: ${forced.r?.status}` : forced.error);
+          if ((await current()).modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
+        }
+
+        // 4. the SDK's convenience call returns nothing: does it hide the question?
+        try {
+          await withTimeout(session.setModel(target.id), 120_000, "session.setModel");
+          const after = await current();
+          s.data.setModel = { resolved: true, modelAfter: after.modelId };
+          s.check("session.setModel() (returns nothing) on the same switch", null, after.modelId === target.id ? "switched" : `resolved without an error and the model stays ${after.modelId}: the caller cannot tell; use rpc.model.switchTo`);
+          if (after.modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
+        } catch (e) {
+          s.data.setModel = { resolved: false, error: cleanText(e.message, 300) };
+          s.check("session.setModel() (returns nothing) on the same switch", null, `threw: ${cleanText(e.message, 200)}`);
+        }
+
+        // 5. decision "cancel", and an invalid decision to learn which values the runtime accepts
+        const cancel = await switchTo(session, "decision cancel", { modelId: target.id, compactionDecision: "cancel" });
+        s.data.cancel = keep(cancel);
+        s.data.afterCancel = await current();
+        s.check("Decision cancel leaves the model unchanged", verdict(cancel.ok && s.data.afterCancel.modelId !== target.id), cancel.ok ? `status: ${cancel.r?.status}; model ${s.data.afterCancel.modelId}` : cancel.error);
+        const invalid = await switchTo(session, "invalid decision", { modelId: target.id, compactionDecision: "probe-invalid-decision" });
+        s.data.invalidDecision = keep(invalid);
+        s.check("An unknown compactionDecision value", null, invalid.ok ? `accepted, status: ${invalid.r?.status}` : `rejected: ${invalid.error}`);
+        if ((await current()).modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
+
+        // 6. the same switch through ACP, on a copy of the session
+        const forkOf = async (name) => {
+          const f = await client.rpc.sessions.fork({ sessionId: session.sessionId, name });
+          G.sessions.add(f.sessionId);
+          return f.sessionId;
+        };
+        try {
+          const acpId = await forkOf("sdk-probe overflow acp");
+          const acp = new Acp({ command: G.cli.command, cwd: dir });
+          try {
+            await withTimeout(acp.start(), 60_000, "ACP initialize");
+            const loaded = await withTimeout(acp.request("session/load", { sessionId: acpId, cwd: dir, mcpServers: [] }), 120_000, "ACP session/load");
+            const modelOf = (options) => summarizeConfigOptions(options).find((o) => o.id === "model");
+            const before = modelOf(loaded?.configOptions);
+            const from = acp.notifications.length;
+            let answer;
+            let error = null;
+            try {
+              answer = await withTimeout(acp.request("session/set_config_option", { sessionId: acpId, configId: "model", value: target.id }), 120_000, "ACP session/set_config_option");
+            } catch (e) {
+              error = cleanText(e.message, 300);
+            }
+            await sleep(1500);
+            const after = modelOf(answer?.configOptions);
+            const later = acp.notifications.slice(from).map((n) => n.params?.update).filter((u) => u?.sessionUpdate === "config_option_update").map((u) => modelOf(u.configOptions)?.current);
+            s.data.acp = { before: before?.current, offersTarget: (before?.values ?? []).some((v) => v.value === target.id), answerKeys: Object.keys(answer ?? {}), after: after?.current, error, laterUpdates: later, otherUpdates: [...new Set(acp.notifications.slice(from).map((n) => n.params?.update?.sessionUpdate ?? n.method))] };
+            s.check("ACP session/set_config_option for the same switch", null, error ? `error: ${error}` : after?.current === target.id ? `switched to ${target.id} without asking` : `answered without an error, model stays ${after?.current ?? "?"}; nothing in the answer says why (keys: ${Object.keys(answer ?? {}).join(", ")})`);
+          } finally {
+            await acp.kill();
+          }
+        } catch (e) {
+          s.data.acp = { error: errorInfo(e) };
+          s.check("ACP session/set_config_option for the same switch", null, `could not run: ${cleanText(e.message, 200)}`);
+        }
+
+        // 7. long_context instead of compaction, on a copy; the copy also shows whether a resumed session still asks
+        try {
+          const id = await forkOf("sdk-probe overflow long-context");
+          const wf = watcher();
+          const fork = await withTimeout(client.resumeSession(id, resumeOptions(wf, { cwd: dir })), 120_000, "resumeSession (fork)");
+          try {
+            const again = await switchTo(fork, "switchTo on a resumed copy", { modelId: target.id });
+            s.data.resumedCopy = keep(again);
+            s.check("A resumed session (no turn since it was loaded) is asked as well", verdict(again.ok ? again.r?.status === "confirmation_required" : false), again.ok ? `status: ${again.r?.status}` : again.error);
+            if ((await current(fork)).modelId === target.id) await switchTo(fork, "back to the source model", { modelId: sourceId });
+            const offered = confirmation?.longContextLimit ?? again.r?.confirmation?.longContextLimit;
+            if (offered) {
+              // as the CLI's own model picker does it: "cancel" clears the open question, then the switch is sent
+              // again with the tier and no decision ("long_context" is not a decision value)
+              const cleared = await switchTo(fork, "cancel before long_context", { modelId: target.id, compactionDecision: "cancel" });
+              const long = await switchTo(fork, "switch with contextTier long_context", { modelId: target.id, contextTier: "long_context" });
+              s.data.longContext = { cancelFirst: keep(cleared), ...keep(long) };
+              s.data.afterLongContext = await current(fork);
+              s.check("Switch with contextTier long_context applies without compaction", verdict(long.ok && long.r?.status === "applied" && s.data.afterLongContext.modelId === target.id), long.ok ? `status: ${long.r?.status}; now ${s.data.afterLongContext.modelId} / ${s.data.afterLongContext.contextTier ?? "no tier"}; limit offered ${offered}` : long.error);
+            } else {
+              s.check("Switch with contextTier long_context applies without compaction", null, "long_context was not offered for this target (no longContextLimit in the confirmation)");
+            }
+          } finally {
+            await close(fork);
+          }
+        } catch (e) {
+          s.data.longContext = { error: errorInfo(e) };
+          s.check("Switch with contextTier long_context applies without compaction", null, `could not run: ${cleanText(e.message, 200)}`);
+        }
+
+        // 8. decision "compact" on the live session: compaction, then the switch, then one small turn
+        const mark = w.mark();
+        const tokensBefore = tokensNow();
+        const guess = "compact"; // the two values the CLI's model picker sends are "compact" and "cancel" (CLI 1.0.118)
+        const compact = await switchTo(session, `decision ${guess}`, { modelId: target.id, compactionDecision: guess });
+        s.data.compact = { decision: guess, ...keep(compact) };
+        await w.waitFor((e) => e.type === "session.model_change" && e.data?.newModel === target.id, 240_000, mark).catch(() => {});
+        s.data.afterCompact = await current();
+        s.data.compactionEvents = w.events.slice(mark).filter((e) => /compact/i.test(e.type ?? "")).map((e) => ({ type: e.type, data: sanitize(e.data, { depth: 2, max: 120 }) }));
+        const switched = compact.ok && s.data.afterCompact.modelId === target.id;
+        // a switch without a compaction event is not proof that the decision was understood
+        s.check(`Decision "${guess}" compacts the conversation and applies the switch`, verdict(switched && s.data.compactionEvents.length > 0 ? true : switched ? null : false), compact.ok ? `status: ${compact.r?.status}; model ${s.data.afterCompact.modelId}; compaction events: ${[...new Set(s.data.compactionEvents.map((e) => e.type))].join(", ") || "none"}` : compact.error);
+        if (switched) {
+          const after = await attempt("turn after compact", () => turn(session, w, "Reply with exactly: AFTER-COMPACT. Do not use any tools."), G.opt.turnTimeout + 20_000);
+          s.data.turnAfterCompact = after.ok ? { reply: after.result.text, tokensBefore, tokensAfter: tokensNow() } : after;
+          s.check("The session answers on the new model after compaction", verdict(after.ok && has(after.result.text, "AFTER-COMPACT")), after.ok ? `tokens ${tokensBefore} -> ${tokensNow()}; reply: ${cleanText(after.result.text, 60)}` : after.error);
+        }
+        s.saveEvents("model-overflow", w);
+      } finally {
+        await close(session);
       }
     },
   },

@@ -38,6 +38,9 @@ node probe.mjs --cwd C:\path\to\company\repo
   sessions opened there may only read; everything that writes or runs commands happens in temporary folders.
 - A full run takes about 10 minutes and sends about 35 prompts (model requests). `--no-llm` runs only the free
   scenarios (about 1 minute), `--model <id>` picks a cheaper model for the turns.
+- `model-overflow` runs only with `--overflow` (or `--only model-overflow`): it fills a conversation up to the
+  whole window of the smallest model, so it costs a few very large requests and one compaction.
+  `--overflow-target`, `--overflow-source` and `--overflow-tokens` choose the models and the size.
 - `node probe.mjs --list` shows the scenarios; `--only a,b` and `--skip a,b` select them; `--agent <name>` picks
   the company agent for the `agents` scenario.
 
@@ -75,6 +78,7 @@ paths and the first 200 characters of tool arguments stay in it.
 | `history` | fork and cut (today by editing `events.jsonl`) | native `sessions.fork` and `history.truncate` |
 | `attachments`, `subagents` | pasted images, sub-session tree | file attachments |
 | `ask-user` | | questions from the agent to the user |
+| `model-overflow` | change the model of a session whose conversation is bigger than the new model's window (through ACP the app gets no question and no error) | the SDK's `confirmation_required` answer and the decisions: cancel, long context, compact |
 | `cleanup` | delete a session (today by removing files) | native `deleteSession` |
 
 Not covered: client mode `"empty"` (meant for multi-user servers), OAuth for MCP servers, BYOK providers, remote
