@@ -12,6 +12,7 @@ const {
   isCommandPrompt,
   matchAgent,
   agentPickerModel,
+  configNotApplied,
 } = createRequire(import.meta.url)("../renderer/commands.js");
 
 const opts = [
@@ -74,4 +75,41 @@ test("agentPickerModel", () => {
   assert.equal(m.current, "gone");
   assert.equal(agentPickerModel(undefined).show, false);
   assert.equal(agentPickerModel({ id: "agent", currentValue: "", options: [opts[0]] }).show, false);
+});
+
+test("configNotApplied: a model switch Copilot kept back gets a line with the likely cause", () => {
+  const model = (currentValue) => ({
+    id: "model",
+    name: "Model",
+    currentValue,
+    options: [
+      { value: "big", name: "Big 1M" },
+      { value: "small", name: "Small 128k" },
+    ],
+  });
+  const kept = configNotApplied({ option: model("big"), requested: "small", updated: [model("big")], busy: false });
+  assert.match(kept, /^Model was not changed: Copilot kept "Big 1M"\./);
+  assert.match(kept, /context is probably too large for "Small 128k"/);
+  assert.match(kept, /\/compact/);
+  assert.match(kept, /larger context window if that model has one/);
+  // during a turn Copilot may only defer the switch
+  const busy = configNotApplied({ option: model("big"), requested: "small", updated: [model("big")], busy: true });
+  assert.match(busy, /^Model is still "Big 1M": Copilot may switch to "Small 128k" when this turn ends\./);
+  assert.match(busy, /\/compact/);
+  // applied, or nothing to compare with: no line
+  assert.equal(configNotApplied({ option: model("big"), requested: "small", updated: [model("small")], busy: false }), null);
+  assert.equal(configNotApplied({ option: model("big"), requested: "small", updated: null, busy: false }), null);
+  assert.equal(configNotApplied({ option: model("big"), requested: "small", updated: [], busy: false }), null);
+  // a value missing from the options is shown as itself
+  assert.match(configNotApplied({ option: model("big"), requested: "gone", updated: [model("big")] }), /too large for "gone"/);
+});
+
+test("configNotApplied: only the model (another option may be applied a moment later)", () => {
+  const mode = (currentValue) => ({ id: "mode", name: "Mode", currentValue, options: [{ value: "a", name: "Agent" }, { value: "p", name: "Plan" }] });
+  assert.equal(configNotApplied({ option: mode("a"), requested: "p", updated: [mode("a")], busy: false }), null);
+});
+
+test("configNotApplied: names from the option sent when the answer has no options", () => {
+  const sent = { id: "model", name: "Model", currentValue: "big", options: [{ value: "big", name: "Big 1M" }, { value: "small", name: "Small 128k" }] };
+  assert.match(configNotApplied({ option: sent, requested: "small", updated: [{ id: "model", currentValue: "big" }] }), /kept "Big 1M".*too large for "Small 128k"/);
 });
