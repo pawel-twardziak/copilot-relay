@@ -1,4 +1,4 @@
-// Pure helpers for the slash-command popup and the agent picker (no DOM).
+// Pure helpers for the slash-command popup, the agent picker and the header selects (no DOM).
 // Loaded as a classic <script> (sets globalThis.SlashCommands) and via require() in tests.
 "use strict";
 
@@ -72,6 +72,26 @@ function agentPickerModel(option) {
   return { show: entries.length > 1, entries, current };
 }
 
+/** The line for a select change Copilot answered without applying it (its option in `updated` still holds another
+ *  value), or null when it was applied or there is nothing to compare with. ACP's session/set_config_option answers a
+ *  model switch that would need compaction (the context is larger than the target model's window) with the old model
+ *  and no error: the CLI's "compact / long context / cancel" question does not reach an ACP client. During a turn
+ *  Copilot may only defer the switch to the turn's end, hence the softer wording when `busy`. Only the model: another
+ *  option Copilot may answer first and apply a moment later (a config_option_update), which would read as a refusal. */
+function configNotApplied({ option, requested, updated, busy = false }) {
+  if (option.id !== "model") return null;
+  const now = Array.isArray(updated) ? updated.find((c) => c.id === option.id) : null;
+  if (!now || now.currentValue === requested) return null;
+  const nameOf = (value) => (now.options ?? option.options ?? []).find((o) => o.value === value)?.name ?? value;
+  const kept = `"${nameOf(now.currentValue)}"`;
+  const target = `"${nameOf(requested)}"`;
+  const fix = "compact it (/compact), or choose a larger context window if that model has one, then try again.";
+  if (busy) {
+    return `Model is still ${kept}: Copilot may switch to ${target} when this turn ends. If it does not, the session's context is probably too large for ${target}: ${fix}`;
+  }
+  return `Model was not changed: Copilot kept ${kept}. The session's context is probably too large for ${target}: ${fix}`;
+}
+
 const SlashCommands = {
   commandToken,
   filterCommands,
@@ -81,6 +101,7 @@ const SlashCommands = {
   isCommandPrompt,
   matchAgent,
   agentPickerModel,
+  configNotApplied,
 };
 globalThis.SlashCommands = SlashCommands;
 if (typeof module !== "undefined") module.exports = SlashCommands;

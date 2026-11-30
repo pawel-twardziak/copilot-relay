@@ -5085,6 +5085,29 @@ export const checks = [
     },
   },
   {
+    // a model switch Copilot answers without applying (ACP: the old model, no error): a line says so and why, the
+    // select shows the kept model; an applied switch says nothing
+    name: "header-model-not-changed",
+    scenario: HEADER_SCENARIO,
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const pick = (value) => app.ev(`(() => { const s = [...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); })()`);
+      const modelValue = () => app.ev(`[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")).value`);
+      const lines = () => app.ev(`[...${V}.el.querySelectorAll(".msg.system, .msg.error")].map((e) => e.textContent)`);
+      await pick("small-128k");
+      await app.check(`[...${V}.el.querySelectorAll(".msg.system")].some((e) => e.textContent.startsWith("Model was not changed"))`, "the not-changed line");
+      const [line] = (await lines()).filter((t) => t.startsWith("Model was not changed"));
+      assert.equal(line, 'Model was not changed: Copilot kept "Claude Sonnet 5.5". The session\'s context is probably too large for "Small 128K": compact it (/compact), or choose a larger context window if that model has one, then try again.');
+      assert.equal(await modelValue(), "claude-sonnet-5.5", "the select shows the kept model");
+      const count = (await lines()).length;
+      await pick("gpt-5.5");
+      await app.check(`[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")).value === "gpt-5.5"`, "the applied switch");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal((await lines()).length, count, "an applied switch adds no line");
+    },
+  },
+  {
     // message hits under the title/folder list: the filter field also searches the sessions' histories
     name: "content-search-sidebar",
     modes: ["off"],

@@ -2757,8 +2757,13 @@ class SessionView {
             sel._retitle();
             if (c.id === "context_tier") return this.switchContext(sel, c.currentValue);
             try {
-              const updated = await api.setConfig(this.sessionId, c.id, sel.value);
+              const requested = sel.value;
+              const busy = this.busy;
+              const updated = await api.setConfig(this.sessionId, c.id, requested);
               if (updated) this.setConfig(updated);
+              // Copilot may answer without applying it (a model the context does not fit): say so, the select went back
+              const notApplied = SlashCommands.configNotApplied({ option: c, requested, updated, busy });
+              if (notApplied) this.system(notApplied);
             } catch (e) {
               this.error(`Could not change ${c.name}: ${e.message}`);
               sel.value = c.currentValue;

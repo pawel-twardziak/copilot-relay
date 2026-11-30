@@ -37,6 +37,8 @@
 // appends to the session's history file (as a checkpoint step does; nothing without $COPILOT_HOME) what Copilot writes
 // then: subagent.selected { agentName, agentDisplayName, tools } (tools from the scenario's optional
 // agentTools: { [name]: string[] }; an agent it does not list gets no tools list), or subagent.deselected {} for "".
+// The scenario's optional refuse: { [configId]: values[] } answers a set to one of those values without applying it (the
+// old value, no error), as Copilot answers a model switch the session's context does not fit.
 // Unknown arguments (--acp --stdio, the context tier…) are ignored.
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -44,7 +46,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {} } = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {} } = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
 
 // $SCRIPTED_ARGV_FILE: the arguments this process was started with, one JSON line per start (a check reads what
 // reached the agent through the command line, the app's --acp --stdio included)
@@ -238,6 +240,7 @@ const handlers = {
   "session/set_config_option": ({ configId, value } = {}) => {
     const option = session.configOptions.find((o) => o.id === configId);
     if (!option) throw new Error(`no config option ${configId}`);
+    if (refuse[configId]?.includes(value)) return { configOptions: session.configOptions };
     option.currentValue = value;
     if (configId === "agent") agentChanged(option, value);
     return { configOptions: session.configOptions };

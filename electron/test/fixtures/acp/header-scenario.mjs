@@ -5,8 +5,10 @@ const select = (id, name, category, currentValue, options) => ({ id, name, categ
 export default {
   prompts: [],
   configOptions: [
-    select("model", "Model", "model", "claude-sonnet-5.5", [["claude-sonnet-5.5", "Claude Sonnet 5.5"], ["gpt-5.5", "GPT-5.5"]]),
+    select("model", "Model", "model", "claude-sonnet-5.5", [["claude-sonnet-5.5", "Claude Sonnet 5.5"], ["gpt-5.5", "GPT-5.5"], ["small-128k", "Small 128K"]]),
     select("context_size", "Context size", "context", "default", [["default", "200K"], ["long_context", "1M"]]),
     select("allow_all", "Permissions", "permissions", "off", [["off", "Ask"], ["on", "Allow all"]]),
   ],
+  // header-model-not-changed: Copilot keeps the model back (a context larger than this model's window)
+  refuse: { model: ["small-128k"] },
 };
