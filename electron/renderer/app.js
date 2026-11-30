@@ -67,6 +67,25 @@ function copyBtn(getText, label = "Copy") {
   return b;
 }
 
+/** A short note under `anchor` (or at the bottom of the window) that fades by itself; a new one replaces it. */
+let toastEl = null;
+function toast(text, anchor) {
+  toastEl?.remove();
+  const el = h("div", { class: "toast", role: "status" }, text);
+  document.body.append(el);
+  const r = anchor?.getBoundingClientRect();
+  if (r) {
+    el.style.left = `${Math.max(8, Math.min(r.left, innerWidth - el.offsetWidth - 8))}px`;
+    el.style.top = `${r.bottom + 6}px`;
+  } else el.classList.add("toast-bottom");
+  toastEl = el;
+  setTimeout(() => el.classList.add("fading"), 1200);
+  setTimeout(() => {
+    el.remove();
+    if (toastEl === el) toastEl = null;
+  }, 1500);
+}
+
 /** Give every <pre> inside `root` its own copy button (pre._copy overrides the copied text, e.g. a diff's new file). */
 function decoratePres(root) {
   for (const pre of root.querySelectorAll("pre")) {
@@ -2820,7 +2839,7 @@ class SessionView {
   async copyId() {
     try {
       await api.copy(this.sessionId);
-      this.statusEl.textContent = "Session id copied to the clipboard.";
+      toast("Session id copied", this.idEl);
     } catch (e) {
       this.error(`Could not copy the session id: ${e.message}`);
     }

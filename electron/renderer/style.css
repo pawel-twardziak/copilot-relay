@@ -126,6 +126,14 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .head .title-sub a { min-width: 0; flex-shrink: 100; }
 .head .session-id { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; cursor: pointer; }
 .head .session-id:hover { text-decoration: underline; }
+/* toast(): a short note under what was clicked, gone after a moment */
+.toast {
+  position: fixed; z-index: 1100; padding: 4px 10px; border-radius: 6px; font-size: 12px; pointer-events: none;
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--ok); box-shadow: 0 4px 12px var(--shadow);
+  transition: opacity .3s;
+}
+.toast-bottom { left: 50%; bottom: 48px; transform: translateX(-50%); }
+.toast.fading { opacity: 0; }
 .head .selects { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; } /* a narrow window wraps them, not clips */
 /* one height for the header's controls and chips */
 .head select, .head button, .head .usage-chip, .head .keeper-chip { height: 26px; font-size: 12px; }
