@@ -44,6 +44,8 @@ const HELP = `SDK probe for copilot-relay
                         --only wins when both are given
   --skip <ids>          skip these scenarios
   --keep                keep the probe's sessions and temporary folders
+  --raw-events          also write events-raw/*.jsonl: every event as the SDK delivered it, unsanitized (system
+                        prompts, whole tool output). Input for test fixtures; it must not leave the machine as it is
   --out <dir>           where to write the results (default: ./results/<time>)
   --turn-timeout <s>    seconds to wait for one turn (default: 180)
   --permission-wait <s> seconds "permission-wait" lets a permission request wait for its answer (default: 330)
@@ -69,6 +71,7 @@ const { values: opt } = parseArgs({
     only: { type: "string" },
     skip: { type: "string" },
     keep: { type: "boolean", default: false },
+    "raw-events": { type: "boolean", default: false },
     out: { type: "string" },
     "turn-timeout": { type: "string", default: "180" },
     "permission-wait": { type: "string" },
@@ -206,6 +209,7 @@ function save() {
 process.on("unhandledRejection", (e) => console.error(`      (unhandled rejection: ${cleanText(e?.message ?? String(e), 200)})`));
 process.on("uncaughtException", (e) => console.error(`      (uncaught exception: ${cleanText(e?.message ?? String(e), 200)})`));
 let interrupted = false;
+let rawWritten = false;
 process.on("SIGINT", () => {
   if (interrupted) process.exit(130);
   interrupted = true;
@@ -228,6 +232,14 @@ for (const sc of selected) {
       try {
         fs.writeFileSync(path.join(outDir, "events", `${sc.id}-${label}.jsonl`), `${eventLines(w).join("\n")}\n`);
       } catch {}
+      if (!opt["raw-events"]) return;
+      try {
+        fs.mkdirSync(path.join(outDir, "events-raw"), { recursive: true });
+        fs.writeFileSync(path.join(outDir, "events-raw", `${sc.id}-${label}.jsonl`), `${w.events.map((e) => JSON.stringify(e.raw)).join("\n")}\n`);
+        rawWritten = true;
+      } catch (err) {
+        console.error(`\n--raw-events: could not write the raw events of ${sc.id}-${label}: ${err.message}`);
+      }
     },
   };
   let reason = null;
@@ -268,4 +280,5 @@ for (const c of [...G.clients.values(), ...G.extraClients]) await c.forceStop().
 const failedChecks = report.scenarios.flatMap((x) => x.checks).filter((c) => c.pass === false).length;
 const failedScenarios = report.scenarios.filter((x) => x.status === "failed").length;
 console.log(`\nDone: ${report.scenarios.length} scenarios, ${failedScenarios} failed, ${failedChecks} failed checks.\nReport: ${path.join(outDir, "report.md")}`);
+if (rawWritten) console.log(`Raw events: ${path.join(outDir, "events-raw")}\n  NOT sanitized (system prompts, whole tool output, account figures): do not share or commit this folder.`);
 process.exit(0);

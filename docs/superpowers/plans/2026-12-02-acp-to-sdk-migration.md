@@ -248,6 +248,15 @@ differ from the table: 0.3b is `rename` and `compact`, 0.3j is `delete`, 0.3l is
 was added for the tool mapping of task 3.2. What the reviews left open is in
 `docs/superpowers/backlog/2026-12-02-sdk-probe-migration-deferred.md`.
 
+State of task 0.2 on 2026-12-03: 16 fixtures from a run on the development machine (SDK 2.0.1, CLI 1.0.119, free
+plan, model `auto`) are in `electron/test/fixtures/sdk/events/`, made by `scripts/sdk-probe/make-fixtures.mjs` from
+a probe run with `--raw-events`; `electron/test/sdk-fixtures.test.mjs` pins the facts the design reads from them.
+The company runs' event files were not used: they hold only shortened samples (three deltas per type, texts cut at
+240 characters) and are not on this machine. Still missing, because they need the company account:
+`agent-discovered`, `models` with several models and a long tier, `model-overflow`, a sub-agent that works (on the
+free plan every sub-agent fails), an edit by a model without `apply_patch`; and `error`, a failed turn of the main
+agent. The fixture folder's README has the command for the company PC.
+
 ### Phase 1: the backend seam (refactor on ACP, no behaviour change)
 
 Every task: unit tests and the UI checks pass unchanged.

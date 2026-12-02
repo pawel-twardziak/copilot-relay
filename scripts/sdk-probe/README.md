@@ -55,12 +55,37 @@ node probe.mjs --cwd C:\path\to\company\repo
 - `report.md`: the summary. PASS and FAIL are verdicts, INFO is a fact to read.
 - `report.json`: everything that was recorded.
 - `events/*.jsonl`: samples of the session events per scenario (the app's event layer would be built on them).
+- `events-raw/*.jsonl`, only with `--raw-events`: every event, **not sanitized** (see below).
 
 The report is written after every scenario, so an interrupted run still leaves its results.
 
-**Read the report before it leaves the machine.** Tokens, account names, system prompts and the titles of your
-real sessions are cut, long texts are shortened. Names of agents, models, MCP servers, skills and plugins, folder
+**Read the report before it leaves the machine.** In `report.md`, `report.json` and `events/`, tokens, account
+names, system prompts and the titles of your real sessions are cut, long texts are shortened. Names of agents, models, MCP servers, skills and plugins, folder
 paths and the first 200 characters of tool arguments stay in it.
+
+### Raw events and test fixtures
+
+`--raw-events` also writes `events-raw/*.jsonl`: every event as the SDK delivered it, with nothing cut (system
+prompts, whole tool output, account figures, the service's request ids). These files are the input of the app's
+test fixtures and **must not leave the machine as they are**. Keep them under `results/` (ignored by git): with
+`--out` somewhere else nothing keeps them out of a commit.
+
+`node make-fixtures.mjs results/<time> [--only a,b] [--out <dir>] [--deny word,word] [--name raw=fixture]` turns
+them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
+
+- It drops what the app never reads and what is Copilot's own text, removes quota snapshots and the service's
+  request ids, writes the home folder as `~`, and replaces the folder, repository, branch and commit of the session
+  by placeholders.
+- It writes all fixtures or none. It refuses when a file still holds the user name, the machine or domain name,
+  the Copilot login, the git user name or e-mail, the owner of `origin`, a token, a request id of the service or
+  an e-mail address. `--deny` adds words: on a company PC add the organisation and the repository name. It stops
+  when it cannot read the Copilot login from the CLI's config file and no `--deny` was given.
+- A raw file without a fixture name is listed and skipped; `--name <raw>=<fixture>` names it, or gives a second
+  fixture of a scenario its own name (`--name tool-shapes-tool-shapes=tools-edit-<model>`).
+
+The script cannot know every name that matters to you. **Read the diff of the fixture folder before you commit
+it.** The fixture folder's README lists the fixtures and the ones still missing. After making fixtures again, run
+`node --test electron/test/sdk-fixtures.test.mjs` from the repository root.
 
 ## What it covers
 
