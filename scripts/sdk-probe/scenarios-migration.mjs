@@ -523,7 +523,12 @@ export const migrationScenarios = [
         try {
           const from = w.mark();
           await session.send({ prompt: shellPrompt });
-          const ev = await w.waitFor("permission.requested", G.opt.turnTimeout, from);
+          const ev = await w.waitFor((e) => e.type === "permission.requested" || e.type === "session.idle", G.opt.turnTimeout, from);
+          if (ev.type === "session.idle") {
+            // nothing was asked: the runtime decided by itself
+            const done = w.of("tool.execution_complete", from).at(-1)?.data;
+            return { ok: false, noRequest: true, reply: head(w.text(from), 120), events: sequence(w, from), tool: done ? { success: done.success, error: sanitize(done.error, { depth: 2, max: 200 }), content: head(done.result?.content, 80) } : null };
+          }
           await sleep(3000);
           const early = w.of("permission.completed", from).at(-1)?.data;
           if (early) return { ok: false, decidedAtOnce: sanitize(early, { depth: 3, max: 120 }), reply: head(w.text(from), 80) };
@@ -547,7 +552,7 @@ export const migrationScenarios = [
       s.data.handler = handler;
       s.data.rpc = rpc;
       s.data.noHandler = bare;
-      const rpcNote = (x) => x.error ?? (x.decidedAtOnce ? `the runtime decided at once, without waiting: ${JSON.stringify(x.decidedAtOnce)}; reply: ${x.reply}` : `answer: ${JSON.stringify(x.answer?.result ?? x.answer?.error)}; pending items before it: ${x.pendingItems}; reply: ${x.reply}`);
+      const rpcNote = (x) => x.error ?? (x.noRequest ? `no permission.requested event, the turn ended by itself; the tool call: ${JSON.stringify(x.tool)}; reply: ${x.reply}` : x.decidedAtOnce ? `the runtime decided at once, without waiting: ${JSON.stringify(x.decidedAtOnce)}; reply: ${x.reply}` : `answer: ${JSON.stringify(x.answer?.result ?? x.answer?.error)}; pending items before it: ${x.pendingItems}; reply: ${x.reply}`);
       s.check(`An approval given by the handler after ${waitMs / 1000} s still runs the command`, handler.ok, handler.error ?? `reply: ${handler.reply}; kinds: ${handler.kinds?.join(", ")}`);
       s.check(`An approval given through RPC after ${waitMs / 1000} s still runs the command (handler returned no-result)`, rpc.ok, rpcNote(rpc));
       s.check(`An approval given through RPC after ${waitMs / 1000} s still runs the command (session without a permission handler)`, bare.ok, rpcNote(bare));
@@ -751,7 +756,22 @@ export const migrationScenarios = [
         const users = events.filter((e) => e.type === "user.message" && CODES.some((c) => has(e.data?.content, c)));
         if (users.length < 3) throw new Error(`expected 3 user messages in the history, found ${users.length}`);
         const at = events.indexOf(users[1]);
-        const cuts = { beforeUser: users[1], beforeReply: events[at + 1], afterReply: users[2] };
+        // getEvents() of a live session also returns events that are not stored (first real run: system.message); a cut
+        // position must be a stored event, and a copy of the session holds exactly the stored ones
+        const stored = await withFork(id, null, async (_copy, list) => new Set(list.map((e) => e.id)));
+        const live = events[at + 1];
+        const firstStored = events.slice(at + 1).find((e) => stored.has(e.id));
+        if (!firstStored) throw new Error("no stored event after the second user message");
+        const cuts = { beforeUser: users[1], beforeReply: firstStored, afterReply: users[2] };
+        const lost = events.filter((e) => !stored.has(e.id));
+        s.data.notStored = { count: lost.length, of: events.length, types: [...new Set(lost.map((e) => e.type))], firstAfterUser: live?.type ?? null, firstStoredAfterUser: firstStored.type };
+        s.check("Events of a live session that are not stored (their ids cannot be a cut position)", null, `${lost.length} of ${events.length}: ${s.data.notStored.types.join(", ") || "none"}; the first event after a user message is ${live?.type}, the first stored one is ${firstStored.type}`);
+        if (live && !stored.has(live.id)) {
+          const r = await call("fork at an event that is not stored", () => client.rpc.sessions.fork({ sessionId: id, toEventId: live.id, name: "sdk-probe cut" }));
+          if (r.ok) G.sessions.add(r.value.sessionId);
+          s.data.notStored.fork = r.ok ? "accepted" : r.error;
+          s.check(`Fork with toEventId of an event that is not stored (${live.type})`, null, r.ok ? "accepted" : `refused: ${head(r.error, 160)}`);
+        }
         const want = {
           beforeUser: { users: ["ALPHA-1"], replies: [1] },
           beforeReply: { users: ["ALPHA-1", "BRAVO-2"], replies: [1] },
@@ -771,14 +791,13 @@ export const migrationScenarios = [
             s.data.fork[name] = { error: errorInfo(e) };
             s.check(`Fork with toEventId = ${name} (${event.type})`, false, cleanText(e.message, 200));
           }
-          // cut a full copy at the same position; a copy may have new event ids, so the position is found by index
+          // cut a full copy at the same position, by the same event id
           try {
             const got = await withFork(id, null, async (copy, list) => {
-              const index = events.indexOf(event);
-              const idsKept = list[index]?.id === event.id;
-              const target = idsKept ? event.id : list[index]?.id;
-              const res = await attempt("history.truncate", () => copy.rpc.history.truncate({ eventId: target }));
-              return { idsKept, sameTypeAtIndex: list[index]?.type === event.type, result: res, ...summary(await copy.getEvents()) };
+              const idsKept = list.some((e) => e.id === event.id);
+              if (!idsKept) throw new Error(`the copy has no event with the id of the cut position (${event.type})`);
+              const res = await attempt("history.truncate", () => copy.rpc.history.truncate({ eventId: event.id }));
+              return { idsKept, result: res, ...summary(await copy.getEvents()) };
             });
             s.data.truncate[name] = got;
             s.check(`history.truncate with eventId = ${name} (${event.type})`, got.result.ok && same(got.users, exp.users) && same(got.replies, exp.replies), got.result.error ?? `removed ${got.result.result?.eventsRemoved} events; user messages: ${got.users.join(", ") || "none"}; replies: ${got.replies.join(", ") || "none"}; ends with: ${got.last.join(", ")}`);
@@ -924,7 +943,11 @@ export const migrationScenarios = [
         return { session, w };
       };
       const compaction = async (w, from) => {
-        const done = await w.waitFor("session.compaction_complete", 180_000, from).catch(() => null);
+        let done = await w.waitFor((e) => e.type === "session.compaction_complete" || e.type === "session.idle", 180_000, from).catch(() => null);
+        if (done?.type === "session.idle") {
+          // an idle may come before a queued command runs: give a compaction a minute to show up
+          done = await w.waitFor("session.compaction_complete", 60_000, from).catch(() => null);
+        }
         return { happened: Boolean(done), success: done?.data?.success ?? null, events: sequence(w, from) };
       };
       // (a) commands.invoke
@@ -936,14 +959,23 @@ export const migrationScenarios = [
           const seen = res.ok ? await compaction(w, from) : null;
           s.data.invoke = res.ok ? { kind: res.value?.kind, keys: Object.keys(res.value ?? {}), message: head(res.value?.message ?? res.value?.text, 160), ...seen } : { error: res.error };
           s.check("commands.invoke runs /compact", res.ok ? seen.happened : false, res.ok ? `result kind: ${res.value?.kind}; compaction ${seen.happened ? `completed (success ${seen.success})` : "not seen within 180 s"}; events: ${seen.events.join(", ")}` : res.error);
-          // (b) commands.enqueue on the same session
-          await quiet(session);
-          const from2 = w.mark();
-          const queued = await call("commands.enqueue /compact", () => session.rpc.commands.enqueue({ command: "/compact" }), 60_000);
-          const seen2 = queued.ok ? await compaction(w, from2) : null;
-          s.data.enqueue = queued.ok ? { result: sanitize(queued.value), ...seen2 } : { error: queued.error };
-          s.check("commands.enqueue runs /compact", queued.ok ? seen2.happened : false, queued.ok ? `queued: ${queued.value?.queued}; compaction ${seen2.happened ? "completed" : "not seen within 180 s"}; events: ${seen2.events.join(", ")}` : queued.error);
           s.saveEvents("slash-commands", w);
+        } finally {
+          await session.abort().catch(() => {});
+          await close(session);
+        }
+      });
+      // (b) commands.enqueue, on a session of its own (right after a compaction there may be nothing left to compact)
+      await part(s, "(b) commands.enqueue", async () => {
+        const { session, w } = await prepared("slash-enqueue");
+        try {
+          const from = w.mark();
+          const queued = await call("commands.enqueue /compact", () => session.rpc.commands.enqueue({ command: "/compact" }), 60_000);
+          const pending = queued.ok ? await attempt("queue.pendingItems", () => session.rpc.queue.pendingItems()) : null;
+          const seen = queued.ok ? await compaction(w, from) : null;
+          s.data.enqueue = queued.ok ? { result: sanitize(queued.value), pendingRightAfter: pending, commandEvents: w.events.slice(from).filter((e) => /^command\./.test(e.type ?? "")).map((e) => ({ type: e.type, data: sanitize(e.data, { depth: 2, max: 80 }) })), ...seen } : { error: queued.error };
+          s.check("commands.enqueue runs /compact", queued.ok ? seen.happened : false, queued.ok ? `queued: ${queued.value?.queued}; compaction ${seen.happened ? `completed (success ${seen.success})` : "did not happen"}; events: ${seen.events.join(", ")}` : queued.error);
+          s.saveEvents("slash-enqueue", w);
         } finally {
           await session.abort().catch(() => {});
           await close(session);
