@@ -28,9 +28,28 @@ and will move; symbols and scenario ids are given instead.
   `isProcessing` call; `delete` gave FAIL when the session list could not be read; the port line of the headless
   runtime needed a character after the number.
 
+**Update 2026-12-03:** the scenarios ran on the development machine (SDK 2.0.1, CLI 1.0.119, a personal account
+on the free plan, model `auto`). The answers are in section 6 of
+`docs/superpowers/specs/2026-12-02-sdk-api-notes.md`. Four probe defects found by that run were fixed on
+`fix/sdk-probe-first-real-run`: the cut position "before its reply" was an event that is not stored; the truncate
+target on a copy was found by index; `commands.enqueue` was tried right after a compaction; a session without a
+permission handler waited 180 s for an event that never comes. Item A1 below is therefore narrowed to what that
+run could not reach.
+
 ## A. Worth doing first
 
-1. **Nothing here ran against the real SDK or the Copilot CLI.**
+0. **Not answered by the run of 2026-12-03, because the account has one model and no company setup.**
+   - `tier-persist` (V5) was skipped: no model with a long context tier. `model-overflow` 7b (V10) was not run.
+   - `attachments-limits`: no model without vision, and the models declare no image limits.
+   - `list-metadata`: one stored session, so the speed with hundreds of sessions is not measured.
+   - `slash-commands`: only built-in commands; no company skill or prompt file was listed or invoked.
+   - `tool-shapes`: `auto` resolved to a model that edits with `apply_patch`; models with other edit tools were
+     not seen.
+   - Proposal: on the company PC run
+     `node probe.mjs --only tier-persist,attachments-limits,list-metadata,slash-commands,tool-shapes --cwd <repo>`,
+     and `model-overflow` with `--overflow` when the cost is acceptable.
+
+1. **(Before 2026-12-03) Nothing here ran against the real SDK or the Copilot CLI.**
    - Where: all of `scripts/sdk-probe/scenarios-migration.mjs`, step 7b of `model-overflow`.
    - The development machine has no Copilot CLI and no installed SDK. What was checked: syntax, every call against
      the type definitions, and a run of each scenario against the fake SDK of `selftest.mjs`. The fake answers the
