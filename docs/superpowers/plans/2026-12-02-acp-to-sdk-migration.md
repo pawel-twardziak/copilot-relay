@@ -13,7 +13,8 @@ tags follow `CLAUDE.md`.
 
 **Sources:** the code at `79041c5`; `scripts/sdk-probe/` and its two runs on the company PC (2026-11-24: 22
 scenarios, 0 FAIL; 2026-11-30: 23 scenarios, 65 PASS / 1 FAIL / 13 INFO); the type definitions of the SDK 2.0.1
-(`client.d.ts`, `session.d.ts` read in full; `types.d.ts`, `session-events.d.ts` in part; `rpc.d.ts` not read).
+(`client.d.ts`, `session.d.ts` read in full; the method tables of `rpc.d.ts` and the parts of `types.d.ts` and
+`session-events.d.ts` the app needs, see the API notes of task 0.1).
 
 Marks used below: **[probe]** shown by a probe run, **[types]** read in the SDK's type definitions, **[open]** not
 verified by anything yet (resolved in Phase 0).
@@ -159,9 +160,12 @@ the finished specs, plans and backlog files (history).
 
 ### 3.2 Open (each is a Phase 0 item)
 
+V1 is answered by `docs/superpowers/specs/2026-12-02-sdk-api-notes.md` (task 0.1). Its section 2 says what the type
+definitions answer for V2 to V17 and what still needs a run; its section 5 lists what each probe scenario must show.
+
 | # | Question | Blocks |
 |---|---|---|
-| V1 | The exact `client.rpc.*` and `session.rpc.*` method names, parameters and results (`rpc.d.ts` was not read), and the `data` fields of each event the translator needs. | all of Phase 3 |
+| V1 | **Answered by the API notes (0.1).** The exact `client.rpc.*` and `session.rpc.*` method names, parameters and results, and the `data` fields of each event the translator needs. | all of Phase 3 |
 | V2 | Slash commands: does `send({ prompt: "/compact" })` (or `/rename`, `/agent`, a custom prompt file, a skill) run the command; how the command list is read (`session.commands_changed` exists **[types]**). | 3.4, 3.14, 3.15 |
 | V3 | The calls for rename and for compaction on demand (the types mention a `history.compact` API and a `name` create option), and which event confirms each. | 3.14, 3.15 |
 | V4 | Session prompt on a resumed session: is `systemMessage` / `instructions.directories` given to `resumeSession` applied, and can it change between resumes. | 3.18, 3.21 |
@@ -219,7 +223,7 @@ The interface main uses (names final in the Phase 1 spec):
 
 | ID | Task | Files | Done when |
 |---|---|---|---|
-| 0.1 | Install the SDK for development and write the API notes: verbatim signatures for V1 (every rpc namespace the app will call, the options types, the permission request and result unions, the event `data` types). | `docs/superpowers/specs/2026-12-XX-sdk-api-notes.md` | every row of section 2 names an exact call or event from the notes |
+| 0.1 | **Done 2026-12-02.** The API notes: the calls, options, permission request and decision kinds and event `data` fields the app will use, read from the type definitions of the SDK 2.0.1 (V1). | `docs/superpowers/specs/2026-12-02-sdk-api-notes.md` | every row of section 2 names an exact call or event from the notes |
 | 0.2 | Collect event samples: `events/*.jsonl` of both company runs (the owner reads them first) and of a local run; store sanitized copies as fixtures. | `electron/test/fixtures/sdk/events/*.jsonl` | fixtures exist for: turn, permission-shell, permission-pending, mcp, abort, queue, history, subagents, models, model-overflow, agent-discovered |
 | 0.3a | Probe scenario `slash-commands` (V2). | `scripts/sdk-probe/scenarios-llm.mjs`, README | scenario merged; result of a company run recorded in the notes |
 | 0.3b | Probe scenario `rename-compact` (V3). | same | same |
@@ -281,9 +285,9 @@ Translator (pure functions, tested on the fixtures of 0.2):
 | 3.1 | Text: message and reasoning deltas, final messages without duplicates, user messages. | fixture `turn` gives the expected chunks |
 | 3.2 | Tools: start, progress, complete into `tool_call` / `tool_call_update`; `sdk-tools.mjs` gives title (MCP tools as `<server>-<tool>`, so `isRelayTool` holds), kind, locations, diff content, `rawInput`, `rawOutput`. | fixtures `permission-shell`, `mcp`, an edit; `repo-track` and `activity` tests fed with translated updates |
 | 3.3 | Sub-agents: the envelope's `agentId` into the update's owner field; task start and end as `activity.js` expects (`isTask`, result text). | fixture `subagents` groups as today |
-| 3.4 | Session state: title, usage (`used`, `size`), plan, commands, mode. | one test per kind |
+| 3.4 | Session state: title, usage (`used`, `size`), mode; commands from `commands.list` and `commands.changed`; the `plan` update built from the to-do rows (`session.todos_changed` + `plan.readSqlTodos()`), since the SDK's plan is a file. | one test per kind |
 | 3.5 | Turn end: idle, abort, error into the prompt's result (`end_turn`, `cancelled`, a thrown error). | fixtures `abort`, an error |
-| 3.6 | History for a resume: `getEvents()` into the same updates, in an order the renderer accepts; shows what `session/load` shows (commentary messages, history before a compaction). | a stored session renders the same on both backends (UI check) |
+| 3.6 | History for a resume: `getEvents()` into the same updates, in an order the renderer accepts; shows what `session/load` shows (commentary messages, history before a compaction). | a stored session renders as it does on `main` (UI check) |
 
 Backend:
 
@@ -292,14 +296,15 @@ Backend:
 | 3.7 | Options builder and `createSession` (A1, A4, A10): working directory, config discovery, streaming and sub-agent events, permission handler, relay MCP server, client name. | check: new session, relay tools listed |
 | 3.8 | `openSession` (A11): resume, replay (3.6), `session:replayed`, failure and slow load. | checks `failing-load`, `slow-load` |
 | 3.9 | `prompt` (A12, A13): text and image blobs, waits for the turn end. | checks with text and a pasted image |
+| 3.9a | Slash commands from the composer and its popup: run through `commands.invoke` (an `agent-prompt` result is sent as a prompt, a `text` or `completed` result is shown), not as prompt text, unless V2 shows that a prompt starting with `/` is run. | check of the command popup |
 | 3.10 | `cancel` (A15), open requests settled as V6 says. | check `permission-wait` + Stop |
 | 3.11 | Permissions (A8, A24): card from the request, options once / for the session (with the rule) / reject; relay tools approved by request kind `mcp`, server `relay` and tool name; keeper turn refused and stopped. | unit tests per request kind; checks |
 | 3.12 | Config options (A10): model, agent and mode selects from RPC, refreshed on events, sent as `config_option_update`; price label. | header selects equal ACP's on the same account |
 | 3.13 | `setConfigOption` (A17): model through `switchTo` with `requireAvailable`, agent, mode. A `confirmation_required` is reported as "not applied" until 4.1. | checks `header`, `child-params` |
-| 3.14 | `rename` (A14) as V3 says. | check rename; title in the list |
-| 3.15 | Keeper turns (A6): ping by `send`; compaction as V3 says, confirmed by an event. | checks `keeper` |
+| 3.14 | `rename` (A14) by `name.set`; a child is named at creation (`CreateSessionOptions.name`). | check rename; title in the list |
+| 3.15 | Keeper turns (A6): ping by `send`; compaction by `history.compact`, confirmed by its result (`success`). | checks `keeper` |
 | 3.16 | Close, exit, quit (A9, A16, A26): disconnect; a runtime exit ends its sessions with `session:exit`; quit stops runtimes. | unit tests; check of a killed runtime |
-| 3.17 | Session list (A2): metadata into `{ sessionId, cwd, title, updatedAt }`, `complete: true`. | sidebar equal on both backends |
+| 3.17 | Session list (A2) by `client.rpc.sessions.list` (it has `name`; `client.listSessions()` drops it): entries into `{ sessionId, cwd, title, updatedAt }`, `complete: true`. | sidebar as on `main` for the same sessions |
 | 3.18 | Session prompt per session (A5, B6) as V4 says. | checks `child-prompt`, `session-prompt-edit` |
 | 3.19 | Command per session (B3, B4): runtime keyed by command, no `--acp --stdio`, `isAppFlag` extended by the headless flags in both copies, hint texts. | `child-command`, `copilot-command` tests |
 | 3.20 | Context tier (A22): stored tier applied after create and resume; a switch is always live. | `context-tier` tests; check |
@@ -312,7 +317,7 @@ Backend:
 | 3.27 | Reply fallback (B8): agent tools still read from `events.jsonl`. | check `fallback` |
 | 3.28 | Changes browser (B8): tracker fed by translated tools and by the permission's paths. | check `changes` |
 | 3.29 | Usage and keeper inputs (B10): context meter, checkpoints, cache expiry. | `usage` tests; check header meter |
-| 3.30 | Mid-turn send (B14) as V7 says: by default `abort()` then `send()`, with the switch marker the queue expects. | `message-queue` tests; checks of the queue |
+| 3.30 | Mid-turn send (B14) as V7 says: by default `send()` then `interruptMainTurn({ flushQueued: true })` (the queued prompt runs as the next turn), with the switch marker the queue expects; `abort()` then `send()` if the run shows otherwise. | `message-queue` tests; checks of the queue |
 | 3.31 | The UI-check driver launches the app on the double; the whole suite passes. Differences from `main`'s results are fixed or listed. | suite green on the branch |
 | 3.32 | Live smoke test without model requests (start, list, create, options, disconnect, delete), opt-in like `copilot-runtime-live.test.mjs`. | passes locally |
 | 3.33 | Delete the app's ACP code (B1, B2, B5, B6, B9, T1, T2): `acp-backend.mjs`, `acp.mjs`, `session-list.mjs`, the writing half of `history.mjs`, `tierArgs` and the native-option helpers, `instructionsEnv` and prompt folders if unused, `closeAndWait` / `lingering`, `acp.test.mjs`, the ACP fixtures and `scripted-agent`; `build.files` without them. | tests and UI checks pass; `packaging.test` |
