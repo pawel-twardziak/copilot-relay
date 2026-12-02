@@ -241,6 +241,13 @@ The interface main uses (names final in the Phase 1 spec):
 | 0.4 | Packaged-app check (V17): in an installed build on Windows and Linux the quota line shows the live source. | notes | recorded per platform |
 | 0.5 | Migration spec from 0.1-0.4: the update contract, the backend interface, the mapping tables, the answers to V1-V17. | `docs/superpowers/specs/2026-12-XX-acp-to-sdk-design.md` | owner's approval (gate G0) |
 
+State of tasks 0.3a to 0.3m on 2026-12-02: the scenarios are written and checked against the SDK's type definitions
+and a fake SDK (`node selftest.mjs`), not yet run on the company PC. They are in
+`scripts/sdk-probe/scenarios-migration.mjs` and run alone with `node probe.mjs --migration --cwd <repo>`. Names that
+differ from the table: 0.3b is `rename` and `compact`, 0.3j is `delete`, 0.3l is `attachments-limits`; `tool-shapes`
+was added for the tool mapping of task 3.2. What the reviews left open is in
+`docs/superpowers/backlog/2026-12-02-sdk-probe-migration-deferred.md`.
+
 ### Phase 1: the backend seam (refactor on ACP, no behaviour change)
 
 Every task: unit tests and the UI checks pass unchanged.

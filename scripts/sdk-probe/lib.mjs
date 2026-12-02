@@ -1,5 +1,6 @@
 // Helpers of the SDK probe: report sanitising, CLI lookup, a minimal ACP client, an MCP stub server, a PNG maker.
 import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
@@ -348,6 +349,19 @@ function crc32(buf) {
 
 /** A solid-colour PNG as a Buffer. */
 export function solidPng(size, [r, g, b]) {
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b]).flat())]);
+  return png(size, Buffer.concat(Array.from({ length: size }, () => row)));
+}
+
+/** A PNG of random pixels: it does not compress, so its file size is about 3 bytes per pixel. */
+export function noisePng(size) {
+  const raw = crypto.randomBytes(size * (size * 3 + 1));
+  for (let y = 0; y < size; y++) raw[y * (size * 3 + 1)] = 0; // filter type of each row: none
+  return png(size, raw);
+}
+
+/** `raw`: the rows of an 8-bit RGB image, each with its leading filter byte. */
+function png(size, raw) {
   const chunk = (type, data) => {
     const head = Buffer.alloc(8);
     head.writeUInt32BE(data.length, 0);
@@ -360,8 +374,6 @@ export function solidPng(size, [r, g, b]) {
   ihdr.writeUInt32BE(size, 0);
   ihdr.writeUInt32BE(size, 4);
   ihdr.set([8, 2, 0, 0, 0], 8); // 8 bits, RGB
-  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: size }, () => [r, g, b]).flat())]);
-  const raw = Buffer.concat(Array.from({ length: size }, () => row));
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
 }
 

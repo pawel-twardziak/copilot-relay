@@ -15,11 +15,18 @@ import { cleanText, errorInfo, resolveCli, sanitize, withTimeout } from "./lib.m
 import { G, Skip, eventLines, runtimeFor } from "./core.mjs";
 import { freeScenarios } from "./scenarios-free.mjs";
 import { llmScenarios } from "./scenarios-llm.mjs";
+import { migrationScenarios } from "./scenarios-migration.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // discovery runs before the inventory, so the inventory session already uses the best discovery options
-const ORDER = ["env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "models", "modes", "turn", "agents", "prompts", "permissions", "mcp", "abort", "queue", "resume", "history", "attachments", "subagents", "ask-user", "crash", "model-overflow", "cleanup"];
-const ALL = [...freeScenarios, ...llmScenarios].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
+// prettier-ignore
+const ORDER = [
+  "env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "list-metadata", "rename", "models", "modes", "tier-persist",
+  "turn", "tool-shapes", "agents", "prompts", "prompt-resume", "permissions", "permission-wait", "permission-abort", "mcp", "abort", "queue",
+  "steering-tools", "resume", "history", "cut-positions", "compact", "slash-commands", "attachments", "attachments-limits", "subagents",
+  "ask-user", "plan-mode", "crash", "runtime-death", "two-runtimes", "delete", "model-overflow", "cleanup",
+];
+const ALL = [...freeScenarios, ...llmScenarios, ...migrationScenarios].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
 
 const HELP = `SDK probe for copilot-relay
 
@@ -33,17 +40,22 @@ const HELP = `SDK probe for copilot-relay
   --model <id>          model for all turns (default: the session's default model)
   --no-llm              skip the scenarios that send prompts
   --only <ids>          run only these scenarios (comma separated)
+  --migration           run only the scenarios added for the ACP to SDK migration (marked [mig] below);
+                        --only wins when both are given
   --skip <ids>          skip these scenarios
   --keep                keep the probe's sessions and temporary folders
   --out <dir>           where to write the results (default: ./results/<time>)
   --turn-timeout <s>    seconds to wait for one turn (default: 180)
+  --permission-wait <s> seconds "permission-wait" lets a permission request wait for its answer (default: 330)
+  --invoke <names>      slash commands "slash-commands" also invokes, with no input, in the repository under test
+                        (comma separated; a command may act, so name only commands you know)
   --overflow            also run "model-overflow" (expensive: it fills a conversation up to a model's whole window)
   --overflow-target <id>, --overflow-source <id>, --overflow-tokens <n>
                         models and size for "model-overflow" (default: smallest window, a cheap bigger one, its limit)
   --list                list the scenarios and exit
 
 Scenarios:
-${ALL.map((x) => `  ${x.id.padEnd(17)}${x.llm ? "[llm] " : "      "}${x.optIn ? "(only with --overflow) " : ""}${x.title}`).join("\n")}
+${ALL.map((x) => `  ${x.id.padEnd(19)}${x.llm ? "[llm] " : "      "}${x.migration ? "[mig] " : ""}${x.optIn ? "(only with --overflow) " : ""}${x.title}`).join("\n")}
 `;
 
 const { values: opt } = parseArgs({
@@ -59,6 +71,9 @@ const { values: opt } = parseArgs({
     keep: { type: "boolean", default: false },
     out: { type: "string" },
     "turn-timeout": { type: "string", default: "180" },
+    "permission-wait": { type: "string" },
+    invoke: { type: "string" },
+    migration: { type: "boolean", default: false },
     overflow: { type: "boolean", default: false },
     "overflow-target": { type: "string" },
     "overflow-source": { type: "string" },
@@ -142,7 +157,7 @@ const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").
 const outDir = path.resolve(opt.out ?? path.join(here, "results", stamp));
 fs.mkdirSync(path.join(outDir, "events"), { recursive: true });
 
-const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim())) : null;
+const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim())) : opt.migration ? new Set(ALL.filter((x) => x.migration).map((x) => x.id)) : null;
 // every scenario needs a chosen runtime, and whatever ran must be cleaned up
 if (only) for (const id of ["runtime-variants", "cleanup"]) only.add(id);
 const skipIds = new Set((opt.skip ?? "").split(",").map((x) => x.trim()).filter(Boolean));
@@ -220,7 +235,7 @@ for (const sc of selected) {
   else if (sc.llm && opt["no-llm"]) reason = "--no-llm";
   else if (sc.optIn && !opt.overflow && !only?.has(sc.id)) reason = "runs only on request: add --overflow";
   else if (interrupted && sc.id !== "cleanup") reason = "interrupted";
-  process.stdout.write(`[${String(index).padStart(2)}/${selected.length}] ${sc.id.padEnd(17)}`);
+  process.stdout.write(`[${String(index).padStart(2)}/${selected.length}] ${sc.id.padEnd(19)}`);
   const t0 = Date.now();
   if (reason) {
     entry.status = "skipped";
