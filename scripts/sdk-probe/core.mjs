@@ -75,7 +75,8 @@ export async function stopClient(client, { force = false } = {}) {
     if (force) await withTimeout(client.forceStop(), 15_000, "client.forceStop()");
     else await withTimeout(client.stop(), 25_000, "client.stop()");
   } catch {
-    await client.forceStop().catch(() => {});
+    // forceStop() may hand back the promise that has just timed out: never wait for it without a limit
+    await withTimeout(client.forceStop(), 15_000, "client.forceStop()").catch(() => {});
   }
 }
 

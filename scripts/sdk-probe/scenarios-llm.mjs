@@ -636,7 +636,9 @@ export const llmScenarios = [
     async run(s) {
       const client = await getClient();
       const dir = workspace("overflow");
-      const { session, w } = await open(client, { cwd: dir });
+      const opened = await open(client, { cwd: dir });
+      let session = opened.session; // replaced in step 7b, where the session moves to another runtime and back
+      const w = opened.w;
       const tokensNow = () => w.of("session.usage_info").at(-1)?.data?.currentTokens ?? 0;
       const current = async (sess = session) => (await sess.rpc.model.getCurrent().catch(() => null)) ?? {};
       const switchTo = async (sess, label, params) => {
@@ -805,6 +807,59 @@ export const llmScenarios = [
         } catch (e) {
           s.data.longContext = { error: errorInfo(e) };
           s.check("Switch with contextTier long_context applies without compaction", null, `could not run: ${cleanText(e.message, 200)}`);
+        }
+
+        // 7b. the session itself after a runtime restart (the app was restarted): is it asked before its first turn,
+        // and does runCompactionPreflight make the runtime ask
+        let moved = false; // true once the session was disconnected from the first runtime
+        try {
+          const fresh = await getClient("coding-agent", { fresh: true });
+          try {
+            moved = true; // from here the session may be gone from the first runtime: it is reopened there afterwards
+            await withTimeout(session.disconnect(), 15_000, "session.disconnect()");
+            const wr = watcher();
+            const cold = await withTimeout(fresh.resumeSession(session.sessionId, resumeOptions(wr, { cwd: dir })), 180_000, "resumeSession (new runtime)");
+            try {
+              const plainCold = await switchTo(cold, "switchTo after a runtime restart", { modelId: target.id });
+              const modelAfter = (await current(cold)).modelId;
+              s.data.afterRestart = { plain: keep(plainCold), modelAfter, usageInfoSeen: wr.of("session.usage_info").length, resume: sanitize(wr.of("session.resume")[0]?.data, { depth: 2, max: 60 }) };
+              s.check("The session resumed in a new runtime (no turn since) is asked as well", verdict(plainCold.ok ? plainCold.r?.status === "confirmation_required" : false), plainCold.ok ? `status: ${plainCold.r?.status}; model now ${modelAfter}; usage_info events since the resume: ${s.data.afterRestart.usageInfoSeen}` : plainCold.error);
+              if (modelAfter === target.id) await switchTo(cold, "back to the source model", { modelId: sourceId });
+              else if (plainCold.r?.status === "confirmation_required") await switchTo(cold, "cancel the open question", { modelId: target.id, compactionDecision: "cancel" });
+              const flagged = await switchTo(cold, "switchTo with runCompactionPreflight after a restart", { modelId: target.id, runCompactionPreflight: true });
+              s.data.afterRestart.withPreflightFlag = keep(flagged);
+              s.check("… the same switch with runCompactionPreflight: true", verdict(flagged.ok ? flagged.r?.status === "confirmation_required" : false), flagged.ok ? `status: ${flagged.r?.status}; model now ${(await current(cold)).modelId}` : flagged.error);
+              if ((await current(cold)).modelId === target.id) await switchTo(cold, "back to the source model", { modelId: sourceId });
+              else if (flagged.r?.status === "confirmation_required") await switchTo(cold, "cancel the open question", { modelId: target.id, compactionDecision: "cancel" });
+            } finally {
+              await close(cold);
+            }
+          } finally {
+            await stopClient(fresh);
+          }
+        } catch (e) {
+          s.data.afterRestart = { ...(s.data.afterRestart ?? {}), error: errorInfo(e) };
+          s.check("The session resumed in a new runtime (no turn since) is asked as well", null, `could not run: ${cleanText(e.message, 200)}`);
+        }
+        if (moved) {
+          // back in the first runtime; one turn, so that step 8 runs on a session that has had a turn since it was loaded
+          try {
+            await close(session); // a disconnect that timed out above must not leave the watcher subscribed twice
+            session = await withTimeout(client.resumeSession(session.sessionId, resumeOptions(w, { cwd: dir })), 180_000, "resumeSession (back in the first runtime)");
+          } catch (e) {
+            // step 8 needs the session: without it there is nothing to decide on
+            s.data.compact = { error: `the session did not reopen in the first runtime: ${cleanText(e.message, 300)}` };
+            s.check('Decision "compact" compacts the conversation and applies the switch', null, `could not run: ${s.data.compact.error}`);
+            s.saveEvents("model-overflow", w);
+            return;
+          }
+          if ((await current()).modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
+          const back = await attempt("turn after the resume", () => turn(session, w, "Reply with exactly: BACK. Do not use any tools.", { timeout: G.opt.turnTimeout * 2 }), G.opt.turnTimeout * 2 + 20_000);
+          const afterTurn = await switchTo(session, "switchTo after one turn on the resumed session", { modelId: target.id });
+          s.data.resumedAfterOneTurn = { turn: back.ok ? back.result.text : back.error, tokens: tokensNow(), ...keep(afterTurn) };
+          s.check("After one turn on the resumed session the switch is asked again", verdict(afterTurn.ok ? afterTurn.r?.status === "confirmation_required" : false), afterTurn.ok ? `status: ${afterTurn.r?.status}; ${tokensNow()} tokens` : afterTurn.error);
+          if ((await current()).modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
+          else if (afterTurn.r?.status === "confirmation_required") await switchTo(session, "cancel the open question", { modelId: target.id, compactionDecision: "cancel" });
         }
 
         // 8. decision "compact" on the live session: compaction, then the switch, then one small turn

@@ -43,6 +43,10 @@ node probe.mjs --cwd C:\path\to\company\repo
   `--overflow-target`, `--overflow-source` and `--overflow-tokens` choose the models and the size.
 - `node probe.mjs --list` shows the scenarios; `--only a,b` and `--skip a,b` select them; `--agent <name>` picks
   the company agent for the `agents` scenario.
+- `--migration` runs only the scenarios added for the ACP to SDK migration (marked `[mig]` in `--list`; the table
+  under "Migration scenarios" below). They send about 50 prompts and run five compactions, in about 30 minutes, of
+  which `permission-wait` waits 5.5 minutes (`--permission-wait <seconds>` changes it). A full run without
+  `--migration` includes them; `--only` wins when both are given.
 
 ## Results
 
@@ -83,6 +87,44 @@ paths and the first 200 characters of tool arguments stay in it.
 
 Not covered: client mode `"empty"` (meant for multi-user servers), OAuth for MCP servers, BYOK providers, remote
 (cloud) sessions.
+
+### Migration scenarios
+
+They answer the questions the SDK's type definitions left open for the migration plan
+(`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`, tasks 0.3; what each one must show is in section 5 of
+`docs/superpowers/specs/2026-12-02-sdk-api-notes.md`). Run them alone with `node probe.mjs --migration --cwd <repo>`.
+
+| Scenario | The app does today | The question for the SDK |
+|---|---|---|
+| `list-metadata` | reads `workspace.yaml` of every session for the sidebar | does `rpc.sessions.list` give name, summary and folder, and how fast |
+| `rename` | sends a `/rename` prompt | `name.set`, a name at creation, the name in the list and after a resume |
+| `tier-persist` | restarts the process to change the context tier | is the tier kept across a resume and a runtime restart; a tier-only change |
+| `tool-shapes` | builds tool cards and diffs from ACP tool updates | which fields a read, create, edit, search, shell and delete carry (`toolTitle`, `fileEdits`, `detailedContent`, the diff of a write request) |
+| `prompt-resume` | passes the session prompt through an environment variable at process start | does a changed `systemMessage` or instruction folder apply on resume; `options.update` on a live session |
+| `permission-wait` | a permission card may wait for minutes | an answer after 5.5 minutes through the handler, through RPC after `no-result`, and through RPC on a session without a handler |
+| `permission-abort` | Stop with a permission card on screen | what `abort()` does to an open request, and whether the session works afterwards |
+| `steering-tools` | cancels the turn and sends the new message | `mode: "immediate"` and `queue.sendNow` during tool calls; `interruptMainTurn({ flushQueued: true })` |
+| `cut-positions` | cuts `events.jsonl` before a message, before its reply, after its reply | the same three positions through `sessions.fork` and `history.truncate`, also after a compaction |
+| `compact` | sends a `/compact` prompt and waits for the word "Compacted" | `history.compact`: result, events, context kept, during a running turn |
+| `slash-commands` | sends the command as prompt text | `commands.list` for the popup, `commands.invoke`, `commands.enqueue`, and what a prompt `/compact` does |
+| `plan-mode` | shows the plan from ACP `plan` updates | where the plan and the to-do list are; the request to leave plan mode with a handler, answered through RPC, and left unanswered |
+| `attachments-limits` | | an image for a model without vision; images of 2.3 MB and 8.3 MB, next to the limits the models declare |
+| `runtime-death` | one process per session | the shared runtime (headless, TCP, token, as the app will start it) dies with two sessions connected |
+| `two-runtimes` | | one session open in two runtimes, and through ACP at the same time in both directions (`checkInUse`, `alreadyInUse`) |
+| `delete` | removes the folder and the rows of `session-store.db` by hand | does `deleteSession` remove both (rows counted in `sessions`, in every table with a key to it and in the search index); a connected session; `bulkDelete` |
+
+`model-overflow` (opt-in) also checks the session after a runtime restart, and `runCompactionPreflight`.
+
+- `slash-commands` lists the commands in the repository under `--cwd` (names and kinds only, read-only session).
+  `--invoke a,b` also invokes those commands there with no input, to see the kind of result each returns; the report
+  keeps the kind, the field names and the length of the returned text, not the text. A command may act: name only
+  commands you know to be harmless.
+- A scenario with lettered parts keeps going when one part fails: the failed part is a FAIL named
+  "... the part failed", with the error.
+- `runtime-death` starts the installed Copilot CLI itself (`--headless --port 0`), also when the run uses the
+  bundled runtime; without an installed CLI it is skipped.
+- `node selftest.mjs` runs these scenarios against a fake SDK in about a minute, with no install, no Copilot CLI and
+  no network. It catches crashes in the scenarios themselves; it proves nothing about Copilot.
 
 ## If it stops early
 
