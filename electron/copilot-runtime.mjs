@@ -54,6 +54,7 @@ export function createCopilotRuntime({
   const entries = new Map();
   let sdkPromise = null;
   let stopping = 0; // stopAll() calls in progress: no start while any runs
+  const beingStopped = new Set(); // entries a stop is working on: they have left `entries`, stopAll still owes them a kill
 
   const timer = (fn, ms) => {
     const t = setTimer(fn, ms);
@@ -87,12 +88,14 @@ export function createCopilotRuntime({
   }
 
   // Stops an entry: drops it, then client.stop() (raced against the grace unless `quick`) and the process tree.
-  // One stop per entry: a second caller (a lease's lost(), a failed check, stopAll) gets the first one's promise.
+  // One stop per entry: a second caller (a lease's lost(), a failed check, a deadline) gets the first one's promise.
+  // stopAll never comes here twice (the entry has left `entries`); it cuts a stop in progress short itself.
   function stop(entry, options) {
-    return (entry.stopPromise ??= stopOnce(entry, options));
+    return (entry.stopPromise ??= stopOnce(entry, options).finally(() => beingStopped.delete(entry)));
   }
 
   async function stopOnce(entry, { quick = false } = {}) {
+    beingStopped.add(entry);
     clearTimer(entry.idleTimer);
     entry.idleTimer = null;
     if (entries.get(entry.command) === entry) entries.delete(entry.command);
@@ -194,6 +197,12 @@ export function createCopilotRuntime({
           entry.client = client;
           startTimer = timer(() => fail(`the client did not connect within ${startDeadlineMs / 1000} s`), startDeadlineMs);
           await client.start();
+          if (entry.stopPromise) {
+            // stopped while it connected: that stop found no started client to close
+            Promise.resolve().then(() => client.stop()).catch(() => {});
+            fail("it was stopped while it was starting");
+            return;
+          }
           if (settled) return;
           clearTimer(startTimer);
           entry.started = true;
@@ -317,15 +326,15 @@ export function createCopilotRuntime({
     }
   }
 
-  // Whether the CLI is signed in. null: it could not say (a runtime without the call, no answer in time); the caller
-  // goes on and a real problem shows at the first session call. Any other failure is thrown, for the caller to find
-  // out whether the client is unusable (a lost connection) or only this call failed.
+  // Whether the CLI is signed in. null: a runtime without the call; the caller goes on and a real problem shows at
+  // the first session call. Any other failure is thrown (no answer in time included), for the caller to find out
+  // whether the client is unusable (a lost connection, a stuck CLI) or only this call failed.
   async function signedIn(client) {
     let authTimer;
     try {
       return await Promise.race([
         Promise.resolve().then(() => client.getAuthStatus()),
-        new Promise((r) => { authTimer = timer(() => r(null), startDeadlineMs); }),
+        new Promise((_, no) => { authTimer = timer(() => no(new Error(`no answer to the sign-in question in ${startDeadlineMs / 1000} s`)), startDeadlineMs); }),
       ]);
     } catch (e) {
       if (isUnknownMethod(e)) return null;
@@ -344,8 +353,10 @@ export function createCopilotRuntime({
    * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
    * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
    * acquire and is not held as a failed start: after `copilot login` the next try works. When the question itself
-   * fails, a ping decides: a client that answers it gives the lease (the CLI could not say, as above); one that does
-   * not is unusable, its process is stopped and the acquire rejects.
+   * fails or gets no answer in time, a ping decides: a client that answers it gives the lease (the CLI could not
+   * say; a real problem shows at the first session call); one that does not is unusable, its process is stopped and
+   * the acquire rejects. lost() is for a lost connection only: a holder whose session call fails with an answer of
+   * the CLI (signed out, a refused request) must not call it, or one such answer would end every session.
    */
   async function acquire(command) {
     const entry = claim(command);
@@ -356,7 +367,8 @@ export function createCopilotRuntime({
       try {
         auth = await signedIn(client);
       } catch (e) {
-        // An error answer is still an answer: stopping the process for it would end every session on it.
+        // An error answer is still an answer: stopping the process for it would end every session on it. No answer
+        // at all may be a stuck CLI: the ping tells.
         if (!(await answers(entry))) {
           if (!entry.end) stop(entry).catch(() => {});
           throw new Error(`Copilot ("${command}") does not answer: ${e?.message ?? e}`);
@@ -403,9 +415,13 @@ export function createCopilotRuntime({
 
   async function stopAll() {
     const all = [...entries.values()];
+    const slow = [...beingStopped]; // stops that wait for a client to close: the app is quitting, kill now
     stopping++;
     try {
-      await Promise.all(all.map((e) => stop(e, { quick: true }).catch(() => {})));
+      await Promise.all([
+        ...all.map((e) => stop(e, { quick: true }).catch(() => {})),
+        ...slow.map((e) => terminate(e)),
+      ]);
     } finally {
       stopping--;
     }

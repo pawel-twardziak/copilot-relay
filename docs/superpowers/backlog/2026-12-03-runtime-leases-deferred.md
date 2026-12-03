@@ -15,7 +15,11 @@ these defects of the leases, fixed on the branch:
 - a stuck client that sessions hold was never replaced: at an account call's deadline it is now asked once
   (`ping`, 5 s) and stopped when that stalls too. A process that is still starting is left to the start's own
   deadlines;
-- a process is stopped once: later callers join the first stop;
+- a process is stopped once: later callers join the first stop; `stopAll` kills at once a process that another
+  caller is still stopping gently (it used to return before that process was gone); a client that finishes
+  connecting after its process was given up on is closed;
+- no answer to the sign-in question in 10 s is checked with the same ping as an error answer (a stuck CLI used to
+  get the lease);
 - the error of a failed start carries `detail` (the reason alone) and, for a protocol mismatch, which side is
   behind; `startFailureText` names the remedy for that side;
 - smaller: a listener that releases its own lease, the remover of a late listener, three tests that could pass
@@ -60,16 +64,24 @@ What is open:
 2. `copilot-runtime.mjs`, the exit handler: on Windows the process is `cmd.exe`; when it exits while `copilot`
    lives, the leases are told and nothing sweeps the tree (POSIX sweeps the group). Today's quota path has the
    same gap.
-3. `copilot-runtime.mjs`, `checkAlive`: one check at a time per process, with its own 5 s bound; a client that
-   answers `ping` and nothing else is not replaced. A client object without a `ping` method counts as dead (SDK
-   2.0.1 has one).
-6. `copilot-runtime.mjs`, `acquire`: when the sign-in question fails with an error answer and the ping passes, the
-   lease is given and the error is dropped (not logged, not shown). Whether CLI 1.0.119 can answer
-   `auth.getStatus` with an error is not known.
+3. `copilot-runtime.mjs`, `answers` (used by `checkAlive` and by `acquire`): one cheap call with its own 5 s
+   bound; a client that answers `ping` and nothing else is not replaced, and gets leases. A client object without
+   a `ping` method counts as dead (SDK 2.0.1 has one).
 4. `copilot-runtime.mjs`, `withClient`: a call that ran out of time stays pending in the SDK (it has no way to
    cancel a request); on a leased process such calls add up until the process ends.
 5. `copilot-runtime.mjs`, `acquire`: the sign-in question is asked on every acquire (one RPC per session open).
    Not cached, so that a login made meanwhile is seen.
+6. `copilot-runtime.mjs`, `acquire`: when the sign-in question fails with an error answer, or gets no answer in
+   10 s, and the ping passes, the lease is given and the failure is dropped (not logged, not on the lease). An
+   error answer that really meant "signed out" then shows only at the first session call, without `needsLogin`.
+   Whether CLI 1.0.119 can answer `auth.getStatus` with an error is not known.
+   - Proposal: keep the failure on the lease (`lease.authError`) for task 3.7's wording.
+7. `copilot-runtime.mjs`, `lost()`: for a lost connection only. A holder that calls it for an answer of the CLI
+   (signed out, a refused request) would end every session of the process; the rule is in the comment and has to
+   be kept by task 3.16.
+8. `copilot-runtime.mjs`, `stopAll`: a stop in progress is cut short by a kill, and `stopAll` waits for the process
+   to go; whether a headless CLI that is left behind (a crash of the app) exits by itself when its connection
+   closes was not run.
 
 ## D. Tests and housekeeping
 
