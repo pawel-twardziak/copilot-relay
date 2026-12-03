@@ -2167,7 +2167,7 @@ class SessionView {
     } else el._error?.remove();
   }
 
-  // --- ACP session/update
+  // --- session updates (electron/session-updates.mjs)
   onUpdate(u) {
     this.lastUpdate = Date.now();
     this.delivery?.update(u);

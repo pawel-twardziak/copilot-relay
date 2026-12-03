@@ -38,7 +38,11 @@ hand; run the probe and the script again. Against the raw events a fixture diffe
 The script writes all fixtures or none: it refuses when a file still holds the user name, the machine or domain
 name, the Copilot login, the git identity, the owner of `origin` (of this repository and of the one the probe ran
 in), a token, a request id of the service or an e-mail address, and when two raw files would give the same
-fixture. It stops when it cannot read a Copilot login and none was given with `--login`. The lists of what is
+fixture. It stops when it cannot read a Copilot login and none was given with `--login`, and when it cannot find
+the folder a probe run used (results copied from another machine, or a folder that was removed since): name that
+repository with `--repo <owner>/<name>`, or `--repo none` when it had no `origin`. The run behind
+`agent-discovered` used a throw-away repository without an `origin`, which is gone; hence `--repo none` below.
+`--repo` adds to what the script finds by itself: a folder it can still read is always looked at. The lists of what is
 dropped and replaced are in `scripts/sdk-probe/fixture-rules.mjs`; the test reads the same file.
 
 | Fixture | Run | Scenario of the probe | What happens in it |
@@ -83,7 +87,7 @@ node make-fixtures.mjs results/20261202-234341
 node make-fixtures.mjs results/20261202-234341 --only subagents-failed --name subagents-subagents=subagents-failed
 node make-fixtures.mjs results/20261203-002114 --only subagents,tools-edit-claude,models \
   --name tool-shapes-tool-shapes=tools-edit-claude
-node make-fixtures.mjs results/20261203-002553 --only agent-discovered
+node make-fixtures.mjs results/20261203-002553 --only agent-discovered --repo none
 node make-fixtures.mjs results/20261203-003846 --only error,subagents-background
 ```
 

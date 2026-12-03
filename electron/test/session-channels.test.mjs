@@ -6,33 +6,51 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const ELECTRON = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REPO = path.join(ELECTRON, "..");
 const CHANNELS = ["update", "permission", "exit", "replayed", "notice"];
-const sources = () => {
+// folders that hold no source of the app: packages, tests, documents, results of runs, the user's own workspace
+const SKIPPED = new Set(["node_modules", "test", "dist", "docs", "research_notes", "reports", "results", "workspace", ".git"]);
+
+/** Every script under dir, as absolute paths. */
+function sources(dir) {
   const out = [];
-  const walk = (dir) => {
-    for (const d of readdirSync(dir, { withFileTypes: true })) {
-      if (d.name === "node_modules" || d.name === "test" || d.name === "dist") continue;
-      const full = path.join(dir, d.name);
-      if (d.isDirectory()) walk(full);
-      else if (/\.(mjs|cjs|js)$/.test(d.name)) out.push(full);
+  const walk = (d) => {
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      if (SKIPPED.has(entry.name)) continue;
+      const full = path.join(d, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(mjs|cjs|js)$/.test(entry.name)) out.push(full);
     }
   };
-  walk(ROOT);
+  walk(dir);
   return out;
-};
+}
 
-test("no source file names an acp: channel", () => {
-  const old = new RegExp(`acp:(${CHANNELS.join("|")})\b`);
-  const hits = sources().filter((file) => old.test(readFileSync(file, "utf8"))).map((file) => path.relative(ROOT, file));
+/** The old name of a channel, as a whole word (acp:x, a relay key, is not one). */
+export const OLD_CHANNEL = new RegExp(String.raw`\bacp:(${CHANNELS.join("|")})\b`);
+
+test("the pattern of an old channel name finds one, and only one of the five", () => {
+  assert.ok(OLD_CHANNEL.test('send("acp:update", { sessionId })'));
+  assert.ok(OLD_CHANNEL.test('onExit: on("acp:exit"),'));
+  assert.ok(!OLD_CHANNEL.test('send("session:update", { sessionId })'));
+  assert.ok(!OLD_CHANNEL.test('"acp:updates"'));
+  assert.ok(!OLD_CHANNEL.test("key: `acp:${id}`"));
+});
+
+test("no source file of the repository names an acp: channel", () => {
+  const files = sources(REPO);
+  assert.ok(files.some((f) => f.endsWith("main.mjs")) && files.some((f) => f.endsWith("server.mjs")), "the walk did not reach the sources");
+  const hits = files.filter((file) => OLD_CHANNEL.test(readFileSync(file, "utf8"))).map((file) => path.relative(REPO, file));
   assert.deepEqual(hits, []);
 });
 
-test("the preload listens on every channel main sends on", () => {
-  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+test("the preload listens on every channel the main process sends on", () => {
+  const preload = readFileSync(path.join(ELECTRON, "preload.cjs"), "utf8");
+  // a send is send("session:x", …) in main, emit("session:x", …) in a module that gets the sender handed in
   const sent = new Set();
-  for (const file of ["main.mjs", "cache-keeper-runner.mjs"]) {
-    for (const m of readFileSync(path.join(ROOT, file), "utf8").matchAll(/["'](session:[a-z]+)["']/g)) sent.add(m[1]);
+  for (const file of sources(ELECTRON).filter((f) => !f.includes(`${path.sep}renderer${path.sep}`))) {
+    for (const m of readFileSync(file, "utf8").matchAll(/\b(?:send|emit)\(\s*["'`](session:[a-z]+)["'`]/g)) sent.add(m[1]);
   }
   for (const name of CHANNELS) assert.ok(sent.has(`session:${name}`), `nothing sends session:${name}`);
   for (const channel of sent) assert.ok(preload.includes(`on("${channel}")`), `preload.cjs has no listener for ${channel}`);

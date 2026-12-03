@@ -71,7 +71,7 @@ test fixtures and **must not leave the machine as they are**. Keep them under `r
 `--out` somewhere else nothing keeps them out of a commit.
 
 `node make-fixtures.mjs results/<time> [--only a,b] [--out <dir>] [--name raw=fixture] [--login <copilot login>]
-[--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
+[--repo <owner>/<name>,...|none] [--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
 
 - It drops what the app never reads and what is Copilot's own text, removes quota snapshots and the service's
   request ids, writes the home folder as `~` (also where a streamed answer, thought or tool argument cut the path
@@ -80,7 +80,10 @@ test fixtures and **must not leave the machine as they are**. Keep them under `r
   the Copilot login, the git user name or e-mail, the owner of `origin`, a token, a request id of the service or
   an e-mail address. `--deny` adds words: on a company PC add the organisation and the repository name. It stops
   when the CLI's config file gives no Copilot login (no file, another `COPILOT_HOME`, a login by token) and
-  `--login` did not name one.
+  `--login` did not name one, and when the folder the probe ran in (`report.json`, `meta.cwd`) is not on this
+  machine (or was removed): its repository's owner and name are then given with `--repo <owner>/<name>`, several
+  with commas (`--repo none` when it had no `origin`). A folder that can be read is looked at in any case. The
+  deny words and the secret shapes are also looked for in the joined text of every stream.
 - Two raw files that give the same fixture (the same scenario in two results folders) are refused: name one
   folder, or choose with `--only`. An `--only` name that no raw file gives is refused too.
 - A raw file without a fixture name is listed and skipped; `--name <raw>=<fixture>` names it, or gives a second
@@ -136,7 +139,7 @@ They answer the questions the SDK's type definitions left open for the migration
 | `compact` | sends a `/compact` prompt and waits for the word "Compacted" | `history.compact`: result, events, context kept, during a running turn |
 | `slash-commands` | sends the command as prompt text | `commands.list` for the popup, `commands.invoke`, `commands.enqueue`, and what a prompt `/compact` does |
 | `turn-error` | a failed prompt ends the turn with an error | what a failed turn of the main agent sends (the model is switched to an id that does not exist) |
-| `subagent-background` | background sub-agents, linked to their task by the `agent_id` line of `read_agent` | |
+| `subagent-background` | background sub-agents, linked to their task by the `agent_id` line of `read_agent` | a `task` in background mode: `executionMode: "background"`, the tool call returns at once with the `agent_id`, and the line `read_agent` answers with |
 | `plan-mode` | shows the plan from ACP `plan` updates | where the plan and the to-do list are; the request to leave plan mode with a handler, answered through RPC, and left unanswered |
 | `attachments-limits` | | an image for a model without vision; images of 2.3 MB and 8.3 MB, next to the limits the models declare |
 | `runtime-death` | one process per session | the shared runtime (headless, TCP, token, as the app will start it) dies with two sessions connected |

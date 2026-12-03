@@ -44,6 +44,12 @@ describe("every fixture", () => {
       assert.doesNotMatch(text, /\/(?:home|Users)\/[^/"\\ ]+\//i, "a home folder");
       for (const shape of [...rules.SECRETS, rules.SERVICE_ID, rules.REQUEST_ID_IN_TEXT]) assert.doesNotMatch(text, shape);
       assert.doesNotMatch(text, /"[A-Za-z0-9+/]{65,}={0,2}"/, "an opaque blob");
+      // a text cut between two pieces of a stream shows in neither piece: the joined text is checked too
+      for (const joined of rules.joinedStreams(events)) {
+        assert.doesNotMatch(joined, /[A-Za-z]:(?:\\+|\/)+Users(?:\\+|\/)/i, "a Windows home folder in a streamed text");
+        assert.doesNotMatch(joined, /\/(?:home|Users)\/[^/"\\ ]+\//i, "a home folder in a streamed text");
+        for (const shape of [...rules.SECRETS, rules.SERVICE_ID, rules.REQUEST_ID_IN_TEXT]) assert.doesNotMatch(joined, shape);
+      }
       assert.doesNotMatch(text, new RegExp(`"(?:${rules.DROP_KEYS.join("|")})"`), "a field the fixtures leave out");
       for (const e of events) {
         if (rules.dropsData(e.type)) assert.deepEqual(e.data, { _dropped: true }, e.type);
@@ -234,7 +240,10 @@ describe("facts of the design", () => {
     assert.match(answer.data.result.content, new RegExp(`agent_id: ${started.agentId}\\b.*\\bstatus: \\w+`));
   });
 
-  test("error: a failed turn is session.error naming the prompt, then a plain assistant.idle; the prompt never becomes a user.message", () => {
+  // The failure here is "the model is not available", reported before the prompt is recorded; a turn that fails later
+  // may look different. That originatingMessageId is the id send() returned is a check of the probe scenario
+  // (turn-error): the fixture holds events only, so here just its presence is pinned.
+  test("error: a turn that cannot start is a stored session.error with an originatingMessageId, then a plain assistant.idle; no user.message", () => {
     const events = root(load("error"));
     const error = of(events, "session.error")[0];
     assert.ok(error && !error.ephemeral);
@@ -265,7 +274,10 @@ describe("facts of the design", () => {
       assert.ok(events.indexOf(start) < events.indexOf(request) && events.indexOf(request) < events.indexOf(done));
     }
     // a title is a generic label, not the command or the file
-    assert.equal(starts.find((e) => e.data.toolName === "edit").data.toolTitle, "Editing file");
+    const edit = starts.find((e) => e.data.toolName === "edit");
+    assert.equal(typeof edit.data.toolTitle, "string");
+    assert.ok(edit.data.toolTitle.length > 0 && edit.data.toolTitle.length < 40);
+    assert.ok(!edit.data.toolTitle.includes(path.basename(edit.data.arguments.path.replace(/\\/g, "/"))), "the title names the file");
   });
 
   test("agent-discovered: selecting an agent is a subagent.selected of the main agent, deselecting a subagent.deselected", () => {
