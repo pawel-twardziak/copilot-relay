@@ -608,15 +608,13 @@ test("a caller's deadline bounds the create", async (t) => {
   await until(() => s.leases.length === 1 && s.leases[0].released, 10000, "the late lease to be given back");
 });
 
-test("the members not built yet answer honestly", async (t) => {
+test("every member is built: the capabilities say so and main's delete is not refused", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
   // the model is not known before the first turn here (no model option): the tier changes by a reopen
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: true });
+  // commands and compaction (3.9a, 3.15, sdk-backend-commands.test.mjs), fork, truncate and delete (3.22 to 3.25,
+  // sdk-backend-history.test.mjs) are built: only the tier still changes by a reopen here
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true });
   assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
-  await assert.rejects(handle.truncate({}), /task 3\.24/);
-  await assert.rejects(s.backend.fork("x", {}, {}), /task 3\.23/);
-  await assert.rejects(s.backend.countFrom("x", {}), /task 3\.22/);
-  await assert.rejects(s.backend.delete("x"), (e) => e.message === s.backend.unbuilt.delete);
-  assert.match(s.backend.unbuilt.delete, /task 3\.25/);
+  assert.equal(s.backend.unbuilt, undefined, "no refusal of main's delete");
 });

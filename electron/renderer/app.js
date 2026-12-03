@@ -1278,7 +1278,7 @@ class SessionView {
           : "Delete this reply?"
         : `Delete this message${n > 1 ? ` and the ${n - 1} later message${n === 2 ? "" : "s"}` : ""}?`) +
         "\n\n" +
-        "This cannot be undone in the app (a backup is kept as events.jsonl.bak). Files changed by the agent are not reverted. " +
+        "This cannot be undone. Files changed by the agent are not reverted. " +
         "Don't use this while the session is open in a terminal Copilot CLI.",
     );
     if (!ok || this.busy || this.dead) return;

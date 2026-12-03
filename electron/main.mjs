@@ -410,13 +410,14 @@ function keeperTestTimes(env = process.env) {
   };
 }
 
-/** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it. */
+/** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it.
+ *  So does one whose history is being cut (historyBusy): a ping during the truncate's read would run under the cut. */
 function keeperFacts(sessionId) {
   const e = open.get(sessionId);
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card,
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -499,6 +500,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     if (u?.sessionUpdate === "tool_call" && u.title) entry.toolTitles.set(u.toolCallId, u.title);
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
     if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
+    if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -1013,12 +1015,15 @@ async function slashRename(sessionId, entry, name) {
   }
 }
 
-/** Stop the session's turn: pending permission questions are answered as cancelled, then the turn is cancelled. */
+/** Stop the session's turn: pending permission questions are answered as cancelled, then the turn is cancelled. The
+ *  SDK handle's cancel() is a promise that never rejects (its queue.clear and abort); ACP's returns nothing. */
 function cancelTurn(sessionId, e) {
-  e.handle.cancel();
+  return e.handle.cancel();
 }
 
-handle("sessions:cancel", async (sessionId) => cancelTurn(sessionId, getOpen(sessionId)));
+handle("sessions:cancel", async (sessionId) => {
+  cancelTurn(sessionId, getOpen(sessionId)); // answered at once, as before: the window does not wait for the cancel
+});
 
 /** Close an open session and stop its agent; returns its handle (undefined if it wasn't open). With `wait`, until its
  *  process is gone (see closeAndWait). */
@@ -1494,8 +1499,9 @@ async function refuseWhilePrompting(sessionId) {
   if (turnRunning(open.get(sessionId))) throw new Error("Wait until Copilot finishes this turn.");
 }
 
-// how many messages a delete would remove, for the confirm dialog
-handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target)));
+// how many messages a delete would remove, for the confirm dialog. `command`: the SDK backend reads a session that is
+// not open on its own command's runtime, the one an open would start (ACP's ignores it)
+handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target), { command: commandFor(sessionId) }));
 
 /** Close a session's process and wait until it is gone: until then the agent may still write to its files, and
  *  could recreate a deleted session dir. One that does not exit is "lingering" (backend.lingering) and this throws. */
@@ -1511,7 +1517,10 @@ function refuseWhileDeleting(sessionId) {
 }
 
 /** Run a truncate of `sessionId` marked in historyBusy, so a delete of the same session is refused meanwhile
- *  (a fork is synchronous: nothing can run in between). */
+ *  (an ACP fork is synchronous: nothing can run in between; an SDK fork is a call of the runtime, which refuses a
+ *  cut point a truncate or delete removed meanwhile). The keeper counts the session as busy meanwhile (keeperFacts):
+ *  when it is still open afterwards (a cut that was refused), the keeper plans again, as a timer that fired meanwhile
+ *  found it busy. */
 async function historyOp(sessionId, fn) {
   refuseWhileDeleting(sessionId);
   // a resume in flight isn't in `open` yet: closeAndWait would miss it and the history be rewritten under it
@@ -1521,6 +1530,7 @@ async function historyOp(sessionId, fn) {
     return await fn();
   } finally {
     historyBusy.delete(sessionId);
+    if (open.has(sessionId)) keeper.replan(sessionId);
   }
 }
 // copy of the history up to the target under a new session id; the source stays as it is (open or not)
@@ -1528,7 +1538,10 @@ handle("sessions:fork", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
-  const res = await backend.fork(sessionId, target); // the SDK backend's is a promise
+  // the SDK backend's is a promise; it names the fork after the title the window shows, takes the source's folder,
+  // and forks a session that is not open on its own command's runtime (ACP's ignores the options)
+  const source = open.get(sessionId);
+  const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null, command: commandFor(sessionId) });
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   keeperOptOut.copy(sessionId, res.sessionId);
@@ -1543,6 +1556,10 @@ handle("sessions:truncate", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   return historyOp(sessionId, async () => {
+    const entry = open.get(sessionId);
+    if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
+    // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
+    if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
     await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
     await closeAndWait(sessionId);
     const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
@@ -1551,6 +1568,32 @@ handle("sessions:truncate", async (sessionId, target) => {
   });
 });
 
+/** The SDK's truncate (design 7): the open session cuts its own history and closes itself (`reopen`: the renderer
+ *  reloads it via sessions:open); main then cleans up as for any close. A handle still open threw before it cut. */
+async function truncateOpen(sessionId, entry, target) {
+  try {
+    const { removedUserMessages } = await entry.handle.truncate(target);
+    pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
+    return { removedUserMessages };
+  } finally {
+    if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
+  }
+}
+
+/** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than
+ *  the handle's own wait for a send under way (5 s, design 4.2), so that its queue.clear and abort still go out. */
+const DELETE_CANCEL_WAIT_MS = 10_000;
+
+/** `promise` settled or `ms` passed, whichever is first; never rejects, and the timer keeps nothing alive. */
+function settledOrAfter(promise, ms) {
+  let timer;
+  const after = new Promise((r) => {
+    timer = setTimeout(r, ms);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), after]).finally(() => clearTimeout(timer));
+}
+
 // the whole session, for good: its process is closed first (the agent may write to its files until it is gone)
 handle("sessions:delete", async (sessionId) => {
   // refusals leave the session untouched (still open if it was): the window must not reopen it
@@ -1558,8 +1601,6 @@ handle("sessions:delete", async (sessionId) => {
   if (opening.has(sessionId)) return { refused: "This session is still opening. Try again when it has loaded." };
   if (historyBusy.has(sessionId)) return { refused: "Wait until the delete of a message has finished." };
   if (deleting.has(sessionId)) return { refused: "This session is already being deleted." };
-  // task 3.25: until the SDK backend's delete is built, refuse before anything is cancelled or closed
-  if (backend.unbuilt?.delete) return { refused: backend.unbuilt.delete };
   if (backend.lingering?.(sessionId)) return { refused: LINGERING };
   // an entry that isn't a plain session dir (a file, a link) can't be deleted here: say so before closing anything
   try {
@@ -1570,14 +1611,22 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    if (e?.prompting || e?.handle.pendingPermissions) cancelTurn(sessionId, e); // a running turn would delay session/close
+    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
+    if (turnRunning(e) || e?.handle.pendingPermissions) {
+      const cancelling = cancelTurn(sessionId, e);
+      // the SDK's close is a detach that leaves the turn running in the runtime, and a closed handle sends no
+      // queue.clear or abort: the cancel goes out first (design 7), bounded
+      if (e.handle.capabilities?.nativeHistory) await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
+    }
     try {
+      // an SDK handle has no process to wait for (nativeHistory): its close is a plain close, and never stuck
       await closeAndWait(sessionId);
     } catch (err) {
       return { stuck: err.message }; // the window must not reopen it while the old process lives
     }
-    // a session that never wrote its dir (or is already gone) just has its store rows removed
-    const res = await backend.delete(sessionId);
+    // a session that never wrote its dir (or is already gone) just has its store rows removed. The SDK backend deletes
+    // on the session's own command's runtime: the handle that named it is closed (ACP's ignores the option)
+    const res = await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
     pendingForwards.drop(sessionId);

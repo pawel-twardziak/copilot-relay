@@ -8,13 +8,15 @@
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
-// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30). The
-// other members exist with honest placeholders that name their task.
+// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30).
+// History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
+// history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
+import { completeSnapshot, cutAt } from "./history-cut.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
@@ -30,7 +32,6 @@ export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\
 
 export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
 const CLOSED_TEXT = "The session was closed.";
-const notBuilt = (what, task) => Promise.reject(new Error(`${what} is not built yet (task ${task}).`));
 
 /** At most `ms`, then go on: the timer does not keep the process alive. */
 function atMost(promise, ms) {
@@ -218,7 +219,7 @@ class SdkSession extends EventEmitter {
       images: this.#vision(),
       // switchTo needs a model: while the session has none yet the tier changes by a reopen (design 4.5)
       liveContextTier: this.#baseModel() !== DEFAULT_MODEL,
-      nativeHistory: false, // fork, truncate and delete are not built (tasks 3.23 to 3.25)
+      nativeHistory: true, // fork, truncate and delete are calls of the runtime (design 7): no process to wait for
       modelConfirmation: false,
       commands: true, // command(): commands.invoke (design 4.3)
     };
@@ -945,8 +946,47 @@ class SdkSession extends EventEmitter {
     const success = result?.success === true;
     return { success, text: success ? compactedText(result) : "" };
   }
-  truncate() {
-    return notBuilt("Deleting messages", "3.24");
+  /**
+   * Cuts this session's history at `target` (design 7): where history-cut.mjs says on the stored events, by
+   * `history.truncate`. The handle then closes, so that the window's reload replays the cut history (until task 4.3):
+   * { removedUserMessages, reopen: true }. Refused while a turn runs, before the history is read and again before the
+   * cut (a prompt, the keeper's ping or a cancel may start during the read). A target that is not found, or a history
+   * that cannot be read whole, throws with the session still open; a truncate that fails closes it too (the history
+   * may be cut or not: the reload shows what is stored).
+   */
+  async truncate(target) {
+    this.#refuseCut();
+    const { retryMs, timeoutMs, timeoutText } = this.#shared.cut;
+    const deadline = Date.now() + timeoutMs;
+    let cut;
+    try {
+      ({ cut } = await bounded(cutOf(this.#lease.client, this.sessionId, target, retryMs), deadline, timeoutText));
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
+    try {
+      // no event id: the cut is the end of the history, nothing to remove
+      if (cut.eventId) {
+        const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
+        // logged, not shown (design 7): the history is cut
+        if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
+      }
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    } finally {
+      await this.close();
+    }
+    return { removedUserMessages: cut.removedUserMessages, reopen: true };
+  }
+
+  /** A cut is refused on a closed handle, and while a prompt is in flight, Copilot runs a turn the app did not start
+   *  (`busy`) or a cancel is under way: the stored list must be at rest (design 7). */
+  #refuseCut() {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
   }
 
   /** Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. */
@@ -990,6 +1030,55 @@ class SdkSession extends EventEmitter {
   }
 }
 
+// ---- history (design section 7) ----------------------------------------------------------------------------------
+
+const PAGE_MAX = 1000; // events per page of readPersistedEvents (its largest)
+const PAGES_MAX = 10_000; // a cursor that never ends must not read for ever: the read then counts as not whole
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nonEmpty = (v) => (typeof v === "string" && v.trim() ? v : null);
+
+/** The stored events of a session: every page of `sessions.readPersistedEvents`, read forward, joined by
+ *  completeSnapshot, which refuses a snapshot that is not whole (an expired cursor, a read that stopped early). */
+async function readStored(client, sessionId) {
+  const pages = [];
+  let cursor;
+  while (pages.length < PAGES_MAX) {
+    const page = await client.rpc.sessions.readPersistedEvents({ sessionId, max: PAGE_MAX, ...(cursor !== undefined ? { cursor } : {}) });
+    pages.push(page);
+    // the next page only on the runtime's word and with a new cursor; anything else ends the read, completeSnapshot says why
+    if (page?.cursorStatus !== "ok" || page.hasMore !== true || typeof page.cursor !== "string" || page.cursor === cursor) break;
+    cursor = page.cursor;
+  }
+  return completeSnapshot(pages);
+}
+
+/** Where `target` cuts the stored history of `sessionId` (history-cut.mjs cutAt): { cut, events }. Main refuses a cut
+ *  while a turn runs, so the list is at rest; a target that is not found is looked for once more after `retryMs`, then
+ *  the error is today's "not found" (design 7). */
+async function cutOf(client, sessionId, target, retryMs) {
+  const events = await readStored(client, sessionId);
+  try {
+    return { cut: cutAt(events, target), events };
+  } catch (e) {
+    if (e?.code !== "ECUTNOTFOUND") throw e;
+  }
+  await sleep(retryMs);
+  const again = await readStored(client, sessionId);
+  return { cut: cutAt(again, target), events: again };
+}
+
+/** A session's entry in Copilot's list (`rpc.sessions.list`, the source of the sidebar), undefined when it is not
+ *  listed; null when the list cannot be read. */
+async function listEntry(client, sessionId) {
+  try {
+    const { sessions } = await client.rpc.sessions.list({ source: "local" });
+    return (Array.isArray(sessions) ? sessions : []).find((s) => s?.sessionId === sessionId);
+  } catch (e) {
+    console.warn(`[sdk] the session list: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.runtime           createCopilotRuntime(): acquire(command), stopAll()
@@ -1002,6 +1091,8 @@ class SdkSession extends EventEmitter {
  * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
  * @param {number} [deps.configReadMs]    how long a read of the config options waits for its calls (start(), a set)
  * @param {() => string} [deps.newId]     a new clientTurnId
+ * @param {number} [deps.cutRetryMs]      how long a cut whose message is not found waits to read the history again
+ *                                        (design 7: 500 ms)
  */
 export function createSdkBackend({
   runtime,
@@ -1014,10 +1105,12 @@ export function createSdkBackend({
   checkInUseMs = 5000,
   configReadMs = 10_000,
   newId = randomUUID,
+  cutRetryMs = 500,
 }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
   const shared = {
     newId,
+    cut: { retryMs: cutRetryMs, timeoutMs: startTimeoutMs, timeoutText: START_TIMEOUT_TEXT }, // the handle's truncate
     cancelWaitMs,
     closeWaitMs,
     configReadMs,
@@ -1074,6 +1167,7 @@ export function createSdkBackend({
         }
       }
       const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, tier, tierOf });
+      handle._command = command; // a history call on this session takes a lease of its runtime (onHistoryLease)
       return { lease: held, handle, server, promptDir };
     } catch (e) {
       shared.removeDir(promptDir);
@@ -1100,6 +1194,25 @@ export function createSdkBackend({
       shared.removeDir(promptDir);
       if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
       throw e;
+    }
+  }
+
+  /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else
+   *  that of `command`, the session's own command as main resolves it to open the session (a fork or delete of a
+   *  session that is not open), else the Settings command's. Bounded like a start, so a call that hangs cannot hold
+   *  main's history guards for ever; a lost connection is told, the lease given back. */
+  async function onHistoryLease(sessionId, command, work) {
+    const open = [...shared.handles].find((h) => h.sessionId === sessionId && !h.exited);
+    const own = typeof command?.command === "string" && command.command ? command : null;
+    const deadline = Date.now() + startTimeoutMs; // the lease and the calls together (main's delete guard waits for it)
+    const held = await bounded(lease(open?._command ?? own ?? settingsCommand()), deadline, START_TIMEOUT_TEXT, (l) => l.release());
+    try {
+      return await bounded(Promise.resolve().then(() => work(held.client)), deadline, START_TIMEOUT_TEXT);
+    } catch (e) {
+      if (isLostConnection(e)) held.lost();
+      throw e;
+    } finally {
+      held.release();
     }
   }
 
@@ -1158,11 +1271,50 @@ export function createSdkBackend({
       return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
     },
 
-    fork: () => notBuilt("Forking a session", "3.23"),
-    countFrom: () => notBuilt("Counting the messages of a cut", "3.22"),
-    delete: () => notBuilt("Deleting a session", "3.25"),
-    // what is not built, for a caller that must refuse before it closes anything (main's sessions:delete)
-    unbuilt: { delete: "Deleting a session is not built yet (task 3.25)." },
+    /** What a cut at `target` would remove, for the confirm dialog: { removedUserMessages, removedEvents }. Read-only;
+     *  throws for a target that is not in the history. `command`: the session's own (see onHistoryLease). */
+    countFrom(sessionId, target, { command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
+        const { cut } = await cutOf(client, sessionId, target, cutRetryMs);
+        return { removedUserMessages: cut.removedUserMessages, removedEvents: cut.removedEvents };
+      });
+    },
+
+    /** A copy of the history before the cut at `target`, as a new session named "Fork of <title>" (design 7): { sessionId,
+     *  cwd, name, prefill }. The runtime copies the files; the source stays as it is. `cwd` and `name` are what main
+     *  knows of the source (its folder, the title it shows); without them the folder of the stored session.start and
+     *  the title of Copilot's list are taken, and "session" when there is none (as history.mjs names such a fork).
+     *  `command`: the session's own, whose runtime makes the fork when the session is not open (onHistoryLease). */
+    fork(sessionId, target, { cwd = null, name = null, command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
+        const { cut, events } = await cutOf(client, sessionId, target, cutRetryMs);
+        let title = nonEmpty(name);
+        if (!title) {
+          const entry = await listEntry(client, sessionId);
+          title = nonEmpty(entry?.name) ?? nonEmpty(entry?.summary) ?? "session";
+        }
+        // cut as a name the SDK takes (rename cuts the same way, design 4.4)
+        const forkName = cutName(`Fork of ${title}`);
+        const res = await client.rpc.sessions.fork({ sessionId, ...(cut.eventId ? { toEventId: cut.eventId } : {}), name: forkName });
+        if (!nonEmpty(res?.sessionId)) throw new Error("Copilot did not name the new session.");
+        return { sessionId: res.sessionId, cwd: nonEmpty(cwd) ?? nonEmpty(events[0]?.data?.context?.cwd), name: forkName, prefill: cut.prefill };
+      });
+    },
+
+    /** Removes the session for good (design 7): Copilot removes its folder and its rows of session-store.db. Main has
+     *  closed an open handle first. { leftover: null, store: {} }: today's shape, with nothing left behind. A delete
+     *  that fails for a session Copilot no longer lists counts as done, as a session without a folder did. `command`:
+     *  the session's own, whose runtime deletes it (main closed it, so no handle names it; onHistoryLease). */
+    delete(sessionId, { command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
+        try {
+          await client.deleteSession(sessionId);
+        } catch (e) {
+          if (isLostConnection(e) || (await listEntry(client, sessionId)) !== undefined) throw e;
+        }
+        return { leftover: null, store: {} };
+      });
+    },
 
     /** For tests: the handles the backend still holds (a closed or ended one is not among them). */
     _openCount: () => shared.handles.size,

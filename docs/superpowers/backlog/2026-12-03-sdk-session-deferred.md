@@ -37,7 +37,8 @@ What is open:
    - `command` (3.9a), `compact` (3.15), `truncate` (3.24), `fork` (3.23), `countFrom` (3.22) and `delete` (3.25)
      reject with an error naming the task. Main's sessions:countFrom, fork and truncate refuse; sessions:delete
      refuses up front with `backend.unbuilt.delete`. **Done in `feat/sdk-config`:** `rename` (3.14). **Done in
-     `feat/sdk-commands`:** `command` (3.9a) and `compact` (3.15).
+     `feat/sdk-commands`:** `command` (3.9a) and `compact` (3.15). **Done in `feat/sdk-history`:** `countFrom`,
+     `fork`, `truncate` and `delete` (3.22 to 3.25); `unbuilt` is gone.
    - **Done in `feat/sdk-commands`:** the keeper's compaction step (`history.compact`, task 3.15).
    - **Done in `feat/sdk-config`:** a delegated child's `resolveConfig` reads real config options, and its rename
      works.
