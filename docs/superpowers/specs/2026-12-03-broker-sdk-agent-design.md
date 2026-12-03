@@ -396,7 +396,7 @@ a checkout, and whoever sets its environment can already make Node load any code
 |---|---|---|
 | W1 | On a clean checkout, `npm ci --omit=optional --ignore-scripts`: it succeeds; `node_modules` holds no `copilot-sdk-<os>-<cpu>` folder; a script that imports the real SDK from the root `node_modules`, starts a client on the installed `copilot` through the runtime module and reads the sign-in state works (no prompt is spent). Windows and Linux. | 6.2, by the owner |
 | W5 | The model given as a session option behaves as `--model` did (an unknown id fails the start with a readable message). | the manual run of 6.3 |
-| W6 | The broker's exit leaves no runtime process behind, also when `stopAll()` does not finish within the bound, also on Windows. | 6.3 |
+| W6 | The broker's exit leaves no runtime process behind, also when `stopAll()` does not finish within the bound, also on Windows. | 6.3: **closed** on `feat/broker-sdk-agent` for the scripted runtime on Windows (`killAllSync()` before the exit; `broker-sessions.test.mjs`, W6); Linux, macOS and a real CLI are open (`docs/superpowers/backlog/2026-12-03-broker-sdk-agent-deferred.md`, A2) |
 | W7 | A prompt sent at a turn's `assistant.idle` while background work holds that turn's `session.idle` back. | not planned; the notice "Copilot did not run this message." would be its sign |
 
 Closed by the review: the SDK loads and connects without its platform package (read from its code; the packaged

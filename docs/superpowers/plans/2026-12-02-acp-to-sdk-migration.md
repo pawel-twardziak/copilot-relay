@@ -421,9 +421,9 @@ reason `"exited"` and warns about `autoApproveTools` names that are not relay to
 |---|---|---|---|
 | 6.1 | (done, see above) Spec of the broker's SDK agent: how the runtime is started (the installed CLI through the shell, as the app does, so an npm `copilot.cmd` works), how the role text reaches the session (today a prefix of the first prompt), how the web page's permission options map to SDK results. | `docs/superpowers/specs/` | owner's approval |
 | 6.2 | The SDK as a dependency of the broker; the runtime start shared with the app (a module both import, or a compared copy as `child-command.mjs`). The SDK's optional platform packages (about 208 MB) must stay out of the broker's install, also in the app's "Update and restart broker". | root `package.json`, `src/`, `electron/broker-restart.mjs` | broker starts a runtime; an update of the broker downloads no bundled runtime (the runtime start: 6.3) |
-| 6.3 | `src/sdk-agent.mjs` with the events and methods of `AcpAgent` (`status`, `update`, `queue`, `turn_end`, `permission`; `enqueue`, `answerPermission`, `cancel`, `stop`). | `src/` | unit test with the fake SDK |
-| 6.4 | `server.mjs` on the new agent, `src/acp-agent.mjs` deleted; peer kind and `/health` field renamed, the old field kept for one release (A25). | `server.mjs`, `src/registry.mjs`, `main.mjs`, `renderer/broker-restart.js` | broker tests |
-| 6.5 | Web page: permission options and wording. | `public/index.html` | manual check |
+| 6.3 | **Built 2026-12-03** on `feat/broker-sdk-agent`, with the runtime in `server.mjs`, `copilotCommand`, the asynchronous `shutdown` and W6 (not reviewed yet; open items in `docs/superpowers/backlog/2026-12-03-broker-sdk-agent-deferred.md`). `src/sdk-agent.mjs` with the events and methods of `AcpAgent` (`status`, `update`, `queue`, `turn_end`, `permission`; `enqueue`, `answerPermission`, `cancel`, `stop`). | `src/` | unit test with the fake SDK |
+| 6.4 | **Built 2026-12-03** on `feat/broker-sdk-agent` (not reviewed yet). `server.mjs` on the new agent, `src/acp-agent.mjs` deleted; peer kind and `/health` field renamed, the old field kept for one release (A25). | `server.mjs`, `src/registry.mjs`, `main.mjs`, `renderer/broker-restart.js` | broker tests |
+| 6.5 | **Built 2026-12-03** on `feat/broker-sdk-agent`; the manual check is open (what to look at: the backlog file of 6.3, B1). Web page: permission options and wording. | `public/index.html` | manual check |
 
 ### Phase 7: clean-up
 
