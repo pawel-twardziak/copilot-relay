@@ -320,7 +320,7 @@ test("Stop while a send() takes longer than the wait: the clear cuts it off, the
   assert.equal(await p, "cancelled");
 });
 
-test("Stop while a send() never answers: the wait gives up, prompts queued behind it are cancelled, close rejects it", async (t) => {
+test("Stop while a send() never answers: the wait gives up on it, the prompt is cancelled, the next prompt goes out", async (t) => {
   const s = await setup(t, { cancelWaitMs: 200 });
   let calls = 0;
   s.w.session.send = (target) => (o) => (++calls === 1 ? new Promise(() => {}) : target.send(o));
@@ -329,11 +329,92 @@ test("Stop while a send() never answers: the wait gives up, prompts queued behin
   const behind = handle.prompt([{ type: "text", text: "two" }]);
   await sleep(50);
   await handle.cancel();
-  assert.equal(await behind, "cancelled");
-  assert.equal(await settledState(stuck), "pending");
+  assert.deepEqual(await Promise.all([stuck, behind]), ["cancelled", "cancelled"]);
   assert.equal(calls, 1, "nothing else was sent while the send was under way");
+  assert.equal(await handle.prompt([{ type: "text", text: "three" }]), "end_turn");
+  assert.equal(calls, 2);
+});
+
+test("close while a send() never answers: the prompt rejects, the link ends", async (t) => {
+  const s = await setup(t);
+  s.w.session.send = () => () => new Promise(() => {});
+  const { handle } = await created(t, s);
+  const stuck = handle.prompt([{ type: "text", text: "one" }]);
+  await sleep(50);
+  assert.equal(await settledState(stuck), "pending");
   await handle.close();
   await assert.rejects(stuck, /closed/);
+});
+
+test("a listener that throws cuts nothing short: the turn rules and the signals of that event still run", async (t) => {
+  const s = await setup(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const handle = await s.backend.createSession(s.params());
+  const rec = record(handle);
+  // main's listener throws on the early title (held until start()) and on the echo of the user's message
+  handle.on("update", (u) => {
+    if (u.sessionUpdate === "session_info_update" || u.sessionUpdate === "user_message_chunk") throw new Error("listener");
+  });
+  handle.on("permission", () => {
+    throw new Error("listener");
+  });
+  await handle.start();
+  assert.equal(await handle.prompt([{ type: "text", text: "hi" }]), "end_turn", "the user.message reached the turn rules");
+  assert.equal(textOf(rec.updates()), "Answer to hi.");
+  const { p, card } = await asking(handle, rec);
+  assert.equal(handle.pendingPermissions, 1, "the card's entry was kept although its listener threw");
+  handle.answerPermission(card.reqId, "allow_once");
+  assert.equal(await p, "end_turn");
+  assert.ok(warn.mock.calls.some((c) => /a listener of "update" threw/.test(c.arguments[0])));
+});
+
+test("a listener that throws on a live event held during an open: no uncaught error, later events still come", async (t) => {
+  const s = await setup(t);
+  const { sessionId, cwd } = await history(t, s);
+  t.mock.method(console, "warn", () => {});
+  s.w.session.getEvents = (target) => async () => {
+    await target.rpc.name.set({ name: "Live title" });
+    await sleep(100);
+    return target.getEvents();
+  };
+  const handle = await s.backend.openSession(s.params({ cwd, sessionId }));
+  const rec = record(handle);
+  handle.on("update", (u) => {
+    if (u.sessionUpdate === "session_info_update") throw new Error("listener");
+  });
+  await handle.start();
+  await rec.wait((k, u) => k === "update" && u.sessionUpdate === "session_info_update", 5000, "the live title");
+  assert.equal(await handle.prompt([{ type: "text", text: "third" }]), "end_turn", "the handle holds no more");
+  assert.match(textOf(rec.updates()), /Answer to third\.$/);
+});
+
+test("a request a hook of Copilot answered gives no card and no entry", async (t) => {
+  const s = await setup(t, {
+    scenario: scenarioFile(`{ prompts: [[
+      { e: { type: "permission.requested", data: { requestId: "h1", resolvedByHook: true, permissionRequest: { kind: "shell", toolCallId: "t1", fullCommandText: "ls", commands: [{ identifier: "ls" }] } } } },
+      { u: { sessionUpdate: "agent_message_chunk", messageId: "a1", content: { type: "text", text: "Done." } } },
+      { end: "end_turn" },
+    ]] }`),
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.prompt([{ type: "text", text: "x" }]), "end_turn");
+  assert.ok(s.w.raw.some((e) => e.type === "permission.requested" && e.data.resolvedByHook));
+  assert.deepEqual(rec.of("permission"), []);
+  assert.equal(handle.pendingPermissions, 0);
+  assert.deepEqual(warn.mock.calls.map((c) => c.arguments[0]), []);
+});
+
+test("a getEvents() that fails with a lost connection tells the lease: every handle ends", async (t) => {
+  const s = await setup(t);
+  const { sessionId, cwd } = await history(t, s);
+  const other = await created(t, s);
+  s.w.session.getEvents = () => async () => {
+    throw new Error("Connection is disposed.");
+  };
+  const handle = await s.backend.openSession(s.params({ cwd, sessionId }));
+  await assert.rejects(handle.start(), /disposed/);
+  await other.rec.wait((k) => k === "exit", 5000, "the other handle's exit");
 });
 
 // ---- permissions --------------------------------------------------------------------------------------------------
@@ -620,8 +701,9 @@ test("a start that fails is worded for the user; a signed-out Copilot needs the 
 
 test("a caller's deadline bounds the create", async (t) => {
   const s = await setup(t, { setupTimeoutText: "too slow" });
-  s.w.session = {};
   await assert.rejects(s.backend.createSession(s.params({ deadline: Date.now() - 1 })), /too slow/);
+  // the lease that came after the deadline is given back
+  await until(() => s.leases.length === 1 && s.leases[0].released, 10000, "the late lease to be given back");
 });
 
 test("the members not built yet answer honestly", async (t) => {
@@ -639,5 +721,6 @@ test("the members not built yet answer honestly", async (t) => {
   await assert.rejects(handle.truncate({}), /task 3\.24/);
   await assert.rejects(s.backend.fork("x", {}, {}), /task 3\.23/);
   await assert.rejects(s.backend.countFrom("x", {}), /task 3\.22/);
-  await assert.rejects(s.backend.delete("x"), /task 3\.25/);
+  await assert.rejects(s.backend.delete("x"), (e) => e.message === s.backend.unbuilt.delete);
+  assert.match(s.backend.unbuilt.delete, /task 3\.25/);
 });

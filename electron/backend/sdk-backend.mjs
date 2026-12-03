@@ -78,6 +78,7 @@ class SdkSession extends EventEmitter {
   #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
   #chain = Promise.resolve(); // the send chain: one send() at a time
   #underWay = null; // the promise of the send() under way
+  #giveUp = null; // ends the link of the send() under way without its answer (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
 
@@ -142,8 +143,15 @@ class SdkSession extends EventEmitter {
     return this.#gone;
   }
 
-  #emit(name, payload) {
-    if (!this.#gone) this.emit(name, payload);
+  /** A listener that throws (main's) must not cut the event short: the SDK's onEvent would swallow the throw, and the
+   *  turn rules and signals of that event would never run. */
+  #emit(name, payload, { always = false } = {}) {
+    if (this.#gone && !always) return;
+    try {
+      this.emit(name, payload);
+    } catch (e) {
+      console.warn(`[sdk] a listener of "${name}" threw: ${e?.stack ?? e}`);
+    }
   }
 
   /** A live event: its updates, then what the backend does on it. */
@@ -202,7 +210,14 @@ class SdkSession extends EventEmitter {
       this.#drain();
       return { configOptions: this.configOptions };
     }
-    const stored = await this.#session.getEvents();
+    // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait
+    let stored;
+    try {
+      stored = await this.#session.getEvents();
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
     if (this.#gone) throw new Error(CLOSED_TEXT);
     // One synchronous loop between replaying(true) and replaying(false): a live event cannot come in between, and the
     // stored events never reach the turn rules or a signal (sdk-turns.mjs header)
@@ -223,12 +238,14 @@ class SdkSession extends EventEmitter {
   /** The held live events, in order. One the replay showed already (it was stored by the time getEvents()
    *  answered) is not shown twice, but the backend still acts on it. */
   #drain(replayed = null) {
+    // first: whatever happens in the loop, the handle does not hold events for ever (nothing can arrive during this
+    // synchronous loop, so the order is kept)
+    this.#holding = false;
     while (this.#held.length && !this.#gone) {
       const h = this.#held.shift();
       if (h.notice) this.#emit("notice", { text: h.notice });
       else this.#live(h.event, { shown: Boolean(replayed && h.event?.id && replayed.has(h.event.id)) });
     }
-    this.#holding = false;
   }
 
   /** A turn: "end_turn", "cancelled", or it throws; settles exactly once (sdk-turns.mjs). */
@@ -250,15 +267,27 @@ class SdkSession extends EventEmitter {
     while (this.#gate) await this.#gate;
     if (this.#gone || !this.#turns.sending(token)) return;
     const sending = Promise.resolve().then(() => this.#session.send({ ...options, clientTurnId: token.clientTurnId }));
+    // Stop gives up on a send() that has not answered after its bounded wait (and close on any): the link ends, so
+    // the chain goes on. The prompt then settles cancelled (cancelling() set cancelOnFail); a late answer is ignored
+    // by sent(), and the runtime's late user.message is another client's turn (busy).
+    const GAVE_UP = Symbol("gave up");
+    const givenUp = new Promise((r) => (this.#giveUp = () => r(GAVE_UP)));
     this.#underWay = sending;
     try {
-      this.#turns.sent(token, await sending);
+      const answer = await Promise.race([sending, givenUp]);
+      if (answer === GAVE_UP) {
+        this.#turns.sendFailed(token, new Error("cancelled"));
+        sending.catch(() => {});
+        return;
+      }
+      this.#turns.sent(token, answer);
     } catch (e) {
       this.#turns.sendFailed(token, e);
       this.#lostIf(e);
       return;
     } finally {
       if (this.#underWay === sending) this.#underWay = null;
+      this.#giveUp = null;
     }
     // Task 3.30, the mid-turn send: here, inside this link, when turns.canInterrupt(token), call
     // session.rpc.interruptMainTurn({ flushQueued: true }) (and send with mode "enqueue" when token.midTurn)
@@ -271,8 +300,12 @@ class SdkSession extends EventEmitter {
     this.#turns.cancelling(); // also for a second Stop while one runs: what was queued since then is cancelled too
     if (this.#gate) return this.#gate;
     const underWay = this.#underWay;
+    const giveUp = this.#giveUp;
     this.#gate = (async () => {
-      if (underWay) await atMost(underWay, this.#shared.cancelWaitMs);
+      if (underWay) {
+        await atMost(underWay, this.#shared.cancelWaitMs);
+        giveUp?.(); // too late for a send() that answered meanwhile: its link has taken the answer already
+      }
       if (this.#gone) return;
       try {
         await this.#session.rpc.queue.clear();
@@ -346,6 +379,8 @@ class SdkSession extends EventEmitter {
   /** The end of the handle: nothing is emitted after it. Returns the SDK session for a disconnect. */
   #end(error) {
     this.#gone = true;
+    this._endError = error;
+    this.#giveUp?.(); // a send() that never answers: its link ends (the prompt is settled below)
     this.#offExit();
     this.#turns.closed(error);
     this.#perms.clear();
@@ -361,7 +396,7 @@ class SdkSession extends EventEmitter {
     const session = this.#end(error);
     if (disconnect && session) Promise.resolve().then(() => session.disconnect()).catch(() => {});
     this.#lease.release();
-    this.emit("exit", { code: end?.code ?? null, signal: end?.signal ?? null, stderr: end?.stderr ?? "" });
+    this.#emit("exit", { code: end?.code ?? null, signal: end?.signal ?? null, stderr: end?.stderr ?? "" }, { always: true });
   }
 
   /** Internal to the backend: quitting, the runtimes are stopped next. No disconnect, no `exit`. */
@@ -381,6 +416,7 @@ class SdkSession extends EventEmitter {
  * @param {string} [deps.setupTimeoutText] the error of a caller's deadline (a delegated child's setup)
  * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s)
  * @param {number} [deps.closeWaitMs]     how long close() waits for the disconnect
+ * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
  * @param {() => string} [deps.newId]     a new clientTurnId
  */
 export function createSdkBackend({
@@ -391,6 +427,7 @@ export function createSdkBackend({
   setupTimeoutText = "Copilot did not answer in time.",
   cancelWaitMs = 5000,
   closeWaitMs = 2000,
+  checkInUseMs = 5000,
   newId = randomUUID,
 }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
@@ -463,6 +500,11 @@ export function createSdkBackend({
     const { lease: held, handle, promptDir } = prepared;
     try {
       const session = await call();
+      if (handle.exited) {
+        // the runtime ended while the call was under way and it answered all the same: nobody will hold that session
+        Promise.resolve().then(() => session?.disconnect()).catch(() => {});
+        throw handle._endError ?? new Error(CLOSED_TEXT);
+      }
       handle._attach(session);
       shared.handles.add(handle);
       return handle;
@@ -481,7 +523,9 @@ export function createSdkBackend({
     async listSessions() {
       const held = await lease(settingsCommand());
       try {
-        const { sessions } = await held.client.rpc.sessions.list({ source: "local" });
+        // bounded: a list that hangs would hold the lease (and the runtime) for ever
+        const listing = Promise.resolve().then(() => held.client.rpc.sessions.list({ source: "local" }));
+        const { sessions } = await bounded(listing, Date.now() + startTimeoutMs, START_TIMEOUT_TEXT);
         return { sessions: sessionEntries(sessions), complete: true };
       } catch (e) {
         if (isLostConnection(e)) held.lost();
@@ -510,18 +554,23 @@ export function createSdkBackend({
       const prepared = await prepare(params, { replay: true });
       const { handle, lease: held } = prepared;
       try {
-        const { inUse } = await held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] });
+        // bounded: ACP had no such call, and all it can add is a notice
+        const ask = Promise.resolve().then(() => held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] }));
+        const { inUse } = await bounded(ask, Date.now() + checkInUseMs, `no answer within ${checkInUseMs} ms`);
         if (Array.isArray(inUse) && inUse.includes(params.sessionId)) handle._notice(IN_USE_TEXT);
       } catch (e) {
-        console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only a warning is lost
+        console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
       }
       const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e) });
+      // the resume is not bounded, as ACP's session/load was not: a long history takes its time (Close ends it)
       return open(prepared, () => held.client.resumeSession(params.sessionId, options));
     },
 
     fork: () => notBuilt("Forking a session", "3.23"),
     countFrom: () => notBuilt("Counting the messages of a cut", "3.22"),
     delete: () => notBuilt("Deleting a session", "3.25"),
+    // what is not built, for a caller that must refuse before it closes anything (main's sessions:delete)
+    unbuilt: { delete: "Deleting a session is not built yet (task 3.25)." },
 
     /** Quitting: every handle is dropped (prompts in flight reject, prompt folders go), then the runtimes stop. */
     async stopAll() {
