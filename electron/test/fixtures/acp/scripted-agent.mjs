@@ -39,6 +39,8 @@
 // agentTools: { [name]: string[] }; an agent it does not list gets no tools list), or subagent.deselected {} for "".
 // The scenario's optional refuse: { [configId]: values[] } answers a set to one of those values without applying it (the
 // old value, no error), as Copilot answers a model switch the session's context does not fit.
+// The scenario's optional early: updates that session/new sends before its answer (not recorded), as Copilot sends
+// available_commands_update before it answers.
 // Unknown arguments (--acp --stdio, the context tier…) are ignored.
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -46,7 +48,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {} } = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [] } = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
 
 // $SCRIPTED_ARGV_FILE: the arguments this process was started with, one JSON line per start (a check reads what
 // reached the agent through the command line, the app's --acp --stdio included)
@@ -228,6 +230,7 @@ const handlers = {
       if (used > 0) id = `${id}-${used + 1}`;
     }
     open(cwd, true, mcpServers, id);
+    for (const u of early) update(u, false);
     return { sessionId: session.id, configOptions: session.configOptions };
   },
   "session/load": async ({ sessionId, cwd = process.cwd(), mcpServers } = {}) => {

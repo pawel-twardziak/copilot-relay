@@ -116,7 +116,7 @@ test("texts", () => {
   assert.equal(keepAliveText(),
     "[keep-alive] The user is away. Reply with a single dot. Do not use any tool and do not continue any task.");
   const base =
-    "/compact Ignore the messages that start with [keep-alive] and their one-dot replies. Quote verbatim the last other user message and your answer to it.";
+    "Ignore the messages that start with [keep-alive] and their one-dot replies. Quote verbatim the last other user message and your answer to it.";
   assert.equal(compactText({ parent: false }), base);
   assert.equal(compactText({ parent: true }),
     base + " For each delegated child session, keep verbatim what you asked it to do and how you planned to check its result.");
