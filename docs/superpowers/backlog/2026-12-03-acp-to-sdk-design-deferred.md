@@ -48,12 +48,15 @@ What is still open is below, the second review's items marked (review 2). Nothin
    the app's own registration; which of the two servers the runtime keeps was not run.
    - Proposal: a probe scenario with a `.mcp.json` in the workspace that names `relay`, before task 3.11 is closed.
 
-5. **(review 2) The order of events and RPC answers is assumed, not measured (V22, section 3.5).** Two rules
-   lean on it: after `queue.clear()` answers, the prompts still waiting are settled as cancelled; and a
-   `session.idle` settles every prompt in flight. If a `user.message` could arrive after the answer of the
-   `clear()` that followed it, a prompt that runs would be reported as cancelled.
-   - Proposal: a probe scenario that logs events and answers with their arrival index (`send`, `queue.clear`,
-     `interruptMainTurn`), before task 3.10 is closed.
+5. **(review 2) The order of events and RPC answers (V22, section 3.5) is measured only in part.** A run on
+   2026-12-03 (three prompts, GPT-6 Luna) showed: `user.message` echoes the send's `clientTurnId` (section 3.5
+   now matches prompts by it); two sends that overlap are answered and run in the other order (so the backend
+   chains sends); a `send()` that a clear or an abort cuts off rejects with "Plugin admission was canceled";
+   `queue.clear`'s answer, that error and the `abort` event arrived in the order the runtime handled them. Not
+   seen: a `send()` answer that arrives after its prompt's `user.message`, and which of clear and abort cut the
+   send off. The rules no longer depend on the first; the second only decides an error text nobody shows.
+   - Proposal: nothing before the cut-over; keep the measuring script's cases as a probe scenario when the probe
+     is next extended.
 
 6. **(review 2) An autonomous run was never observed (V23, section 3.5).** Autopilot is a value of the Mode
    select. The spec covers it with `busy` and by dropping injected user messages (`isAutopilotContinuation`,
@@ -139,3 +142,8 @@ What is still open is below, the second review's items marked (review 2). Nothin
 7. (review 2) The three measurements of the second review were made with a throw-away script
    (`inference.contextTier`, the `switchTo` variants, a `cancelled` decision, `readPersistedEvents`), on one model
    each (GPT-6 Luna, Claude Haiku 5.5).
+8. (review of task 3.5) `auto_mode_switch.requested`: after a rate limit the runtime may ask whether to switch
+   models. Nothing in the design answers or forwards that request; a turn that waits for it would hang. Read from
+   the types, never seen.
+9. (review of task 3.5) A steering message of another client joins the app's running prompt; an error for it
+   would fail the app's prompt. Accepted.

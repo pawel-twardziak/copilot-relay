@@ -356,38 +356,54 @@ shell finishes, a `system.notification` starts a new turn). And prompts queued b
 another with no idle of any kind between them **[run]** (fixture `queue`). So a prompt is tied to its own
 message, not to the next idle.
 
-The backend keeps the prompts in flight in the order they were sent, each with the `messageId` that `send()`
-returned; the runtime repeats that id in the prompt's `user.message` **[run]**. A prompt is *waiting* until its
-`user.message` arrives, *running* after it, and *settled* once: it resolves or rejects exactly one time, and every
-later event for its id is ignored. The answer of `send()` and the prompt's `user.message` may arrive in either
-order, so the ids of root user messages seen while a `send()` is unanswered are kept until it answers.
+The backend keeps the prompts in flight. Each has a `clientTurnId`, a UUID the backend makes and passes to
+`session.send({ prompt, clientTurnId })`; the runtime repeats it in the prompt's root `user.message`, for a
+message that starts a turn and for one drained from the queue **[run]**, and for one consumed as steering
+**[types]**. That is how a `user.message` is known to be a prompt of the app, whether `send()` has answered or
+not. `send()` answers the message id, which the `user.message` also carries (`messageId`) **[run]**; errors name
+a prompt by that id. A prompt is *waiting* until its `user.message` arrives, *running* after it, and *settled*
+once: it resolves or rejects exactly one time, and every later event for it is ignored.
+
+**One `send()` at a time.** Two sends that overlap are not kept in order: of two sent back to back, the second
+was answered first and ran first, and the first ran after it as a queued message **[run]**. So the backend sends
+the next prompt of a session only when the previous `send()` has answered (a chain per session). In every run the
+answer came before the prompt's `user.message` **[run]**, but nothing depends on that.
 
 A prompt that settles **rejects with its kept error** when it has one (see Errors), resolves `"cancelled"` when
 it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below means that.
 
 | SDK event (root only) | Effect |
 |---|---|
-| `user.message` whose `messageId` is a prompt in flight, `delivery` not `steering` | that prompt is running; the prompt that was running before it settles (the runtime went on to the next message) |
-| `user.message` with `delivery: "steering"` whose `messageId` is a prompt in flight | that prompt joins the running prompt and settles with it, the same way. The parity backend never sends in a mode that steers (section 4.2); the rule is there for the fixture `steering-immediate` and for task 4.6 |
+| `user.message` whose `clientTurnId` is a prompt in flight, `delivery` not `steering` | that prompt is running; the prompt that was running before it settles (the runtime went on to the next message) |
+| `user.message` with `delivery: "steering"` whose `clientTurnId` is a prompt in flight | that prompt joins the running prompt and settles with it, the same way. The parity backend never sends in a mode that steers (section 4.2); the rule is there for task 4.6 |
+| any other `user.message` that is not injected (section 3.1: no `source`, no `isAutopilotContinuation`) and not steering: a message of another client of the session | the running prompt settles (the runtime went on); the turn that starts is not the app's, so nothing is running and the handle is `busy` |
 | `abort` (any `reason`: `user_initiated` for Stop, `user_abort` for an interrupt, `remote_command`, `autopilot_credit_limit` **[types]**) | the running prompt is marked stopped; nothing settles yet (after a Stop text keeps arriving **[run]**) |
-| `assistant.idle` | the running prompt settles; with `aborted: true` it is marked stopped first, whether an `abort` was seen or not |
+| `assistant.idle` | the running prompt settles; with `aborted: true` it is marked stopped first, whether an `abort` was seen or not. Every waiting prompt that has a kept error rejects too (it could not start; see Errors) |
 | `session.error { message, originatingMessageId? }` | see Errors |
-| `session.idle` | the safety net: every prompt in flight settles, the waiting ones too (the runtime says it has nothing left to do) |
+| `session.idle` | the safety net: the running prompt settles (`aborted: true` marks it first). A waiting prompt whose `send()` has answered **rejects** with "Copilot did not run this message.": the runtime says it has nothing left to do, so the message was lost or taken out of the queue, and `end_turn` would show an answer that never came. Not when the idle's `mode` is `autopilot`: that idle may be a boundary of a run that goes on **[types]** (V23), and waiting prompts stay |
 | runtime exit (section 4.6), `close()` | every prompt in flight rejects |
 
 - An interrupt with a queued prompt is `abort { user_abort }` and then the queued prompt's `user.message`, with
   no idle between them **[run]**: the first row settles the interrupted prompt, as `"cancelled"` because the
   abort marked it.
-- **`cancel()`** (section 4.2) first empties the queue: when `queue.clear()` has answered, every prompt still
-  waiting settles `"cancelled"` at once, because the runtime no longer has it. The running prompt settles by the
-  rows above; when nothing was running, nothing is left to settle.
+- **`cancel()`** (section 4.2) first lets the `send()` that is under way answer, then empties the queue: when
+  `queue.clear()` has answered, every prompt still waiting settles `"cancelled"` at once, because the runtime no
+  longer has it. The running prompt settles by the rows above; when nothing was running, nothing is left to
+  settle. A `send()` that is cut off by a clear or an abort rejects ("Plugin admission was canceled" **[run]**);
+  a `send()` that fails while a cancel is under way settles its prompt `"cancelled"`, any other failed `send()`
+  rejects the prompt with its error.
 - **Order.** The rules assume that events and RPC answers of one connection arrive in the order the runtime sent
-  them **[types]** (V22): a `user.message` of a prompt the runtime had already started comes before the answer of
-  the `queue.clear()` that followed it, and a `session.idle` that comes after the answer of a `send()` was sent
-  after the runtime took that message.
-- **`busy`.** The handle's `busy` is true from a root `assistant.turn_start` to the next root `assistant.idle`
-  while no prompt of the backend is running: a turn the app did not start (a background shell or sub-agent
-  finished, an autopilot continuation). The updates of such a turn are delivered like any others, and a prompt
+  them (V22): a `user.message` of a prompt the runtime had already started comes before the answer of the
+  `queue.clear()` that followed it, and a `session.idle` that comes after the answer of a `send()` was sent after
+  the runtime took that message. One run agrees (`queue.clear`'s answer, then the cut-off `send()`'s error, then
+  the `abort` event, in the order the runtime handled them **[run]**); answers of *overlapping* requests are not
+  in request order, which is why sends are chained.
+- **`busy`.** The handle's `busy` is true while the runtime works on a turn that is not a running prompt of the
+  backend: from a root `assistant.turn_start`, `assistant.message` or `tool.execution_start` that arrives while
+  no prompt of the backend is running, to the next root `assistant.idle` (or `session.idle`, or the close). That
+  is a turn the app did not start: a background shell or sub-agent finished (fixture `steering-immediate`: a
+  message and a tool call come even before that turn's `assistant.turn_start` **[run]**), an autopilot
+  continuation, another client's message. The updates of such a turn are delivered like any others, and a prompt
   sent meanwhile is queued by the runtime and settles by the rules above. Main refuses what it refuses during a
   prompt (fork, truncate, a tier, prompt or command change) also while `busy`, because the runtime is writing the
   history then; it does not show "Copilot is working" for it (ACP had no signal for it; a Phase 4 candidate).
@@ -396,12 +412,20 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
 - **Errors.** A turn that cannot run (its model is not available) sends a root `session.error { errorType,
   message, originatingMessageId }`, then a plain `assistant.idle` and `session.idle`; the prompt never becomes a
   `user.message`, and `originatingMessageId` is the id `send()` returned **[run]** (fixture `error`).
-  - The error is kept for the prompt in flight that `originatingMessageId` names. That id is the *first* message
-    of a chain of turns (in the fixture `queue` the messages of a queued prompt's turn name the first prompt
-    **[run]**), so when it names a prompt that has settled, the error is kept for the running prompt.
-  - An error without `originatingMessageId` is session-wide **[types]**, and an error that finds no prompt
-    (nothing in flight) has nobody to fail: both become a `notice` with the message.
-  - A prompt with a kept error rejects with the message when it settles, by whichever row settles it.
+  - The error is kept for the prompt in flight that `originatingMessageId` names. An error that arrives while a
+    `send()` is unanswered and names no known prompt is held until that answer: it may be that prompt's.
+  - That id is the *first* message of a chain of turns (in the fixture `queue` the messages of a queued prompt's
+    turn name the first prompt **[run]**), so when it names a prompt of the backend that has settled, the error
+    is kept for the running prompt.
+  - An error without `originatingMessageId` is session-wide **[types]**; an error whose id is no prompt the
+    backend ever sent is another client's; and an error that finds no prompt to keep it has nobody to fail: all
+    three become a `notice` with the message. So does a second error for a prompt that already keeps one.
+  - A prompt with a kept error rejects with the message when it settles, by whichever row settles it. A
+    *waiting* prompt with a kept error will never start, so it rejects at the next root `assistant.idle` (the
+    fixture `error` has one right after the error **[run]**) and does not wait for a `session.idle` that
+    background work can hold back for minutes. If that idle has passed when the `send()` answers (the error was
+    held), the prompt rejects at the answer. The exception is an error with `eligibleForAutoSwitch: true` (a rate
+    limit after which the runtime may switch models and go on **[types]**): it waits for the rows of the table.
   - One exception: when a root `assistant.message` arrived after the error **while that prompt was running**, the
     turn went on (after a rate limit the runtime may switch models by itself **[types]**); the kept error is
     dropped and its message is sent as a `notice`.
@@ -496,8 +520,11 @@ updates:
   were accepted **[run]**. Every model of the Pro account declares vision (`capabilities.supports.vision`, with
   `limits.vision.max_prompt_image_size` of 3 MB and 1 to 10 images), so a model without it was never run. The
   app's own size limit stays.
-- `cancel()`: `await queue.clear()`, then `session.abort()`. The prompts that were still waiting settle
-  `"cancelled"` when `clear()` has answered, the running one by the abort (section 3.5). Open permission requests
+- `prompt()` sends with a new `clientTurnId` and through the session's send chain: one `send()` at a time
+  (section 3.5).
+- `cancel()`: wait for the `send()` that is under way to answer or fail, `await queue.clear()`, then
+  `session.abort()`. The prompts that were still waiting settle `"cancelled"` when `clear()` has answered, the
+  running one by the abort (section 3.5). Open permission requests
   are cancelled by the runtime itself **[run]**; the backend drops its cards' entries when `permission.completed`
   arrives. Whether `abort()` also stops background sub-agents and shells was not run (backlog).
 - **The cancellation line.** Every root `session.info { infoType: "cancellation" }` becomes the chunk `Info:
@@ -895,7 +922,7 @@ Found while writing this spec, not in the plan's list:
 | V19 | A root `session.error`: answered for a prompt that cannot start (section 3.5). Open: an error in the middle of a turn, and a turn the runtime continues after a rate limit. | nothing: the rule covers both, untested against a real run |
 | V20 | `getEvents()` on a resume: answered (section 3.6). Open: what `session/load` showed that the replay does not, and the other way round (thoughts of old turns). | 3.6's UI check |
 | V21 | Which model a session without a model option will run on, before its first turn; and the source of ACP's usage label (`1x`, `0.33x`). | 3.12 (section 6 shows "Default" and no label until then) |
-| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). | 3.5 and 3.10: the double of Phase 2 keeps the order; a probe check of `send()` against `user.message` and of `queue.clear()` before task 3.10 is closed |
+| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 
 The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
@@ -918,17 +945,17 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 1.3e | the ACP backend answers `capabilities.commands: false` and gets `compact()` |
 | 1.5 | `setPrompt` joins `setContextTier`; the handle's `liveTier` and `tier` event replace main's reading of the native option |
 | 2.1 | the session list, and fork or delete of a session that is not open, hold a lease too; a lease has `lost()` for a holder that finds the client unusable |
-| 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
+| 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned, the `clientTurnId` of the send and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
 | 3.1 | a sub-agent's `user.message` is dropped; `reasoningText` only in replay |
 | 3.2 | paths of a patch are parsed at start; paths never come from a diff text; `diffContent(detailedContent, fileEdits)` |
 | 3.3 | `subagent.failed` becomes the `Error:` chunk only for a task that already completed |
 | 3.4 | every state event is root only; `commands.changed` is only a signal; the plan update comes from `plan.readSqlTodos()` |
-| 3.5 | prompts are tied to the message id of `send()`; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, `session.idle` settles everything; `busy` for turns the app did not start |
+| 3.5 | prompts are tied to their `clientTurnId` (echoed in `user.message`) and, for errors, to the message id of `send()`; one `send()` at a time; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, a waiting prompt with an error rejects at `assistant.idle`, a waiting prompt at `session.idle` rejects as not run, another client's message ends the running prompt; `busy` for turns the app did not start |
 | 3.6 | the replay input is `getEvents()`; its tests derive it from the live fixtures; no `usage_update` after a replay |
 | 3.7 | no `interaction` handler in parity scope |
 | 3.8 | `checkInUse` before a resume, with a notice |
 | 3.9a | required, not conditional; decided in main for the sources `app` and `human`; `/rename` stays the renderer's; skills are commands, prompt files are not |
-| 3.10 | cancel is `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
+| 3.10 | cancel waits for the send under way, then `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
 | 3.11 | decisions from the event, answers by RPC, the handler answers `no-result`; the relay approval also checks the server's source; the keeper refusal stays in main; a dismissed card answers `reject` (O4) |
 | 3.12, 3.13 | the `allow_all` (Permissions) and `reasoning_effort` selects are added (the latter was a 4.7 candidate); the `agent` option's category is `_agent`; models without an enabled policy are left out; the model of a new session is unknown until its first turn ("Default", O9); the usage label is left out when the list has no multiplier; a switch during a turn is shown at once (O5); every `switchTo` passes the tier |
 | 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |

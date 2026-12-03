@@ -235,17 +235,17 @@ history of a task stays readable.
 | 1.3e | the ACP backend answers `capabilities.commands: false` and gets `compact()` |
 | 1.5 | `setPrompt` joins `setContextTier`; the handle's `liveTier` and `tier` event replace main's reading of the native option |
 | 2.1 | the session list, and fork or delete of a session that is not open, hold a lease too; a lease has `lost()` for a holder that finds the client unusable |
-| 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
+| 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned, the `clientTurnId` of the send and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
 | 3.1 | a sub-agent's `user.message` is dropped; `reasoningText` only in replay |
 | 3.2 | paths of a patch are parsed at start; paths never come from a diff text; `diffContent(detailedContent, fileEdits)` |
 | 3.3 | `subagent.failed` becomes the `Error:` chunk only for a task that already completed |
 | 3.4 | every state event is root only; `commands.changed` is only a signal; the plan update comes from `plan.readSqlTodos()` |
-| 3.5 | prompts are tied to the message id of `send()`; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, `session.idle` settles everything; `busy` for turns the app did not start |
+| 3.5 | prompts are tied to their `clientTurnId` (echoed in `user.message`) and, for errors, to the message id of `send()`; one `send()` at a time; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, a waiting prompt with an error rejects at `assistant.idle`, a waiting prompt at `session.idle` rejects as not run, another client's message ends the running prompt; `busy` for turns the app did not start |
 | 3.6 | the replay input is `getEvents()`; its tests derive it from the live fixtures; no `usage_update` after a replay |
 | 3.7 | no `interaction` handler in parity scope |
 | 3.8 | `checkInUse` before a resume, with a notice |
 | 3.9a | required, not conditional; decided in main for the sources `app` and `human`; `/rename` stays the renderer's; skills are commands, prompt files are not |
-| 3.10 | cancel is `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
+| 3.10 | cancel waits for the send under way, then `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
 | 3.11 | decisions from the event, answers by RPC, the handler answers `no-result`; the relay approval also checks the server's source; the keeper refusal stays in main; a dismissed card answers `reject` (O4) |
 | 3.12, 3.13 | the `allow_all` (Permissions) and `reasoning_effort` selects are added (the latter was a 4.7 candidate); the `agent` option's category is `_agent`; models without an enabled policy are left out; the model of a new session is unknown until its first turn ("Default", O9); the usage label is left out when the list has no multiplier; a switch during a turn is shown at once (O5); every `switchTo` passes the tier |
 | 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |
