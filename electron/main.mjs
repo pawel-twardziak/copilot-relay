@@ -1623,8 +1623,8 @@ handle("sessions:delete", async (sessionId) => {
     // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
     if (turnRunning(e) || e?.handle.pendingPermissions) {
       const cancelling = cancelTurn(sessionId, e);
-      // the SDK's close is a detach that leaves the turn running in the runtime, and a closed handle sends no
-      // queue.clear or abort: the cancel goes out first (design 7), bounded
+      // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
+      // runtime has queued): the cancel goes out first (design 7), bounded
       if (e.handle.capabilities?.nativeHistory) await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
     }
     try {

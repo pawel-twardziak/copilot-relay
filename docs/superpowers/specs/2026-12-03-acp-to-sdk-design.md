@@ -975,8 +975,9 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
 - **Delete:** as today, main cancels a running turn (which settles open requests) and closes the handle (a
   `close()` rejects whatever prompt is still in flight, section 3.5, so nothing waits for an event that cannot
   come). On a handle with `nativeHistory` main waits for the cancel before the close, at most 10 s (longer than
-  the 5 s the cancel waits for a send under way, section 4.2): the SDK's `disconnect()` is `session.detach`, which
-  leaves a turn running, and a closed handle sends no `queue.clear` or `abort`. Then `client.deleteSession(id)` on
+  the 5 s the cancel waits for a send under way, section 4.2): a closed handle sends no `queue.clear` or `abort`,
+  and the cancel comes first. (A disconnect during a turn ends the turn, section 4.6; what the runtime has queued
+  at that moment was not measured.) Then `client.deleteSession(id)` on
   the lease of the session's own command (section 4.1), without waiting for a process. Copilot removes the folder
   and every row of `session-store.db` **[run]**, so `forgetInStore`, `purgeDeleted`, `closeAndWait` and
   `lingering` are not used on this path. The app's own stores are cleaned as today.

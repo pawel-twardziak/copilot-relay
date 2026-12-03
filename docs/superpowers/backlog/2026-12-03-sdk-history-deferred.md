@@ -242,8 +242,10 @@ What is open:
 3. **Not verified on a real runtime:**
    - `readPersistedEvents` over more than one page: the real cursor's format (the double's is an index), and a
      `cursorStatus` of `expired` or anything else other than `ok`.
-   - What the runtime does on `session.detach` or `session.delete` while a turn runs. The fix waits for the cancel
-     first, but a cancel that does not land within 10 s still ends in a detach and a delete.
+   - What the runtime does on `session.delete` while a turn runs (a detach ends it: design 4.6, measured). The fix
+     waits for the cancel first, but a cancel that does not land within 10 s still ends in a detach and a delete.
+   - A delete during a keeper compaction: cancel, close, then `deleteSession` while `history.compact` may still run
+     in the runtime (the compaction runs alongside turns, see the commands backlog A2).
    - A delete from another runtime process: a session open in a runtime of another command, or in a terminal
      Copilot.
    - Whether a fork named by `sessions.fork({ name })` keeps that name after its first prompt, or gets Copilot's
@@ -264,3 +266,25 @@ What is open:
      except one that counts the reads.
    - `sdk-backend-consumers.test.mjs` (line 72) asserts `Valid agents: "" (default), limited, open.`, which writes
      the C3 quirk into the test. The fix of C3 must change that line.
+
+## Re-review of the fix round (Opus 5.5, high, 2026-12-04)
+
+All three fixes held, 18 seeded faults were caught, nothing had to be fixed before the merge. The wording that a
+detach leaves the turn running was corrected in `main.mjs` (`sessions:delete`) and design section 7 as well. The
+re-review ran a delete during a mid-turn interrupt that never answers (`send one`, `send two`, `interrupt`, `clear`,
+`abort`, `disconnect`, `deleteSession`: the interrupt given up after `cancelWaitMs`) and during a command's invoke
+(`clear`, `abort`, `disconnect`, `deleteSession`; a late `agent-prompt` sends nothing). Open:
+
+1. **`#refuseCut` does not see a command's `commands.invoke` or a keeper `history.compact` under way** (`SdkSession`,
+   `sdk-backend.mjs` ~987 on `feat/sdk-backend`). Both wait in `#waits` and make no turn token; in a scratch test a
+   truncate that read the history while one of them ran still called `history.truncate`. Main covers both today:
+   `refuseWhilePrompting` sees `entry.prompting` before `historyOp`; the keeper is busy during the read
+   (`historyBusy`) and `fire`, `act` and `keeperRun` run with no await in between; the window holds its queue while
+   `historyOp` is set. Defence in depth only. Proposal: add `this.#waits.size > 0` to `#refuseCut`, and name
+   commands and compactions in C1 ("Truncate") and C8.
+2. **`onHistoryLease` has no fallback when the session's own command cannot start** (~1204). A session whose stored
+   command points to a CLI that was uninstalled or moved can no longer be deleted or forked ("Could not start …")
+   until the user edits its command; before the round the Settings runtime deleted it, and ACP's delete needed no
+   runtime at all. Proposal: on a start failure (not a lost connection), `delete` retries on `settingsCommand()`.
+3. The line references in A4 and C6 (~1178, ~1074, ~912, ~829) are those of `feat/sdk-history`; on `feat/sdk-backend`
+   they are about 130 lines further down (`onHistoryLease` at ~1204).
