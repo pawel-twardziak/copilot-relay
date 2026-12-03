@@ -35,3 +35,9 @@ test("the SDK is pinned and its platform runtimes are excluded", () => {
   assert.equal(pkg.dependencies["@microsoft/copilot-sdk"], "2.0.1");
   assert.ok(pkg.build.files.includes("!node_modules/@microsoft/copilot-sdk-*/**"));
 });
+
+test("the broker pins the same SDK version as the app", () => {
+  const app = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const broker = JSON.parse(readFileSync(path.join(ROOT, "..", "package.json"), "utf8"));
+  assert.equal(broker.dependencies["@microsoft/copilot-sdk"], app.dependencies["@microsoft/copilot-sdk"]);
+});
