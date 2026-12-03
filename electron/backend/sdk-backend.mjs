@@ -7,14 +7,15 @@
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
-// (3.18), the name (3.14). The other members exist with honest placeholders that name their task.
+// (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6). The
+// other members exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
-import { createTranslator } from "./sdk-events.mjs";
+import { createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName } from "./sdk-options.mjs";
 import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
@@ -149,6 +150,21 @@ class SdkSession extends EventEmitter {
     await this.#readConfig();
     this.#build();
   });
+  #planShown = "[]"; // the entries of the last `plan` update, as JSON: an unchanged list is not shown again
+  // the to-do rows on the `todos` signal (design 3.4): read, and shown when they changed
+  #readTodos = coalesced(async () => {
+    const session = this.#session;
+    if (!session || this.#gone) return;
+    let read;
+    try {
+      read = await session.rpc.plan.readSqlTodos();
+    } catch (e) {
+      if (this.#gone) return;
+      this.#lostIf(e);
+      throw e;
+    }
+    this.#showPlan(read?.rows);
+  });
 
   constructor(shared, lease, { cwd, promptDir, relayOn, replay, tier = null, tierOf = null }) {
     super();
@@ -242,8 +258,9 @@ class SdkSession extends EventEmitter {
         this.#sessionEvent(event);
         this.#build(); // a start or resume names the model and the tier: what `observe` took from it, no RPC needed
       } else if (s.type === "config") this.#refresh();
+      else if (s.type === "todos") this.#readTodos();
       else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
-      // todos and commands: tasks 3.4 (the plan rows) and 3.9a
+      // commands: task 3.9a (commands.list, available_commands_update)
     }
     // a switch still queued when the turn is over: sent once more (design 6)
     if (event?.type === "assistant.idle" && !event.agentId && this.#cfg.pending) this.#resendPending().catch((e) => console.warn(`[sdk] resend: ${e?.message ?? e}`));
@@ -307,10 +324,11 @@ class SdkSession extends EventEmitter {
       return { configOptions: this.configOptions };
     }
     // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait. The
-    // options are read meanwhile (their reads are bounded and never fail)
+    // options and the state shown after the replay are read meanwhile (their reads are bounded and never fail)
     let stored;
+    let state;
     try {
-      [stored] = await Promise.all([this.#session.getEvents(), this.#refresh()]);
+      [stored, , state] = await Promise.all([this.#session.getEvents(), this.#refresh(), this.#readState()]);
     } catch (e) {
       this.#lostIf(e);
       throw e;
@@ -329,8 +347,53 @@ class SdkSession extends EventEmitter {
     } finally {
       this.#translator.replaying(false);
     }
+    // the session's state once, as part of the replay (design 3.6): the stored history has no title events and its
+    // to-do rows are not events at all
+    if (state.title) this.#emit("update", { sessionUpdate: "session_info_update", title: state.title });
+    this.#showPlan(state.rows);
     setImmediate(() => this.#drain(replayed));
     return { configOptions: this.configOptions };
+  }
+
+  /** What an opened session shows after its replay: its title (the name the user set, else the list entry's) and
+   *  its to-do rows. A call that fails or does not answer leaves its part out. */
+  async #readState() {
+    const session = this.#session;
+    const client = this.#lease.client;
+    const state = { title: null, rows: null };
+    const read = (what, call, apply) =>
+      Promise.resolve()
+        .then(call)
+        .then(
+          (v) => {
+            if (!this.#gone) apply(v);
+          },
+          (e) => {
+            if (this.#gone) return;
+            this.#lostIf(e);
+            console.warn(`[sdk] ${what}: ${e?.message ?? e}`);
+          },
+        );
+    const text = (v) => (typeof v === "string" && v.trim() ? v : null);
+    const title = read("name.get", () => session.rpc.name.get(), (v) => (state.title = text(v?.name))).then(() =>
+      state.title || this.#gone
+        ? undefined
+        : read("getSessionMetadata", () => client.getSessionMetadata(this.sessionId), (m) => (state.title = text(m?.name) ?? text(m?.summary))),
+    );
+    const rows = read("plan.readSqlTodos", () => session.rpc.plan.readSqlTodos(), (v) => (state.rows = Array.isArray(v?.rows) ? v.rows : null));
+    await atMost(Promise.all([title, rows]), this.#shared.configReadMs);
+    return state;
+  }
+
+  /** The to-do rows as a `plan` update (design 3.4), when they differ from the last one shown; an empty list is
+   *  shown only to clear one that was. */
+  #showPlan(rows) {
+    if (!Array.isArray(rows) || this.#gone) return;
+    const update = planUpdate(rows);
+    const key = JSON.stringify(update.entries);
+    if (key === this.#planShown) return;
+    this.#planShown = key;
+    this.#emit("update", update);
   }
 
   /** The held live events, in order. One the replay showed already (it was stored by the time getEvents()

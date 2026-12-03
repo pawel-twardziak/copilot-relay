@@ -408,7 +408,9 @@ test("open: the history replayed in order, no signals and no turn rules from it;
   assert.deepEqual(res, { configOptions: handle.configOptions });
   assert.deepEqual(res.configOptions.map((o) => o.id), ["mode", "model", "allow_all"]);
   const kinds = rec.updates().map((u) => (u.sessionUpdate === "user_message_chunk" ? `user:${u.content.text}` : u.sessionUpdate === "agent_message_chunk" ? `agent:${u.content.text}` : u.sessionUpdate));
-  assert.deepEqual(kinds, ["user:first", "agent:Answer to first.", "user:second", "agent:Answer to second."]);
+  // the title once after the replay (Copilot's summary: the session has no name); no to-do rows, no plan
+  assert.deepEqual(kinds, ["user:first", "agent:Answer to first.", "user:second", "agent:Answer to second.", "session_info_update"]);
+  assert.equal(rec.updates().at(-1).title, "Early title");
   // the stored turns have no idle events: fed to the turn rules they would leave busy on
   assert.equal(handle.busy, false);
   assert.equal(await handle.prompt([{ type: "text", text: "third" }]), "end_turn");
@@ -428,9 +430,11 @@ test("open: live events during the open are held and come after the replay, afte
   const handle = await s.backend.openSession(s.params({ cwd, sessionId }));
   const rec = record(handle);
   await handle.start().then(() => (resolvedAt = rec.seen.length));
-  await rec.wait((k, u) => k === "update" && u.sessionUpdate === "session_info_update", 5000, "the live title");
-  const at = rec.seen.findIndex(([k, u]) => k === "update" && u.sessionUpdate === "session_info_update");
-  assert.equal(at, resolvedAt, "the live event follows the whole replay and the start");
+  await until(() => rec.seen.length > resolvedAt, 5000, "the live title");
+  const titles = rec.seen.flatMap(([k, u], i) => (k === "update" && u.sessionUpdate === "session_info_update" ? [[i, u.title]] : []));
+  // the state after the replay read the name as it was by then; the live event of the change comes after the start
+  assert.deepEqual(titles.at(-1), [resolvedAt, "Live title"], "the live event follows the whole replay and the start");
+  assert.ok(titles.slice(0, -1).every(([i]) => i < resolvedAt));
   assert.equal(rec.updates().filter((u) => u.sessionUpdate === "user_message_chunk").length, 2);
 });
 

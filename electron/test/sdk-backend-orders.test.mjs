@@ -515,3 +515,44 @@ test("a switch sent again at the idle is deferred once more (a new turn began): 
   await sleep(20);
   assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
 });
+
+// ---- the state after a replay (3.6) -----------------------------------------------------------------------------
+
+test("open: a name.get that fails falls back to the list entry; to-do rows that never come do not hold start()", async (t) => {
+  const s = setup(t, { configReadMs: 200 });
+  const warn = t.mock.method(console, "warn", () => {});
+  const asked = [];
+  s.rt.impl.metadata = (id) => (asked.push(id), { sessionId: id, summary: "From the list" });
+  s.rt.impl.resume = (session) => {
+    session.impl["name.get"] = () => Promise.reject(new Error("unknown method"));
+    session.impl["plan.readSqlTodos"] = () => new Promise(() => {});
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const t0 = Date.now();
+  await handle.start();
+  assert.ok(Date.now() - t0 < 2000);
+  assert.deepEqual(asked, ["old"]);
+  assert.deepEqual(seen.filter(([k]) => k === "update").map(([, u]) => u), [{ sessionUpdate: "session_info_update", title: "From the list" }]);
+  assert.ok(warn.mock.calls.some((c) => /name\.get: unknown method/.test(c.arguments[0])));
+});
+
+test("the todos signal: a burst reads the rows twice at most; rows that did not change are not shown again", async (t) => {
+  const s = setup(t);
+  const { session, seen } = await created(t, s);
+  const held = deferred();
+  let rows = [{ id: "a", title: "A", status: "pending" }];
+  session.impl["plan.readSqlTodos"] = () => held.promise.then(() => ({ rows }));
+  for (let i = 0; i < 3; i++) session.emit({ id: `t${i}`, type: "session.todos_changed", data: {}, ephemeral: true });
+  await tick();
+  held.resolve();
+  await until(() => session.reads["plan.readSqlTodos"] === 2);
+  await sleep(20);
+  const plans = () => seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "plan").map(([, u]) => u.entries);
+  assert.deepEqual(plans(), [[{ content: "A", status: "pending" }]]);
+  rows = [];
+  session.emit({ id: "t9", type: "session.todos_changed", data: {}, ephemeral: true });
+  await until(() => plans().length === 2);
+  assert.deepEqual(plans()[1], [], "an emptied list clears the one shown");
+});

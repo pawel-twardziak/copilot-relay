@@ -376,3 +376,46 @@ test("a session created with a name has it from the start, cut as rename cuts it
   const { handle } = await created(t, s, { name: "child-" + "c".repeat(120) });
   assert.equal(s.stored(handle.sessionId).starts[0].options.name, ("child-" + "c".repeat(120)).slice(0, 100));
 });
+
+// ---- the state after a replay, the to-do rows (3.4, 3.6) --------------------------------------------------------
+
+test("open: after the replay the title (the user's name, else the summary) and the to-do rows, once; the todos signal shows changes", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const { handle } = await created(t, s, { cwd });
+  assert.equal(await handle.prompt(text("todo")), "end_turn");
+  await handle.close();
+
+  // named: the name wins over the summary
+  const named = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec = record(named);
+  await named.start();
+  const state = rec.updates().filter((u) => ["session_info_update", "plan"].includes(u.sessionUpdate));
+  assert.deepEqual(state, [{ sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "completed" }, { content: "Sum up", status: "in_progress" }] }], "no name and no summary yet: no title");
+  assert.equal(await named.rename("Mine"), "Mine");
+  // the same rows again on the signal: nothing new; new rows: a plan update
+  assert.equal(await named.prompt(text("todo")), "end_turn");
+  await sleep(150);
+  assert.equal(rec.updates().filter((u) => u.sessionUpdate === "plan").length, 1, "the rows did not change");
+  await named.close();
+
+  const again = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec2 = record(again);
+  await again.start();
+  assert.deepEqual(rec2.updates().filter((u) => u.sessionUpdate === "session_info_update"), [{ sessionUpdate: "session_info_update", title: "Mine" }]);
+  assert.ok(s.calls.some(([c]) => c === "name.get"));
+});
+
+test("the todos signal reads the rows and shows them as a plan; a summary titles a session without a name", async (t) => {
+  const s = await setup(t, { scenario: scenario({ more: `early: [{ sessionUpdate: "session_info_update", title: "Summed up" }],` }) });
+  const cwd = fresh();
+  const { handle, rec } = await created(t, s, { cwd });
+  assert.equal(await handle.prompt(text("todo")), "end_turn");
+  await rec.wait((k, u) => k === "update" && u.sessionUpdate === "plan", 5000, "the plan");
+  assert.deepEqual(rec.updates().find((u) => u.sessionUpdate === "plan").entries.map((e) => e.status), ["completed", "in_progress"]);
+  await handle.close();
+  const opened = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec2 = record(opened);
+  await opened.start();
+  assert.deepEqual(rec2.updates().filter((u) => u.sessionUpdate === "session_info_update").map((u) => u.title), ["Summed up"]);
+});
