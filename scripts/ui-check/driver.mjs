@@ -1,17 +1,20 @@
-// Runs the real app under xvfb against the scripted ACP agent and drives its window over the Chrome DevTools
-// Protocol (scripts/ui-check/run.mjs). Each launch gets a fresh config dir and work folder in the system temp dir;
-// close() stops every process it started and removes them. With broker: true a relay broker of its own (this repo's
-// server.mjs on the launch's relay port, its state files in the launch's folder) runs for the app.
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// Runs the real app against the scripted ACP agent and drives its window over the Chrome DevTools Protocol
+// (scripts/ui-check/run.mjs). Linux: under xvfb. Windows: on the user's own desktop, the window shown off the screen
+// and never activated (the app's COPILOT_RELAY_UI_CHECK). What differs between the two is in `linux` and `windows`
+// below (how the app starts and stops, how the launch's processes are found, the agent's command); the rest is shared.
+// Each launch gets a fresh config dir and work folder in the system temp dir; close() stops every process it started
+// and removes them. With broker: true a relay broker of its own (this repo's server.mjs on the launch's relay port,
+// its state files in the launch's folder) runs for the app.
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { killTree } from "../../electron/kill-tree.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const ELECTRON = path.join(ROOT, "electron", "node_modules", ".bin", "electron");
 const AGENT = path.join(ROOT, "electron", "test", "fixtures", "acp", "scripted-agent.mjs");
 const SERVER = path.join(ROOT, "server.mjs");
 const TIMEOUT_MS = 20_000;
@@ -50,20 +53,8 @@ function alive(pid) {
   }
 }
 
-/** Stops a process that is not a child of this one: SIGTERM, then SIGKILL after 5 s; resolves once it is gone. */
-async function stopPid(pid) {
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch {}
-  const end = Date.now() + 5000;
-  while (alive(pid) && Date.now() < end) await sleep(50);
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch {}
-  while (alive(pid)) await sleep(50);
-}
-
-/** Stops a child process (SIGTERM, then SIGKILL after 5 s); resolves once it has exited. */
+/** Stops a child process (SIGTERM, then SIGKILL after 5 s; on Windows both end it at once); resolves once it has
+ *  exited. */
 async function stopChild(child) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise((resolve) => child.once("exit", resolve));
@@ -73,8 +64,11 @@ async function stopChild(child) {
   await exited;
 }
 
-/** The processes running `script` (an argument ending with it) with this launch's names file in their environment.
- *  Linux (/proc), like xvfb-run. */
+// ---------- Linux: xvfb, process groups, /proc ----------
+// The functions take a launch (`l`): { tmp, namesFile, brokerLog, pidDir, port, started, proc }, started being
+// Date.now() just before startApp and proc what startApp returned.
+
+/** The processes running `script` (an argument ending with it) with this launch's names file in their environment. */
 function launchProcesses(namesFile, script) {
   const pids = [];
   for (const pid of readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
@@ -86,14 +80,202 @@ function launchProcesses(namesFile, script) {
   return pids;
 }
 
-/** Brokers (server.mjs) of this launch: the driver's, and those the app started by itself (RelayClient's #autostart,
- *  detached: outside the app's process group). */
-const brokersOf = (namesFile) => launchProcesses(namesFile, "server.mjs");
+const linux = {
+  /** The Copilot command settings.json holds: the agent itself (a script with a #! line). */
+  agentCommand: AGENT,
 
-/** The scripted agents of this launch. Each leads a process group of its own (AcpConnection starts it detached), so
- *  the kill of the app's group does not reach one the app left running. Only the agent matches, not the shell that
- *  started it (`sh -c '…scripted-agent.mjs' --acp --stdio`); the shell exits with it. */
-const agentsOf = (namesFile) => launchProcesses(namesFile, "scripted-agent.mjs");
+  /** The app's own variables: X11 (see startApp), the launch's config folder. */
+  appEnv: (l) => ({ XDG_SESSION_TYPE: "x11", XDG_CONFIG_HOME: path.join(l.tmp, "config") }),
+
+  /** X11 only, so the window is on Xvfb's display even from a Wayland session (Electron would pick Wayland). Its own
+   *  process group: stopApp() stops xvfb, Electron and the agents it started together. */
+  startApp(l, env) {
+    const electron = path.join(ROOT, "electron", "node_modules", ".bin", "electron");
+    return spawn("xvfb-run", ["-a", electron, "electron", "--ozone-platform=x11", `--remote-debugging-port=${l.port}`], {
+      cwd: ROOT,
+      env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  },
+
+  /** The app's process group: SIGTERM, then SIGKILL to what is left of it (Electron's helpers, the agents). */
+  async stopApp(l, exited) {
+    try {
+      process.kill(-l.proc.pid, "SIGTERM");
+    } catch {}
+    const gone = await Promise.race([exited.then(() => true), sleep(5000).then(() => false)]);
+    try {
+      process.kill(-l.proc.pid, "SIGKILL");
+    } catch {}
+    if (!gone) await exited;
+  },
+
+  /** Stops a process that is not a child of this one: SIGTERM, then SIGKILL after 5 s; resolves once it is gone. */
+  async stopPid(pid) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch {}
+    const end = Date.now() + 5000;
+    while (alive(pid) && Date.now() < end) await sleep(50);
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+    while (alive(pid)) await sleep(50);
+  },
+
+  /** The pid of the app's main process (Electron's, not a helper's), or null. */
+  mainPid(l) {
+    for (const pid of readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
+      try {
+        const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " "); // Electron joins its own arguments
+        if (/\/dist\/electron /.test(cmd) && cmd.includes(` --remote-debugging-port=${l.port} `) && !cmd.includes(" --type=")) return Number(pid);
+      } catch {} // gone meanwhile, or not ours to read
+    }
+    return null;
+  },
+
+  /** Brokers (server.mjs) of this launch: the driver's, and those the app started by itself (RelayClient's
+   *  #autostart, detached: outside the app's process group). */
+  brokersOf: (l) => launchProcesses(l.namesFile, "server.mjs"),
+
+  /** The scripted agents of this launch. Each leads a process group of its own (AcpConnection starts it detached), so
+   *  the kill of the app's group does not reach one the app left running. Only the agent matches, not the shell that
+   *  started it (`sh -c '…scripted-agent.mjs' --acp --stdio`); the shell exits with it. */
+  agentsOf: (l) => launchProcesses(l.namesFile, "scripted-agent.mjs"),
+
+  /** The scripted agents running in the folder cwd (any launch's: cwd is one of this launch's folders). Only the agent
+   *  itself (`node …/scripted-agent.mjs`) counts, not the shell that started it (`sh -c '…scripted-agent.mjs' …`). */
+  agentsIn(l, cwd) {
+    return readdirSync("/proc")
+      .filter((p) => /^\d+$/.test(p))
+      .filter((p) => {
+        try {
+          return readlinkSync(`/proc/${p}/cwd`) === cwd && readFileSync(`/proc/${p}/cmdline`, "utf8").split("\0")[1]?.endsWith("scripted-agent.mjs");
+        } catch {
+          return false; // gone, or not ours
+        }
+      })
+      .map(Number);
+  },
+
+  /** The window on Xvfb as it is (the checks were written against it): no emulation. */
+  emulateFocus: false,
+};
+
+// ---------- Windows: electron.exe on the user's desktop, taskkill, CIM ----------
+// Windows has no process groups and no /proc, and one process cannot read another's environment or working folder.
+// So the agents record themselves ($SCRIPTED_PID_DIR, the launch's pids folder); a broker the app starts is a child
+// of the app's main process (its ParentProcessId stays after that exits); everything else is a descendant of the
+// main process, which taskkill /T reaches. Command lines come from one CIM query (PowerShell, about 1.5 s): it runs
+// only when there is something to look at.
+// Windows soon gives a freed pid to a new process, and a process keeps the pid of a parent that exited. So a pid
+// counts only with a creation time that fits: an agent created before it wrote its pid file, a broker created after
+// the launch started. Otherwise close() could taskkill a stranger: a broker the relay extension of the user's Copilot
+// started detached (relay-client.mjs #autostart) keeps the pid of that Copilot as its parent after it exits, and the
+// launch's electron.exe may get that pid.
+
+/** Windows: what the creation times may be off by. Process creation and file times may be stamped at the system
+ *  clock's tick (up to 15.6 ms behind), Date.now() reads a finer clock. */
+const CLOCK_SLACK_MS = 100;
+
+/** Windows: the processes whose command line holds `word`: { pid, ppid, name, cmd, created } (created: ms since the
+ *  epoch, null if not known). */
+function winProcesses(word) {
+  const created = "@{n='Created';e={if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { $null }}}";
+  const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${word}%'" | Select-Object ProcessId,ParentProcessId,Name,CommandLine,${created} | ConvertTo-Json -Compress`;
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+  if (r.status !== 0) throw new Error(`could not list the processes (${word}): ${r.error?.message ?? r.stderr.trim()}`);
+  const out = r.stdout.trim();
+  return (out ? [].concat(JSON.parse(out)) : []).map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name, cmd: p.CommandLine ?? "", created: typeof p.Created === "number" ? p.Created : null })); // one process: an object
+}
+
+/** Windows: taskkill /T /F of pid and its descendants; resolves once pid is gone. */
+async function winKillTree(pid) {
+  spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 10_000 });
+  while (alive(pid)) await sleep(50);
+}
+
+/** Windows: the scripted agents of the launch that still run, as they recorded themselves: [{ pid, cwd }]. A pid
+ *  counts only while a node process running scripted-agent.mjs has it, created at or before its pid file was written
+ *  (Windows gives a freed pid to the next process soon): not the shell that started the agent, which has the script in
+ *  its command line too, and not a later process that got the pid of an agent that exited. */
+function winAgents(l) {
+  let files = [];
+  try {
+    files = readdirSync(l.pidDir);
+  } catch {} // no agent has started yet
+  const live = files
+    .flatMap((f) => {
+      try {
+        const file = path.join(l.pidDir, f);
+        return [{ ...JSON.parse(readFileSync(file, "utf8")), written: statSync(file).mtimeMs }];
+      } catch {
+        return []; // being written: it counts the next time
+      }
+    })
+    .filter((a) => alive(a.pid));
+  if (!live.length) return [];
+  const created = new Map(winProcesses("scripted-agent.mjs").filter((p) => p.name === "node.exe" && p.created !== null).map((p) => [p.pid, p.created]));
+  return live.filter((a) => created.has(a.pid) && created.get(a.pid) <= a.written + CLOCK_SLACK_MS).map(({ pid, cwd }) => ({ pid, cwd }));
+}
+
+const windows = {
+  /** The Copilot command settings.json holds: the shell (cmd.exe) would hand a .mjs file to its file association. */
+  agentCommand: `"${process.execPath}" "${AGENT}"`,
+
+  /** The app's own variables: COPILOT_RELAY_UI_CHECK keeps its window off the screen and inactive and its
+   *  notifications in the log (electron/main.mjs); the agents it starts inherit SCRIPTED_PID_DIR. */
+  appEnv: (l) => ({ COPILOT_RELAY_UI_CHECK: "1", SCRIPTED_PID_DIR: l.pidDir }),
+
+  /** electron.exe itself is the app's main process. The user data folder is the launch's (XDG_CONFIG_HOME means
+   *  nothing here), which also keeps the app's single-instance lock apart from a Copilot Sessions the user runs. */
+  startApp(l, env) {
+    const electron = path.join(ROOT, "electron", "node_modules", "electron", "dist", "electron.exe");
+    return spawn(electron, [path.join(ROOT, "electron"), `--remote-debugging-port=${l.port}`, `--user-data-dir=${path.join(l.tmp, "config", "copilot-relay-desktop")}`], {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  },
+
+  /** taskkill /T /F of the main process: Electron's helpers, the shells and agents it started, the brokers it started. */
+  async stopApp(l, exited) {
+    killTree(l.proc, undefined, true);
+    if (await Promise.race([exited.then(() => true), sleep(10_000).then(() => false)])) return;
+    l.proc.kill();
+    await exited;
+  },
+
+  stopPid: winKillTree,
+
+  mainPid: (l) => (l.proc.exitCode === null && l.proc.signalCode === null ? l.proc.pid : null),
+
+  /** Brokers the app's main process started (RelayClient's #autostart, the broker restart), also after it exited:
+   *  created after the launch started, so not one whose parent had the pid before electron.exe got it. Every broker
+   *  with the launch's environment writes the launch's broker log: without it there is none to look for. */
+  brokersOf(l) {
+    if (!existsSync(l.brokerLog)) return [];
+    return winProcesses("server.mjs")
+      .filter((p) => p.ppid === l.proc.pid && /server\.mjs"?\s*$/.test(p.cmd) && p.created !== null && p.created >= l.started - CLOCK_SLACK_MS)
+      .map((p) => p.pid);
+  },
+
+  agentsOf: (l) => winAgents(l).map((a) => a.pid),
+
+  /** The scripted agents running in the folder cwd. */
+  agentsIn: (l, cwd) => winAgents(l).filter((a) => path.resolve(a.cwd).toLowerCase() === path.resolve(cwd).toLowerCase()).map((a) => a.pid),
+
+  /** The window is never activated: the page is made to act as a focused one (focus events, :focus,
+   *  document.hasFocus()), as the window of someone working in it. */
+  emulateFocus: true,
+};
+
+const platform = process.platform === "win32" ? windows : linux;
+
+/** The Copilot command a launch's settings.json holds (the scripted agent): for checks that compare with it. */
+export const AGENT_COMMAND = platform.agentCommand;
 
 /** Starts this repo's server.mjs with env (port and state files in it) and a config file that does not exist;
  *  resolves its process once it listens. */
@@ -178,7 +360,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
     mkdirSync(path.join(tmp, "copilot-home"));
     writeFileSync(
       path.join(config, "copilot-relay-desktop", "settings.json"),
-      JSON.stringify({ copilotCommand: AGENT, relay: false, ...settings }, null, 2),
+      JSON.stringify({ copilotCommand: platform.agentCommand, relay: false, ...settings }, null, 2),
     );
   }
   const port = await freePort();
@@ -187,7 +369,8 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
   // the broker's state files, also in the app's environment: a broker the app starts by itself (RelayClient's
   // #autostart, when its connection is refused) inherits it and must never fall back to the real state files
   const namesFile = path.join(tmp, "relay-names.json");
-  const relayEnv = { COPILOT_RELAY_PORT: String(relayPort), COPILOT_RELAY_NAMES_FILE: namesFile, COPILOT_RELAY_DELEGATIONS_FILE: path.join(tmp, "relay-delegations.json"), COPILOT_RELAY_COMMS_FILE: path.join(tmp, "relay-communications.jsonl"), COPILOT_RELAY_LOG_FILE: path.join(tmp, "relay-broker.log") };
+  const brokerLog = path.join(tmp, "relay-broker.log");
+  const relayEnv = { COPILOT_RELAY_PORT: String(relayPort), COPILOT_RELAY_NAMES_FILE: namesFile, COPILOT_RELAY_DELEGATIONS_FILE: path.join(tmp, "relay-delegations.json"), COPILOT_RELAY_COMMS_FILE: path.join(tmp, "relay-communications.jsonl"), COPILOT_RELAY_LOG_FILE: brokerLog };
   const brokerEnv = { ...env, ...relayEnv };
   const brokerConfig = path.join(tmp, "no-relay-config.json"); // does not exist: the broker's defaults, not relay.config.json
   let brokerProc = null;
@@ -199,14 +382,10 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       throw e;
     }
   }
-  // X11 only, so the window is on Xvfb's display even from a Wayland session (Electron would pick Wayland).
-  // Its own process group: close() stops xvfb, Electron and the agents it started together.
-  const proc = spawn("xvfb-run", ["-a", ELECTRON, "electron", "--ozone-platform=x11", `--remote-debugging-port=${port}`], {
-    cwd: ROOT,
-    env: { ...env, ...relayEnv, XDG_SESSION_TYPE: "x11", XDG_CONFIG_HOME: config, COPILOT_HOME: path.join(tmp, "copilot-home"), SCRIPTED_SCENARIO: path.resolve(scenario), ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) },
-    detached: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  // the launch as the platform's functions see it; pidDir: where the agents record themselves (Windows); started:
+  // before the app's processes, all created after it (Windows: a broker created earlier is not the launch's)
+  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "agent-pids"), port, started: Date.now(), proc: null };
+  const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), SCRIPTED_SCENARIO: path.resolve(scenario), ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
   let output = "";
   const keep = (d) => (output = (output + d).slice(-4000));
   proc.stdout.on("data", keep);
@@ -225,25 +404,21 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       await Promise.race([exited, sleep(5000)]);
     }
     ws?.close();
-    try {
-      process.kill(-proc.pid, "SIGTERM");
-    } catch {}
-    const gone = await Promise.race([exited.then(() => true), sleep(5000).then(() => false)]);
-    try {
-      process.kill(-proc.pid, "SIGKILL"); // what is left of the group (Electron's helpers, the agents)
-    } catch {}
-    if (!gone) await exited;
-    for (const pid of agentsOf(namesFile)) await stopPid(pid);
+    await platform.stopApp(l, exited);
+    for (const pid of platform.agentsOf(l)) await platform.stopPid(pid);
     // the driver's broker, and any the app started by itself: none outlives the launch
     if (brokerProc) await stopChild(brokerProc);
-    for (const pid of brokersOf(namesFile)) await stopPid(pid);
-    if (!keep) rmSync(tmp, { recursive: true, force: true });
+    for (const pid of platform.brokersOf(l)) await platform.stopPid(pid);
+    rmSync(l.pidDir, { recursive: true, force: true }); // all gone: a later launch with this dir must not see their pids
+    // the retries: Windows releases the handles of a process that was just killed a moment later
+    if (!keep) rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   }
 
   try {
     const page = await attach(port);
     ws = page.ws;
     const { cdp } = page;
+    if (platform.emulateFocus) await cdp("Emulation.setFocusEmulationEnabled", { enabled: true }, "emulating a focused page");
 
     /** Evaluates an expression in the page (promises awaited); returns its value, throws its exception, or throws
      *  after TIMEOUT_MS naming what (by default the expression). */
@@ -279,7 +454,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
           } catch (e) {
             // an app session that reconnected in the gap found the port free and started a broker itself: with the
             // app's environment, so on this port with these state files; close() stops it too
-            if (!brokersOf(namesFile).length) throw e;
+            if (!platform.brokersOf(l).length) throw e;
           }
         },
       } : null,
@@ -292,17 +467,11 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         writeFileSync(file, Buffer.from(data, "base64"));
       },
       /** The pid of the app's main process (Electron's, not a helper's), or null. */
-      mainPid() {
-        for (const pid of readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
-          try {
-            const cmd = readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " "); // Electron joins its own arguments
-            if (/\/dist\/electron /.test(cmd) && cmd.includes(` --remote-debugging-port=${port} `) && !cmd.includes(" --type=")) return Number(pid);
-          } catch {} // gone meanwhile, or not ours to read
-        }
-        return null;
-      },
+      mainPid: () => platform.mainPid(l),
       /** The scripted agents of this launch that still run. */
-      agents: () => agentsOf(namesFile),
+      agents: () => platform.agentsOf(l),
+      /** The scripted agents that run in the folder cwd (default: the launch's work folder), e.g. a session's. */
+      agentsIn: (cwd = work) => platform.agentsIn(l, cwd),
       /** A real Enter key press on the focused element (not a synthetic event: it takes the browser's own
        *  handling, such as a form's implicit submit). */
       async pressEnter({ ctrl = false } = {}) {
@@ -358,7 +527,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       /** Waits until no prompt runs and no update came for 300 ms, then for two frames (queued renders). */
       async idle() {
         await check(`(() => { const v = ${view()}; return v && !v.busy && !v.resuming && Date.now() - (v.lastUpdate ?? 0) > 300; })()`, "the session to be idle");
-        await ev("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))", "two animation frames (is the window on Xvfb?)");
+        await ev("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))", "two animation frames (is the window drawn: on Xvfb, or off the screen in a UI-check run?)");
       },
       /** Closes the view and opens the session again (a replay through session/load). */
       async reload() {

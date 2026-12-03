@@ -486,9 +486,16 @@ npm start
 From the repo root, run `npm run app:install` once and then `npm run app`.
 
 Checks, from the repo root: `npm test` runs the unit tests. `node scripts/ui-check/run.mjs [name…]` runs the UI checks
-(all, or the named ones): it starts the real app under Xvfb (`xvfb-run`, Linux) against a scripted Copilot
+(all, or the named ones): it starts the real app against a scripted Copilot
 (`electron/test/fixtures/acp/scripted-agent.mjs`, playing the scenarios of `electron/test/fixtures/scenarios/`), drives its window in each activity panel mode a check lists and exits with 1 if one
-fails. All of them take about 4 minutes.
+fails. It copies the relay client into `electron/` first, as `npm start` does. On Linux the app runs under Xvfb
+(`xvfb-run`); all checks take about 4 minutes. On Windows it runs on your desktop while you work, out of your way: its
+window is off the screen, is never activated and has no taskbar button, and its notifications only go to its log (the
+checks set `COPILOT_RELAY_UI_CHECK=1`; a packaged app ignores it). Two checks still write to the clipboard
+(`header-more-menu`, `header-session-id`). Three POSIX-only checks pass there without checking anything
+(`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`), and `changes-opened` leaves out
+its symlink part (a symlink needs a privilege on Windows); the run prints `ok` for them, not `skip`. All checks take
+about 9 minutes on Windows.
 
 The first `npm start` downloads the Electron binary (about 100 MB, from GitHub). Behind a corporate proxy, set
 `HTTPS_PROXY`, or point `ELECTRON_MIRROR` at an internal mirror, e.g. `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`.
