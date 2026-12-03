@@ -11,8 +11,17 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { copilotEnv, shellLine } from "./copilot-command.mjs";
 import { killTree as nodeKillTree } from "./job-runner.mjs";
+
+/** The SDK module: @microsoft/copilot-sdk, or the file $COPILOT_RELAY_SDK_MODULE names (an absolute path; the fake
+ *  SDK of electron/test/fixtures/sdk/scripted-sdk.mjs). Not the runtime's default: a caller passes it as `loadSdk`
+ *  on purpose (main does so only in an unpackaged app), so the variable cannot swap the SDK of a shipped app. */
+export function loadCopilotSdk(env = process.env) {
+  const file = env.COPILOT_RELAY_SDK_MODULE;
+  return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
+}
 
 const TAIL_MAX = 4000;
 const PORT_RE = /listening on port (\d+)/i;
@@ -197,13 +206,12 @@ export function createCopilotRuntime({
           entry.client = client;
           startTimer = timer(() => fail(`the client did not connect within ${startDeadlineMs / 1000} s`), startDeadlineMs);
           await client.start();
-          if (entry.stopPromise) {
-            // stopped while it connected: that stop found no started client to close
+          if (entry.stopPromise || settled) {
+            // stopped while it connected, or failed by its deadline meanwhile: nobody else closes this client
             Promise.resolve().then(() => client.stop()).catch(() => {});
-            fail("it was stopped while it was starting");
+            if (!settled) fail("it was stopped while it was starting");
             return;
           }
-          if (settled) return;
           clearTimer(startTimer);
           entry.started = true;
           settled = true;

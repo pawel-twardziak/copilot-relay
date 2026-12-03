@@ -10,7 +10,8 @@ import { createBackend } from "../backend/index.mjs";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "acp");
 const AGENT = `"${process.execPath}" "${path.join(FIXTURES, "scripted-agent.mjs")}"`;
-const SCENARIO = path.join(FIXTURES, "backend-scenario.mjs");
+const SCENARIOS = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "scenarios");
+const SCENARIO = path.join(SCENARIOS, "backend-scenario.mjs");
 const SETUP_TEXT = "setup deadline passed";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "acp-backend-"));
@@ -266,7 +267,7 @@ test("openSession: a load that fails rejects start() after the replay", async (t
   await first.prompt([{ type: "text", text: "hello" }]);
   await first.close({ wait: true });
 
-  const failing = backendWith({ SCRIPTED_SCENARIO: path.join(FIXTURES, "failing-load-scenario.mjs") });
+  const failing = backendWith({ SCRIPTED_SCENARIO: path.join(SCENARIOS, "failing-load-scenario.mjs") });
   const handle = cleanup(t, await failing.openSession(params(cwd, { sessionId: first.sessionId })));
   const seen = record(handle);
   await assert.rejects(handle.start(), /scripted load failure/);
@@ -336,7 +337,7 @@ test("setContextTier: an answer after the deadline is refused, and followed when
 });
 
 test("setContextTier without Copilot's own context option answers reopen", async (t) => {
-  const plain = backendWith({ SCRIPTED_SCENARIO: path.join(FIXTURES, "permission-wait-scenario.mjs") });
+  const plain = backendWith({ SCRIPTED_SCENARIO: path.join(SCENARIOS, "permission-wait-scenario.mjs") });
   const handle = cleanup(t, await plain.createSession(params(freshCwd())));
   await handle.start();
   assert.equal(handle.canSetContextTier("long_context"), false);

@@ -7,16 +7,16 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readl
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LATE_TEXT } from "../../electron/test/fixtures/acp/late-group-scenario.mjs";
-import { PARTS } from "../../electron/test/fixtures/acp/panel-scroll-scenario.mjs";
-import { RUNNING_TITLE } from "../../electron/test/fixtures/acp/tool-split-scenario.mjs";
-import { SLOW } from "../../electron/test/fixtures/acp/comms-scenario.mjs";
-import { ANSWER_MARKDOWN } from "../../electron/test/fixtures/acp/markdown-scenario.mjs";
+import { LATE_TEXT } from "../../electron/test/fixtures/scenarios/late-group-scenario.mjs";
+import { PARTS } from "../../electron/test/fixtures/scenarios/panel-scroll-scenario.mjs";
+import { RUNNING_TITLE } from "../../electron/test/fixtures/scenarios/tool-split-scenario.mjs";
+import { SLOW } from "../../electron/test/fixtures/scenarios/comms-scenario.mjs";
+import { ANSWER_MARKDOWN } from "../../electron/test/fixtures/scenarios/markdown-scenario.mjs";
 import { CHILD_PART, DEFAULT_PART } from "../../electron/session-prompts.mjs";
 import { REMINDER } from "../../electron/delegation.mjs";
 import { KEEPALIVE_MARKER } from "../../electron/cache-keeper.mjs";
 import { NOTE_MARK, fallbackNote } from "../../electron/relay-tools.mjs";
-import * as FB from "../../electron/test/fixtures/acp/fallback-scenario.mjs";
+import * as FB from "../../electron/test/fixtures/scenarios/fallback-scenario.mjs";
 import { gitIn } from "../../electron/test/git-helper.mjs";
 import { launch, until } from "./driver.mjs";
 
@@ -30,9 +30,10 @@ const SETTINGS_NOTE = "Changes here reach a running session the next time its Co
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FIXTURES = path.join(ROOT, "electron", "test", "fixtures", "acp");
+const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); // the scripted agent's scenarios
 const SCRIPTED_AGENT = path.join(FIXTURES, "scripted-agent.mjs"); // the command settings.json holds in a launch
-const HEADER_SCENARIO = path.join(FIXTURES, "header-scenario.mjs");
-export const PANEL_SCENARIO = path.join(FIXTURES, "panel-scenario.mjs");
+const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
+export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
 
 let recording = false;
@@ -62,13 +63,13 @@ async function playScenario(app) {
 
 const V = `views.get("scripted-work")`; // the view of the scenario's session (driver.mjs: newSession)
 const HISTORY_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"; // a session Copilot's history files can belong to (a UUID)
-const WAIT_SCENARIO = path.join(FIXTURES, "panel-wait-scenario.mjs");
-const SPLIT_SCENARIO = path.join(FIXTURES, "tool-split-scenario.mjs");
-const CHANGES_SCENARIO = path.join(FIXTURES, "changes-scenario.mjs");
-const LINK_SCENARIO = path.join(FIXTURES, "link-scenario.mjs");
-const CHILD_PROMPT_SCENARIO = path.join(FIXTURES, "child-prompt-scenario.mjs");
-const CHILD_PARAMS_SCENARIO = path.join(FIXTURES, "child-params-scenario.mjs");
-const PERMISSION_WAIT_SCENARIO = path.join(FIXTURES, "permission-wait-scenario.mjs");
+const WAIT_SCENARIO = path.join(SCENARIOS, "panel-wait-scenario.mjs");
+const SPLIT_SCENARIO = path.join(SCENARIOS, "tool-split-scenario.mjs");
+const CHANGES_SCENARIO = path.join(SCENARIOS, "changes-scenario.mjs");
+const LINK_SCENARIO = path.join(SCENARIOS, "link-scenario.mjs");
+const CHILD_PROMPT_SCENARIO = path.join(SCENARIOS, "child-prompt-scenario.mjs");
+const CHILD_PARAMS_SCENARIO = path.join(SCENARIOS, "child-params-scenario.mjs");
+const PERMISSION_WAIT_SCENARIO = path.join(SCENARIOS, "permission-wait-scenario.mjs");
 const PANEL_MODES = ["subagents", "all"];
 const savedMode = (app) => app.ev(`api.getSettings().then((s) => s.activityPanel)`);
 
@@ -115,7 +116,7 @@ async function untilHalfway(app) {
 }
 
 // --- scrolling (panel-scroll-scenario.mjs, in a window 500 px high so that the log and the panel overflow)
-const SCROLL_SCENARIO = path.join(FIXTURES, "panel-scroll-scenario.mjs");
+const SCROLL_SCENARIO = path.join(SCENARIOS, "panel-scroll-scenario.mjs");
 const LOG = `${V}.log`;
 const PANEL = `${V}.panelBody`;
 const FIRST_GROUP = `${V}.log.querySelector(":scope > .group")`; // the work group (the thought and the tool)
@@ -182,7 +183,7 @@ async function followingPanel(app) {
 // --- width, collapse and the narrow drawer (Task 5)
 // a folder that does not exist: the broker-restart check restarts nothing
 const NO_BROKER_REPO = path.join(os.tmpdir(), "copilot-relay-ui-check-no-such-repo");
-const LONG_WAIT_SCENARIO = path.join(FIXTURES, "panel-long-wait-scenario.mjs");
+const LONG_WAIT_SCENARIO = path.join(SCENARIOS, "panel-long-wait-scenario.mjs");
 /** The view's panel as you see it (the one in the right-hand slot): its width in real pixels, 0 when it is not shown. */
 const panelWidth = (app, v = V) => app.ev(`(() => { const p = ${v}.shownPanel() ?? ${v}.panel; return p.checkVisibility() ? Math.round(p.getBoundingClientRect().width) : 0; })()`);
 const shown = (app, el) => app.ev(`${el}.checkVisibility()`);
@@ -486,7 +487,7 @@ function heldTypedCheck(queue) {
   return {
     name: queue ? "held-typed-queue" : "held-typed",
     modes: ["off"],
-    scenario: path.join(FIXTURES, "held-typed-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "held-typed-scenario.mjs"),
     settings: { queueMidTurn: queue },
     sessionId: HISTORY_ID, // the switch is stored per session id; main accepts only a UUID
     async run(app) {
@@ -598,7 +599,7 @@ function heldTypedCheck(queue) {
 const heldTypedDeleteCheck = {
   name: "held-typed-delete",
   modes: ["off"],
-  scenario: path.join(FIXTURES, "held-typed-scenario.mjs"),
+  scenario: path.join(SCENARIOS, "held-typed-scenario.mjs"),
   sessionId: HISTORY_ID,
   async run(app) {
     const V = `views.get(${JSON.stringify(HISTORY_ID)})`;
@@ -620,7 +621,7 @@ const heldTypedDeleteCheck = {
 // The keeper's UI checks run against keeper-scenario.mjs: every turn reports 160000 tokens of context and writes a
 // checkpoint whose cache expires 9 s later. With the leads below the keeper pings 3 s after a turn, counts down 4 s
 // after the ping and compacts 2 s later.
-const KEEPER_SCENARIO = path.join(FIXTURES, "keeper-scenario.mjs");
+const KEEPER_SCENARIO = path.join(SCENARIOS, "keeper-scenario.mjs");
 const KEEPER_COMPACT =
   "/compact Ignore the messages that start with [keep-alive] and their one-dot replies. Quote verbatim the last other user message and your answer to it.";
 const KEEPER_NOTICE = "Compacted automatically before the prompt cache expired (−4 messages)";
@@ -740,7 +741,7 @@ const keeperChecks = [
 // --- the Communication panel (comms-*): a tree through a real broker. Every session lives in a folder named by a UUID,
 // so its id is that UUID (the scripted agent takes such a folder name as the id; main serves comms:get and comms:text
 // for UUID session ids only).
-const COMMS_SCENARIO = path.join(FIXTURES, "comms-scenario.mjs");
+const COMMS_SCENARIO = path.join(SCENARIOS, "comms-scenario.mjs");
 const J = JSON.stringify;
 const VC = (id) => `views.get(${J(id)})`;
 const relayConnected = (id) => `(() => { const v = ${VC(id)}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`;
@@ -1223,7 +1224,7 @@ const commsChecks = [
 // prompt that its last message is forwarded, and forwards it to the parent as its report (after Send on a card, or at
 // once with the approval off). Parent and child sit in UUID folders: main keeps the switch and the pending forwards
 // per session id, and reads the agent's tools from the session's history, which it does only for a UUID.
-const FALLBACK_SCENARIO = path.join(FIXTURES, "fallback-scenario.mjs");
+const FALLBACK_SCENARIO = path.join(SCENARIOS, "fallback-scenario.mjs");
 /** The prompts the scripted agent got in the session's folder (as sent: with the note, the wrapper), without the
  *  commands (a delegated child's /rename). */
 const promptsIn = (dir) =>
@@ -1836,7 +1837,7 @@ export const checks = [
     // end the replay before the last update); a few times, as the order of the two used to vary
     name: "failed-load-settles",
     modes: ["off"],
-    scenario: path.join(FIXTURES, "failing-load-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "failing-load-scenario.mjs"),
     async run(app) {
       await playScenario(app);
       const { thread } = readBaseline("replay");
@@ -1856,7 +1857,7 @@ export const checks = [
     // take the second one's wait, nor end it early)
     name: "reopen-while-resuming",
     modes: ["off"],
-    scenario: path.join(FIXTURES, "slow-load-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "slow-load-scenario.mjs"),
     async run(app) {
       await playScenario(app);
       const id = JSON.stringify("scripted-work");
@@ -2747,7 +2748,7 @@ export const checks = [
     // for a permission (a running turn).
     name: "held-kinds-e2e",
     modes: ["off"],
-    scenario: path.join(FIXTURES, "held-kinds-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "held-kinds-scenario.mjs"),
     settings: { relay: true },
     broker: true,
     async run(app) {
@@ -2940,7 +2941,7 @@ export const checks = [
   },
   ...[
     ["replay-ends-at-bottom", PANEL_SCENARIO],
-    ["failed-replay-ends-at-bottom", path.join(FIXTURES, "failing-load-scenario.mjs")],
+    ["failed-replay-ends-at-bottom", path.join(SCENARIOS, "failing-load-scenario.mjs")],
   ].map(([name, scenario]) => ({
     // a long history opened (a replay, nothing scrolls during it): the log, and in a panel mode the panel, end at
     // their bottoms and follow; also when the load fails after the replay (the dead view's error line is the last)
@@ -2966,7 +2967,7 @@ export const checks = [
     // group created meanwhile is dimmed, a mode switch keeps the rule, cancelling the edit undims everything
     name: "edit-dim",
     modes: ["all"],
-    scenario: path.join(FIXTURES, "late-group-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "late-group-scenario.mjs"),
     async run(app) {
       const groups = `${V}.log.querySelectorAll(":scope > .group").length`;
       await playScenario(app);
@@ -5297,7 +5298,7 @@ export const checks = [
     name: "content-jump-resuming",
     modes: ["off"],
     sessionId: HISTORY_ID,
-    scenario: path.join(FIXTURES, "slow-load-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "slow-load-scenario.mjs"),
     async run(app) {
       const id = JSON.stringify(HISTORY_ID);
       const v = `views.get(${id})`;
@@ -5346,7 +5347,7 @@ export const checks = [
     name: "content-jump-failed-open",
     modes: ["off"],
     sessionId: HISTORY_ID,
-    scenario: path.join(FIXTURES, "failing-load-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "failing-load-scenario.mjs"),
     async run(app) {
       const id = JSON.stringify(HISTORY_ID);
       const v = `views.get(${id})`;
@@ -5366,7 +5367,7 @@ export const checks = [
     name: "content-jump-markdown",
     modes: ["off"],
     sessionId: HISTORY_ID,
-    scenario: path.join(FIXTURES, "markdown-scenario.mjs"),
+    scenario: path.join(SCENARIOS, "markdown-scenario.mjs"),
     async run(app) {
       const id = JSON.stringify(HISTORY_ID);
       const v = `views.get(${id})`;

@@ -63,7 +63,7 @@ No renderer file changes in this task. The baseline must be recorded from the co
 
 **Files:**
 - Create: `electron/test/fixtures/acp/scripted-agent.mjs`
-- Create: `electron/test/fixtures/acp/panel-scenario.mjs`
+- Create: `electron/test/fixtures/scenarios/panel-scenario.mjs`
 - Create: `scripts/ui-check/driver.mjs`
 - Create: `scripts/ui-check/run.mjs`
 - Create: `scripts/ui-check/checks.mjs`
