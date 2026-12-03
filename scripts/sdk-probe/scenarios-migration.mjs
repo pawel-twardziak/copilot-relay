@@ -1367,4 +1367,100 @@ export const migrationScenarios = [
       });
     },
   },
+
+  {
+    id: "turn-error",
+    title: "A turn of the main agent that fails (its model is not available): the events that end it",
+    llm: true,
+    migration: true,
+    async run(s) {
+      const client = await getClient();
+      const { session, w } = await open(client, { cwd: workspace("turn-error") });
+      try {
+        // without requireAvailable the runtime takes any id; the turn then fails before a model request is made
+        const before = await attempt("model.getCurrent", () => session.rpc.model.getCurrent(), 15_000);
+        s.data.switch = await attempt("switchTo a model that does not exist", () => session.rpc.model.switchTo({ modelId: "sdk-probe-no-such-model" }));
+        if (!s.data.switch.ok) {
+          // the prompt would run on a real model, and every check below would fail without saying why
+          s.check("switchTo takes a model id that does not exist (without requireAvailable)", false, `refused: ${s.data.switch.error}; the scenario needs another way to make a turn fail`);
+          return;
+        }
+        const from = w.mark();
+        const sent = await call("send", () => session.send({ prompt: "Reply with exactly: OK. Do not use any tools." }));
+        const ended = await idle(w, from, 90_000);
+        await sleep(1000);
+        const errors = w.of("session.error", from);
+        const first = errors[0];
+        const at = (type) => w.events.findIndex((e, i) => i >= from && e.type === type);
+        s.data.sendError = sent.ok ? null : sent.error;
+        s.data.events = sequence(w, from);
+        s.data.error = sanitize(first?.data, { depth: 2, max: 200 });
+        s.data.errorIsStored = first ? !first.raw?.ephemeral : null;
+        s.data.userMessages = w.of("user.message", from).length;
+        s.data.processingAfter = await attempt("metadata.isProcessing", () => session.rpc.metadata.isProcessing(), 15_000);
+        s.check("A failed turn reports session.error", errors.length > 0, errors.length ? `${errors.length} event(s); errorType: ${first.data?.errorType}; ${head(first.data?.message, 120)}` : `none; events: ${s.data.events.join(", ")}`);
+        s.check("… and the error names the prompt (originatingMessageId is the id send() returned)", first ? (sent.ok && typeof sent.value === "string" ? first.data?.originatingMessageId === sent.value : null) : false, first ? `keys: ${Object.keys(first.data ?? {}).join(", ")}` : "no error event");
+        s.check("… and the turn still ends with assistant.idle and session.idle after it", first ? at("session.error") < at("assistant.idle") && at("assistant.idle") < at("session.idle") && ended : false, s.data.events.join(", "));
+        s.check("… a user.message for the failed prompt", null, s.data.userMessages ? `${s.data.userMessages} recorded` : "none: the prompt never became a message of the conversation");
+        s.saveEvents("turn-error", w);
+        // the session must still work with a real model
+        const back = await attempt("switchTo back", () => session.rpc.model.switchTo({ modelId: (before.ok && before.result?.modelId) || G.opt.model || "auto" }));
+        const r = back.ok ? await turn(session, w, "Reply with exactly: BACK. Do not use any tools.").catch((e) => ({ text: "", error: cleanText(e.message, 200) })) : { text: "", error: back.error };
+        s.check("The session answers again after a switch to a model that exists", has(r.text, "BACK"), r.error ?? head(r.text, 60));
+      } finally {
+        await close(session);
+      }
+    },
+  },
+
+  {
+    id: "subagent-background",
+    title: "A sub-agent in background mode and read_agent (the app links them by the agent_id line)",
+    llm: true,
+    migration: true,
+    async run(s) {
+      const dir = workspace("sub-bg");
+      for (const n of ["one.txt", "two.txt", "three.txt"]) fs.writeFileSync(path.join(dir, n), `${n}\n`);
+      const client = await getClient();
+      const { session, w } = await open(client, { cwd: dir, extra: { events: { includeSubAgentStreamingEvents: true } } });
+      try {
+        const r = await turn(
+          session,
+          w,
+          "Start a sub-agent with the task tool in background mode (agent_type explore, mode background): it must count the .txt files in the current directory. After starting it, fetch its result with read_agent (wait for it). Then reply with the number only.",
+          { timeout: G.opt.turnTimeout * 2 },
+        );
+        await settle(session, w, r.from, 60_000);
+        const starts = w.of("tool.execution_start");
+        const task = starts.find((e) => e.data?.toolName === "task");
+        const read = starts.find((e) => e.data?.toolName === "read_agent");
+        const done = (start) => (start ? w.of("tool.execution_complete").find((e) => e.data?.toolCallId === start.data.toolCallId) : undefined);
+        const sub = w.of("subagent.started")[0];
+        const agentId = sub?.raw?.agentId ?? null;
+        const index = (e) => (e ? w.events.indexOf(e) : -1);
+        const subEnd = w.events.find((e) => /^subagent\.(completed|failed)$/.test(e.type ?? ""));
+        const readText = String(done(read)?.data?.result?.content ?? "");
+        s.data.reply = head(r.text, 60);
+        s.data.taskArguments = sanitize(task?.data?.arguments, { depth: 2, max: 80 });
+        s.data.started = sanitize(sub?.data, { depth: 2, max: 80 });
+        s.data.taskResult = head(done(task)?.data?.result?.content, 200);
+        s.data.readArguments = sanitize(read?.data?.arguments, { depth: 2, max: 80 });
+        s.data.readResult = head(readText, 300);
+        s.data.subagentEnd = subEnd?.type ?? null;
+        s.data.notifications = w.of("system.notification").length;
+        s.data.events = sequence(w, r.from, 80);
+        s.check("The task ran in background mode", task ? task.data?.arguments?.mode === "background" && sub?.data?.executionMode === "background" : null, task ? `arguments.mode: ${task.data?.arguments?.mode}; subagent.started.executionMode: ${sub?.data?.executionMode}` : "the model did not call the task tool");
+        s.check("… its tool call completes before the sub-agent ends", task && subEnd ? index(done(task)) >= 0 && index(done(task)) < index(subEnd) : null, `task completed at ${index(done(task))}, ${subEnd?.type ?? "no end event"} at ${index(subEnd)}`);
+        s.check("… and its result names the sub-agent (agent_id is the agentId of the sub-agent's events)", task ? (agentId ? String(done(task)?.data?.result?.content ?? "").includes(`agent_id: ${agentId}`) : false) : null, s.data.taskResult);
+        s.check("read_agent answers with the line the app parses (agent_id: <id>, …, status: <word>)", read ? new RegExp(`agent_id: ${agentId}\\b.*\\bstatus: \\w+`).test(readText) : null, read ? s.data.readResult : "the model did not call read_agent");
+      } finally {
+        // also when the turn timed out: the events up to there are what the next reader needs
+        try {
+          s.saveEvents("subagent-background", w);
+        } finally {
+          await close(session);
+        }
+      }
+    },
+  },
 ];
