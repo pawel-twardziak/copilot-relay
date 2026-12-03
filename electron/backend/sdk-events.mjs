@@ -23,8 +23,10 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
  * - `commands`: read `commands.list(...)` and send commandsUpdate(commands) (`commands.changed` carried an empty list in
  *   every run, so its data is not used);
  * - `turn`: the events the prompt rules of section 3.5 read;
- * - `permission`: a request or its end, also a sub-agent's (section 5).
- * A thrown error in the translator becomes the signal `error` with the event, and no updates.
+ * - `permission`: a request or its end, also a sub-agent's (section 5);
+ * - `session`: the start, a resume or the shutdown of the session (its tier and model, an exit; sections 4.5, 4.6).
+ * A thrown error in the translator becomes the signal `error` with the event, next to the event's own signals, and no
+ * updates.
  */
 const SIGNALS = {
   "session.model_change": "config",
@@ -45,6 +47,9 @@ const SIGNALS = {
   "session.idle": "turn",
   "permission.requested": "permission",
   "permission.completed": "permission",
+  "session.start": "session",
+  "session.resume": "session",
+  "session.shutdown": "session",
 };
 
 const TODO_STATUS = { done: "completed", completed: "completed", in_progress: "in_progress" };
@@ -76,48 +81,91 @@ export function commandsUpdate(commands) {
 
 /** A task's arguments as rawInput. The window links a sub-agent to its sync task by `mode === "sync"`, and the model
  *  leaves the mode of a sync task out in some calls: the translator writes it then. Anything else stays unchanged. */
+const isTaskInput = (args) => !!(args && typeof args === "object" && !Array.isArray(args) && args.agent_type && args.prompt);
 function taskInput(args) {
-  const isTask = args && typeof args === "object" && !Array.isArray(args) && args.agent_type && args.prompt;
-  return isTask && args.mode == null ? { ...args, mode: "sync" } : args;
+  return isTaskInput(args) && args.mode == null ? { ...args, mode: "sync" } : args;
 }
 
+/** How many ended message, reasoning and tool ids are remembered, so that a late delta or a repeated final event of
+ *  one of them does no harm. Older ones are forgotten: the state stays small in a session that runs for days. */
+const RECENT = 256;
+
 /**
- * `replay`: the events are a stored history (`session.getEvents()` after a resume, section 3.6), not a live stream.
- * The same rules hold, in the history's order; a replay differs only where the history does: a message's
- * reasoningText is its thought, no tool is marked running, and it gives no session state and no signals (the backend
- * sends the current state once after it). A tool without an end in the history stays pending for the window to settle.
+ * One translator per session handle. It starts live; `replaying(true)` while the stored history (`session.getEvents()`
+ * after a resume, section 3.6) goes through it, then `replaying(false)`, so what the replay taught it (the owner of a
+ * tool, whether a task completed) serves the live events that follow.
+ *
+ * A replay follows the same rules, in the history's order; it differs only where the history does: a message's
+ * reasoningText is its thought, a stored root `abort` is the cancellation line (the session.info that followed it live
+ * is not stored, nor is the answer it cut), no tool is marked running, and it gives no session state and no signals
+ * (the backend sends the current state once after it). A tool without an end in the history stays pending for the
+ * window to settle.
+ *
  * `push(event)` returns `{ updates, signals }`; an event the translator does not know gives neither.
+ *
+ * State, and when it shrinks:
+ * - message and reasoning ids whose deltas were translated, until their final event;
+ * - per tool call: its name, kind, owner and MCP source, until its completion (a permission may name it until then);
+ *   after it only a task whose sub-agent still runs is kept, as `{ owner, task, completed, subagent }`, until the
+ *   sub-agent ends (a background task's failure comes after its completion);
+ * - the last RECENT ended ids.
  */
-export function createTranslator({ replay = false } = {}) {
-  const streamedMessages = new Set(); // message ids whose deltas were translated
-  const streamedReasoning = new Set(); // reasoning ids whose deltas were translated
-  // toolCallId -> { toolName, kind, owner, arguments, mcpServerName, mcpConfigSource, running, completed }: a completion
-  // carries no tool name, and sub-agent rules need to know whether a task had completed
-  const tools = new Map();
+export function createTranslator() {
+  let replay = false;
+  const streamedMessages = new Set(); // message ids whose deltas were translated and whose final event has not come
+  const streamedReasoning = new Set(); // the same for reasoning ids
+  const tools = new Map(); // toolCallId -> { toolName, kind, owner, mcpServerName, mcpConfigSource, task, subagent, running, completed }
+  const recent = new Set(); // "m:<id>", "r:<id>", "t:<id>" of what ended lately
+
+  // an event without an id is never remembered: it cannot be told from another one
+  const key = (prefix, id) => (id == null ? null : `${prefix}:${id}`);
+  const isRecent = (prefix, id) => recent.has(key(prefix, id)); // never null: ended() skips it
+  const ended = (prefix, id) => {
+    if (id == null) return;
+    recent.add(key(prefix, id));
+    if (recent.size > RECENT) recent.delete(recent.values().next().value);
+  };
+
+  /** A message or reasoning's final event: nothing after deltas, else its whole text once; never twice. */
+  function final(prefix, streamed, id, kind, content, owner, out) {
+    if (isRecent(prefix, id)) return;
+    ended(prefix, id);
+    if (streamed.delete(id)) return;
+    if (typeof content === "string" && content) out.updates.push(chunk(kind, content, id, owner));
+  }
+
+  function delta(prefix, streamed, id, kind, t, owner, out) {
+    // empty text shows nothing and does not stand for the final text; a delta after the final event is late
+    if (typeof t !== "string" || !t || isRecent(prefix, id)) return;
+    if (id != null) streamed.add(id);
+    out.updates.push(chunk(kind, t, id, owner));
+  }
+
+  /** A task's sub-agent ended, or its tool call did: the entry goes once both are over. */
+  function forgetTask(id, tool) {
+    if (tool.completed && tool.subagent !== "running") tools.delete(id);
+  }
 
   function translate(e, out) {
     const d = e.data ?? {};
     const owner = typeof e.agentId === "string" && e.agentId ? e.agentId : null;
     switch (e.type) {
       case "assistant.message_delta":
-        if (d.messageId != null) streamedMessages.add(d.messageId);
-        if (typeof d.deltaContent === "string" && d.deltaContent) out.updates.push(chunk("agent_message_chunk", d.deltaContent, d.messageId, owner));
+        delta("m", streamedMessages, d.messageId, "agent_message_chunk", d.deltaContent, owner, out);
         return;
       case "assistant.message":
+        if (isRecent("m", d.messageId)) return;
         // the stored history has no reasoning events: the thought of a message is its reasoningText there
         if (replay && typeof d.reasoningText === "string" && d.reasoningText) {
           out.updates.push(chunk("agent_thought_chunk", d.reasoningText, `${d.messageId}:reasoning`, owner));
         }
-        if (streamedMessages.has(d.messageId)) return;
-        if (typeof d.content === "string" && d.content) out.updates.push(chunk("agent_message_chunk", d.content, d.messageId, owner));
+        final("m", streamedMessages, d.messageId, "agent_message_chunk", d.content, owner, out);
         return;
       case "assistant.reasoning_delta":
-        if (d.reasoningId != null) streamedReasoning.add(d.reasoningId);
-        if (typeof d.deltaContent === "string" && d.deltaContent) out.updates.push(chunk("agent_thought_chunk", d.deltaContent, d.reasoningId, owner));
+        delta("r", streamedReasoning, d.reasoningId, "agent_thought_chunk", d.deltaContent, owner, out);
         return;
       case "assistant.reasoning":
-        if (streamedReasoning.has(d.reasoningId)) return;
-        if (typeof d.content === "string" && d.content) out.updates.push(chunk("agent_thought_chunk", d.content, d.reasoningId, owner));
+        final("r", streamedReasoning, d.reasoningId, "agent_thought_chunk", d.content, owner, out);
         return;
       case "user.message":
         // a sub-agent's user message is the prompt of its task; an injected one was never typed
@@ -128,27 +176,43 @@ export function createTranslator({ replay = false } = {}) {
         // every abort is followed by one: the line a Stop shows, and the marker of a mid-turn send (section 4.2)
         if (!owner && d.infoType === "cancellation") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
         return;
+      case "abort":
+        // live the session.info above shows it. A history has only the abort: without its line two prompts would
+        // follow each other with nothing between them, and the window would join them into one message
+        if (replay && !owner) out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
+        return;
       case "tool.execution_start": {
-        if (typeof d.toolCallId !== "string") return;
+        const id = d.toolCallId;
+        if (typeof id !== "string" || tools.has(id) || isRecent("t", id)) return; // a repeated start
         const { title, kind, locations } = describeTool(d);
-        tools.set(d.toolCallId, {
+        tools.set(id, {
           toolName: d.toolName,
           kind,
           owner,
-          arguments: d.arguments,
           mcpServerName: d.mcpServerName ?? null,
           mcpConfigSource: d.mcpConfigSource ?? null,
+          task: isTaskInput(d.arguments),
+          subagent: null,
           running: false,
           completed: false,
         });
-        out.updates.push({ sessionUpdate: "tool_call", toolCallId: d.toolCallId, title, kind, status: "pending", rawInput: taskInput(d.arguments), locations, ...meta(owner) });
+        out.updates.push({ sessionUpdate: "tool_call", toolCallId: id, title, kind, status: "pending", rawInput: taskInput(d.arguments), locations, ...meta(owner) });
         return;
       }
+      case "subagent.started": {
+        const task = tools.get(d.toolCallId);
+        if (owner && task) task.subagent = "running";
+        return;
+      }
+      case "subagent.completed":
       case "subagent.failed": {
+        const task = tools.get(d.toolCallId);
+        if (!owner || !task) return;
         // a background task completed long ago: the window learns of the failure from this line. A sync task's own
         // failed completion follows, and the error is shown once, there.
-        const task = tools.get(d.toolCallId);
-        if (owner && task?.completed) out.updates.push(chunk("agent_message_chunk", `Error: ${d.error ?? "the sub-agent failed"}`, null, owner));
+        if (e.type === "subagent.failed" && task.completed) out.updates.push(chunk("agent_message_chunk", `Error: ${d.error ?? "the sub-agent failed"}`, null, owner));
+        task.subagent = "ended";
+        forgetTask(d.toolCallId, task);
         return;
       }
       case "permission.completed":
@@ -159,11 +223,16 @@ export function createTranslator({ replay = false } = {}) {
         running(d.toolCallId, out);
         return;
       case "tool.execution_complete": {
-        if (typeof d.toolCallId !== "string") return;
-        const tool = tools.get(d.toolCallId);
+        const id = d.toolCallId;
+        if (typeof id !== "string" || isRecent("t", id)) return; // a repeated completion
+        const tool = tools.get(id);
         const fields = toolResult(tool ?? null, d);
-        if (tool) tool.completed = true;
-        out.updates.push({ sessionUpdate: "tool_call_update", toolCallId: d.toolCallId, ...fields, ...meta(tool ? tool.owner : owner) });
+        out.updates.push({ sessionUpdate: "tool_call_update", toolCallId: id, ...fields, ...meta(tool ? tool.owner : owner) });
+        ended("t", id);
+        if (!tool) return;
+        // what later events still need: a task whose sub-agent runs on (its failure may come later)
+        if (tool.task && tool.subagent === "running") tools.set(id, { owner: tool.owner, task: true, subagent: "running", completed: true });
+        else tools.delete(id);
         return;
       }
       // session state: the root's only (a sub-agent has its own usage and model), and live only: a stored history's
@@ -181,13 +250,13 @@ export function createTranslator({ replay = false } = {}) {
     }
   }
 
-  /** What the backend does with an event: rebuild the config options, read the to-do rows or the command list (the
-   *  translator stays pure, the backend makes the calls), and the events of turns and permissions it acts on. */
-  function signal(e, owner, out) {
-    if (replay) return;
+  /** The signals of an event: they depend on its type and envelope only, so a translation that throws keeps them. */
+  function signals(e) {
+    if (replay) return [];
     const type = SIGNALS[e.type];
-    if (!type) return;
-    if (type === "permission" || !owner) out.signals.push({ type, event: e });
+    if (!type) return [];
+    const owned = typeof e.agentId === "string" && e.agentId;
+    return type === "permission" || !owned ? [{ type, event: e }] : [];
   }
 
   /** A known tool runs: `in_progress` once, never after it finished. A stored history has no use for it. */
@@ -198,24 +267,31 @@ export function createTranslator({ replay = false } = {}) {
     out.updates.push({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", ...meta(tool.owner) });
   }
 
-  return {
+  const translator = {
+    /** Whether the events pushed from now on are a stored history. Returns the translator. */
+    replaying(on) {
+      replay = !!on;
+      return translator;
+    },
     push(event) {
-      const out = { updates: [], signals: [] };
-      if (!event || typeof event.type !== "string") return out;
+      if (!event || typeof event.type !== "string") return { updates: [], signals: [] };
+      const out = { updates: [], signals: signals(event) };
       try {
         translate(event, out);
-        signal(event, typeof event.agentId === "string" && event.agentId ? event.agentId : null, out);
       } catch (error) {
         // an event of a shape nobody expected must not end the session: the backend logs it
-        return { updates: [], signals: [{ type: "error", error, event }] };
+        return { updates: [], signals: [...out.signals, { type: "error", error, event }] };
       }
       return out;
     },
-    /** What the translator knows of a tool call from its start (the permission decisions of section 5 need the owner
-     *  and the MCP source), or null. */
+    /** What the translator knows of a tool call (the permission decisions of section 5 need the owner and the MCP
+     *  source): a copy, or null once it ended (a task whose sub-agent runs on keeps its owner). */
     tool(toolCallId) {
       const tool = tools.get(toolCallId);
       return tool ? { ...tool } : null;
     },
+    /** The sizes of the state, for tests. */
+    stats: () => ({ messages: streamedMessages.size, reasoning: streamedReasoning.size, tools: tools.size, recent: recent.size }),
   };
+  return translator;
 }

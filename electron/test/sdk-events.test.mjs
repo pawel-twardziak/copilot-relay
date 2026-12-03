@@ -17,14 +17,15 @@ const require = createRequire(import.meta.url);
 const MessageQueue = require("../renderer/message-queue.js");
 require("../renderer/tool-calls.js");
 const Activity = require("../renderer/activity.js");
+const StreamRuns = require("../renderer/stream-runs.js");
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
 const load = (name) =>
   fs.readFileSync(path.join(dir, `${name}.jsonl`), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
 
 /** Every update and signal the translator makes of the events, in order. */
-function run(events, opts) {
-  const t = createTranslator(opts);
+function run(events, { replay = false } = {}) {
+  const t = createTranslator().replaying(replay);
   const updates = [];
   const signals = [];
   for (const e of events) {
@@ -279,8 +280,16 @@ describe("3.2 tools", () => {
     const { updates, translator } = run(load("mcp"));
     assert.deepEqual(updates.filter(isTool).map(withoutInput), [started(id, "relay-probe_echo", "other"), inProgress(id), done(id, "pong:ping-123:Nycowk8")]);
     assert.deepEqual(updates.find((u) => u.sessionUpdate === "tool_call").rawInput, { text: "ping-123" });
-    const known = translator.tool(id);
-    assert.deepEqual([known.toolName, known.mcpServerName, known.mcpConfigSource, known.owner, known.completed], ["relay-probe_echo", "relay", "user", null, true]);
+    // until its completion (a permission may name it until then); after it, nothing is kept of a tool that is no task
+    const events = load("mcp");
+    const t = createTranslator();
+    const end = events.findIndex((e) => e.type === "tool.execution_complete" && e.data.toolCallId === id);
+    for (const e of events.slice(0, end)) t.push(e);
+    const known = t.tool(id);
+    assert.deepEqual([known.toolName, known.mcpServerName, known.mcpConfigSource, known.owner, known.completed], ["relay-probe_echo", "relay", "user", null, false]);
+    t.push(events[end]);
+    assert.equal(t.tool(id), null);
+    assert.equal(translator.tool(id), null);
     assert.equal(translator.tool("nope"), null);
   });
 
@@ -696,7 +705,8 @@ test("an event that makes the translator throw becomes an error signal, and the 
   };
   const out = t.push(bad);
   assert.deepEqual(out.updates, []);
-  assert.deepEqual(out.signals.map((s) => [s.type, s.error.message, s.event === bad]), [["error", "odd shape", true]]);
+  // the event's own signal survives: the turn rules still see the message
+  assert.deepEqual(out.signals.map((s) => [s.type, s.error?.message, s.event === bad]), [["turn", undefined, true], ["error", "odd shape", true]]);
   assert.deepEqual(t.push({ type: "assistant.message", data: { messageId: "m", content: "ok" } }).updates.map(brief), [[AGENT, "ok", "m", null]]);
 });
 
@@ -818,4 +828,241 @@ describe("3.6 history replay", () => {
     const passed = run(history, { replay: true }).updates.filter((u) => filter.pass(u));
     assert.deepEqual(passed.map((u) => u.content.text), ["real question", "real answer", "next"]);
   });
+});
+
+/**
+ * The user bubbles the window's log gets from a run of updates: renderer/stream-runs.js as app.js drives it (stream()
+ * finds the block a chunk continues; a chunk without a messageId continues the current block of its type until
+ * something else goes into the log: a new block, a work group for a thought or a tool, a sub-agent group, a plan).
+ * Activity routes as in a replay. Returns the texts of the user blocks.
+ */
+function userBubbles(updates) {
+  const runs = StreamRuns.create();
+  const activity = Activity.create();
+  const bubbles = [];
+  let lastIsWork = false; // the log's last element is a work group (workGroup() reuses it without a flush)
+  const close = () => runs.close();
+  for (const u of updates) {
+    const r = activity.route(u, { replaying: true });
+    if (r.changes.some((c) => c.type === "created")) {
+      close(); // addSubagentGroup flushes and appends
+      lastIsWork = false;
+    }
+    const kind = u.sessionUpdate;
+    if ((kind === USER || kind === AGENT) && r.to === "main") {
+      const type = kind === USER ? "user" : "agent";
+      let run = runs.find(type, u.messageId);
+      if (!run) {
+        close();
+        run = { type, messageId: u.messageId, text: "" };
+        runs.add(run);
+        if (type === "user") bubbles.push(run);
+        lastIsWork = false;
+      }
+      run.text += u.content.text;
+    } else if (r.to === "work" && (kind === THOUGHT || kind === "tool_call")) {
+      if (kind === "tool_call" || !lastIsWork) close();
+      lastIsWork = true;
+    } else if (kind === "plan") {
+      close();
+      lastIsWork = false;
+    }
+  }
+  return bubbles.map((b) => b.text);
+}
+
+describe("fix round: replay, state, signals", () => {
+  test("M1: a stored abort is the cancellation line in a replay, so the prompts before and after it stay two messages", () => {
+    for (const name of ["abort", "interrupt-queued", "permission-abort"]) {
+      const events = load(name);
+      const aborts = events.filter((e) => e.type === "abort" && !e.ephemeral && !e.agentId);
+      assert.ok(aborts.length > 0, `${name}: the abort is stored`);
+      const { updates } = run(storedHistory(events), { replay: true });
+      assert.equal(updates.filter((u) => u.content?.text === CANCELLED_TEXT).length, aborts.length, name);
+    }
+    // live the abort itself gives nothing: the session.info after it is the line
+    assert.deepEqual(run([{ type: "abort", data: { reason: "user_initiated" } }]).updates, []);
+    assert.deepEqual(run([{ type: "abort", agentId: "a1", data: {} }], { replay: true }).updates, []);
+  });
+
+  for (const name of fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.replace(/\.jsonl$/, ""))) {
+    test(`M1: ${name}: a replay gives the window one bubble per user message`, () => {
+      const events = load(name);
+      const { updates } = run(storedHistory(events), { replay: true });
+      const users = updates.filter((u) => u.sessionUpdate === USER).map((u) => u.content.text);
+      assert.deepEqual(userBubbles(updates), users);
+    });
+  }
+
+  test("S1: one translator for the replay and the live events after it: a task of the history fails live", () => {
+    const B = "5b1f0a6e-0000-4000-8000-000000000002";
+    const t = createTranslator();
+    t.replaying(true);
+    for (const e of [
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "explore", prompt: "p", mode: "background" } } },
+      { type: "subagent.started", agentId: B, data: { toolCallId: "t1", executionMode: "background" } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: `Agent started in background with agent_id: ${B}.` } } },
+      { type: "tool.execution_start", agentId: B, data: { toolCallId: "v1", toolName: "view", toolTitle: "Viewing file", arguments: { path: "/r/a" } } },
+    ]) t.push(e);
+    t.replaying(false);
+    assert.deepEqual(t.tool("t1"), { owner: null, task: true, subagent: "running", completed: true });
+    assert.equal(t.tool("v1").owner, B);
+    // live: the view's completion keeps the owner of its start (the event has none) and its kind
+    const done = t.push({ type: "tool.execution_complete", data: { toolCallId: "v1", success: true, fileEdits: [{ path: "/r/a" }], result: { content: "x" } } }).updates[0];
+    assert.equal(owner(done), B);
+    assert.equal(done.kind, "edit", "a read tool that changed a file");
+    const failed = t.push({ type: "subagent.failed", agentId: B, data: { toolCallId: "t1", error: "boom" } });
+    assert.deepEqual(failed.updates.map(brief), [[AGENT, "Error: boom", null, B]]);
+    // live again: signals come back
+    assert.equal(t.push({ type: "session.idle", data: {} }).signals[0].type, "turn");
+  });
+
+  test("S1: replay is a switch: nothing of a replay's mode leaks into live events", () => {
+    const t = createTranslator().replaying(true);
+    assert.deepEqual(t.push({ type: "session.title_changed", data: { title: "x" } }), { updates: [], signals: [] });
+    t.replaying(false);
+    assert.deepEqual(t.push({ type: "session.title_changed", data: { title: "x" } }).updates, [{ sessionUpdate: "session_info_update", title: "x" }]);
+  });
+
+  test("S2: after a finished turn of tools-edit nothing is left but the recent ids; no arguments are kept", () => {
+    const { translator } = run(load("tools-edit"));
+    const s = translator.stats();
+    assert.deepEqual([s.messages, s.reasoning, s.tools], [0, 0, 0]);
+    for (const name of ["tools-edit-claude", "subagents", "subagents-failed", "subagents-background", "queue", "compact"]) {
+      const s = run(load(name)).translator.stats();
+      assert.deepEqual([s.messages, s.reasoning, s.tools], [0, 0, 0], name);
+    }
+    const t = createTranslator();
+    t.push({ type: "tool.execution_start", data: { toolCallId: "x", toolName: "rg", arguments: { pattern: "secret" } } });
+    assert.equal("arguments" in t.tool("x"), false);
+  });
+
+  test("S2: the recent ids are bounded", () => {
+    const t = createTranslator();
+    for (let i = 0; i < 1000; i++) t.push({ type: "assistant.message", data: { messageId: `m${i}`, content: "x" } });
+    assert.equal(t.stats().recent, 256);
+  });
+
+  test("S2: a late delta, a repeated final event, an empty delta", () => {
+    const { updates } = run([
+      { type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "" } },
+      { type: "assistant.message", data: { messageId: "m1", content: "whole" } }, // the empty delta did not stand for it
+      { type: "assistant.message", data: { messageId: "m1", content: "whole" } },
+      { type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "late" } },
+      { type: "assistant.reasoning_delta", data: { reasoningId: "r1", deltaContent: "a" } },
+      { type: "assistant.reasoning", data: { reasoningId: "r1", content: "a" } },
+      { type: "assistant.reasoning", data: { reasoningId: "r1", content: "a" } },
+      { type: "assistant.reasoning_delta", data: { reasoningId: "r1", deltaContent: "late" } },
+      // messages without an id are never taken for each other
+      { type: "assistant.message", data: { content: "one" } },
+      { type: "assistant.message", data: { content: "two" } },
+    ]);
+    assert.deepEqual(updates.map(brief), [
+      [AGENT, "whole", "m1", null],
+      [THOUGHT, "a", "r1", null],
+      [AGENT, "one", null, null],
+      [AGENT, "two", null, null],
+    ]);
+  });
+
+  test("minor: a repeated start or completion, a repeated subagent.failed", () => {
+    const B = "b";
+    const { updates } = run([
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p", mode: "background" } } },
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p", mode: "background" } } },
+      { type: "subagent.started", agentId: B, data: { toolCallId: "t1" } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "started" } } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "started" } } },
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p" } } },
+      { type: "subagent.failed", agentId: B, data: { toolCallId: "t1", error: "boom" } },
+      { type: "subagent.failed", agentId: B, data: { toolCallId: "t1", error: "boom" } },
+    ]);
+    assert.deepEqual(updates.map((u) => [u.sessionUpdate, u.status ?? u.content?.text]), [
+      ["tool_call", "pending"],
+      ["tool_call_update", "completed"],
+      [AGENT, "Error: boom"],
+    ]);
+  });
+
+  test("S2: a sync task's entry goes when both its sub-agent and its call ended; a background one when its sub-agent ends", () => {
+    const { translator } = run(load("subagents"));
+    assert.equal(translator.tool("toolu_01WvwjXsq91aLhqerpEiV431"), null);
+    const events = load("subagents-background");
+    const t = createTranslator();
+    const ended = events.findIndex((e) => e.type === "subagent.completed");
+    for (const e of events.slice(0, ended)) t.push(e);
+    assert.deepEqual(t.tool("toolu_01CgcYXtAnpvSfvA7NzP51NM"), { owner: null, task: true, subagent: "running", completed: true });
+    t.push(events[ended]);
+    assert.equal(t.tool("toolu_01CgcYXtAnpvSfvA7NzP51NM"), null);
+  });
+
+  test("S3: the session signal for a root start, resume and shutdown; not for a sub-agent's, not in a replay", () => {
+    const events = [
+      { type: "session.start", data: { selectedModel: "m", contextTier: null } },
+      { type: "session.resume", data: {} },
+      { type: "session.shutdown", data: { shutdownType: "error", errorReason: "x" } },
+      { type: "session.start", agentId: "a1", data: {} },
+    ];
+    assert.deepEqual(run(events).signals.map((s) => [s.type, s.event.type]), [
+      ["session", "session.start"],
+      ["session", "session.resume"],
+      ["session", "session.shutdown"],
+    ]);
+    assert.deepEqual(run(events, { replay: true }).signals, []);
+    const turn = load("turn");
+    assert.deepEqual(run(turn).signals.filter((s) => s.type === "session").map((s) => turn.indexOf(s.event) + 1), [1, 54]);
+  });
+
+  test("S4: a throw keeps the event's signals next to the error", () => {
+    const t = createTranslator();
+    const bad = { type: "session.idle", agentId: undefined };
+    Object.defineProperty(bad, "data", { get: () => { throw new Error("odd"); } });
+    const out = t.push(bad);
+    assert.deepEqual(out.signals.map((s) => s.type), ["turn", "error"]);
+  });
+
+  test("S5: a sub-agent's user.message without a source is still not the user's (the owner rule alone)", () => {
+    assert.deepEqual(run([{ type: "user.message", agentId: "a1", data: { content: "task prompt" } }]).updates, []);
+  });
+
+  test("S5: in_progress from tool.shell_output alone, from tool.execution_progress alone; never after an end that was not running", () => {
+    const start = (id) => ({ type: "tool.execution_start", data: { toolCallId: id, toolName: "bash", arguments: { command: "ls" } } });
+    const status = (events) => run(events).updates.map((u) => u.status);
+    assert.deepEqual(status([start("a"), { type: "tool.shell_output", data: { toolCallId: "a", text: "x" } }]), ["pending", "in_progress"]);
+    assert.deepEqual(status([start("a"), { type: "tool.execution_progress", data: { toolCallId: "a", progressMessage: "…" } }]), ["pending", "in_progress"]);
+    assert.deepEqual(
+      status([start("a"), { type: "tool.execution_complete", data: { toolCallId: "a", success: true, result: { content: "x" } } }, { type: "tool.shell_output", data: { toolCallId: "a", text: "late" } }, { type: "tool.execution_progress", data: { toolCallId: "a" } }, { type: "permission.completed", data: { toolCallId: "a", result: { kind: "approved" } } }]),
+      ["pending", "completed"],
+    );
+  });
+
+  test("S5: a completion carries the owner of the start, not the event's", () => {
+    const { updates } = run([
+      { type: "tool.execution_start", agentId: "a1", data: { toolCallId: "x", toolName: "view", arguments: { path: "/r" } } },
+      { type: "tool.execution_complete", agentId: "other", data: { toolCallId: "x", success: true, result: { content: "y" } } },
+    ]);
+    assert.deepEqual(updates.map(owner), ["a1", "a1"]);
+  });
+
+  test("S5: a sub-agent's title is not the session's; session.permissions_changed is a config signal; tool() is a copy", () => {
+    assert.deepEqual(run([{ type: "session.title_changed", agentId: "a1", data: { title: "sub" } }]).updates, []);
+    assert.deepEqual(run([{ type: "session.permissions_changed", data: {} }]).signals.map((s) => s.type), ["config"]);
+    const t = createTranslator();
+    t.push({ type: "tool.execution_start", data: { toolCallId: "x", toolName: "view", arguments: { path: "/r" } } });
+    t.tool("x").owner = "changed";
+    t.tool("x").completed = true;
+    assert.deepEqual([t.tool("x").owner, t.tool("x").completed], [null, false]);
+  });
+});
+
+test("S5: a task kept after its completion (its sub-agent runs on) never goes back to in_progress", () => {
+  const { updates } = run([
+    { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p", mode: "background" } } },
+    { type: "subagent.started", agentId: "b", data: { toolCallId: "t1" } },
+    { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "started" } } },
+    { type: "tool.execution_progress", data: { toolCallId: "t1", progressMessage: "…" } },
+    { type: "tool.shell_output", data: { toolCallId: "t1", text: "x" } },
+    { type: "permission.completed", data: { toolCallId: "t1", result: { kind: "approved" } } },
+  ]);
+  assert.deepEqual(updates.map((u) => u.status), ["pending", "completed"]);
 });
