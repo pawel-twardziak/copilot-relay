@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { CANCELLED_TEXT, createTranslator } from "../backend/sdk-events.mjs";
+import { CANCELLED_TEXT, commandsUpdate, createTranslator, planUpdate } from "../backend/sdk-events.mjs";
 import { createChainState } from "../fallback.mjs";
 import { createRepoTracker, editPaths } from "../repo-track.mjs";
 import { TURN_CONTENT, UPDATE_KINDS } from "../session-updates.mjs";
@@ -154,9 +154,11 @@ describe("3.1 text", () => {
 
   test("unknown and broken events give nothing and do not throw", () => {
     const t = createTranslator();
-    for (const e of [null, undefined, {}, { type: 5 }, { type: "brand.new_event", data: { x: 1 } }, { type: "assistant.message" }, { type: "user.message", data: { content: 3 } }, { type: "assistant.message_delta", data: null }]) {
+    for (const e of [null, undefined, {}, { type: 5 }, { type: "brand.new_event", data: { x: 1 } }, { type: "assistant.message_delta", data: null }]) {
       assert.deepEqual(t.push(e), { updates: [], signals: [] });
     }
+    // a broken event of a known type: no update (its turn signal is the backend's to judge)
+    for (const e of [{ type: "assistant.message" }, { type: "user.message", data: { content: 3 } }]) assert.deepEqual(t.push(e).updates, []);
   });
 
   test("consumers: the reply fallback collects the answer and leaves the cancellation line out", () => {
@@ -436,7 +438,9 @@ describe("3.3 sub-agents", () => {
     updates.forEach((u, i) => {
       if (owner(u) === A || u.toolCallId === "toolu_01WvwjXsq91aLhqerpEiV431") assert.equal(routes[i].groupId, "g1");
     });
-    assert.deepEqual(routes.filter((r) => r.to === "main").length, updates.filter((u) => !owner(u) && [USER, AGENT].includes(u.sessionUpdate)).length);
+    updates.forEach((u, i) => {
+      if (!owner(u) && [USER, AGENT].includes(u.sessionUpdate)) assert.equal(routes[i].to, "main");
+    });
   });
 
   test("subagents-failed: two sync tasks fail by their completions, the error shown once; the sub-agents' own errors add nothing", () => {
@@ -524,4 +528,173 @@ describe("3.3 sub-agents", () => {
     ]);
     assert.deepEqual(updates.map((u) => [u.sessionUpdate, u.status]), [["tool_call", "pending"], ["tool_call_update", "failed"]]);
   });
+});
+
+const stateUpdates = (updates) => updates.filter((u) => !TURN_CONTENT.has(u.sessionUpdate));
+/** The list and config signals as [type, event type, line of the event in the fixture]. */
+const listSignals = (signals, events) =>
+  signals.filter((s) => ["config", "todos", "commands"].includes(s.type)).map((s) => [s.type, s.event.type, events.indexOf(s.event) + 1]);
+const usage = (used, size) => ({ sessionUpdate: "usage_update", used, size });
+const title = (t) => ({ sessionUpdate: "session_info_update", title: t });
+
+describe("3.4 session state", () => {
+  test("plan-mode: title and usage as updates; the mode change, the command lists and the to-do signal for the backend", () => {
+    const events = load("plan-mode");
+    const { updates, signals } = run(events);
+    assert.deepEqual(stateUpdates(updates), [
+      title("Plan how to create a file hello.txt that contains the word hi, in three steps. Write the plan and a to-do list with your planning tools. Then ask to leave plan mode so that you can implement the plan."),
+      usage(15839, 272000),
+      usage(14858, 272000),
+      usage(14949, 272000),
+      usage(15067, 272000),
+    ]);
+    assert.deepEqual(listSignals(signals, events), [
+      ["config", "session.mode_changed", 3],
+      ["commands", "commands.changed", 9],
+      ["config", "session.model_change", 10],
+      ["commands", "session.skills_loaded", 12],
+      ["todos", "session.todos_changed", 69],
+    ]);
+    // the plan file and the exit request are not shown in parity scope
+    assert.ok(!updates.some((u) => u.sessionUpdate === "plan"));
+  });
+
+  test("planUpdate: one entry per to-do row (fixture plan-mode wrote one), statuses as the window knows them", () => {
+    assert.deepEqual(planUpdate([{ id: "create-hello-txt", title: "Creating hello.txt", description: "Create hello.txt in the workspace", status: "pending" }]), {
+      sessionUpdate: "plan",
+      entries: [{ content: "Creating hello.txt", status: "pending" }],
+    });
+    assert.deepEqual(
+      planUpdate([
+        { id: "a", title: "A", status: "in_progress" },
+        { id: "b", title: "B", status: "done" },
+        { id: "c", title: "C", status: "completed" },
+        { id: "d", title: "", status: "blocked" },
+        { id: "e" },
+        null,
+      ]).entries,
+      [
+        { content: "A", status: "in_progress" },
+        { content: "B", status: "completed" },
+        { content: "C", status: "completed" },
+        { content: "d", status: "pending" },
+        { content: "e", status: "pending" },
+      ],
+    );
+    assert.deepEqual(planUpdate(undefined), { sessionUpdate: "plan", entries: [] });
+  });
+
+  test("compact: the usage after each compaction is an update; the compaction itself is nothing", () => {
+    const events = load("compact");
+    const { updates, signals } = run(events);
+    assert.deepEqual(stateUpdates(updates), [
+      title("Remember the code word PLUM-3. Reply with exactly: STORED. Do not use any tools."),
+      usage(16358, 922000),
+      usage(21555, 922000),
+      usage(22216, 922000), // after the first compaction (line 93)
+      usage(23344, 922000),
+      usage(22088, 922000),
+      usage(22586, 922000), // after the second (line 239)
+    ]);
+    assert.deepEqual(listSignals(signals, events), [
+      ["commands", "commands.changed", 8],
+      ["config", "session.model_change", 9],
+      ["commands", "session.skills_loaded", 11],
+      ["commands", "commands.changed", 16],
+      ["config", "session.custom_agents_updated", 84],
+    ]);
+  });
+
+  test("models: a tier change and an effort change are config signals carrying their event", () => {
+    const events = load("models");
+    const { updates, signals } = run(events);
+    assert.deepEqual(updates, []);
+    assert.deepEqual(listSignals(signals, events), [
+      ["config", "session.custom_agents_updated", 3],
+      ["commands", "session.skills_loaded", 4],
+      ["config", "session.model_change", 5],
+      ["config", "session.model_change", 8],
+      ["config", "session.model_change", 9],
+    ]);
+    // the backend reads the tier from the event itself (section 4.5)
+    assert.deepEqual(signals.filter((s) => s.event.type === "session.model_change").map((s) => s.event.data.contextTier), ["long_context", "default", undefined]);
+  });
+
+  test("agent-discovered: selecting and deselecting an agent of the repository are config signals", () => {
+    const events = load("agent-discovered");
+    const { updates, signals } = run(events);
+    assert.deepEqual(stateUpdates(updates), [title("In one short sentence: which agent or role are you acting as right now? Do not use any tools."), usage(23889, 200000)]);
+    assert.deepEqual(listSignals(signals, events), [
+      ["config", "session.custom_agents_updated", 1],
+      ["config", "subagent.selected", 4],
+      ["config", "session.model_change", 8],
+      ["commands", "session.skills_loaded", 9],
+      ["config", "subagent.deselected", 46],
+    ]);
+  });
+
+  test("root only: a sub-agent's model, usage, title and selection are not the session's", () => {
+    const events = load("subagents");
+    const { updates, signals } = run(events);
+    assert.ok(stateUpdates(updates).every((u) => u.sessionUpdate !== "usage_update" || u.size === 872000), "a sub-agent's usage (272000) leaked");
+    assert.ok(signals.every((s) => s.type === "permission" || !s.event.agentId), "a signal from a sub-agent's state");
+    // its permission requests are signals: a sub-agent's tool needs a card too
+    assert.ok(signals.some((s) => s.type === "permission" && s.event.agentId));
+  });
+
+  test("turn signals: the events of a turn, root only; permission signals: requests and their ends", () => {
+    const turnEvents = (name) => run(load(name)).signals.filter((s) => s.type === "turn").map((s) => s.event.type);
+    assert.deepEqual(turnEvents("turn"), ["user.message", "assistant.turn_start", "assistant.message", "assistant.idle", "session.idle"]);
+    assert.deepEqual(turnEvents("error"), ["session.error", "assistant.idle", "session.idle"]);
+    assert.deepEqual(turnEvents("abort"), [
+      "user.message", "assistant.turn_start", "abort", "assistant.idle", "session.idle",
+      "user.message", "assistant.turn_start", "assistant.message", "assistant.idle", "session.idle",
+    ]);
+    const permissions = run(load("permission-shell")).signals.filter((s) => s.type === "permission").map((s) => s.event.type);
+    assert.deepEqual(permissions, ["permission.requested", "permission.completed"]);
+  });
+
+  test("commandsUpdate: name, description, the input hint and the aliases; the rest is left out", () => {
+    const list = [
+      { name: "compact", aliases: ["c"], description: "Compact the conversation", kind: "builtin", allowDuringAgentExecution: false },
+      { name: "probe-greet", description: "Greets", kind: "skill", source: "project", input: { hint: "<name>", required: false }, allowDuringAgentExecution: true },
+      { name: "usage", description: "Show usage", kind: "builtin", aliases: [], allowDuringAgentExecution: true },
+      { description: "no name" },
+      null,
+    ];
+    assert.deepEqual(commandsUpdate(list), {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "compact", description: "Compact the conversation", aliases: ["c"] },
+        { name: "probe-greet", description: "Greets", input: { hint: "<name>" } },
+        { name: "usage", description: "Show usage" },
+      ],
+    });
+    assert.deepEqual(commandsUpdate(undefined).availableCommands, []);
+  });
+
+  test("hand-written: a title or usage without its fields gives nothing; a replay gives no state and no signals", () => {
+    const live = run([
+      { type: "session.title_changed", data: {} },
+      { type: "session.usage_info", data: { currentTokens: "x", tokenLimit: 10 } },
+    ]);
+    assert.deepEqual(live.updates, []);
+    const replayed = run(load("plan-mode").map((e) => ({ ...e })), { replay: true });
+    assert.deepEqual(stateUpdates(replayed.updates), []);
+    assert.deepEqual(replayed.signals, []);
+  });
+});
+
+test("an event that makes the translator throw becomes an error signal, and the next event is translated as usual", () => {
+  const t = createTranslator();
+  const bad = {
+    type: "assistant.message",
+    get data() {
+      throw new Error("odd shape");
+    },
+  };
+  const out = t.push(bad);
+  assert.deepEqual(out.updates, []);
+  assert.deepEqual(out.signals.map((s) => [s.type, s.error.message, s.event === bad]), [["error", "odd shape", true]]);
+  assert.deepEqual(t.push({ type: "assistant.message", data: { messageId: "m", content: "ok" } }).updates.map(brief), [[AGENT, "ok", "m", null]]);
 });

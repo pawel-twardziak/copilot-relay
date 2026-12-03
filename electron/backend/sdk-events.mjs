@@ -15,6 +15,65 @@ const chunk = (kind, t, messageId, owner) => ({ sessionUpdate: kind, content: te
 /** A user message the runtime injected (a skill's hidden text, an autopilot continuation): not the user's. */
 const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
 
+/**
+ * The events the backend acts on, by signal. A signal is `{ type, event }`; all but `permission` are taken from root
+ * events only. None comes from a replay.
+ * - `config`: rebuild the config options (section 6) and send them when they changed;
+ * - `todos`: read `plan.readSqlTodos()` and send planUpdate(rows);
+ * - `commands`: read `commands.list(...)` and send commandsUpdate(commands) (`commands.changed` carried an empty list in
+ *   every run, so its data is not used);
+ * - `turn`: the events the prompt rules of section 3.5 read;
+ * - `permission`: a request or its end, also a sub-agent's (section 5).
+ * A thrown error in the translator becomes the signal `error` with the event, and no updates.
+ */
+const SIGNALS = {
+  "session.model_change": "config",
+  "session.mode_changed": "config",
+  "session.permissions_changed": "config",
+  "session.custom_agents_updated": "config",
+  "subagent.selected": "config",
+  "subagent.deselected": "config",
+  "session.todos_changed": "todos",
+  "commands.changed": "commands",
+  "session.skills_loaded": "commands",
+  "user.message": "turn",
+  "assistant.turn_start": "turn",
+  "assistant.message": "turn",
+  abort: "turn",
+  "assistant.idle": "turn",
+  "session.error": "turn",
+  "session.idle": "turn",
+  "permission.requested": "permission",
+  "permission.completed": "permission",
+};
+
+const TODO_STATUS = { done: "completed", completed: "completed", in_progress: "in_progress" };
+
+/** The `plan` update from the rows of `plan.readSqlTodos()`: one entry per row, its title (its id when the title is
+ *  empty) and its status as the window knows it. The statuses beyond a fresh row are known from the types only. */
+export function planUpdate(rows) {
+  const entries = (Array.isArray(rows) ? rows : []).filter((r) => r && typeof r === "object").map((r) => ({
+    content: String(r.title || r.id || ""),
+    status: TODO_STATUS[r.status] ?? "pending",
+  }));
+  return { sessionUpdate: "plan", entries };
+}
+
+/** The `available_commands_update` from `commands.list(...)`: name, description, the input hint, and the aliases
+ *  main matches a typed command against (the renderer ignores them). */
+export function commandsUpdate(commands) {
+  const availableCommands = [];
+  for (const c of Array.isArray(commands) ? commands : []) {
+    if (typeof c?.name !== "string" || !c.name) continue;
+    const entry = { name: c.name, description: typeof c.description === "string" ? c.description : "" };
+    if (typeof c.input?.hint === "string" && c.input.hint) entry.input = { hint: c.input.hint };
+    const aliases = Array.isArray(c.aliases) ? c.aliases.filter((a) => typeof a === "string" && a) : [];
+    if (aliases.length) entry.aliases = aliases;
+    availableCommands.push(entry);
+  }
+  return { sessionUpdate: "available_commands_update", availableCommands };
+}
+
 /** A task's arguments as rawInput. The window links a sub-agent to its sync task by `mode === "sync"`, and the model
  *  leaves the mode of a sync task out in some calls: the translator writes it then. Anything else stays unchanged. */
 function taskInput(args) {
@@ -104,9 +163,28 @@ export function createTranslator({ replay = false } = {}) {
         out.updates.push({ sessionUpdate: "tool_call_update", toolCallId: d.toolCallId, ...fields, ...meta(tool ? tool.owner : owner) });
         return;
       }
+      // session state: the root's only (a sub-agent has its own usage and model), and live only: a stored history's
+      // state events are old, and the backend sends the current state once after a replay
+      case "session.title_changed":
+        if (!owner && !replay && typeof d.title === "string" && d.title) out.updates.push({ sessionUpdate: "session_info_update", title: d.title });
+        return;
+      case "session.usage_info":
+        if (!owner && !replay && Number.isFinite(d.currentTokens) && Number.isFinite(d.tokenLimit)) {
+          out.updates.push({ sessionUpdate: "usage_update", used: d.currentTokens, size: d.tokenLimit });
+        }
+        return;
       default:
         return; // most events are nobody's business here (model.*, system.message, …)
     }
+  }
+
+  /** What the backend does with an event: rebuild the config options, read the to-do rows or the command list (the
+   *  translator stays pure, the backend makes the calls), and the events of turns and permissions it acts on. */
+  function signal(e, owner, out) {
+    if (replay) return;
+    const type = SIGNALS[e.type];
+    if (!type) return;
+    if (type === "permission" || !owner) out.signals.push({ type, event: e });
   }
 
   /** A known tool runs: `in_progress` once, never after it finished. A stored history has no use for it. */
@@ -121,7 +199,13 @@ export function createTranslator({ replay = false } = {}) {
     push(event) {
       const out = { updates: [], signals: [] };
       if (!event || typeof event.type !== "string") return out;
-      translate(event, out);
+      try {
+        translate(event, out);
+        signal(event, typeof event.agentId === "string" && event.agentId ? event.agentId : null, out);
+      } catch (error) {
+        // an event of a shape nobody expected must not end the session: the backend logs it
+        return { updates: [], signals: [{ type: "error", error, event }] };
+      }
       return out;
     },
     /** What the translator knows of a tool call from its start (the permission decisions of section 5 need the owner
