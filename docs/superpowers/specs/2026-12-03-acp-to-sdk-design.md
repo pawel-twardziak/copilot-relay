@@ -573,8 +573,9 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
 - `prompt()` sends with a new `clientTurnId` and through the session's send chain: one `send()` at a time
   (section 3.5).
 - `cancel()`: the prompts still queued in the send chain settle `"cancelled"`; wait for the `send()` that is
-  under way to answer or fail, 5 s at most (a send that answers or fails later is covered by the cut-off rule of
-  section 3.5); `await queue.clear()`, then
+  under way to answer or fail, 5 s at most (a send that has not answered by then is given up: its prompt settles
+  `"cancelled"`, the chain goes on, and its late answer is ignored; the runtime's late `user.message` then counts as
+  another client's turn); `await queue.clear()`, then
   `session.abort()`. The prompts that were still waiting settle `"cancelled"` when `clear()` has answered, the
   running one by the abort (section 3.5). Open permission requests
   are cancelled by the runtime itself **[run]**; the backend drops its cards' entries when `permission.completed`

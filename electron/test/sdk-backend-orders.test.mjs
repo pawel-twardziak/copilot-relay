@@ -269,7 +269,7 @@ test("the runtime ends while the create is under way and the create answers all 
   };
   await assert.rejects(s.backend.createSession(s.params({ promptText: "p" })), /Copilot stopped \(exit code 1\)/);
   assert.ok(s.rt.log.includes("disconnect s1"), "the session nobody holds is disconnected");
-  assert.ok(s.rt.leases[0].released >= 1);
+  assert.equal(s.rt.leases[0].released, 1, "given back once, by the end");
   assert.deepEqual(s.runDir(), []);
   await s.backend.stopAll();
   assert.equal(s.rt.log.filter((l) => l === "disconnect s1").length, 1, "it is not in the backend's handles");
@@ -387,7 +387,7 @@ test("a request a hook of Copilot answered shows no card, and the next event is 
   assert.equal(handle.answerPermission("r1", "allow_once"), false);
 });
 
-test("a closed, an ended and a failed handle leave the backend", async (t) => {
+test("a closed and an ended handle leave the backend", async (t) => {
   const s = setup(t);
   const a = await created(t, s);
   const b = await created(t, s);
@@ -398,9 +398,17 @@ test("a closed, an ended and a failed handle leave the backend", async (t) => {
   await tick();
   assert.equal(b.handle.exited, true);
   assert.equal(s.backend._openCount(), 0);
-  s.rt.impl.create = async () => {
-    throw new Error("no");
-  };
-  await assert.rejects(s.backend.createSession(s.params()));
+});
+
+test("the resume bound: a resume that never answers fails after startTimeoutMs, and is disconnected when it comes", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  const late = deferred();
+  s.rt.impl.resume = () => late.promise;
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "old-1", promptText: "p" })), /did not answer within 0\.15 seconds/);
+  assert.equal(s.rt.leases[0].released, 1);
+  assert.deepEqual(s.runDir(), []);
+  late.resolve(s.rt.sessions[0]);
+  await sleep(10);
+  assert.ok(s.rt.log.includes("disconnect old-1"));
   assert.equal(s.backend._openCount(), 0);
 });

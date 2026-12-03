@@ -6,13 +6,17 @@ main run on the SDK backend. `backend/index.mjs` now gives the SDK backend; `acp
 
 Tested on the fake SDK and the scripted runtime through the real `createCopilotRuntime`
 (`electron/test/sdk-backend.test.mjs`), and on a hand-made fake runtime for the orders the double cannot produce
-(`electron/test/sdk-backend-orders.test.mjs`). Reviewed 2026-12-03 (Opus 5.5, high): nothing had to be fixed before
-the merge. The fix round fixed a throwing listener of the handle, a failed start left in main's `open` map, a late
+(`electron/test/sdk-backend-orders.test.mjs`). Reviewed 2026-12-03 (Opus 5.5, high); its fix round fixed a throwing listener of the handle, a failed start left in main's `open` map, a late
 create attached to an ended runtime, a `send()` that never answers blocking the chain, the bounds of `checkInUse` and
 the list, a lost connection in `getEvents()`, and a delete that closed the session before the placeholder refused.
 It added tests for the faults the review's seeding showed were not pinned. The fix round's implementer was stopped
 before it finished; the coordinator finished it (two more tests: a request a hook answered, the handles the backend
-holds) and had it re-reviewed (see the end of this file).
+holds) and had it re-reviewed (Opus 5.5, high). The re-review found one bug the round had added: main's
+`dropFailedStart` called `relay?.stop()` on what `relayPrepare()` gives, which has no `stop()`, so a start that failed
+before `attach()` (or whose entry had already left `open`) threw a TypeError that hid its own error and skipped
+`stopHandle()`. Fixed, with what the re-review also asked: `dropFailedStart` drops the held cache and the pending
+requests as `closeEntry` does, the resume is bounded like a create, an ended handle's lease is given back once, and
+the turn rules' header and the design say what happens to a send Stop gave up on.
 
 What is open:
 
@@ -74,7 +78,15 @@ What is open:
 5. `listSessions()` returns `complete: true` and has no pages: main also adds the folders of the returned list to
    `knownFolders` (`main.mjs`, `listSessions`).
 6. `checkInUse` failing or not answering within `checkInUseMs` (5 s) only warns; the open goes on without the
-   notice. Resume and `getEvents()` are not bounded, as ACP's `session/load` was not.
+   notice. The resume is bounded by `startTimeoutMs` (60 s) like a create, because main has no handle until it
+   answers and nothing could close it (ACP's unbounded `session/load` ran inside `start()`, after `attach()`); a
+   resumed session that answers later is disconnected. Whether a resume of a very long session can take longer on
+   a real runtime is not measured. `getEvents()` is not bounded: it runs in `start()`, after `attach()`, and Close
+   ends it.
+8. A list that does not answer within `startTimeoutMs` gives its lease back but is not reported as a lost
+   connection (`listSessions`, no `held.lost()` on the timeout), so a runtime whose CLI hangs stays the one new
+   sessions get. The create bound does the same. Proposal: decide with task 3.31's checks whether a timeout of a
+   cheap call (list, checkInUse) should count as lost; a slow machine must not lose all its sessions to it.
 7. `stopAll()` drops every handle without `exit` (as ACP's quit), then stops the runtimes.
 
 ## D. Tests and housekeeping
@@ -99,6 +111,13 @@ What is open:
      resume, which no caller can arrange from outside;
    - `#emit` without its `#gone` check: every caller checks `#gone` itself before it emits, so the check is a
      second guard only;
+   - `#drain` with `holding = false` moved after the loop, and `#end` calling `giveUp` after `turns.closed`: no
+     difference in effect (`#emit` catches a listener's throw; the race settles a microtask later either way);
+   - `#end` without `giveUp`: the prompt still rejects through `turns.closed`; the only effect is a link that stays
+     pending (a leak), which no test can see from outside;
+   - the hook check (`if (decided.answer === null) return`) is caught only by the orders test; the scripted-runtime
+     test "a request a hook of Copilot answered gives no card and no entry" did not fail under that fault in the
+     re-review, and why was not found;
    - `displayName` for a non-`file:` image uri and an `allow_once` option found by id rather than kind are
      equivalent for every card and block the app makes today.
 5. `acp-backend.test.mjs` imports `createAcpBackend` from `acp-backend.mjs` itself now; it goes with task 3.33.

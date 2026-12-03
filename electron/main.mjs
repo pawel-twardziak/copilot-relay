@@ -620,15 +620,16 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     usage.refresh(handle.sessionId);
     return { sessionId: handle.sessionId, cwd, configOptions: entry.configOptions, entry };
   } catch (e) {
-    dropFailedStart(handle.sessionId, handle, relay);
+    dropFailedStart(handle.sessionId, handle);
     throw e;
   }
 }
 
 /** A start that failed: the session leaves `open` again and the handle is stopped. Over ACP the handle's kill()
- *  also gave an `exit`, whose handler (attach) did this; an SDK handle's close() gives none. `relay`: the relay
- *  client prepared for it, for a failure before attach(). */
-function dropFailedStart(sessionId, handle, relay = null) {
+ *  also gave an `exit`, whose handler (attach) did this; an SDK handle's close() gives none. Before attach() there is
+ *  no relay client yet (attach starts it); an entry that already left `open` (closed during its replay, or its
+ *  runtime ended) was cleaned by closeEntry or the exit handler. */
+function dropFailedStart(sessionId, handle) {
   const entry = open.get(sessionId);
   if (entry?.handle === handle) {
     entry.relay?.stop();
@@ -636,9 +637,11 @@ function dropFailedStart(sessionId, handle, relay = null) {
     keeper.closed(sessionId);
     dropReopenCards(sessionId);
     dropLinkCards(sessionId);
+    heldCache.drop(sessionId);
+    pendingRequests.dropForParent(sessionId);
     usage.forget(sessionId);
     tracker.closed(sessionId);
-  } else relay?.stop();
+  }
   stopHandle(handle);
 }
 
@@ -699,7 +702,7 @@ async function openSession(sessionId, cwd) {
     if (open.get(sessionId) === entry) usage.refresh(sessionId);
     return { sessionId, cwd, configOptions: viewConfig(sessionId, res.configOptions) };
   } catch (e) {
-    dropFailedStart(sessionId, handle, relay);
+    dropFailedStart(sessionId, handle);
     throw e;
   }
 }
