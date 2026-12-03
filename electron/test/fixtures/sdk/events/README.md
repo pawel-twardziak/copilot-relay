@@ -38,7 +38,9 @@ hand; run the probe and the script again. Against the raw events a fixture diffe
 The script writes all fixtures or none: it refuses when a file still holds the user name, the machine or domain
 name, the Copilot login, the git identity, the owner of `origin` (of this repository and of the one the probe ran
 in), a token, a request id of the service or an e-mail address, and when two raw files would give the same
-fixture. It stops when it cannot read a Copilot login and none was given with `--login`. The lists of what is
+fixture. It stops when it cannot read a Copilot login and none was given with `--login`, and when it cannot find
+the folder a probe run used (results copied from another machine): name that repository with
+`--repo <owner>/<name>`, or `--repo none`. The lists of what is
 dropped and replaced are in `scripts/sdk-probe/fixture-rules.mjs`; the test reads the same file.
 
 | Fixture | Run | Scenario of the probe | What happens in it |

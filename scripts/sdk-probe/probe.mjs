@@ -171,7 +171,7 @@ if (unknown.length) {
 }
 
 const report = {
-  meta: { startedAt: new Date().toISOString(), finishedAt: null, cwd: cleanText(G.cwd), options: sanitize({ ...opt, cwd: undefined }), node: process.version, platform: `${process.platform} ${process.arch}` },
+  meta: { startedAt: new Date().toISOString(), finishedAt: null, cwd: cleanText(G.cwd, 4000), options: sanitize({ ...opt, cwd: undefined }), node: process.version, platform: `${process.platform} ${process.arch}` },
   scenarios: [],
 };
 

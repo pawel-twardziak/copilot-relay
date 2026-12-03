@@ -250,7 +250,7 @@ was added for the tool mapping of task 3.2. What the reviews left open is in
 
 State of task 0.2 on 2026-12-03: 21 fixtures from runs on the development machine (SDK 2.0.1, CLI 1.0.119) are in
 `electron/test/fixtures/sdk/events/`, made by `scripts/sdk-probe/make-fixtures.mjs` from probe runs with
-`--raw-events`; `electron/test/sdk-fixtures.test.mjs` pins the facts the design reads from them. Sixteen come from
+`--raw-events`; `electron/test/sdk-fixtures.test.mjs` pins the facts the design reads from them. Fifteen come from
 a run on the free plan (model `auto`); after the account moved to Copilot Pro the same day, the ones that were
 waiting for the company PC were made here: a sub-agent that works, a background sub-agent with `read_agent`, a
 failed turn of the main agent (`error`), edits by a model without `apply_patch`, a custom agent of a repository,

@@ -1378,7 +1378,13 @@ export const migrationScenarios = [
       const { session, w } = await open(client, { cwd: workspace("turn-error") });
       try {
         // without requireAvailable the runtime takes any id; the turn then fails before a model request is made
+        const before = await attempt("model.getCurrent", () => session.rpc.model.getCurrent(), 15_000);
         s.data.switch = await attempt("switchTo a model that does not exist", () => session.rpc.model.switchTo({ modelId: "sdk-probe-no-such-model" }));
+        if (!s.data.switch.ok) {
+          // the prompt would run on a real model, and every check below would fail without saying why
+          s.check("switchTo takes a model id that does not exist (without requireAvailable)", false, `refused: ${s.data.switch.error}; the scenario needs another way to make a turn fail`);
+          return;
+        }
         const from = w.mark();
         const sent = await call("send", () => session.send({ prompt: "Reply with exactly: OK. Do not use any tools." }));
         const ended = await idle(w, from, 90_000);
@@ -1398,7 +1404,7 @@ export const migrationScenarios = [
         s.check("… a user.message for the failed prompt", null, s.data.userMessages ? `${s.data.userMessages} recorded` : "none: the prompt never became a message of the conversation");
         s.saveEvents("turn-error", w);
         // the session must still work with a real model
-        const back = await attempt("switchTo back", () => session.rpc.model.switchTo({ modelId: G.opt.model ?? "auto" }));
+        const back = await attempt("switchTo back", () => session.rpc.model.switchTo({ modelId: (before.ok && before.value?.modelId) || G.opt.model || "auto" }));
         const r = back.ok ? await turn(session, w, "Reply with exactly: BACK. Do not use any tools.").catch((e) => ({ text: "", error: cleanText(e.message, 200) })) : { text: "", error: back.error };
         s.check("The session answers again after a switch to a model that exists", has(r.text, "BACK"), r.error ?? head(r.text, 60));
       } finally {
@@ -1445,11 +1451,15 @@ export const migrationScenarios = [
         s.data.events = sequence(w, r.from, 80);
         s.check("The task ran in background mode", task ? task.data?.arguments?.mode === "background" && sub?.data?.executionMode === "background" : null, task ? `arguments.mode: ${task.data?.arguments?.mode}; subagent.started.executionMode: ${sub?.data?.executionMode}` : "the model did not call the task tool");
         s.check("… its tool call completes before the sub-agent ends", task && subEnd ? index(done(task)) >= 0 && index(done(task)) < index(subEnd) : null, `task completed at ${index(done(task))}, ${subEnd?.type ?? "no end event"} at ${index(subEnd)}`);
-        s.check("… and its result names the sub-agent (agent_id is the agentId of the sub-agent's events)", task && agentId ? String(done(task)?.data?.result?.content ?? "").includes(`agent_id: ${agentId}`) : null, s.data.taskResult);
+        s.check("… and its result names the sub-agent (agent_id is the agentId of the sub-agent's events)", task ? (agentId ? String(done(task)?.data?.result?.content ?? "").includes(`agent_id: ${agentId}`) : false) : null, s.data.taskResult);
         s.check("read_agent answers with the line the app parses (agent_id: <id>, …, status: <word>)", read ? new RegExp(`agent_id: ${agentId}\\b.*\\bstatus: \\w+`).test(readText) : null, read ? s.data.readResult : "the model did not call read_agent");
-        s.saveEvents("subagent-background", w);
       } finally {
-        await close(session);
+        // also when the turn timed out: the events up to there are what the next reader needs
+        try {
+          s.saveEvents("subagent-background", w);
+        } finally {
+          await close(session);
+        }
       }
     },
   },

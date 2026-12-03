@@ -3,7 +3,7 @@
 // test fixtures for the app's SDK event translator: electron/test/fixtures/sdk/events/<name>.jsonl.
 //
 //   node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture]
-//                                           [--login <copilot login>] [--deny word,word]
+//                                           [--login <copilot login>] [--repo <owner>/<name>|none] [--deny word,word]
 //
 // A fixture line is the event envelope as the SDK delivered it ({ id, timestamp, parentId, type, data, agentId?,
 // ephemeral? }), with these changes (the lists are in fixture-rules.mjs):
@@ -20,7 +20,8 @@
 //     three of a file are kept, so a parentId may name an event that is not in the file
 // It writes all fixtures of a call or none. It refuses when one file still holds the user name, the machine or
 // domain name, the Copilot login, the git identity, the owner of a repository involved, a token, a service request
-// id or an e-mail address, and it stops when it cannot learn the Copilot login (give it with --login).
+// id or an e-mail address. It stops when it cannot learn the Copilot login (give it with --login), and when it
+// cannot find the folder a probe run used, so that folder's repository is unknown (name it with --repo).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -28,18 +29,18 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { CONTEXT, CONTEXT_KEPT, CONTEXT_OTHER, DROP_KEYS, REQUEST_ID_IN_TEXT, SECRETS, SERVICE_ID, SERVICE_ID_KEYS, SERVICE_ID_TEXT, dropsData } from "./fixture-rules.mjs";
+import { CONTEXT, CONTEXT_KEPT, CONTEXT_OTHER, DROP_KEYS, REQUEST_ID_IN_TEXT, SECRETS, SERVICE_ID, SERVICE_ID_KEYS, SERVICE_ID_TEXT, STREAMS, dropsData } from "./fixture-rules.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
-  options: { out: { type: "string" }, only: { type: "string" }, deny: { type: "string" }, login: { type: "string" }, name: { type: "string", multiple: true } },
+  options: { out: { type: "string" }, only: { type: "string" }, deny: { type: "string" }, login: { type: "string" }, repo: { type: "string" }, name: { type: "string", multiple: true } },
 });
 const stop = (message, code = 2) => {
   console.error(message);
   process.exit(code);
 };
-if (!positionals.length) stop("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture] [--login <copilot login>] [--deny word,word]");
+if (!positionals.length) stop("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture] [--login <copilot login>] [--repo <owner>/<name>|none] [--deny word,word]");
 const outDir = path.resolve(opt.out ?? path.join(here, "..", "..", "electron", "test", "fixtures", "sdk", "events"));
 const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim()).filter(Boolean)) : null;
 
@@ -90,12 +91,6 @@ const homePattern = () => {
 };
 const HOME = homePattern();
 
-/** Texts that arrive in pieces: event type -> [the key that names the stream, the key of the piece]. */
-const STREAMS = {
-  "assistant.message_delta": ["messageId", "deltaContent"],
-  "assistant.reasoning_delta": ["reasoningId", "deltaContent"],
-  "assistant.tool_call_delta": ["toolCallId", "inputDelta"],
-};
 /** A path may be cut between two pieces of a stream, where no pattern sees it in either piece. So the home folder
  *  is found in the joined text of a stream and replaced there: the piece where it starts gets the ~, and the
  *  characters of it are taken out of every piece they are in. The pieces joined are then the cleaned whole text. */
@@ -146,19 +141,24 @@ function serviceIds(value, found = new Set()) {
 
 function cleaner(event) {
   const ids = [...serviceIds(event.data)].sort((a, b) => b.length - a.length);
-  const text = (value) => {
+  // the piece of a stream: cleanStreams has replaced the home folder in the joined text. Here a piece that ends with
+  // the folder's name would be replaced although the next piece goes on with the name of another folder.
+  const piece = STREAMS[event.type]?.[1];
+  const text = (value, home = true) => {
     let out = value;
     for (const id of ids) out = out.split(id).join(SERVICE_ID_TEXT);
-    return out.replace(SERVICE_ID_ALL, SERVICE_ID_TEXT).replace(REQUEST_ID_IN_TEXT_ALL, `$1${SERVICE_ID_TEXT}`).replace(HOME, "~");
+    out = out.replace(SERVICE_ID_ALL, SERVICE_ID_TEXT).replace(REQUEST_ID_IN_TEXT_ALL, `$1${SERVICE_ID_TEXT}`);
+    return home ? out.replace(HOME, "~") : out;
   };
-  const clean = (value, key) => {
+  // top: value is a field of the event's data itself
+  const clean = (value, key, top = false) => {
     if (typeof value === "string") {
       if (SERVICE_ID_KEYS.includes(key)) return SERVICE_ID_TEXT;
       // the service's id of a compaction request (the SDK's own request ids, of permissions and questions, stay)
       if (key === "requestId" && event.type === "session.compaction_complete") return SERVICE_ID_TEXT;
       // an id that is the model's opaque state: shortened, and still equal wherever it stood
       if (key === "reasoningId" && value.length > 64) return `opaque-${createHash("sha256").update(value).digest("hex").slice(0, 12)}`;
-      return text(value);
+      return text(value, !(top && key === piece));
     }
     if (Array.isArray(value)) return value.map((v) => clean(v));
     if (value && typeof value === "object") {
@@ -167,7 +167,7 @@ function cleaner(event) {
       for (const [k, v] of Object.entries(value)) {
         if (DROPPED.has(k)) continue;
         if (place && typeof v === "string" && !CONTEXT_KEPT.includes(k)) out[k] = CONTEXT[k] ?? CONTEXT_OTHER;
-        else out[k] = clean(v, k);
+        else out[k] = clean(v, k, key === "data" && value === event.data);
       }
       return out;
     }
@@ -212,6 +212,19 @@ function origin(cwd) {
   const m = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(git(cwd, "remote", "get-url", "origin"));
   return m ? { owner: m[1], name: m[2] } : null;
 }
+/** The folder a probe run used (report.json, meta.cwd: the home folder is written as ~ there), or null when the
+ *  report does not name it, the text was cut, or the folder is not on this machine. */
+function probeCwd(dir) {
+  let cwd;
+  try {
+    cwd = JSON.parse(fs.readFileSync(path.join(dir, "report.json"), "utf8")).meta?.cwd;
+  } catch {
+    return null;
+  }
+  if (typeof cwd !== "string" || !cwd || /… \(\+\d+ chars\)$/.test(cwd)) return null;
+  const full = cwd === "~" || /^~[\\/]/.test(cwd) ? path.join(os.homedir(), cwd.slice(1)) : cwd;
+  return fs.existsSync(full) ? full : null;
+}
 const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").replace(/ł/g, "l").replace(/Ł/g, "L");
 
 /** Words that must not be in a fixture. Matched as substrings, without case: a word that is part of a longer name
@@ -245,15 +258,21 @@ function denyWords(resultDirs) {
     own?.owner,
     ...(opt.deny ? opt.deny.split(",") : []),
   ];
-  // the repository the probe ran in (--cwd), when it is another one than this
+  // the repository the probe ran in (--cwd), when it is another one than this: its owner and its name
+  const other = (repo) => {
+    if (repo && (repo.owner !== own?.owner || repo.name !== own?.name)) words.push(repo.owner, repo.name);
+  };
+  if (opt.repo && opt.repo !== "none") {
+    const m = /^([^/\s]+)\/([^/\s]+)$/.exec(opt.repo.trim());
+    if (!m) stop(`--repo ${opt.repo}: expected <owner>/<name>, or none`);
+    other({ owner: m[1], name: m[2] });
+  }
   for (const dir of resultDirs) {
-    try {
-      const cwd = JSON.parse(fs.readFileSync(path.join(dir, "report.json"), "utf8")).meta?.cwd;
-      const repo = cwd && fs.existsSync(cwd) ? origin(cwd) : null;
-      if (repo && (repo.owner !== own?.owner || repo.name !== own?.name)) words.push(repo.owner, repo.name);
-    } catch {
-      // a results folder without a report: nothing to learn from it
-    }
+    if (opt.repo) break; // named by hand
+    const cwd = probeCwd(dir);
+    if (!cwd)
+      stop(`${dir}: the folder the probe ran in cannot be found from report.json, so the owner and the name of its repository would not be noticed in a fixture.\nName the repository yourself: --repo <owner>/<name>, or --repo none when that folder had no origin.`);
+    other(origin(cwd));
   }
   return [...new Set(words.map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => x.length > 2))];
 }
