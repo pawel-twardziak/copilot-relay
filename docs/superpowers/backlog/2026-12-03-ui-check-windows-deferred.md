@@ -227,9 +227,32 @@ machine. The same counts after the review round.
      `electron.exe` while it runs; if taskkill builds the tree from `ParentProcessId` alone, a process whose dead
      parent had the pid the launch's `electron.exe` got (the user's broker of the first finding at the top) is in that
      tree, and the creation-time guard of `brokersOf` does not cover this path. The app's own `killTree`
-     (`electron/kill-tree.mjs`, `taskkill /T` of each Copilot and of the quota CLI) has the same exposure. A check: a
-     process that starts a child and exits, new processes until one gets the dead parent's pid, `taskkill /T` of that
-     one, and whether the child survives;
+     (`electron/kill-tree.mjs`, `taskkill /T` of each Copilot and of the quota CLI) has the same exposure.
+     **Measured once by the re-review** (Windows 11 ARM64, build 28000): a node process P started a detached
+     `PING.EXE` (C) and exited; after 8113 spawns a new `PING.EXE` (X) got P's pid; `taskkill /pid X /T /F` killed X
+     and its own conhost, and C survived. So taskkill appears to check creation times, and this path is covered by
+     taskkill itself. One run, one build: not a guarantee;
    - what happens to the agents when the app's main process dies first (A2, `signal-kills-copilots`);
    - whether the window shows in Alt+Tab or Task View (B2);
    - Windows x64, other scaling and more than one monitor (D6).
+8. **Found by the re-review of the fix round** (Opus 5.5, high, 2026-12-04; nothing to fix before the merge):
+   - The creation time can be an hour off in the repeated hour of the autumn clock change. `driver.mjs`
+     `winProcesses` (~l.185) reads CIM's `CreationDate`, a local time, through `[DateTimeOffset]`; in the hour that
+     happens twice .NET takes the winter offset, so a process created in the first 02:xx is dated an hour later.
+     Then a user's detached broker created in that hour, whose parent pid a launch's `electron.exe` gets in the next
+     hour, looks "created after `started`", and `close()` kills it. In `winAgents` the same error only leaves a real
+     agent running. Proposal: build the time from UTC (`[System.Diagnostics.Process]::GetProcessById(pid).StartTime
+     .ToUniversalTime()`, or the raw FILETIME); not verified that this avoids it.
+   - `ui-check-mode.test.mjs` `problems()` is strict about layout. Harmless rewrites fail, each with a reason
+     that names the line: `x: -10_000` (`offScreen` uses `/^-\d+$/`), a `const n = notification({` call over several
+     lines, `if (!n) { return; }`, `if (n === null) return;`, `let n = notification(…)`, and any `BrowserWindow`
+     option written after `webPreferences`. And one loophole: the `/\bnotification\(.*\)\?\./` rule accepts any
+     `)?.` on the line, so `notification({ title, body: describe(body)?.text }).show();` passes with no null check.
+     Proposal: match the call's own closing parenthesis (a small parser, or require `notification(...)?.` with the
+     arguments on one line).
+   - Two timing gaps older than this branch, milliseconds to seconds wide: `electron/kill-tree.mjs` `killTree`
+     checks `exitCode` and then runs taskkill, so an `electron.exe` that died before its `exit` event arrived leaves a
+     pid another process may get; `driver.mjs` `stopPid`/`winKillTree` kill a pid about 1.5 s after the CIM query
+     that found it, without checking the creation time again. Proposal: pass the creation time found to the kill and
+     check it again just before (`taskkill` has no such option: a `Get-Process` check and `Stop-Process` in one
+     PowerShell call).
