@@ -57,6 +57,12 @@ test("startFailureText for a Copilot that speaks another protocol version says t
   assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4\n\n' +
     "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app. " +
     "This is the command from Settings. Change it there, or give the session its own Copilot command.");
+  // the side that is behind names the remedy
+  const side = (protocol) => startFailureText({ command: "c", source: "settings", detail: "d", protocol, generalHint: "GENERAL" });
+  assert.match(side("cli-older"), /^Could not start "c": d\n\nThis GitHub Copilot CLI is too old for this version of the app\. Update it \(`copilot update`\)\. This is the command from Settings\./);
+  assert.match(side("cli-newer"), /is newer than this version of the app supports\. Update the app\. This is the command from Settings\./);
+  // it started, so the hint of a command that stopped by itself does not apply
+  assert.doesNotMatch(startFailureText({ command: "c", source: "settings", detail: "d", protocol: true, stopped: true, generalHint: "GENERAL" }), /The command stopped/);
   // a program that is not there, and a login, come first
   assert.match(startFailureText({ command: "c", source: "settings", detail: "d", notFound: true, protocol: true }), /was not found/);
   assert.match(startFailureText({ command: "c", source: "settings", detail: "d", login: true, loginHint: "LOGIN", protocol: true }), /LOGIN$/);

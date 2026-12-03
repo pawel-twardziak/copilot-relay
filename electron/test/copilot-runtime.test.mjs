@@ -10,11 +10,13 @@ const tick = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((
 
 // auth: what client.getAuthStatus() answers (a function; it may throw or never resolve); startError: the message
 // client.start() throws
-function harness({ platform = "linux", killExits = true, startFails = false, auth = () => ({ isAuthenticated: true }), startError = null } = {}) {
+// ping: what client.ping() does (the check of a leased process after an account call's deadline)
+function harness({ platform = "linux", killExits = true, startFails = false, auth = () => ({ isAuthenticated: true }), startError = null, ping = async () => ({}) } = {}) {
   let clock = 0;
   let timerId = 0;
   const timers = new Map();
-  const h = { children: [], spawns: [], kills: [], forTcp: [], clients: [], tokens: 0, authCalls: 0 };
+  const h = { children: [], spawns: [], kills: [], forTcp: [], clients: [], tokens: 0, authCalls: 0, pings: 0 };
+  h.pendingTimers = () => timers.size;
   const setTimeout_ = (fn, ms) => {
     const id = ++timerId;
     timers.set(id, { at: clock + ms, fn });
@@ -57,6 +59,7 @@ function harness({ platform = "linux", killExits = true, startFails = false, aut
       }
       async start() { if (startFails) await new Promise(() => {}); if (startError) throw new Error(startError); this.started = true; }
       async getAuthStatus() { h.authCalls++; return auth(); }
+      async ping() { h.pings++; return ping(); }
       async stop() { this.stopped++; }
     },
   };
@@ -497,7 +500,7 @@ test("acquire fails like a call when the start fails, and the failure is held", 
   assert.equal(h.spawns.length, 1);
 });
 
-test("an account call past its deadline does not stop a process that sessions hold", async () => {
+test("an account call past its deadline does not stop a process that sessions hold, when the process still answers", async () => {
   const h = harness();
   const lease = await leased(h);
   let ended = 0;
@@ -505,17 +508,23 @@ test("an account call past its deadline does not stop a process that sessions ho
   const err = h.rt.withClient({ command: "copilot", deadlineMs: 10_000 }, () => new Promise(() => {})).catch((e) => e);
   await h.advance(10_000);
   assert.match((await err).message, /did not answer in 10 s/);
+  assert.equal(h.pings, 1);
   await h.advance(900_000);
   assert.equal(h.kills.length, 0);
   assert.equal(ended, 0);
   assert.equal(h.rt.size(), 1);
-  lease.release(); // the stuck call still counts as in flight: nothing stops the process
+  // the call that ran out of time no longer counts: after the release the idle rule stops the process
+  lease.release();
+  await h.advance(300_000);
+  assert.equal(h.rt.size(), 0);
 });
 
 test("a call and a lease share the process; the call's end does not start the idle timer", async () => {
   const h = harness();
   const lease = await leased(h);
   assert.equal(await h.rt.withClient({ command: "copilot" }, async (client) => client === lease.client), true);
+  await tick();
+  assert.equal(h.pendingTimers(), 0, "no idle timer is armed while a lease is held");
   await h.advance(900_000);
   assert.equal(h.kills.length, 0);
 });
@@ -606,4 +615,156 @@ test("a protocol mismatch without a version, and a range of versions", async () 
   e = await leased(h).catch((x) => x);
   assert.equal(e.protocolMismatch, undefined);
   assert.match(e.message, /ECONNREFUSED/);
+});
+// --- leases: found by the review of tasks 2.1 and 2.2
+
+test("an acquire from inside an exit listener gets a new process", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let again = null;
+  lease.onExit(() => { again = h.rt.acquire("copilot"); });
+  h.exit(h.children[0], 1);
+  await tick();
+  assert.equal(h.spawns.length, 2);
+  await h.port(h.children[1]);
+  assert.equal((await again).client, h.clients[1]);
+});
+
+test("a client that lost its connection gives no lease: the process is stopped and replaced", async () => {
+  let broken = false;
+  const h = harness({ auth: () => { if (broken) throw new Error("Connection is disposed."); return { isAuthenticated: true }; } });
+  const held = await leased(h);
+  let end = null;
+  held.onExit((e) => { end = e; });
+  broken = true;
+  await assert.rejects(h.rt.acquire("copilot"), /Copilot \("copilot"\) does not answer: Connection is disposed\./);
+  await tick();
+  assert.ok(h.kills.some((k) => k.child === h.children[0]), "the process with the dead client is stopped");
+  assert.ok(end, "the sessions on it are told");
+  broken = false;
+  const fresh = await leased(h);
+  assert.equal(h.spawns.length, 2);
+  assert.equal(fresh.client, h.clients[1]);
+});
+
+test("lost() of one lease stops the process for all of them, and the next acquire starts a new one", async () => {
+  const h = harness();
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  const heard = [];
+  a.onExit(() => heard.push("a"));
+  b.onExit(() => heard.push("b"));
+  await a.lost();
+  assert.deepEqual(heard, ["a", "b"]);
+  assert.equal(h.clients[0].stopped, 1);
+  assert.equal(h.rt.size(), 0);
+  await a.lost(); // after the end: nothing
+  assert.equal(h.clients[0].stopped, 1);
+  await leased(h);
+  assert.equal(h.spawns.length, 2);
+});
+
+test("an acquire that is still asking when everything is stopped gets no lease", async () => {
+  let answer;
+  const h = harness({ killExits: false, auth: () => new Promise((r) => { answer = r; }) });
+  const caught = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  await h.port(h.children[0]);
+  const stopping = h.rt.stopAll();
+  await tick();
+  answer({ isAuthenticated: true }); // the process has not exited yet: only the stop tells
+  assert.match((await caught).message, /stopped while it was starting/);
+  await h.advance(3_500);
+  await stopping;
+});
+
+test("an account call's deadline spares a process a session is about to take", async () => {
+  let answer;
+  const h = harness({ auth: () => new Promise((r) => { answer = r; }) });
+  let lease = null;
+  h.rt.acquire("copilot").then((l) => { lease = l; });
+  await tick();
+  await h.port(h.children[0]);
+  const err = h.rt.withClient({ command: "copilot", deadlineMs: 5_000 }, () => new Promise(() => {})).catch((e) => e);
+  await h.advance(5_000);
+  assert.match((await err).message, /did not answer in 5 s/);
+  assert.equal(h.kills.length, 0);
+  answer({ isAuthenticated: true });
+  await tick();
+  assert.equal(lease.client, h.clients[0]);
+});
+
+test("a leased process whose account call ran out of time is asked once whether it answers; if not, it is replaced", async () => {
+  for (const ping of [() => new Promise(() => {}), () => { throw new Error("Connection is disposed."); }]) {
+    const h = harness({ ping });
+    const lease = await leased(h);
+    let end = null;
+    lease.onExit((e) => { end = e; });
+    const err = h.rt.withClient({ command: "copilot", deadlineMs: 10_000 }, () => new Promise(() => {})).catch((e) => e);
+    await h.advance(10_000);
+    await err;
+    await h.advance(5_000); // the ping's own bound
+    assert.ok(h.kills.some((k) => k.child === h.children[0]), "stopped");
+    assert.ok(end, "the lease is told");
+    assert.equal(h.rt.size(), 0);
+  }
+});
+
+test("a listener that releases its own lease stops the lease's other listeners", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let later = 0;
+  lease.onExit(() => lease.release());
+  lease.onExit(() => later++);
+  h.exit(h.children[0], 1);
+  await tick();
+  assert.equal(later, 0);
+});
+
+test("the remover of a listener added after the end cancels the pending call", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  h.exit(h.children[0], 1);
+  await tick();
+  let heard = 0;
+  lease.onExit(() => heard++)();
+  await tick();
+  assert.equal(heard, 0);
+});
+
+test("a late listener hears how the process really ended, not that the app gave up on it", async () => {
+  const h = harness({ killExits: false });
+  const lease = await leased(h);
+  const stopping = h.rt.stopAll();
+  await tick();
+  h.children[0].exitCode = 3;
+  h.children[0].emit("exit", 3, null); // it exits by itself while the stop waits
+  await h.advance(3_500);
+  await stopping;
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  await tick();
+  assert.deepEqual(end, { code: 3, signal: null, stderr: "" });
+});
+
+test("a failed start carries its reason alone, for a caller that words the failure itself", async () => {
+  const h = harness();
+  const caught = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  h.children[0].stderr.write("boom");
+  await tick();
+  h.exit(h.children[0], 2);
+  const e = await caught;
+  assert.equal(e.detail, "the process ended before it printed its port (exit code 2)");
+  assert.match(e.message, /^Could not start "copilot": the process ended before it printed its port \(exit code 2\)\nboom$/);
+});
+
+test("a protocol mismatch says which side is behind", async () => {
+  const side = async (startError) => (await leased(harness({ startError })).catch((x) => x));
+  let e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 3. Please update.");
+  assert.deepEqual([e.protocolMismatch, e.protocolSide, e.detail], [true, "cli-older", "this Copilot speaks protocol version 3; the app needs version 4"]);
+  e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 5. Please update.");
+  assert.equal(e.protocolSide, "cli-newer");
+  e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server does not report a protocol version.");
+  assert.equal(e.protocolSide, null);
 });

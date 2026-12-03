@@ -9,7 +9,12 @@ const REFUSED_BREAK = "The command must be one line.";
 const REFUSED_LONG = `The command is longer than ${COMMAND_MAX} characters.`;
 const REFUSED_TYPE = "The command must be text.";
 const NOT_FOUND = "The program was not found, or cannot be run.";
-const PROTOCOL = "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app.";
+// the runtime's start check found another protocol version; which side is behind, when the check could tell
+const PROTOCOL = {
+  "cli-older": "This GitHub Copilot CLI is too old for this version of the app. Update it (`copilot update`).",
+  "cli-newer": "This GitHub Copilot CLI is newer than this version of the app supports. Update the app.",
+  unknown: "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app.",
+};
 const WHERE = {
   session: "This is this session's own command. Change it in the session's Setup.",
   settings: "This is the command from Settings. Change it there, or give the session its own Copilot command.",
@@ -68,9 +73,10 @@ export function shellLine(command, args, { platform = process.platform, isFile =
 
 /** The text of a failed start: the command, the detail, then what to do about it. `stopped`: the process ended by
  *  itself with an exit code (it said why in `detail`); without it (a deadline, a signal) the general hint is given.
- *  `protocol`: the command started, and speaks another protocol version than the app (the runtime's start check). */
+ *  `protocol`: the command started, and speaks another protocol version than the app (the runtime's start check):
+ *  true, or the side that is behind ("cli-older", "cli-newer": the error's `protocolSide`). */
 export function startFailureText({ command, source, detail, notFound, login, loginHint, generalHint, stopped = false, protocol = false, platform = process.platform }) {
-  const hint = notFound ? NOT_FOUND : protocol ? PROTOCOL : stopped ? stoppedHint(platform) : generalHint;
+  const hint = notFound ? NOT_FOUND : protocol ? (PROTOCOL[protocol] ?? PROTOCOL.unknown) : stopped ? stoppedHint(platform) : generalHint;
   const tail = login ? loginHint : `${hint} ${WHERE[source]}`;
   return `Could not start "${command}": ${detail}\n\n${tail}`;
 }
