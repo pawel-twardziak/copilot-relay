@@ -3,6 +3,7 @@
 // The translator is pure: it holds only the small state section 3 names, so the tests run it on the fixture files of
 // test/fixtures/sdk/events. The updates are the app's own contract (session-updates.mjs); the signals are for the
 // backend only (refresh a list, a turn event, a permission), never for the window.
+import { describeTool, toolResult } from "./sdk-tools.mjs";
 
 /** The chunk a Stop shows and the switch point of a mid-turn send (renderer/message-queue.js, ABORT_TEXT). */
 export const CANCELLED_TEXT = "Info: Operation cancelled by user";
@@ -21,6 +22,9 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
 export function createTranslator({ replay = false } = {}) {
   const streamedMessages = new Set(); // message ids whose deltas were translated
   const streamedReasoning = new Set(); // reasoning ids whose deltas were translated
+  // toolCallId -> { toolName, kind, owner, arguments, mcpServerName, mcpConfigSource, running, completed }: a completion
+  // carries no tool name, and sub-agent rules need to know whether a task had completed
+  const tools = new Map();
 
   function translate(e, out) {
     const d = e.data ?? {};
@@ -55,9 +59,48 @@ export function createTranslator({ replay = false } = {}) {
         // every abort is followed by one: the line a Stop shows, and the marker of a mid-turn send (section 4.2)
         if (!owner && d.infoType === "cancellation") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
         return;
+      case "tool.execution_start": {
+        if (typeof d.toolCallId !== "string") return;
+        const { title, kind, locations } = describeTool(d);
+        tools.set(d.toolCallId, {
+          toolName: d.toolName,
+          kind,
+          owner,
+          arguments: d.arguments,
+          mcpServerName: d.mcpServerName ?? null,
+          mcpConfigSource: d.mcpConfigSource ?? null,
+          running: false,
+          completed: false,
+        });
+        out.updates.push({ sessionUpdate: "tool_call", toolCallId: d.toolCallId, title, kind, status: "pending", rawInput: d.arguments, locations, ...meta(owner) });
+        return;
+      }
+      case "permission.completed":
+        if (String(d.result?.kind ?? "").startsWith("approved")) running(d.toolCallId, out);
+        return;
+      case "tool.execution_progress":
+      case "tool.shell_output":
+        running(d.toolCallId, out);
+        return;
+      case "tool.execution_complete": {
+        if (typeof d.toolCallId !== "string") return;
+        const tool = tools.get(d.toolCallId);
+        const fields = toolResult(tool ?? null, d);
+        if (tool) tool.completed = true;
+        out.updates.push({ sessionUpdate: "tool_call_update", toolCallId: d.toolCallId, ...fields, ...meta(tool ? tool.owner : owner) });
+        return;
+      }
       default:
         return; // most events are nobody's business here (model.*, system.message, …)
     }
+  }
+
+  /** A known tool runs: `in_progress` once, never after it finished. A stored history has no use for it. */
+  function running(toolCallId, out) {
+    const tool = tools.get(toolCallId);
+    if (replay || !tool || tool.running || tool.completed) return;
+    tool.running = true;
+    out.updates.push({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress", ...meta(tool.owner) });
   }
 
   return {
@@ -66,6 +109,12 @@ export function createTranslator({ replay = false } = {}) {
       if (!event || typeof event.type !== "string") return out;
       translate(event, out);
       return out;
+    },
+    /** What the translator knows of a tool call from its start (the permission decisions of section 5 need the owner
+     *  and the MCP source), or null. */
+    tool(toolCallId) {
+      const tool = tools.get(toolCallId);
+      return tool ? { ...tool } : null;
     },
   };
 }

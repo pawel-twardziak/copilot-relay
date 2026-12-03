@@ -9,10 +9,13 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CANCELLED_TEXT, createTranslator } from "../backend/sdk-events.mjs";
 import { createChainState } from "../fallback.mjs";
+import { createRepoTracker, editPaths } from "../repo-track.mjs";
 import { TURN_CONTENT, UPDATE_KINDS } from "../session-updates.mjs";
 
 const require = createRequire(import.meta.url);
 const MessageQueue = require("../renderer/message-queue.js");
+require("../renderer/tool-calls.js");
+const Activity = require("../renderer/activity.js");
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
 const load = (name) =>
@@ -174,5 +177,202 @@ describe("3.1 text", () => {
     chain.start({ midTurn: true, delivery: "d1" });
     const marker = run(load("abort")).updates.find((u) => u.content?.text === CANCELLED_TEXT);
     assert.equal(chain.marker(marker.content.text)?.record.delivery, "d1");
+  });
+});
+
+const isTool = (u) => u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update";
+/** A tool update without rawInput (compared on its own against the start's arguments). */
+const withoutInput = ({ rawInput, ...rest }) => rest;
+const textItem = (t) => ({ type: "content", content: { type: "text", text: t } });
+const started = (toolCallId, title, kind, locations = []) => ({ sessionUpdate: "tool_call", toolCallId, title, kind, status: "pending", locations });
+const inProgress = (toolCallId) => ({ sessionUpdate: "tool_call_update", toolCallId, status: "in_progress" });
+const done = (toolCallId, result, fields = {}) => ({ sessionUpdate: "tool_call_update", toolCallId, status: "completed", content: [textItem(result)], rawOutput: { content: result }, ...fields });
+const diffDone = (toolCallId, path, oldText, newText, result) => ({
+  sessionUpdate: "tool_call_update",
+  toolCallId,
+  status: "completed",
+  content: [{ type: "diff", path, oldText, newText }],
+  locations: [{ path }],
+  rawOutput: { content: result },
+});
+
+/** The tool updates of a fixture, and a check that every tool_call's rawInput is its start's arguments unchanged. */
+function toolUpdates(events) {
+  const { updates } = run(events);
+  const tools = updates.filter(isTool);
+  for (const u of tools.filter((t) => t.sessionUpdate === "tool_call")) {
+    const start = events.find((e) => e.type === "tool.execution_start" && e.data.toolCallId === u.toolCallId);
+    assert.deepEqual(u.rawInput, start.data.arguments, u.toolCallId);
+  }
+  return tools;
+}
+
+describe("3.2 tools", () => {
+  // the folders of the probe runs, as the fixtures write them (~ is the home folder)
+  const P = "~\\AppData\\Local\\Temp\\copilot-sdk-probe-PYF7F2\\tools-bxpC6m\\";
+  const Q = "~\\AppData\\Local\\Temp\\copilot-sdk-probe-JjdKOB\\tools-cNTCas\\";
+
+  test("tools-edit (apply_patch, rg): every tool starts pending, runs when its request is approved, completes with its text or diff", () => {
+    const view = "call_GURR1XkiAa9ynfqnIoU4UXeZ";
+    const add = "custom_call_mc0uOxivM1udnt5MC6fAJuWR";
+    const update = "custom_call_qgrNFCGGBPBRaPkzDzmAFIE3";
+    const rg = "call_6Pe2fVYMkS7LbhIUwDurhzjm";
+    const shell = "call_Zwi5GquHjMJrl4jsjeFHONgZ";
+    const del = "custom_call_LvJiKeQdBfixfzEcUMap8eUg";
+    assert.deepEqual(toolUpdates(load("tools-edit")).map(withoutInput), [
+      started(view, `Viewing ${P}notes.txt`, "read", [{ path: `${P}notes.txt` }]),
+      inProgress(view),
+      done(view, "first line\nthe old value\nlast line\n"),
+      started(add, "apply_patch", "edit", [{ path: `${P}new.txt` }]),
+      inProgress(add),
+      diffDone(add, `${P}new.txt`, null, "hello", `Added 1 file(s): ${P}new.txt`),
+      started(update, "apply_patch", "edit", [{ path: `${P}notes.txt` }]),
+      inProgress(update),
+      diffDone(update, `${P}notes.txt`, "the old value", "the new value", `Modified 1 file(s): ${P}notes.txt`),
+      started(rg, "Searching files", "search"),
+      inProgress(rg),
+      done(rg, `${P}new.txt:1:hello`),
+      started(shell, "node --version", "execute"),
+      inProgress(shell), // the approval; its shell output adds nothing
+      done(shell, "v24.23.0\n<shellId: 0 completed with exit code 0>"),
+      started(del, "apply_patch", "delete", [{ path: `${P}new.txt` }]),
+      inProgress(del),
+      diffDone(del, `${P}new.txt`, "hello", "", `Deleted 1 file(s): ${P}new.txt`),
+    ]);
+  });
+
+  test("tools-edit-claude (create, edit, grep, a delete by shell): the file tools name their file", () => {
+    const view = "toolu_011jurYQtniZwZMMw8gTQ5za";
+    const create = "toolu_01Fid9nRpmGi2WTz4yKMW3BC";
+    const edit = "toolu_01QqRoGhFcQ8z3bnJgRbmo5h";
+    const grep = "toolu_018oAfuDWssbi2LtKJxZNX9C";
+    const shell = "toolu_012KfeA5Jk5itRjZzPUQ5Ynz";
+    const del = "toolu_017GziBo7qVk2gHfkEYTFb8o";
+    assert.deepEqual(toolUpdates(load("tools-edit-claude")).map(withoutInput), [
+      started(view, `Viewing ${Q}notes.txt`, "read", [{ path: `${Q}notes.txt` }]),
+      inProgress(view),
+      done(view, "first line\nthe old value\nlast line\n"),
+      started(create, `Creating ${Q}new.txt`, "edit", [{ path: `${Q}new.txt` }]),
+      inProgress(create),
+      diffDone(create, `${Q}new.txt`, null, "hello", `Created file ${Q}new.txt with 5 characters`),
+      started(edit, `Editing ${Q}notes.txt`, "edit", [{ path: `${Q}notes.txt` }]),
+      inProgress(edit),
+      diffDone(edit, `${Q}notes.txt`, "the old value", "the new value", `File ${Q}notes.txt updated with changes.`),
+      started(grep, "Searching files", "search"),
+      inProgress(grep),
+      done(grep, `${Q}new.txt:1:hello`),
+      started(shell, "node --version", "execute"),
+      inProgress(shell),
+      done(shell, "v24.23.0\n<shellId: 0 completed with exit code 0>"),
+      // the Claude models delete with a shell command: an execute card, no paths
+      started(del, `Remove-Item -LiteralPath '${Q}new.txt'`, "execute"),
+      inProgress(del),
+      done(del, "\n<shellId: 1 completed with exit code 0>"),
+    ]);
+  });
+
+  test("mcp: the tool is titled <server>-<tool>, so the relay rules know it; the translator keeps its MCP source", () => {
+    const id = "call_9128de05ff104b1fa7b71b1c030525a1";
+    const { updates, translator } = run(load("mcp"));
+    assert.deepEqual(updates.filter(isTool).map(withoutInput), [started(id, "relay-probe_echo", "other"), inProgress(id), done(id, "pong:ping-123:Nycowk8")]);
+    assert.deepEqual(updates.find((u) => u.sessionUpdate === "tool_call").rawInput, { text: "ping-123" });
+    const known = translator.tool(id);
+    assert.deepEqual([known.toolName, known.mcpServerName, known.mcpConfigSource, known.owner, known.completed], ["relay-probe_echo", "relay", "user", null, true]);
+    assert.equal(translator.tool("nope"), null);
+  });
+
+  test("permission-shell: a shell command approved once", () => {
+    const id = "call_AskVhBfuH5zhSHDtbB8GSYkj";
+    assert.deepEqual(toolUpdates(load("permission-shell")).map(withoutInput), [
+      started(id, "node --version", "execute"),
+      inProgress(id),
+      done(id, "v24.23.0\n<shellId: 1 completed with exit code 0>"),
+    ]);
+  });
+
+  test("in_progress: once, from an approval, progress or the first shell output; never after the end, never for a refusal", () => {
+    const start = (id) => ({ type: "tool.execution_start", data: { toolCallId: id, toolName: "powershell", arguments: { command: "ls" }, shellToolInfo: {} } });
+    const { updates } = run([
+      start("a"),
+      { type: "permission.completed", data: { requestId: "r", toolCallId: "a", result: { kind: "denied-interactively-by-user" } } },
+      { type: "tool.execution_progress", data: { toolCallId: "a", progressMessage: "…" } },
+      { type: "tool.shell_output", data: { toolCallId: "a", text: "x", sequence: 0 } },
+      start("b"),
+      { type: "permission.completed", data: { requestId: "s", toolCallId: "b", result: { kind: "approved-for-session" } } },
+      { type: "tool.execution_complete", data: { toolCallId: "b", success: false, error: { message: "boom", code: "failure" } } },
+      { type: "tool.shell_output", data: { toolCallId: "b", text: "late", sequence: 1 } },
+      { type: "permission.completed", data: { requestId: "t", toolCallId: "unknown", result: { kind: "approved" } } },
+    ]);
+    assert.deepEqual(updates.map((u) => [u.sessionUpdate, u.toolCallId, u.status]), [
+      ["tool_call", "a", "pending"],
+      ["tool_call_update", "a", "in_progress"],
+      ["tool_call", "b", "pending"],
+      ["tool_call_update", "b", "in_progress"],
+      ["tool_call_update", "b", "failed"],
+    ]);
+    assert.deepEqual(updates.at(-1).rawOutput, { message: "boom", code: "failure" });
+  });
+
+  test("permission-abort: a tool whose request was cancelled gets no completion and stays pending", () => {
+    const events = load("permission-abort");
+    const asked = events.filter((e) => e.type === "permission.requested").at(-1).data.permissionRequest.toolCallId;
+    const mine = run(events).updates.filter((u) => isTool(u) && u.toolCallId === asked);
+    assert.deepEqual(mine.map((u) => [u.sessionUpdate, u.status]), [["tool_call", "pending"]]);
+  });
+
+  test("a tool the table does not know, and a completion without a start, do not throw", () => {
+    const { updates } = run([
+      { type: "tool.execution_start", data: { toolCallId: "x", toolName: "brand_new", arguments: [1, 2] } },
+      { type: "tool.execution_complete", data: { toolCallId: "x", success: true, result: { content: "ok" } } },
+      { type: "tool.execution_complete", agentId: "a1", data: { toolCallId: "y", success: true } },
+      { type: "tool.execution_start", data: {} },
+    ]);
+    assert.deepEqual(updates.map(withoutInput), [
+      started("x", "brand_new", "other"),
+      done("x", "ok"),
+      { sessionUpdate: "tool_call_update", toolCallId: "y", status: "completed", content: [], _meta: { "github.com/copilot": { agentId: "a1" } } },
+    ]);
+  });
+
+  test("consumers: the changes tracker gets the paths of an edit at its start, and never a name from a diff text", async () => {
+    for (const [name, folder, expected] of [["tools-edit", P, ["new.txt", "notes.txt"]], ["tools-edit-claude", Q, ["new.txt", "notes.txt"]]]) {
+      const updates = run(load(name)).updates.filter(isTool);
+      // a tool_call of an edit names its files before the file changes
+      for (const u of updates.filter((t) => t.sessionUpdate === "tool_call" && ["edit", "delete", "move"].includes(t.kind))) {
+        assert.ok(editPaths(u).length > 0, `${name}: ${u.title} has no paths at its start`);
+      }
+      const all = updates.flatMap((u) => editPaths(u));
+      assert.ok(all.every((p) => p.startsWith(folder)), `${name}: a path that is not a native one: ${all.find((p) => !p.startsWith(folder))}`);
+      assert.deepEqual([...new Set(all)].map((p) => p.slice(folder.length)).sort(), expected);
+      // through the tracker itself: one repository record, both files touched
+      const cwd = path.resolve("/w/session");
+      const touched = [];
+      const records = new Map();
+      const store = {
+        repo: (s, root) => records.get(root) ?? null,
+        addRepo: (s, record) => records.set(record.root, record),
+        touch: (s, root, rel) => touched.push(rel),
+        addLoose: () => assert.fail("a loose file"),
+      };
+      const root = path.resolve(cwd, folder);
+      const git = { where: async () => ({ root, prefix: "" }), head: async () => "h1", status: async () => [] };
+      const tracker = createRepoTracker({ store, git, allow: async () => true, nearestDir: async (abs) => path.dirname(abs) });
+      for (const u of updates) await tracker.update("s1", cwd, u);
+      assert.deepEqual([...new Set(touched)].sort(), expected, name);
+    }
+  });
+
+  test("consumers: main tools go to the work group; the queue's tool tracker sees each tool end", () => {
+    const activity = Activity.create();
+    const tracker = MessageQueue.createToolTracker();
+    let boundaries = 0;
+    for (const u of run(load("tools-edit")).updates) {
+      const to = activity.route(u).to;
+      if (isTool(u)) assert.equal(to, "work", u.toolCallId);
+      if (u.sessionUpdate === AGENT) assert.equal(to, "main");
+      if (tracker.update(u)) boundaries++;
+    }
+    assert.equal(boundaries, 6, "each of the six tools ended with none other in flight");
+    assert.equal(tracker.size(), 0);
   });
 });
