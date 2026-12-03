@@ -460,7 +460,7 @@ test("close while start() reads the options: start() rejects closed, nothing is 
   assert.deepEqual(seen, []);
 });
 
-test("a burst of config signals reads the options twice at most, and an answer that arrives late does not undo a later event", async (t) => {
+test("a burst of config signals reads the options twice at most", async (t) => {
   const s = setup(t);
   s.rt.impl.listModels = async () => MODELS;
   const { handle, session, seen } = await created(t, s);
@@ -477,6 +477,39 @@ test("a burst of config signals reads the options twice at most, and an answer t
   assert.equal(session.reads["model.getCurrent"], reads + 2);
   assert.equal(handle.configOptions.find((o) => o.id === "mode").currentValue, "plan");
   assert.equal(seen.filter(([k, p]) => k === "update" && p.sessionUpdate === "config_option_update").length, 1);
+});
+
+test("Copilot's model change wins over the last getCurrent() when the read after it fails: the next switch names the new model", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a", reasoningEffort: "low" });
+  await handle.setConfigOption("model", "m-a"); // reads the model: m-a
+  session.impl["model.getCurrent"] = () => Promise.reject(new Error("Request session.model.getCurrent failed with message: busy"));
+  const warn = t.mock.method(console, "warn", () => {});
+  session.emit({ id: "mc1", type: "session.model_change", data: { previousModel: "m-a", newModel: "m-b", source: "agent" } });
+  await sleep(50);
+  const calls = [];
+  session.impl["model.switchTo"] = (p) => (calls.push(p), { status: "applied", modelState: { modelId: p.modelId, reasoningEffort: p.reasoningEffort } });
+  await handle.setContextTier("long_context").catch(() => {});
+  assert.equal(calls[0]?.modelId, "m-b", "the switch names the model Copilot changed to, not the stale answer");
+  warn.mock.restore();
+});
+
+test("a sub-agent's assistant.idle does not send a queued switch again; the root's does", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
+  await handle.setConfigOption("model", "m-a");
+  session.impl["model.switchTo"] = (p) => ({ status: "applied", deferred: true, modelState: { modelId: "m-a" }, ...p });
+  await handle.setConfigOption("model", "m-b"); // queued: the turn is still running
+  const n = session.reads["model.switchTo"];
+  session.emit({ ...idle(), agentId: "sub-1" });
+  await sleep(50);
+  assert.equal(session.reads["model.switchTo"], n, "nothing sent again at a sub-agent's idle");
+  session.emit(idle());
+  await until(() => session.reads["model.switchTo"] === n + 1);
 });
 
 test("a switchTo that throws ends what was queued: the error goes to the caller, the header reads again", async (t) => {

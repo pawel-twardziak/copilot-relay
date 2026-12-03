@@ -16,8 +16,7 @@ import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { createTranslator, planUpdate } from "./sdk-events.mjs";
-import { cutName } from "./sdk-options.mjs";
-import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
+import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
 
@@ -276,8 +275,15 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
     c.pending = pendingSeen(c.pending, event);
-    // Copilot changed the tier by itself: main stores it (followNativeTier), so the next start has it too
-    const tier = tierEvent(event, this.#effectiveTier());
+    const root = !event?.agentId && event?.checkpoint !== true;
+    // a root change wins over the last getCurrent()/mode.get() answer until the next read succeeds: a read that fails
+    // or times out after it must not leave the old model there for the next switch to name (it would undo the change)
+    if (root && event?.type === "session.model_change" && c.current && typeof event.data?.newModel === "string" && event.data.newModel)
+      c.current = { ...c.current, modelId: event.data.newModel };
+    if (root && event?.type === "session.mode_changed" && typeof event.data?.newMode === "string" && event.data.newMode) c.mode = event.data.newMode;
+    // Copilot changed the tier by itself: main stores it (followNativeTier), so the next start has it too. Only a root
+    // model change can say so; the stored tier is read (two files in main) only then, not for every streamed delta.
+    const tier = root && event?.type === "session.model_change" ? tierEvent(event, this.#effectiveTier()) : null;
     if (tier) {
       this.#knownTier = tier;
       this.#emit("tier", { tier });

@@ -10,8 +10,16 @@ inputs on the SDK path. Code: `electron/backend/sdk-backend.mjs` (`SdkSession`),
 Tested on the fake SDK and the scripted runtime through the real `createCopilotRuntime`
 (`electron/test/sdk-backend-config.test.mjs`, helpers in `sdk-backend-helper.mjs`), on the hand-made fake of
 `sdk-backend-orders.test.mjs` for the orders the double cannot produce, and by reading main's text
-(`main-sdk-backend.test.mjs`). Not reviewed yet. The whole suite ran once at the end on this machine: 1964 tests,
-1938 passed, 19 skipped, 7 failed, all of them the known symlink EPERM tests of the file-access and history tests.
+(`main-sdk-backend.test.mjs`). The whole suite ran once at the end on this machine: 1964 tests, 1938 passed, 19
+skipped, 7 failed, all of them the known symlink EPERM tests of the file-access and history tests.
+
+Reviewed 2026-12-03 (Opus 5.5, high): nothing had to be fixed before the merge; 32 of 36 seeded faults were
+caught. Fixed after the review: the stored tier (two file reads in main) was read for every live event, streamed
+deltas included, where only a root `session.model_change` needs it; a root model or mode change now wins over the
+last `getCurrent()` / `mode.get()` answer until the next read succeeds (before, a read that failed after the change
+left the old model for good, and the next effort or tier switch named it and undid the change); a test that a
+sub-agent's `assistant.idle` sends no queued switch again; the double import of `sdk-options.mjs`. The rest of the
+review is in the items below (C9 to C12, D6, D7).
 
 What is open:
 
@@ -137,9 +145,10 @@ What is open:
 
 2. **The plan after a replay can be swallowed.** `cache-keeper.mjs` `createReplayFilter` drops `plan`
    (`TURN_CONTENT`) after a keep-alive ping, so a history that ends with a ping turn shows no plan after its replay.
-3. **The model shown can lag a live change by one read.** `currentModelId` prefers the last `getCurrent()` answer
-   until the refresh that the `config` signal starts has read again. It matters for `images` and `liveContextTier`
-   in that window only.
+3. **The model shown can lag a live change by one read** only for an answer that was already under way when the
+   change came: a root model change replaces the model of the last `getCurrent()` answer at once (`#track`), and
+   the refresh the `config` signal starts reads again. A `getCurrent()` sent before the change and answered after
+   it still puts the old model back until that next read.
 4. **Commands are left to task 3.9a.** That covers `available_commands_update` after create, after a replay and on
    the `commands` signal, and `capabilities.commands` stays `false`.
 5. **`assistant.usage.cacheExpiresAt` (F8) is not used.** The keeper reads the expiry from
@@ -149,7 +158,20 @@ What is open:
 7. **A delegated child's stored tier is not there for a moment.** Between its create and main's `tiers.set`,
    `tierOf` gives the Settings default. No switch or `tier` event can happen in that time.
 8. **The double's `name.get` returns only a name the user set** (`scripted-runtime.mjs`). Whether the real one
-   returns Copilot's own title is not known: the handle then takes the list entry.
+   returns Copilot's own title is not known. The handle's fallback reads `client.getSessionMetadata`, whose
+   `SessionMetadata` has no `name` in SDK 2.0.1 (`types.d.ts`): only the summary can come from there, so an
+   auto-name that `name.get()` does not return is lost. The design says "the list entry" (`rpc.sessions.list`:
+   name, else summary). Proposal: take the title from the list entry of this session (`SdkSession.#readState`).
+9. **A set can wait longer than "two reads at most".** `coalesced` makes a caller who arrives during a run wait for
+   every extra run, so under a steady stream of `config` signals a set can wait past 2 × `configReadMs`.
+10. **The live events of a new session reach main before `sessions:new` answers.** `#start` hands out the held
+    events before the first config read (up to `configReadMs`, 10 s). It matters once task 3.9a sends
+    `available_commands_update` after a create.
+11. A `#readConfig` answer that arrives after close is applied to the handle's state (harmless: `#build` checks
+    `#gone` and emits nothing).
+12. Comments: `sdk-config.mjs` (around lines 108 and 322) says the backend shows a queued switch with
+    `withCurrentValue`; it uses `pending` in `buildConfigOptions`, and `withCurrentValue` is unused. `CONFIRMATION`
+    is defined twice (B2).
 
 ## D. Tests and housekeeping
 
@@ -170,8 +192,9 @@ What is open:
    - The fake session of `sdk-backend-orders.test.mjs` answers the config, name, plan and options calls, and the
      fake client answers `listModels` and `getSessionMetadata`.
 3. **Not verified on a real runtime:**
-   - that `options.update` with a new instructions folder reaches the next turn, and what `directories: []` does;
-   - the fields of `getSessionMetadata` (whether it has `name`);
+   - that `options.update` with a new instructions folder reaches the next turn. What `directories: []` does is
+     stated by the SDK's types (`rpc.d.ts`, `SessionUpdateInstructionOptions.directories`): null and omission are
+     the same, and `[]` clears only the SDK's own contribution, which is what `setPrompt("")` means;
    - a model without a long tier;
    - a queued tier switch;
    - Copilot changing the tier or the model by itself (the sources `automatic`, `agent`, `plan_mode`);
@@ -186,3 +209,8 @@ What is open:
 5. **Not run:** the packaged Electron app, Linux and macOS, the UI checks. The known failures of the whole suite
    here are 7 symlink EPERM tests. `job-runner.test.mjs` "timeout kills the whole tree" and `scheduler.test.mjs`
    "abortAllSync…" can fail under load; both passed in the final run.
+6. **Seeded faults no test kills** (review): `#effectiveTier` ignoring `tierOf` (only the handle's known tier),
+   and `setContextTier` not updating the known tier: no test makes the stored tier and the handle's tier differ.
+   Proposal: a test where main's stored tier changes behind the handle and a root `model_change` brings that tier.
+7. The ordering of answers against events assumes the SDK calls `onEvent` synchronously from the transport's
+   notification handler (vscode-jsonrpc 10 handles one message per `setImmediate`); read, not measured.
