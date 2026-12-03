@@ -1,7 +1,7 @@
 // Tests for the scripted ACP agent the UI checks run the app against (electron/test/fixtures/acp/scripted-agent.mjs).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -350,6 +350,16 @@ test("$SCRIPTED_LOG_FILE records every message the agent read, in order, with it
     "session/cancel",
   ]);
   assert.equal(lines[1].message.params.mcpServers[0].url, "http://127.0.0.1:1/mcp");
+});
+
+test("$SCRIPTED_PID_DIR: the agent writes <pid>.json with its pid and working folder at start", async (t) => {
+  const cwd = freshCwd();
+  const dir = path.join(tmp, "pids"); // created by the agent
+  const a = start(t, cwd, scenario, { SCRIPTED_PID_DIR: dir });
+  await a.request("initialize", { protocolVersion: 1 });
+  a.stop();
+  assert.deepEqual(readdirSync(dir), [`${a.proc.pid}.json`]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(dir, `${a.proc.pid}.json`), "utf8")), { pid: a.proc.pid, cwd });
 });
 
 test("a scenario's setDelay holds the answer of session/set_config_option back", async (t) => {
