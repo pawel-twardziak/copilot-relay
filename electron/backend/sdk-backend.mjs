@@ -171,7 +171,7 @@ class SdkSession extends EventEmitter {
   // the slash commands on the `commands` signal (design 3.4): read, and sent when they changed
   #readCommands = coalesced(async () => this.#showCommands(await this.#listCommands()));
   #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
-  #ending = null; // { promise, reject }: rejects when the handle ends, for the calls that wait outside the send chain
+  #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
 
   constructor(shared, lease, { cwd, promptDir, relayOn, replay, tier = null, tierOf = null }) {
     super();
@@ -873,13 +873,13 @@ class SdkSession extends EventEmitter {
   /** `call()`, or the handle's end error when the handle ends first (close, the runtime's end): for the calls that wait
    *  outside the send chain, whose answer a close would otherwise leave pending for ever (a compaction, a command). */
   #untilEnd(call) {
-    if (!this.#ending) {
-      let reject;
-      const promise = new Promise((_, r) => (reject = r));
-      promise.catch(() => {});
-      this.#ending = { promise, reject };
-    }
-    return Promise.race([Promise.resolve().then(call), this.#ending.promise]);
+    return new Promise((resolve, reject) => {
+      this.#waits.add(reject);
+      Promise.resolve()
+        .then(call)
+        .then(resolve, reject)
+        .finally(() => this.#waits.delete(reject));
+    });
   }
 
   /**
@@ -962,7 +962,8 @@ class SdkSession extends EventEmitter {
     this.#gone = true;
     this._endError = error;
     this.#giveUp?.(); // a send() that never answers: its link ends (the prompt is settled below)
-    this.#ending?.reject(error); // a command or a compaction still waiting rejects with the end
+    for (const reject of this.#waits) reject(error); // a command or a compaction still waiting rejects with the end
+    this.#waits.clear();
     this.#offExit();
     this.#turns.closed(error);
     this.#perms.clear();
