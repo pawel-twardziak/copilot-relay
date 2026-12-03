@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const main = readFileSync(path.join(ROOT, "main.mjs"), "utf8").replace(/\r\n/g, "\n");
+const appJs = readFileSync(path.join(ROOT, "renderer", "app.js"), "utf8").replace(/\r\n/g, "\n");
 
 /** The text of a top-level function or IPC handler, from its first line to the next line that is a lone "}" or "});". */
 function body(start) {
@@ -95,4 +96,10 @@ test("the keeper and the meter follow a turn the app did not start (the handle's
   assert.ok(on.length > 0, "attach listens to busy");
   assert.match(on, /if \(open\.get\(sessionId\) !== entry\) return;/);
   assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+keeper\.turnEnded\(sessionId\);/);
+});
+
+test("a slash command a person types in the relay page waits for the end of the turn, as a typed one does", () => {
+  // a command runs through commands.invoke and interrupts nothing: delivered mid-turn it would leave the running task
+  // marked interrupted and send its "continue" for nothing (message-queue.js canDeliverMidTurn reads head.command)
+  assert.match(appJs, /const command = human && SlashCommands\.isCommandPrompt\(String\(m\.prompt \?\? ""\)\);\n[^\n]*\n    this\.enqueue\(\{ kind: "relay", [^\n]*, command \}\);/);
 });

@@ -13,7 +13,13 @@ the end on this machine: 2054 tests, 2028 passed, 19 skipped, 7 failed, all of t
 (five in `file-access.test.mjs`, two in `history.test.mjs`). `job-runner` "timeout kills the whole tree" and
 `scheduler` "abortAllSync…" passed in that run. No scripted runtime was left running.
 
-Not reviewed yet.
+Reviewed 2026-12-03 (Opus 5.5, high): nothing had to be fixed before the merge; 16 of 18 seeded faults were caught.
+Fixed after the review: a slash command a person types in the relay page was queued as an ordinary relay item
+(`app.js`, `command: false`), so the renderer could deliver it mid-turn; main then ran it through
+`commands.invoke`, which interrupts nothing, while the renderer had marked the running task interrupted and later
+sent its "continue" prompt for nothing (an extra paid turn; a Stop of that task no longer showed "Stopped."). Such
+an item is now a command and waits for the end of the turn as a typed one does (text check in
+`main-sdk-backend.test.mjs`). The rest of the review is in the items below.
 
 What is open:
 
@@ -46,6 +52,14 @@ What is open:
    - Proposal: one probe run of `history.compact` with the event log (does a turn start, does `abort()` stop it,
      how long it takes on a long session); if it is a turn, `keeperRun` marks it so the `busy` listener leaves the
      keeper alone.
+   - Half answered by fixture `compact.jsonl` (recorded with `history.compact({ trigger: "manual",
+     customInstructions })`, `scripts/sdk-probe/scenarios-migration.mjs`): a compaction emits only
+     `session.compaction_start`, ephemeral `model.*` events, `session.compaction_complete` and
+     `session.usage_info`; no turn start, message, tool or idle event. So the turn rules never set `busy` for it and
+     the `busy` listener does not take the keeper's own compaction for foreign work. The fixture's second compaction
+     started during a user turn's deltas and completed after that turn's idle: the runtime runs `history.compact`
+     alongside turns, so main's `keeper.whenIdle` and `busy` gating is what keeps them apart. Still open: whether
+     `abort()` ends a compaction, and a Stop while one runs.
 
 3. **The popup may now list commands the window cannot run.** The list is read with the built-ins
    (`includeBuiltins: true`, design 3.4), so built-ins that only open a terminal dialog (`select-subcommand`,
@@ -53,6 +67,12 @@ What is open:
    terminal interface.". What ACP's `available_commands_update` held is not known here.
    - Proposal: compare the two lists once on the same repository; if ACP had fewer, drop the dialog-only built-ins
      by name in `#showCommands` (the kind is only known after an invoke).
+   - ACP listed about as many: `docs/superpowers/specs/2026-11-02-slash-commands-agents-design.md` says "~35
+     built-in commands". So the popup keeps its size; only the dialog kinds now answer with a notice.
+   - New risk: the 34 names the SDK lists were never recorded (`sdk-api-notes.md` gives the count only). One
+     runtime carries every session of a command, so a built-in that acts on the whole runtime (exit, logout, login,
+     if listed) would now reach the other sessions too; under ACP each session had its own process. Proposal:
+     record the names in the next probe run and leave out the runtime-wide ones in `#showCommands`.
 
 ## B. Window and wording
 
@@ -124,7 +144,8 @@ What is open:
    a second turn shorter than the gate's clear and abort runs to its end (seen on the double with a short turn;
    the test uses a long one).
 4. Any `prompt()` while a prompt of the backend runs now interrupts it. In the app only the renderer's mid-turn
-   delivery does that (commands are never delivered mid-turn); a command's `agent-prompt` sent while a prompt runs
+   delivery does that (commands are not delivered mid-turn: a typed one is marked a command, and since the review
+   a person's slash command from the relay page too); a command's `agent-prompt` sent while a prompt runs
    would interrupt it too.
 5. A command typed while another client's turn runs is invoked at once; what the runtime does then is not known,
    and `allowDuringAgentExecution` is not consulted.
@@ -161,3 +182,12 @@ What is open:
 6. **Not run:** the packaged Electron app, Linux and macOS, the UI checks (task 3.31).
 7. No hand-made fake tests for the interrupt: the double with `spyRpc` answers covers `interrupted: false`, a
    failure, a slow and a missing answer, and the Stop and close during them.
+8. **Seeded faults no test kills** (review): dropping `#lostIf` after a failed invoke; sending a command's
+   agent-prompt outside the send chain (no test shows it waits behind a `send()` under way, which C1 claims). The
+   interrupt without a give-up is caught only by the Stop test: "close while the interrupt never answers" still
+   passes with the chain's link left pending (a leak no outside test sees).
+9. Confirmed by reading (review): a Stop during an interrupt cannot pull back an interrupt already sent (C3);
+   `#interrupt` publishes `#underWay`/`#giveUp` synchronously after the send's `finally`, so `cancel()` cannot miss
+   it, and the `#gate` check skips the interrupt when a Stop overtook the mid-turn `send()`.
+10. When a Stop overtakes an invoke, the agent-prompt's `notice` and the config refresh still happen, and its
+    `reservationToken` is never finalised; what that does on the runtime is not known.
