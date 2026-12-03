@@ -409,13 +409,14 @@ function keeperTestTimes(env = process.env) {
   };
 }
 
-/** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it. */
+/** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it.
+ *  So does one whose history is being cut (historyBusy): a ping during the truncate's read would run under the cut. */
 function keeperFacts(sessionId) {
   const e = open.get(sessionId);
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card,
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -1505,7 +1506,9 @@ function refuseWhileDeleting(sessionId) {
 
 /** Run a truncate of `sessionId` marked in historyBusy, so a delete of the same session is refused meanwhile
  *  (an ACP fork is synchronous: nothing can run in between; an SDK fork is a call of the runtime, which refuses a
- *  cut point a truncate or delete removed meanwhile). */
+ *  cut point a truncate or delete removed meanwhile). The keeper counts the session as busy meanwhile (keeperFacts):
+ *  when it is still open afterwards (a cut that was refused), the keeper plans again, as a timer that fired meanwhile
+ *  found it busy. */
 async function historyOp(sessionId, fn) {
   refuseWhileDeleting(sessionId);
   // a resume in flight isn't in `open` yet: closeAndWait would miss it and the history be rewritten under it
@@ -1515,6 +1518,7 @@ async function historyOp(sessionId, fn) {
     return await fn();
   } finally {
     historyBusy.delete(sessionId);
+    if (open.has(sessionId)) keeper.replan(sessionId);
   }
 }
 // copy of the history up to the target under a new session id; the source stays as it is (open or not)

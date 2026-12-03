@@ -821,13 +821,13 @@ class SdkSession extends EventEmitter {
   /**
    * Cuts this session's history at `target` (design 7): where history-cut.mjs says on the stored events, by
    * `history.truncate`. The handle then closes, so that the window's reload replays the cut history (until task 4.3):
-   * { removedUserMessages, reopen: true }. Refused while a turn runs. A target that is not found, or a history that
-   * cannot be read whole, throws with the session still open; a truncate that fails closes it too (the history may be
-   * cut or not: the reload shows what is stored).
+   * { removedUserMessages, reopen: true }. Refused while a turn runs, before the history is read and again before the
+   * cut (a prompt, the keeper's ping or a cancel may start during the read). A target that is not found, or a history
+   * that cannot be read whole, throws with the session still open; a truncate that fails closes it too (the history
+   * may be cut or not: the reload shows what is stored).
    */
   async truncate(target) {
-    if (this.#gone) throw new Error(CLOSED_TEXT);
-    if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
+    this.#refuseCut();
     const { retryMs, timeoutMs, timeoutText } = this.#shared.cut;
     const deadline = Date.now() + timeoutMs;
     let cut;
@@ -837,7 +837,7 @@ class SdkSession extends EventEmitter {
       this.#lostIf(e);
       throw e;
     }
-    if (this.#gone) throw new Error(CLOSED_TEXT);
+    this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
     try {
       // no event id: the cut is the end of the history, nothing to remove
       if (cut.eventId) {
@@ -852,6 +852,13 @@ class SdkSession extends EventEmitter {
       await this.close();
     }
     return { removedUserMessages: cut.removedUserMessages, reopen: true };
+  }
+
+  /** A cut is refused on a closed handle, and while a prompt is in flight, Copilot runs a turn the app did not start
+   *  (`busy`) or a cancel is under way: the stored list must be at rest (design 7). */
+  #refuseCut() {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
   }
 
   /** Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. */

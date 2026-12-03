@@ -103,6 +103,12 @@ test("rename gives back the name as the handle set it; a delegated child is crea
   assert.match(body("async function createSession("), /name: link\.name,/);
 });
 
+test("the keeper counts a session whose history is being cut as busy, and plans again when the cut leaves it open", () => {
+  // a ping that started during the truncate's read would run under the cut (the handle refuses it then, too)
+  assert.match(body("function keeperFacts("), /\n\s+busy: [^\n]*\|\| historyBusy\.has\(sessionId\),\n/);
+  assert.match(body("async function historyOp("), /finally \{\n\s+historyBusy\.delete\(sessionId\);\n\s+if \(open\.has\(sessionId\)\) keeper\.replan\(sessionId\);\n\s+\}/);
+});
+
 test("the keeper and the meter follow a turn the app did not start (the handle's busy)", () => {
   assert.match(body("function keeperFacts("), /busy: Boolean\(e\.prompting\) \|\| Boolean\(e\.handle\.busy\) \|\|/);
   const attach = body("function attach(");

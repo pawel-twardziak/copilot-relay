@@ -758,3 +758,32 @@ test("a session with its own command, closed, is counted, forked and deleted on 
   assert.deepEqual(acquired, ["own-copilot", "own-copilot", "own-copilot", "own-copilot", "own-copilot", "copilot", "copilot"]);
   assert.ok(s.rt.leases.every((l) => l.released > 0), "every lease given back");
 });
+
+test("truncate checks again after reading the history: a prompt, a turn the app did not start or a Stop begun meanwhile refuses the cut", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const target = { ordinal: 1, text: "x", where: "beforeUser" };
+  const during = async (what, start) => {
+    const { handle, session } = await created(t, s);
+    const read = deferred();
+    s.rt.impl.readPersistedEvents = () => read.promise;
+    const cut = handle.truncate(target);
+    await tick();
+    const done = await start(handle, session);
+    read.resolve({ events: STORED, hasMore: false, cursorStatus: "ok" });
+    await assert.rejects(cut, /Wait until Copilot finishes this turn\./, what);
+    assert.equal(session.reads["history.truncate"], undefined, `${what}: no cut`);
+    assert.equal(handle.exited, false, `${what}: the session stays open`);
+    done?.();
+  };
+  // the keeper's ping, or any prompt (a relay message), sent while the history is read
+  await during("a prompt", (handle) => void handle.prompt([{ type: "text", text: "ping" }]));
+  // a turn another client started on the session
+  await during("busy", (handle, session) => session.emit(toolStart("other-2")));
+  // a Stop whose queue.clear has not answered yet
+  await during("a cancel", (handle, session) => {
+    const clear = deferred();
+    session.impl.clear = () => clear.promise;
+    handle.cancel();
+    return () => clear.resolve();
+  });
+});
