@@ -235,6 +235,16 @@ test("a sync sub-agent is framed as in fixture subagents 61-95: started, its pro
   assert.equal(end[1].data.turnId, "1");
 });
 
+test("a sub-agent's tool call with nothing open is announced by a message of that agent (fixture subagents 72)", () => {
+  const c = converter();
+  c.convert(call("t3", TASK("sync")));
+  const out = c.convert(call("s1t", { title: "view a.txt", kind: "read" }, owned("A")));
+  assert.deepEqual(brief(out), [["subagent.started", "A"], ["user.message", "A"], ["assistant.turn_start", "A"], ["assistant.message", "A"], ["tool.execution_start", "A"]]);
+  assert.deepEqual([out[3].data.content, out[3].data.toolRequests.map((r) => r.toolCallId)], ["", ["s1t"]]);
+  // a root tool call with nothing open still gets a root message
+  assert.deepEqual(brief(c.convert(call("t9", { title: "ls", kind: "execute" }))), [["assistant.message"], ["tool.execution_start"]]);
+});
+
 test("a background task names its sub-agent in its result: the agent starts as the task completes", () => {
   const c = converter();
   c.convert(call("t4", TASK("background")));

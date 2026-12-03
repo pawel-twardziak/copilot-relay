@@ -261,8 +261,9 @@ export function createConverter({ newId = () => globalThis.crypto.randomUUID() }
   }
 
   /** Closes what is being streamed: the open message (with the tool requests that end it), and a thought nothing
-   *  took (an empty message carries it, or the tool requests' message). */
-  function flush(requests = []) {
+   *  took (an empty message carries it, or the tool requests' message). owner: whose tool requests they are; their
+   *  empty message is that agent's (fixture subagents 72), a root message only for a root tool. */
+  function flush(requests = [], owner = null) {
     const out = [];
     if (open) {
       out.push(...messageEvents(open, requests));
@@ -270,7 +271,7 @@ export function createConverter({ newId = () => globalThis.crypto.randomUUID() }
       open = null;
     }
     if (thought || requests.length) {
-      const agentId = thought?.agentId ?? null;
+      const agentId = thought?.agentId ?? owner;
       out.push(...messageEvents({ id: newId(), agentId, text: "", reasoning: thought }, requests));
       thought = null;
     }
@@ -408,7 +409,7 @@ export function createConverter({ newId = () => globalThis.crypto.randomUUID() }
     const events = [];
     if ((open && open.agentId !== agentId) || (thought && thought.agentId !== agentId)) events.push(...flush());
     events.push(...agentTurn(agentId));
-    events.push(...flush([toolRequest(u.toolCallId, tool)]));
+    events.push(...flush([toolRequest(u.toolCallId, tool)], agentId));
     tools.set(u.toolCallId, { agentId, toolName: tool.toolName, completed: false, task: isTask(u.rawInput) ? u.rawInput : null, agent: null });
     events.push(envelope({ type: "tool.execution_start", data: { toolCallId: u.toolCallId, ...tool } }, agentId));
     if (u.status === "in_progress") events.push(envelope({ type: "tool.execution_progress", data: { toolCallId: u.toolCallId, progressMessage: "" }, ephemeral: true }, agentId));
