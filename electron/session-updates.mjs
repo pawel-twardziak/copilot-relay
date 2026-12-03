@@ -17,11 +17,13 @@
  * @typedef {{ sessionUpdate: "user_message_chunk", content: TextContent }} UserMessageChunk
  * @typedef {{ sessionUpdate: "agent_message_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentMessageChunk
  * @typedef {{ sessionUpdate: "agent_thought_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentThoughtChunk
- * @typedef {{ sessionUpdate: "tool_call", toolCallId: string, title?: string, kind?: ToolKind, status?: ToolStatus,
+ * @typedef {{ sessionUpdate: "tool_call", toolCallId: string, title: string, kind?: ToolKind, status?: ToolStatus,
  *   locations?: { path: string, line?: number }[], content?: ToolContent[], rawInput?: unknown, rawOutput?: unknown,
  *   _meta?: UpdateMeta }} ToolCall
- * @typedef {Omit<ToolCall, "sessionUpdate"> & { sessionUpdate: "tool_call_update" }} ToolCallUpdate
- *   each field optional except the id; a field that is present replaces the stored one
+ *   the readers tolerate a call without a title (main stores a title only when there is one, the window shows "tool")
+ * @typedef {Partial<Omit<ToolCall, "sessionUpdate" | "toolCallId">>
+ *   & { sessionUpdate: "tool_call_update", toolCallId: string }} ToolCallUpdate
+ *   every field but the id is optional; a field that is present replaces the stored one
  * @typedef {{ sessionUpdate: "plan", entries: { content: string, status: string }[] }} Plan
  * @typedef {{ sessionUpdate: "session_info_update", title?: string }} SessionInfoUpdate
  * @typedef {{ sessionUpdate: "config_option_update", configOptions: object[] }} ConfigOptionUpdate
@@ -33,9 +35,12 @@
  *   | SessionInfoUpdate | ConfigOptionUpdate | AvailableCommandsUpdate | UsageUpdate} SessionUpdate
  */
 
-/** What a turn produces. */
+/** What a turn produces. main holds these back during a keeper turn, and the replay filter drops those of a
+ *  keep-alive turn. The window has its own copy of the list (renderer/ui-state.js, TURN_UPDATES: a plain script
+ *  cannot import this module); test/session-updates.test.mjs keeps the two equal. */
 export const TURN_CONTENT = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
-/** Session state: not part of a turn, so it always reaches the window (also during a keeper turn or a replay). */
+/** Session state: not part of a turn. main passes on whatever is not turn content, so these reach the window also
+ *  during a keeper turn or a replay; the set names the kinds of the contract, it is not what lets them through. */
 export const SESSION_STATE = new Set(["session_info_update", "config_option_update", "available_commands_update", "usage_update"]);
 /** Every kind of the contract. */
 export const UPDATE_KINDS = new Set([...TURN_CONTENT, ...SESSION_STATE]);

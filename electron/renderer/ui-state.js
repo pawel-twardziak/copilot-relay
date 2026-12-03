@@ -121,7 +121,8 @@ function acceptDelivery(seen, id) {
   return true;
 }
 
-// updates that belong to a running turn; the rest (commands, usage, title) can arrive at any time
+// updates that belong to a running turn; the rest (commands, usage, title) can arrive at any time. The same list as
+// TURN_CONTENT of electron/session-updates.mjs (test/session-updates.test.mjs compares them).
 const TURN_UPDATES = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 /**
