@@ -4062,6 +4062,9 @@ export const checks = [
       // cmd.exe ends with an ordinary exit code for a program that is not there, so on Windows the app cannot tell it
       // from a command that stopped by itself: its hint names both (copilot-command.mjs, stoppedHint)
       assert.match(note, WIN ? /The command stopped \(see above\)\. Check that the program is installed/ : /The program was not found, or cannot be run\./);
+      // so the note must carry cmd's own message after its exit code: that says what is missing (in the display
+      // language of Windows, so only that there is one: "The system cannot find the path specified." in English)
+      if (WIN) assert.match(note, /copilot exited \(1\): \S/);
       assert.match(note, /This is the command from Settings\./);
       assert.equal(await app.ev(`${D}.open`), true, "the dialog stays open");
       assert.equal(await app.ev(`${D}.querySelector(".pe-own").value`), "Keep me.");
