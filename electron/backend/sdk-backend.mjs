@@ -572,6 +572,9 @@ export function createSdkBackend({
     // what is not built, for a caller that must refuse before it closes anything (main's sessions:delete)
     unbuilt: { delete: "Deleting a session is not built yet (task 3.25)." },
 
+    /** For tests: the handles the backend still holds (a closed or ended one is not among them). */
+    _openCount: () => shared.handles.size,
+
     /** Quitting: every handle is dropped (prompts in flight reject, prompt folders go), then the runtimes stop. */
     async stopAll() {
       for (const handle of [...shared.handles]) handle._drop();

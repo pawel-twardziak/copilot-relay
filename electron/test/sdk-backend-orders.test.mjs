@@ -373,3 +373,34 @@ test("the list: an ordinary failure is no lost connection, a lost one is told; a
   await assert.rejects(s.backend.listSessions(), /did not answer within/);
   assert.equal(s.rt.leases[2].released, 1);
 });
+
+// ---- review round 2 ----------------------------------------------------------------------------------------------
+
+test("a request a hook of Copilot answered shows no card, and the next event is handled", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  session.emit({ id: "h1", type: "permission.requested", data: { requestId: "r1", resolvedByHook: true, permissionRequest: { kind: "shell", toolCallId: "c1", fullCommandText: "ls" } } });
+  session.emit({ id: "h2", type: "session.title_changed", data: { title: "after the hook" } });
+  await tick();
+  assert.deepEqual(seen.filter(([k]) => k === "permission"), []);
+  assert.equal(handle.pendingPermissions, 0);
+  assert.equal(handle.answerPermission("r1", "allow_once"), false);
+});
+
+test("a closed, an ended and a failed handle leave the backend", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const b = await created(t, s);
+  assert.equal(s.backend._openCount(), 2);
+  await a.handle.close();
+  assert.equal(s.backend._openCount(), 1);
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  await tick();
+  assert.equal(b.handle.exited, true);
+  assert.equal(s.backend._openCount(), 0);
+  s.rt.impl.create = async () => {
+    throw new Error("no");
+  };
+  await assert.rejects(s.backend.createSession(s.params()));
+  assert.equal(s.backend._openCount(), 0);
+});
