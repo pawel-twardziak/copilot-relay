@@ -1232,3 +1232,13 @@ describe("fix round 2: state that never ends, test gaps", () => {
     for (const type of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.deepEqual(createTranslator().push({ type, data: {} }), { updates: [], signals: [] }, type);
   });
 });
+
+test("a streamed id is dropped at its final event, before any idle", () => {
+  const t = createTranslator();
+  t.push({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "a" } });
+  t.push({ type: "assistant.reasoning_delta", data: { reasoningId: "r1", deltaContent: "a" } });
+  assert.deepEqual([t.stats().messages, t.stats().reasoning], [1, 1]);
+  t.push({ type: "assistant.message", data: { messageId: "m1", content: "a" } });
+  t.push({ type: "assistant.reasoning", data: { reasoningId: "r1", content: "a" } });
+  assert.deepEqual([t.stats().messages, t.stats().reasoning], [0, 0], "a long run without a session.idle keeps nothing");
+});

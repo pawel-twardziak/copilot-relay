@@ -204,8 +204,10 @@ export function createTranslator() {
         return;
       case "abort":
         // live the session.info above shows it; a history has only the abort. Its line is drawn for every reason but
-        // "user_abort" (the reason of a Stop is "user_initiated"): "user_abort" is the app's own switch of a mid-turn
-        // send (session.rpc.interruptMainTurn), whose line the live window takes as the switch point and never shows
+        // "user_abort" (the reason of a Stop is "user_initiated"): "user_abort" is what session.rpc.interruptMainTurn
+        // gives, the app's own switch of a mid-turn send, whose line the live window takes as the switch point and
+        // never shows. An interrupt by another client or by an MCP server has that reason too: live its line is
+        // shown, in a replay it is not (backlog)
         if (replay && !owner && d.reason !== "user_abort") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
         return;
       case "session.idle":
