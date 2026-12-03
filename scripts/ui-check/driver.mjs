@@ -6,7 +6,7 @@
 // and removes them. With broker: true a relay broker of its own (this repo's server.mjs on the launch's relay port,
 // its state files in the launch's folder) runs for the app.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -65,8 +65,8 @@ async function stopChild(child) {
 }
 
 // ---------- Linux: xvfb, process groups, /proc ----------
-// The functions take a launch (`l`): { tmp, namesFile, brokerLog, pidDir, port, proc }, proc being what startApp
-// returned.
+// The functions take a launch (`l`): { tmp, namesFile, brokerLog, pidDir, port, started, proc }, started being
+// Date.now() just before startApp and proc what startApp returned.
 
 /** The processes running `script` (an argument ending with it) with this launch's names file in their environment. */
 function launchProcesses(namesFile, script) {
@@ -169,14 +169,25 @@ const linux = {
 // of the app's main process (its ParentProcessId stays after that exits); everything else is a descendant of the
 // main process, which taskkill /T reaches. Command lines come from one CIM query (PowerShell, about 1.5 s): it runs
 // only when there is something to look at.
+// Windows soon gives a freed pid to a new process, and a process keeps the pid of a parent that exited. So a pid
+// counts only with a creation time that fits: an agent created before it wrote its pid file, a broker created after
+// the launch started. Otherwise close() could taskkill a stranger: a broker the relay extension of the user's Copilot
+// started detached (relay-client.mjs #autostart) keeps the pid of that Copilot as its parent after it exits, and the
+// launch's electron.exe may get that pid.
 
-/** Windows: the processes whose command line holds `word`: { pid, ppid, name, cmd }. */
+/** Windows: what the creation times may be off by. Process creation and file times may be stamped at the system
+ *  clock's tick (up to 15.6 ms behind), Date.now() reads a finer clock. */
+const CLOCK_SLACK_MS = 100;
+
+/** Windows: the processes whose command line holds `word`: { pid, ppid, name, cmd, created } (created: ms since the
+ *  epoch, null if not known). */
 function winProcesses(word) {
-  const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${word}%'" | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress`;
+  const created = "@{n='Created';e={if ($_.CreationDate) { ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } else { $null }}}";
+  const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%${word}%'" | Select-Object ProcessId,ParentProcessId,Name,CommandLine,${created} | ConvertTo-Json -Compress`;
   const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
   if (r.status !== 0) throw new Error(`could not list the processes (${word}): ${r.error?.message ?? r.stderr.trim()}`);
   const out = r.stdout.trim();
-  return (out ? [].concat(JSON.parse(out)) : []).map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name, cmd: p.CommandLine ?? "" })); // one process: an object
+  return (out ? [].concat(JSON.parse(out)) : []).map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, name: p.Name, cmd: p.CommandLine ?? "", created: typeof p.Created === "number" ? p.Created : null })); // one process: an object
 }
 
 /** Windows: taskkill /T /F of pid and its descendants; resolves once pid is gone. */
@@ -186,8 +197,9 @@ async function winKillTree(pid) {
 }
 
 /** Windows: the scripted agents of the launch that still run, as they recorded themselves: [{ pid, cwd }]. A pid
- *  counts only while a node process running scripted-agent.mjs has it (Windows gives a freed pid to the next process
- *  soon): not the shell that started the agent, which has the script in its command line too. */
+ *  counts only while a node process running scripted-agent.mjs has it, created at or before its pid file was written
+ *  (Windows gives a freed pid to the next process soon): not the shell that started the agent, which has the script in
+ *  its command line too, and not a later process that got the pid of an agent that exited. */
 function winAgents(l) {
   let files = [];
   try {
@@ -196,15 +208,16 @@ function winAgents(l) {
   const live = files
     .flatMap((f) => {
       try {
-        return [JSON.parse(readFileSync(path.join(l.pidDir, f), "utf8"))];
+        const file = path.join(l.pidDir, f);
+        return [{ ...JSON.parse(readFileSync(file, "utf8")), written: statSync(file).mtimeMs }];
       } catch {
         return []; // being written: it counts the next time
       }
     })
     .filter((a) => alive(a.pid));
   if (!live.length) return [];
-  const agents = new Set(winProcesses("scripted-agent.mjs").filter((p) => p.name === "node.exe").map((p) => p.pid));
-  return live.filter((a) => agents.has(a.pid));
+  const created = new Map(winProcesses("scripted-agent.mjs").filter((p) => p.name === "node.exe" && p.created !== null).map((p) => [p.pid, p.created]));
+  return live.filter((a) => created.has(a.pid) && created.get(a.pid) <= a.written + CLOCK_SLACK_MS).map(({ pid, cwd }) => ({ pid, cwd }));
 }
 
 const windows = {
@@ -239,12 +252,13 @@ const windows = {
 
   mainPid: (l) => (l.proc.exitCode === null && l.proc.signalCode === null ? l.proc.pid : null),
 
-  /** Brokers the app's main process started (RelayClient's #autostart, the broker restart), also after it exited.
-   *  Every broker with the launch's environment writes the launch's broker log: without it there is none to look for. */
+  /** Brokers the app's main process started (RelayClient's #autostart, the broker restart), also after it exited:
+   *  created after the launch started, so not one whose parent had the pid before electron.exe got it. Every broker
+   *  with the launch's environment writes the launch's broker log: without it there is none to look for. */
   brokersOf(l) {
     if (!existsSync(l.brokerLog)) return [];
     return winProcesses("server.mjs")
-      .filter((p) => p.ppid === l.proc.pid && /server\.mjs"?\s*$/.test(p.cmd))
+      .filter((p) => p.ppid === l.proc.pid && /server\.mjs"?\s*$/.test(p.cmd) && p.created !== null && p.created >= l.started - CLOCK_SLACK_MS)
       .map((p) => p.pid);
   },
 
@@ -368,8 +382,9 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       throw e;
     }
   }
-  // the launch as the platform's functions see it; pidDir: where the agents record themselves (Windows)
-  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "agent-pids"), port, proc: null };
+  // the launch as the platform's functions see it; pidDir: where the agents record themselves (Windows); started:
+  // before the app's processes, all created after it (Windows: a broker created earlier is not the launch's)
+  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "agent-pids"), port, started: Date.now(), proc: null };
   const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), SCRIPTED_SCENARIO: path.resolve(scenario), ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
   let output = "";
   const keep = (d) => (output = (output + d).slice(-4000));
