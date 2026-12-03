@@ -199,7 +199,7 @@ export async function readCacheExpiry(sessionId, { copilotHome, modelId } = {}) 
       : null,
   );
   if (!found) return null;
-  const any = modelId === undefined || modelId === null || modelId === "auto";
+  const any = modelId === undefined || modelId === null || modelId === "auto" || modelId === ""; // "": the SDK path's "not known yet"
   let best = null;
   for (const entry of found.hit.data.modelCacheState) {
     if (!entry || typeof entry !== "object") continue;

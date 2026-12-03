@@ -17,7 +17,10 @@ import {
   currentModelId,
   observe,
   observeCurrent,
+  observeResult,
   outcomeOf,
+  pendingAfter,
+  pendingSeen,
   setCall,
   tierCall,
   tierEvent,
@@ -36,7 +39,7 @@ const load = (name) =>
 const replay = (events, from = {}) => events.reduce(observe, from);
 
 // client.listModels(): Model of rpc.d.ts (capabilities is required there)
-const caps = { supports: { vision: true, reasoningEffort: true }, limits: { max_context_window_tokens: 200000, supported_media_types: [], max_prompt_images: 1, max_prompt_image_size: 3145728 } };
+const caps = { supports: { vision: true, reasoningEffort: true }, limits: { max_context_window_tokens: 200000, vision: { supported_media_types: ["image/png"], max_prompt_images: 1, max_prompt_image_size: 3145728 } } };
 const MODELS = [
   { id: "auto", name: "Auto", capabilities: caps, billing: { discountPercent: 10 } },
   { id: "claude-sonnet-5.5", name: "Claude Sonnet 5.5", capabilities: caps, policy: { state: "enabled" }, modelPickerCategory: "versatile", modelPickerPriceCategory: "medium" },
@@ -103,7 +106,9 @@ describe("the options array", () => {
 
   test("model: the session's own model stays listed when its policy is not enabled", () => {
     const model = byId(buildConfigOptions(base({ current: { modelId: "grok-off" } })), "model");
-    assert.ok(values(model).includes("grok-off"));
+    // its own entry, by name: not the fallback entry select() adds for a value the list lacks
+    assert.deepEqual(model.options.find((o) => o.value === "grok-off"), { value: "grok-off", name: "Grok Off" });
+    assert.deepEqual(values(model), ["auto", "claude-sonnet-5.5", "claude-haiku-5.5", "gpt-6-luna", "grok-off"]);
     assert.ok(!values(model).includes("kimi-unset"));
   });
 
@@ -137,6 +142,13 @@ describe("the options array", () => {
     // a selected agent the list does not have is still shown
     const odd = byId(buildConfigOptions(base({ agent: { name: "ghost", displayName: "Ghost", description: "", id: "ghost" } })), "agent");
     assert.deepEqual(odd.options.at(-1), { value: "ghost", name: "Ghost" });
+    // an agent whose display name is not its name: the select's value is the name
+    const named = byId(buildConfigOptions(base({ agents: [{ id: "r", name: "rev", displayName: "Code Reviewer", description: "", source: "user" }] })), "agent");
+    assert.deepEqual(named.options[1], { value: "rev", name: "Code Reviewer" });
+    // a selected agent with an empty list: Copilot and the current one
+    const alone = byId(buildConfigOptions(base({ agents: [], agent: { id: "rev", name: "rev", displayName: "Code Reviewer", description: "Reviews" } })), "agent");
+    assert.deepEqual(alone.options, [{ value: "", name: "Copilot", description: "Default Copilot agent" }, { value: "rev", name: "Code Reviewer" }]);
+    assert.equal(alone.currentValue, "rev");
   });
 
   test("allow_all: Manual, Assisted, Allow All; Assisted only when Copilot offers it", () => {
@@ -262,7 +274,7 @@ describe("what main, the keeper and the window read of the options", () => {
     }
   });
 
-  test("usage: the Default value \"\" reads like auto (section 6)", { todo: "usage.mjs and the keeper know undefined, null and auto, not the \"\" value yet" }, async () => {
+  test("usage: the Default value \"\" reads like auto (section 6)", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-config-usage-"));
     try {
       const id = randomUUID();
@@ -279,26 +291,46 @@ describe("what main, the keeper and the window read of the options", () => {
 });
 
 describe("a set becomes an SDK call", () => {
-  test("model: switchTo with the session's tier and requireAvailable", () => {
-    assert.deepEqual(setCall("model", "gpt-6-luna", { modelId: "claude-haiku-5.5", tier: "long_context" }), {
+  test("model: switchTo with the session's effective tier and requireAvailable, no effort", () => {
+    assert.deepEqual(setCall("model", "gpt-6-luna", { modelId: "claude-haiku-5.5", effort: "low", tier: "long_context" }), {
       method: "model.switchTo",
       params: { modelId: "gpt-6-luna", contextTier: "long_context", requireAvailable: true },
     });
     assert.deepEqual(setCall("model", "gpt-6-luna", { modelId: DEFAULT_MODEL, tier: "default" }).params, { modelId: "gpt-6-luna", contextTier: "default", requireAvailable: true });
-    // no valid tier known: the switch goes without one
-    assert.deepEqual(setCall("model", "gpt-6-luna", {}).params, { modelId: "gpt-6-luna", requireAvailable: true });
     // an unknown model goes to Copilot, which refuses it (requireAvailable)
     assert.deepEqual(setCall("model", "mystery-9", { tier: "default" }).params, { modelId: "mystery-9", contextTier: "default", requireAvailable: true });
     // "Default" is not a model
     assert.deepEqual(setCall("model", "", {}), { unchanged: true });
   });
 
-  test("reasoning effort: switchTo on the current model with the effort only", () => {
-    assert.deepEqual(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", tier: "long_context" }), {
+  test("model: a tier that is not a tier (a stored null override) falls back to the live tier", () => {
+    assert.deepEqual(setCall("model", "gpt-6-luna", { modelId: "claude-haiku-5.5", tier: null, liveTier: "long_context" }).params, { modelId: "gpt-6-luna", contextTier: "long_context", requireAvailable: true });
+    assert.deepEqual(setCall("model", "gpt-6-luna", { tier: "inherit", liveTier: "default" }).params.contextTier, "default");
+    // the effective tier wins over the live one
+    assert.equal(setCall("model", "gpt-6-luna", { tier: "default", liveTier: "long_context" }).params.contextTier, "default");
+  });
+
+  test("model: with neither tier known the switch names none", () => {
+    assert.deepEqual(setCall("model", "gpt-6-luna", {}).params, { modelId: "gpt-6-luna", requireAvailable: true });
+    assert.deepEqual(setCall("model", "gpt-6-luna", { tier: null, liveTier: null }).params, { modelId: "gpt-6-luna", requireAvailable: true });
+    assert.deepEqual(setCall("model", "gpt-6-luna").params, { modelId: "gpt-6-luna", requireAvailable: true });
+  });
+
+  test("reasoning effort: switchTo on the live model with the effort AND the tier", () => {
+    assert.deepEqual(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", effort: "low", tier: "long_context" }), {
       method: "model.switchTo",
-      params: { modelId: "claude-haiku-5.5", reasoningEffort: "high", requireAvailable: true },
+      params: { modelId: "claude-haiku-5.5", reasoningEffort: "high", contextTier: "long_context", requireAvailable: true },
     });
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", liveTier: "default" }).params.contextTier, "default");
     assert.ok(setCall("reasoning_effort", "high", { modelId: DEFAULT_MODEL }).refused);
+  });
+
+  test("reasoning effort: an empty value, or one the model does not list, is refused", () => {
+    assert.match(setCall("reasoning_effort", "", { modelId: "claude-haiku-5.5", tier: "default" }).refused, /no value/);
+    assert.match(setCall("reasoning_effort", undefined, { modelId: "claude-haiku-5.5" }).refused, /no value/);
+    const efforts = MODELS[2].supportedReasoningEfforts;
+    assert.match(setCall("reasoning_effort", "xhigh", { modelId: "claude-haiku-5.5", efforts }).refused, /no "xhigh" effort/);
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", efforts }).method, "model.switchTo");
   });
 
   test("mode, agent, permissions", () => {
@@ -317,25 +349,121 @@ describe("a set becomes an SDK call", () => {
     assert.match(setCall(undefined, undefined).refused, /Unknown option/);
   });
 
-  test("context tier: switchTo on the current model, a reopen while the model is unknown", () => {
+  test("context tier: switchTo on the live model with its effort, a reopen while the model is unknown", () => {
+    assert.deepEqual(tierCall("long_context", { modelId: "claude-haiku-5.5", effort: "low" }), {
+      method: "model.switchTo",
+      params: { modelId: "claude-haiku-5.5", contextTier: "long_context", reasoningEffort: "low", requireAvailable: true },
+    });
     assert.deepEqual(tierCall("long_context", "claude-haiku-5.5"), { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context", requireAvailable: true } });
     assert.deepEqual(tierCall("default", DEFAULT_MODEL), { reopen: true });
     assert.deepEqual(tierCall("default", undefined), { reopen: true });
+    assert.deepEqual(tierCall("default", { modelId: DEFAULT_MODEL, effort: "low" }), { reopen: true });
     assert.match(tierCall("inherit", "auto").refused, /Unknown context window/);
   });
 });
 
+describe("a switch queued during a turn (deferred)", () => {
+  // measured, spec6b.log: live tier long_context, gpt-6-luna; during a turn switchTo({ modelId, contextTier: "default" })
+  // (queued 1), then switchTo({ modelId, reasoningEffort: "high" }) (queued 2). Both answered:
+  const deferred1 = { status: "applied", deferred: true, modelId: "gpt-6-luna", queueId: "1", message: "Model changed from GitHub Copilot • GPT-6 Luna (872K context) to GitHub Copilot • GPT-6 Luna", deprecationWarnings: [], modelState: { modelId: "gpt-6-luna", contextTier: "long_context" } };
+  const deferred2 = { status: "applied", deferred: true, modelId: "gpt-6-luna", queueId: "2", message: "Model changed from GitHub Copilot • GPT-6 Luna (872K context) to GitHub Copilot • GPT-6 Luna (high) (872K context)", deprecationWarnings: [], modelState: { modelId: "gpt-6-luna", contextTier: "long_context" } };
+  // ...and drained after the turn's last assistant.turn_end, before assistant.idle (data as logged):
+  const drain1 = { type: "session.model_change", id: "d1", data: { source: "sdk", contextTier: "default", newModel: "gpt-6-luna", previousModel: "gpt-6-luna", reasoningEffort: null } };
+  const drain2 = { type: "session.model_change", id: "d2", data: { source: "sdk", contextTier: "long_context", newModel: "gpt-6-luna", previousModel: "gpt-6-luna", reasoningEffort: "high" } };
+  const live = { modelId: "gpt-6-luna", tier: "long_context", liveTier: "long_context" };
+
+  test("the outcome is deferred, not applied; its modelState (the old state) does not move liveTier", () => {
+    assert.deepEqual(outcomeOf("context_tier", deferred1), { status: "deferred" });
+    assert.deepEqual(outcomeOf("reasoning_effort", deferred2), { status: "deferred" });
+    assert.equal(observeResult({ liveTier: "default" }, { ...deferred1, modelState: { modelId: "gpt-6-luna", contextTier: "long_context" } }).liveTier, "default");
+    // an applied result's modelState is read; a result without one changes nothing
+    assert.equal(observeResult({ liveTier: "long_context" }, { status: "applied", modelState: { modelId: "gpt-6-luna", contextTier: "default" } }).liveTier, "default");
+    assert.equal(observeResult({ liveTier: "long_context" }, { status: "applied" }).liveTier, "long_context");
+    assert.equal(observeResult({ liveTier: "long_context" }, undefined).liveTier, "long_context");
+  });
+
+  test("the effort switch queued after a tier switch names the queued tier, so the old one is not put back", () => {
+    const first = tierCall("default", live);
+    assert.deepEqual(first.params, { modelId: "gpt-6-luna", contextTier: "default", requireAvailable: true });
+    let pending = pendingAfter(null, first, deferred1);
+    assert.deepEqual(pending, { modelId: "gpt-6-luna", contextTier: "default" });
+    // the app stored the new tier as well; even if it had not, the queued tier is the base
+    const second = setCall("reasoning_effort", "high", { ...live, pending });
+    assert.deepEqual(second.params, { modelId: "gpt-6-luna", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
+    pending = pendingAfter(pending, second, deferred2);
+    assert.deepEqual(pending, { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "high" });
+    // the measured drain of the calls as they were made (without the tier): change 1 is not the last call's
+    assert.equal(pendingSeen(pending, drain1), pending, "drain 1 has no effort high");
+    assert.equal(pendingSeen(pending, drain2), pending, "drain 2 put long_context back: not what was asked");
+    // the drain of the calls this module makes
+    assert.equal(pendingSeen(pending, { ...drain2, data: { ...drain2.data, contextTier: "default" } }), null);
+  });
+
+  test("the measured drain events are the app's own: no tier event, and liveTier follows them in order", () => {
+    assert.equal(tierEvent(drain1, "long_context"), null);
+    assert.equal(tierEvent(drain2, "default"), null);
+    const after1 = observe({ modelId: "gpt-6-luna", liveTier: "long_context" }, drain1);
+    assert.equal(after1.liveTier, "default");
+    assert.equal(observe(after1, drain2).liveTier, "long_context");
+  });
+
+  test("a tier call while a switch to another model is queued goes to the queued model, without the old effort", () => {
+    const pending = pendingAfter(null, setCall("model", "claude-haiku-5.5", { ...live, effort: "low" }), { deferred: true });
+    assert.deepEqual(pending, { modelId: "claude-haiku-5.5", contextTier: "long_context" });
+    assert.deepEqual(tierCall("default", { ...live, effort: "low", pending }).params, { modelId: "claude-haiku-5.5", contextTier: "default", requireAvailable: true });
+    assert.equal(setCall("reasoning_effort", "high", { ...live, pending }).params.modelId, "claude-haiku-5.5");
+    // an effort queued for the old model is dropped when a switch to another model is queued after it
+    const withEffort = { modelId: "gpt-6-luna", contextTier: "long_context", reasoningEffort: "xhigh" };
+    assert.deepEqual(pendingAfter(withEffort, { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context" } }, { deferred: true }), { modelId: "claude-haiku-5.5", contextTier: "long_context" });
+  });
+
+  test("pendingAfter: only a deferred switchTo changes it", () => {
+    const call = { method: "model.switchTo", params: { modelId: "gpt-6-luna", contextTier: "default", requireAvailable: true } };
+    assert.equal(pendingAfter(null, call, { status: "applied", deferred: false }), null);
+    assert.equal(pendingAfter(null, call, undefined), null);
+    assert.equal(pendingAfter(null, { method: "mode.set", params: { mode: "plan" } }, { deferred: true }), null);
+    assert.equal(pendingAfter(null, { method: "model.switchAutoTier", params: { modelId: "x" } }, { deferred: true }), null, "another method");
+    const p = { modelId: "x", contextTier: "default" };
+    assert.equal(pendingAfter(p, call, { status: "applied" }), p);
+    assert.equal(pendingAfter(undefined, { refused: "no" }, { deferred: true }), null);
+    assert.equal(pendingAfter(null, { method: "model.switchTo", params: {} }, { deferred: true }), null, "no model: nothing to wait for");
+  });
+
+  test("pendingSeen: a root live sdk change of the pending model, tier and effort as named; a missing key matches", () => {
+    const p = { modelId: "gpt-6-luna", contextTier: "long_context", reasoningEffort: "low" };
+    const change = (data, over = {}) => ({ type: "session.model_change", id: "e", data: { source: "sdk", previousModel: "gpt-6-luna", newModel: "gpt-6-luna", ...data }, ...over });
+    // measured, spec6.log H: the idle switch "tier long + effort low": the tier key is present when it changed...
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" })), null);
+    // ...and absent when it did not (spec6b.log H, the same switch from long_context)
+    assert.equal(pendingSeen(p, change({ previousReasoningEffort: "high", reasoningEffort: "low" })), null);
+    assert.equal(pendingSeen({ modelId: "gpt-6-luna", contextTier: "default" }, change({ contextTier: null })), null, "null is the default tier");
+    assert.equal(pendingSeen(p, change({ contextTier: "default", reasoningEffort: "low" })), p);
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "high" })), p);
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low", newModel: "claude-haiku-5.5" })), p);
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low", source: "startup" })), p);
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" }, { agentId: "a" })), p);
+    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" }, { checkpoint: true })), p);
+    assert.equal(pendingSeen(p, { type: "assistant.idle", data: {} }), p);
+    assert.equal(pendingSeen(p, undefined), p);
+    assert.equal(pendingSeen(null, change({})), null);
+    // a pending switch without an effort ignores the event's effort
+    assert.equal(pendingSeen({ modelId: "gpt-6-luna", contextTier: "long_context" }, change({ contextTier: "long_context", reasoningEffort: "high" })), null);
+  });
+});
+
 describe("what a set's answer means", () => {
+  const confirmation = { targetModelDisplayName: "GPT-6 Luna", currentTokens: 300000, targetLimit: 200000 };
+
   test("switchTo: applied, deferred, confirmation required, another status", () => {
     // ModelSwitchToResult as seen: { status: "applied", modelState }
     assert.deepEqual(outcomeOf("model", { status: "applied", modelId: "gpt-6-luna", modelState: { modelId: "gpt-6-luna" } }), { status: "applied" });
     assert.deepEqual(outcomeOf("model", { status: "applied", warning: "This model is in preview." }), { status: "applied", notice: "This model is in preview." });
     assert.deepEqual(outcomeOf("model", { deferred: true, queueId: "q1" }), { status: "deferred" });
     // the window's own line covers the model; no notice from here
-    assert.deepEqual(outcomeOf("model", { status: "confirmation_required", confirmation: { targetModelDisplayName: "GPT-6 Luna", currentTokens: 300000, targetLimit: 200000 } }), { status: "not_applied" });
+    assert.deepEqual(outcomeOf("model", { status: "confirmation_required", confirmation }), { status: "not_applied" });
     assert.deepEqual(outcomeOf("model", { status: "failed", message: "Model not available" }), { status: "not_applied" });
     // the effort and the tier have no such line: a notice
-    assert.deepEqual(outcomeOf("reasoning_effort", { status: "confirmation_required", confirmation: {} }), {
+    assert.deepEqual(outcomeOf("reasoning_effort", { status: "confirmation_required", confirmation }), {
       status: "not_applied",
       notice: "Reasoning effort was not changed: Copilot asks for a confirmation that this window cannot show yet.",
     });
@@ -348,6 +476,29 @@ describe("what a set's answer means", () => {
     assert.deepEqual(outcomeOf("model", undefined), { status: "applied" });
   });
 
+  test("the status decides: a confirmation object with another status, and the status without the object", () => {
+    assert.deepEqual(outcomeOf("context_tier", { status: "applied", confirmation }), { status: "applied" });
+    assert.deepEqual(outcomeOf("context_tier", { status: "confirmation_required" }), {
+      status: "not_applied",
+      notice: "The context window was not changed: Copilot asks for a confirmation that this window cannot show yet.",
+    });
+    // no status at all: the object is the only sign
+    assert.equal(outcomeOf("context_tier", { confirmation }).status, "not_applied");
+    assert.equal(outcomeOf("mode", { confirmation }).status, "not_applied");
+    assert.deepEqual(outcomeOf("mode", { status: "applied", modelChanged: true, confirmation }), { status: "applied" });
+  });
+
+  test("deprecation warnings and a persistence error go to the notice", () => {
+    assert.deepEqual(outcomeOf("model", { status: "applied", warning: "Preview.", deprecationWarnings: ["Model X retires on 2027-01-01."], persistenceError: "disk full" }), {
+      status: "applied",
+      notice: "Preview. Model X retires on 2027-01-01. Copilot could not save the change: disk full",
+    });
+    assert.deepEqual(outcomeOf("model", { status: "applied", deprecationWarnings: [] }), { status: "applied" });
+    assert.deepEqual(outcomeOf("model", { status: "applied", deprecationWarnings: "not a list" }), { status: "applied" });
+    assert.deepEqual(outcomeOf("mode", { status: "applied", modelChanged: true, deprecationWarnings: ["Old."] }), { status: "applied", notice: "Old." });
+    assert.deepEqual(outcomeOf("reasoning_effort", { deferred: true, deprecationWarnings: ["Old."] }), { status: "deferred", notice: "Old." });
+  });
+
   test("mode.set: applied, a confirmation, not applied", () => {
     assert.deepEqual(outcomeOf("mode", { status: "applied", modelChanged: false }), { status: "applied" });
     assert.deepEqual(outcomeOf("mode", { status: "confirmation_required", modelChanged: false, confirmation: { targetModelDisplayName: "X", currentTokens: 1, targetLimit: 1 } }), {
@@ -355,6 +506,8 @@ describe("what a set's answer means", () => {
       notice: "Mode was not changed: Copilot asks for a confirmation that this window cannot show yet.",
     });
     assert.deepEqual(outcomeOf("mode", { status: "unchanged", modelChanged: false, modeApplied: false }), { status: "not_applied", notice: "Mode was not changed: unchanged" });
+    // measured (V8): unchanged with modeApplied true is applied
+    assert.deepEqual(outcomeOf("mode", { status: "unchanged", modelChanged: false, modeApplied: true }), { status: "applied" });
   });
 
   test("permissions.setMode: the mode Copilot reports", () => {
@@ -389,17 +542,54 @@ describe("liveTier and the tier event (section 4.5)", () => {
     }, {});
     assert.deepEqual(tiers, ["default", "long_context", "default", "default"]);
     assert.equal(Object.hasOwn(events[3].data, "contextTier"), false, "the effort change has no tier key");
+    // and keeps long_context as well: a change without the key is not a snapshot
+    assert.equal(observe({ liveTier: "long_context" }, events[3]).liveTier, "long_context");
   });
 
-  test("nothing reported is null; getCurrent's tier counts; a sub-agent's event does not", () => {
-    assert.equal(observe({}, { type: "assistant.idle", data: {} }).liveTier, null);
+  test("snapshots: getCurrent, a start or a resume without the tier key is the default window", () => {
+    assert.equal(observe({}, { type: "assistant.idle", data: {} }).liveTier, null, "nothing reported");
     assert.equal(observeCurrent({}, { modelId: "x", contextTier: "long_context" }).liveTier, "long_context");
-    assert.equal(observeCurrent({ liveTier: "long_context" }, { modelId: "x" }).liveTier, "long_context");
-    assert.equal(observeCurrent({ liveTier: "default" }, undefined).liveTier, "default");
-    const sub = { type: "session.model_change", agentId: "a", data: { previousModel: "x", newModel: "x", contextTier: "long_context" } };
-    assert.equal(observe({ liveTier: "default" }, sub).liveTier, "default");
+    // measured, spec2.log: after a model-only switch and a plain resume the key is gone, the limit is 272000
+    assert.equal(observeCurrent({ liveTier: "long_context" }, { modelId: "gpt-6-luna", reasoningEffort: "none" }).liveTier, "default");
+    assert.equal(observeCurrent({ liveTier: "long_context" }, {}).liveTier, "default");
+    assert.equal(observeCurrent({ liveTier: "default" }, undefined).liveTier, "default", "nothing read");
+    assert.equal(observe({ liveTier: "long_context" }, { type: "session.resume", data: { selectedModel: "gpt-6-luna" } }).liveTier, "default");
+    assert.equal(observe({ liveTier: "long_context" }, { type: "session.start", data: { contextTier: null } }).liveTier, "default");
     // a value that is not a tier changes nothing
     assert.equal(observe({ liveTier: "default" }, { type: "session.model_change", data: { newModel: "x", contextTier: "huge" } }).liveTier, "default");
+    assert.equal(observeCurrent({ liveTier: "long_context" }, { contextTier: "huge" }).liveTier, "long_context");
+  });
+
+  test("a session created without a model, with long_context (measured, spec6.log G)", () => {
+    const start = { type: "session.start", id: "s", data: { contextTier: "long_context" } };
+    const startup = { type: "session.model_change", id: "m", data: { previousModel: null, newModel: "claude-sonnet-5.5", previousReasoningEffort: null, reasoningEffort: null, source: "startup", contextTier: "long_context" } };
+    const resume = { type: "session.resume", id: "r", data: { selectedModel: "claude-sonnet-5.5", contextTier: "long_context" } };
+    let t = observe({}, start);
+    assert.deepEqual(t, { modelId: null, liveTier: "long_context", mode: null });
+    t = observe(t, startup);
+    assert.deepEqual(t, { modelId: "claude-sonnet-5.5", liveTier: "long_context", mode: null });
+    assert.equal(tierEvent(startup, "default"), null, "the start-up is not Copilot's own change");
+    assert.deepEqual(observe(t, resume), { modelId: "claude-sonnet-5.5", liveTier: "long_context", mode: null });
+    // a startup change of a session created without a tier (the fixtures) has null: the default
+    assert.equal(observe({ liveTier: "long_context" }, { ...startup, data: { ...startup.data, contextTier: null } }).liveTier, "default");
+  });
+
+  test("a sub-agent's event and a checkpoint record do not count", () => {
+    const sub = { type: "session.model_change", agentId: "a", data: { previousModel: "x", newModel: "x", contextTier: "long_context" } };
+    assert.equal(observe({ liveTier: "default" }, sub).liveTier, "default");
+    const replayed = { type: "session.model_change", checkpoint: true, data: { previousModel: "x", newModel: "y", contextTier: "long_context", source: "model_picker" } };
+    assert.deepEqual(observe({ modelId: "x", liveTier: "default" }, replayed), { modelId: "x", liveTier: "default", mode: null });
+    assert.equal(tierEvent({ ...replayed, data: { ...replayed.data, newModel: "x" } }, "default"), null);
+    assert.equal(tierEvent({ ...replayed, checkpoint: false, data: { ...replayed.data, newModel: "x" } }, "default"), "long_context");
+  });
+
+  test("session.resume and session.model_deselected are tracked", () => {
+    assert.equal(observe({ modelId: "a" }, { type: "session.resume", data: { selectedModel: "b", contextTier: "default" } }).modelId, "b");
+    const deselected = { type: "session.model_deselected", id: "d", data: { previousModel: "b", reason: "provider_withdrawn" } };
+    const t = observe({ modelId: "b", liveTier: "long_context", mode: "plan" }, deselected);
+    assert.deepEqual(t, { modelId: null, liveTier: "long_context", mode: "plan" });
+    assert.equal(currentModelId(undefined, t), DEFAULT_MODEL, "the next getCurrent() decides");
+    assert.equal(observe({ modelId: "b" }, { ...deselected, agentId: "a" }).modelId, "b");
   });
 
   test("the fixtures' changes are the app's own (sdk) or the start-up: no tier event", () => {
