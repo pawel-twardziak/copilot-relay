@@ -172,7 +172,11 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
 4. **Side effects of a live run in Copilot's home folder.** The CLI rewrites its own `config.json` at every start
    (the file says "managed automatically"; `trustedFolders` did not get the temporary folder), and touches
    `.session-operation-locks` in `session-state` at the delete. The test changes no setting of the user, and
-   `copilot-runtime-live.test.mjs` starts the CLI the same way.
+   `copilot-runtime-live.test.mjs` starts the CLI the same way. Also (review): each run leaves a new CLI log file
+   in `~/.copilot/logs` (about 3 KB) and writes `session-store.db` with its `-wal` and `-shm`; and
+   `enableConfigDiscovery: true` (`sdk-options.mjs`) starts the user's own configured MCP servers for the session,
+   with whatever side effects they have (none on this account: the tree had 3 processes; main does the same, and
+   the tree check would count their processes).
 
 5. **Limits of the test's own checks.**
    - Pinned values: the built-in commands `/compact` and `/model`, the mode values and names, and the models'
@@ -181,4 +185,13 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
      process left. On Windows the process table is read through PowerShell's `Get-CimInstance` (about 0.5 s each,
      two reads).
    - A create that the runtime made but never answered is not cleaned up: the wrapper records only the ids the SDK
-     returned, and finding another one would mean reading other sessions' files.
+     returned, and finding another one would mean reading other sessions' files. Nor is one that answered after
+     the backend's limit or the test's timeout, when `t.after` may already have run (review).
+   - The process check can fail falsely on Windows, never miss a leftover (review): Windows never updates
+     `ParentProcessId`, so a process whose stale parent id equals a recycled id in the tree is taken for part of
+     it (`treeOf`); a process started after the second snapshot, during the stop, is not checked. Proposal:
+     count a child only if its `CreationDate` is later than its parent's.
+   - "Not listed" goes through `sessionEntries`, which drops entries without `context.cwd`: a later CLI that lists
+     a session without a turn but without a `cwd` would still pass. Calling `rpc.sessions.list` directly would pin
+     A1 at the level described (review).
+   - Ctrl+C on the test process skips `t.after`.

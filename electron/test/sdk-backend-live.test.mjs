@@ -98,6 +98,7 @@ function treeOf(root) {
 }
 
 const copilotHome = () => process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
+const A1 = "see backlog A1 of 2026-12-03-sdk-live-smoke-deferred.md";
 const NAME = "copilot-relay live smoke test";
 
 test("live: the SDK backend on the real Copilot CLI, without a model request: list, create, options, close, open, delete", { skip: LIVE ? false : "set COPILOT_LIVE_TEST=1 to run it", timeout: 180_000 }, async (t) => {
@@ -161,6 +162,9 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
       } catch (e) {
         console.warn(`[live] could not delete the test's session ${id}: ${e?.message ?? e}`);
       }
+      // the backend counts a refused delete as done when the session is not listed, and a session without a turn
+      // never is (backlog A1): the folder itself says whether it went
+      if (existsSync(path.join(copilotHome(), "session-state", id))) console.warn(`[live] the folder of the test's session ${id} is still in Copilot's session-state`);
     }
     await backend.stopAll().catch(() => {});
     rt.killAllSync();
@@ -214,7 +218,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
 
   // the handle's state (2, 4.5)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true });
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true }, `the capabilities (liveContextTier changes with task 4.2, ${A1})`);
   assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
   assert.equal(handle.busy, false);
   assert.equal(handle.pendingPermissions, 0);
@@ -265,7 +269,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.equal(view.at(-1).currentValue, INHERIT);
 
   // ---- free changes: the tier, the mode and back, the name, the prompt (4.4, 4.5, 6) ----------------------------
-  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true }, "no model yet: the tier goes by a reopen");
+  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true }, `no model yet: the tier goes by a reopen (task 4.2 changes this, ${A1})`);
   assert.equal(handle.liveTier, "default");
   const permsBefore = perms.currentValue;
   for (const value of ["plan", "interactive"]) {
@@ -282,6 +286,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.equal(secondDir.length, 1, "the old prompt folder is gone");
   assert.notEqual(secondDir[0], firstDir[0], "a prompt change is a new folder");
   assert.deepEqual(seen.filter(([k]) => k !== "update"), [], "no notice, permission, exit, tier or busy");
+  assert.deepEqual(updates().filter((u) => /_chunk$|^tool_call|^plan$/.test(u.sessionUpdate)), [], "no content after the free changes: no turn started");
 
   // a session without a turn is not in the list (measured, backlog A1)
   const listed = await backend.listSessions();
@@ -311,6 +316,9 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
     ),
   );
   assert.ok(opened instanceof Error, "Copilot now resumes a session without a turn: check the replay here, see backlog A1 of 2026-12-03-sdk-live-smoke-deferred.md");
+  // the measured refusal only: a resume that fails for another reason (a hang until the start limit, a lost
+  // connection, a regression of the open path) is not this case
+  assert.match(opened.message, /Session not found|no saved events/, `the open failed for another reason than A1: ${opened.message}`);
   assert.equal(backend._openCount(), 0, "no handle of a failed open");
   assert.deepEqual(runDirs(), [], "no prompt folder of a failed open");
   assert.ok(leases.every((l) => l.released), "every lease given back");

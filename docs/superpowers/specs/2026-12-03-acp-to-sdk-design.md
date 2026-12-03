@@ -813,8 +813,9 @@ today.
 `approval` is built from the request: `shell` → `{ kind: "commands", commandIdentifiers }` with the identifiers of
 `promptRequest.commandIdentifiers` (what the runtime says the approval covers **[types]**), else of
 `commands[].identifier` **[run]**; `write` → `{ kind: "write" }`, `read` → `{ kind: "read" }`, `mcp` → `{ kind: "mcp", serverName,
-toolName: <the tool's bare name> }` **[types]**: these three are checked by the live smoke test or a probe run
-before task 3.11 is done. A request with `managedApprovalRequired` offers no session option. Nor does a
+toolName: <the tool's bare name> }` **[types]**: these three need a turn, so the live smoke test (3.32, no model
+request) cannot check them; the opt-in live turns test the owner agreed to (2026-12-04) or a probe run checks them,
+and task 3.11 is done only then. A request with `managedApprovalRequired` offers no session option. Nor does a
 request whose prompt is a `path` or `url` prompt: the types give a session approval no `approval` for those, and
 a `{ kind: "read" }` sent for one path outside the workspace could allow every read (V25). The prompt's own
 `canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
@@ -1025,8 +1026,9 @@ Files the app still reads (never writes) after the cut-over: `events.jsonl` for 
   | a company agent, a company skill with a `mode` | the company account **[company]** | 3.12 and 3.9a "done" on the company account |
   | edits by the Gemini, Grok and MAI families | a cheap run with `--model` | 3.2 only if they use tools not seen yet |
 
-- **Backend tests** use the fake SDK module of Phase 2; the live smoke test (3.32) covers what a double cannot:
-  create, list, options, the three session approvals of section 5, disconnect, delete.
+- **Backend tests** use the fake SDK module of Phase 2; the live smoke test (3.32, no model request) covers what a
+  double cannot: create, list, options, disconnect, delete. The three session approvals of section 5 need a turn:
+  an opt-in live turns test on the cheapest model covers them.
 
 ---
 
