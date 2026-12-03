@@ -36,14 +36,20 @@ export function readInstalled(copilotHome) {
   }
 }
 
+// The Copilot SDK names its bundled runtime (about 200 MB) as optional packages; the broker connects to the installed
+// CLI and never uses it. Leaving optional packages out also leaves out koffi's prebuilt binary, and koffi's install
+// script would then try to build it from source, so install scripts are skipped too (nothing loads koffi on the
+// broker's path). Flags, not a root .npmrc: npm hands an .npmrc on to the scripts it runs, the app's included.
+const NPM_CI = ["ci", "--omit=optional", "--ignore-scripts"];
+
 /** npm for this Node: its npm-cli.js when found, else npm from PATH. */
 export function npmCommand(nodeExe, { platform = process.platform, exists = existsSync } = {}) {
   const win = platform === "win32";
   const p = win ? path.win32 : path.posix;
   const dir = p.dirname(nodeExe);
   const cli = win ? p.join(dir, "node_modules", "npm", "bin", "npm-cli.js") : p.join(dir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js");
-  if (exists(cli)) return { program: nodeExe, args: [cli, "ci"], shell: false };
-  return { program: "npm", args: ["ci"], shell: win };
+  if (exists(cli)) return { program: nodeExe, args: [cli, ...NPM_CI], shell: false };
+  return { program: "npm", args: [...NPM_CI], shell: win };
 }
 
 export async function runRestart(input, fx, onStep = () => {}) {
@@ -131,8 +137,9 @@ export async function runRestart(input, fx, onStep = () => {}) {
     try {
       await fx.run(npm.program, npm.args, { cwd: repo, shell: npm.shell, timeoutMs: LIMITS.npmMs, label: "npm ci" });
     } catch (err) {
-      // npm ci empties node_modules before it installs
-      throw new Error(`${err?.message ?? err} Dependencies may now be incomplete. The running broker is not affected, but it will not start again until this step succeeds.`);
+      // npm ci empties node_modules before it installs: the running broker keeps what it has loaded, but a module it
+      // loads later (a part of the SDK it imports on demand) may be gone
+      throw new Error(`${err?.message ?? err} Dependencies may now be incomplete. The running broker keeps running, but it will not start again until this step succeeds.`);
     }
     const env = { COPILOT_RELAY_PORT: ctx.port, ...(copilotHome ? { COPILOT_HOME: copilotHome } : {}) };
     const args = [path.join(repo, "scripts", "install-extension.mjs"), ...(ctx.noAutostart ? ["--no-autostart"] : [])];

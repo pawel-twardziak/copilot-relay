@@ -13,7 +13,7 @@ import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
 import { copilotEnv, shellLine } from "./copilot-command.mjs";
-import { killTree as nodeKillTree } from "./job-runner.mjs";
+import { killTree as nodeKillTree } from "./kill-tree.mjs";
 
 /** The SDK module: @microsoft/copilot-sdk, or the file $COPILOT_RELAY_SDK_MODULE names (an absolute path; the fake
  *  SDK of electron/test/fixtures/sdk/scripted-sdk.mjs). Not the runtime's default: a caller passes it as `loadSdk`
