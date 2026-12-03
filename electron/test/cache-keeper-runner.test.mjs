@@ -64,7 +64,7 @@ function harness({ settings, facts, retry } = {}) {
   /** Scripts the next read: a checkpoint `cp` expiring `inMs` after the current time. */
   const expiry = (cp, inMs = 5 * MIN) => expiries.push({ expiresAt: clock.t + inMs, checkpointId: cp });
   const states = () => emitted.filter((e) => e.channel === "keeper:state").map((e) => e.payload);
-  const notices = () => emitted.filter((e) => e.channel === "acp:notice").map((e) => e.payload);
+  const notices = () => emitted.filter((e) => e.channel === "session:notice").map((e) => e.payload);
   const phases = () => states().map((p) => p.phase);
   const finish = async (result = PING_OK) => {
     runs.at(-1).resolve(result);

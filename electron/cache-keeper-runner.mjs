@@ -18,7 +18,7 @@ const compactedNotice = (text) => {
  * @param {(id: string) => { busy: boolean, replaying: boolean, contextUsed: number, modelId: string | null, parent: boolean }} deps.facts
  * @param {(id: string, modelId: string | null) => Promise<{ expiresAt: number | null, checkpointId: string | null } | null>} deps.readExpiry
  * @param {(id: string, text: string, kind: "ping" | "compact") => Promise<{ text: string, toolCalled: boolean, error: string | null }>} deps.run
- * @param {(channel: "keeper:state" | "acp:notice", payload: object) => void} deps.emit
+ * @param {(channel: "keeper:state" | "session:notice", payload: object) => void} deps.emit
  * @param {() => number} deps.now
  * @param {(fn: () => void, ms: number) => unknown} deps.setTimer
  * @param {(handle: unknown) => void} deps.clearTimer
@@ -189,11 +189,11 @@ export function createKeeperRunner(deps) {
     try {
       if (!isOpen(id, e)) return;
       if (kind === "compact") {
-        deps.emit("acp:notice", { sessionId: id, text: res.error ? `Automatic compaction failed: ${res.error}` : compactedNotice(res.text) });
+        deps.emit("session:notice", { sessionId: id, text: res.error ? `Automatic compaction failed: ${res.error}` : compactedNotice(res.text) });
         if (current()) e.state = reduce(e.state, { type: "compactEnded" });
         return;
       }
-      if (res.toolCalled) deps.emit("acp:notice", { sessionId: id, text: STOPPED_NOTICE });
+      if (res.toolCalled) deps.emit("session:notice", { sessionId: id, text: STOPPED_NOTICE });
       if (!current()) return;
       if (res.toolCalled || res.error) {
         e.state = reduce(e.state, { type: "notNow" });

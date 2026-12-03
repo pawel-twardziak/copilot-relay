@@ -563,7 +563,7 @@ function attach(sessionId, conn, cwd, relay, link) {
     if (turn) {
       if (u?.sessionUpdate === "agent_message_chunk" && typeof u.content?.text === "string") turn.text += u.content.text;
       if (u?.sessionUpdate === "tool_call") stopKeeperTurn(sessionId, entry, turn);
-      if (!TURN_CONTENT.has(u?.sessionUpdate)) send("acp:update", { sessionId, update: u });
+      if (!TURN_CONTENT.has(u?.sessionUpdate)) send("session:update", { sessionId, update: u });
       return;
     }
     // replayed keep-alive pings and their turns, and the replayed /compact reply line
@@ -571,7 +571,7 @@ function attach(sessionId, conn, cwd, relay, link) {
     // /rename answers with a chat line ("Session renamed to: …"); the new title arrives as session_info_update
     if (entry.renaming && u?.sessionUpdate === "agent_message_chunk") return;
     if (!entry.replaying) entry.chain.update(u); // the reply fallback: live turns only (a keeper turn returned above)
-    send("acp:update", { sessionId, update: u });
+    send("session:update", { sessionId, update: u });
     if (!entry.replaying) tracker.update(sessionId, cwd, u); // a replayed history is not new work
   };
   conn.on("notification", (method, params) => {
@@ -597,7 +597,7 @@ function attach(sessionId, conn, cwd, relay, link) {
     if (entry.parentSessionId) notifyIfUnfocused("A delegated session needs permission", "Open Copilot Sessions to answer.");
     const reqId = `p${++permSeq}`;
     entry.permissions.set(reqId, rpcId);
-    send("acp:permission", { sessionId, reqId, toolCall: params.toolCall, options: params.options });
+    send("session:permission", { sessionId, reqId, toolCall: params.toolCall, options: params.options });
   });
   conn.on("exit", ({ code, signal, stderr }) => {
     tracker.closed(sessionId); // every exit, also of a session the app closed
@@ -612,7 +612,7 @@ function attach(sessionId, conn, cwd, relay, link) {
     heldCache.drop(sessionId);
     usage.forget(sessionId);
     pendingRequests.dropForParent(sessionId);
-    send("acp:exit", { sessionId, code, signal, stderr: stderr?.trim().slice(-800) });
+    send("session:exit", { sessionId, code, signal, stderr: stderr?.trim().slice(-800) });
   });
   return entry;
 }
@@ -711,14 +711,14 @@ const deleting = new Set();
 const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
 const lingering = new Map(); // id -> connection whose Copilot would not exit: may still write the session's files
 
-// replayId: the window's id for this open. Every open ends with acp:replayed for it, sent the way the updates are, so
+// replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
 // failed load.
 handle("sessions:open", async (sessionId, cwd, replayId) => {
   try {
     return await resumeSession(sessionId, cwd);
   } finally {
-    send("acp:replayed", { replayId });
+    send("session:replayed", { replayId });
   }
 });
 
@@ -976,7 +976,7 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
     attachImages: source === "app",
     imagesSupported: conn.init?.agentCapabilities?.promptCapabilities?.image === true,
   });
-  for (const note of notes) send("acp:notice", { sessionId, text: note });
+  for (const note of notes) send("session:notice", { sessionId, text: note });
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
@@ -1059,7 +1059,7 @@ handle("sessions:cancel", async (sessionId) => cancelTurn(sessionId, getOpen(ses
 async function closeEntry(sessionId) {
   const e = open.get(sessionId);
   if (!e) return;
-  // removed from `open` first, so the connection's exit handler stays silent (no acp:exit)
+  // removed from `open` first, so the connection's exit handler stays silent (no session:exit)
   open.delete(sessionId);
   keeper.closed(sessionId); // no timer, no state; a running ping's or compaction's result is dropped
   usage.forget(sessionId);
@@ -1707,7 +1707,7 @@ function liveTierSwitch(sessionId, value) {
         set.then((late) => {
           if (!late || open.get(sessionId) !== entry) return;
           followNativeTier(sessionId, before, late);
-          send("acp:update", { sessionId, update: { sessionUpdate: "config_option_update", configOptions: viewConfig(sessionId, late) } });
+          send("session:update", { sessionId, update: { sessionUpdate: "config_option_update", configOptions: viewConfig(sessionId, late) } });
         }, () => {});
         throw e;
       }));

@@ -25,7 +25,19 @@ test("every kind the window's update switch handles is a kind of the contract", 
   const app = readFileSync(path.join(ROOT, "renderer", "app.js"), "utf8");
   const start = app.indexOf("switch (u.sessionUpdate)");
   assert.ok(start > 0, "the update switch of renderer/app.js was not found");
-  const handled = [...app.slice(start, start + 4000).matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]);
+  // the switch ends with its default branch; what follows are other switches (tool status, kinds of a card)
+  const end = app.indexOf("default:", start);
+  assert.ok(end > start, "the update switch has no default branch any more: tell this test where it ends");
+  const handled = [...app.slice(start, end).matchAll(/case "([a-z_]+)":/g)].map((m) => m[1]);
   assert.ok(handled.length >= 6, `only ${handled.length} cases found`);
   for (const kind of handled) assert.ok(UPDATE_KINDS.has(kind), `renderer handles "${kind}", which is not in session-updates.mjs`);
+  for (const kind of TURN_CONTENT) assert.ok(handled.includes(kind), `the window's switch has no case for "${kind}"`);
+});
+
+test("the window's own list of turn updates is the contract's turn content", () => {
+  const src = readFileSync(path.join(ROOT, "renderer", "ui-state.js"), "utf8");
+  const m = /const TURN_UPDATES = new Set\(\[([^\]]*)\]\)/.exec(src);
+  assert.ok(m, "TURN_UPDATES of renderer/ui-state.js was not found");
+  const kinds = [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
+  assert.deepEqual(kinds.sort(), [...TURN_CONTENT].sort());
 });
