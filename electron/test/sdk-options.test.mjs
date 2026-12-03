@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { CLIENT_NAME, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
+import { CLIENT_NAME, cutName, isLostConnection, NAME_MAX, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
 
 const onEvent = () => {};
 
@@ -40,6 +40,19 @@ test("the prompt folder, the tier, and the name on create only", () => {
   assert.deepEqual(resumed.inference, { contextTier: "default" });
   const bare = sessionOptions({ cwd: "/w", onEvent, create: true, name: "" });
   for (const k of ["instructions", "inference", "name"]) assert.equal(k in bare, false, k);
+  assert.equal(sessionOptions({ cwd: "/w", onEvent, create: true, name: "n".repeat(150) }).name, "n".repeat(100), "cut as rename cuts it");
+});
+
+test("cutName: at most 100 characters, cut rather than refused, no half surrogate pair, no spaces at the cut", () => {
+  assert.equal(NAME_MAX, 100);
+  assert.equal(cutName("  Plain name  "), "Plain name");
+  assert.equal(cutName("x".repeat(100)), "x".repeat(100));
+  assert.equal(cutName("x".repeat(101)), "x".repeat(100));
+  // an emoji across the cut (two UTF-16 units at 99 and 100): its first half goes too
+  assert.equal(cutName("x".repeat(99) + "\u{1F600}tail"), "x".repeat(99));
+  assert.equal(cutName("x".repeat(98) + "\u{1F600}tail"), "x".repeat(98) + "\u{1F600}");
+  assert.equal(cutName("x".repeat(95) + "     after"), "x".repeat(95));
+  for (const v of ["", "   ", null, undefined, 7]) assert.equal(cutName(v), "", String(v));
 });
 
 test("send options: text blocks joined, image blocks as blobs with their file name", () => {

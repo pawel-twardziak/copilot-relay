@@ -53,3 +53,9 @@ test("a new prompt alone goes to the open session live; the restart stays for th
   assert.match(set, /if \(res\?\.applied\) keeper\.activity\(sessionId\);/);
   assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live \}\)/);
 });
+
+test("rename gives back the name as the handle set it; a delegated child is created with its name", () => {
+  assert.match(body('handle("sessions:rename"'), /return slashRename\(sessionId, entry, name\);/);
+  assert.match(body("async function slashRename("), /const set = await entry\.handle\.rename\(name\);\n\s+return typeof set === "string" && set \? set : name;/);
+  assert.match(body("async function createSession("), /name: link\.name,/);
+});

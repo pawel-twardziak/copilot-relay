@@ -7,7 +7,7 @@
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
-// (3.18). The other members exist with honest placeholders that name their task.
+// (3.18), the name (3.14). The other members exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -15,6 +15,7 @@ import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { createTranslator } from "./sdk-events.mjs";
+import { cutName } from "./sdk-options.mjs";
 import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
@@ -724,8 +725,19 @@ class SdkSession extends EventEmitter {
   command() {
     return notBuilt("Running Copilot's slash commands", "3.9a");
   }
-  rename() {
-    return notBuilt("Renaming a session", "3.14");
+  /** The session's name (design 4.4): cut to what the SDK takes, so a long name is shortened, not refused; the
+   *  title arrives as session.title_changed. Resolves the name as set. */
+  async rename(name) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const cut = cutName(name);
+    if (!cut) throw new Error("The name can't be empty.");
+    try {
+      await this.#session.rpc.name.set({ name: cut });
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    return cut;
   }
   compact() {
     return notBuilt("Compacting a session", "3.15");

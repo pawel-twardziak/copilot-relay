@@ -610,6 +610,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     deadline,
     tier: tier ?? effectiveTier(null, loadSettings().contextTier),
     tierOf: sessionTier,
+    name: link.name, // a delegated child is named at its create; the relay's final name follows (createChild)
     promptText: prompt,
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
@@ -963,8 +964,7 @@ handle("sessions:rename", async (sessionId, name) => {
   name = String(name ?? "").replace(/\s+/g, " ").trim();
   if (!name) throw new Error("The name can't be empty.");
   if (name.length > 200) throw new Error("The name is too long (200 characters at most).");
-  await slashRename(sessionId, entry, name);
-  return name;
+  return slashRename(sessionId, entry, name); // the name as set: the SDK handle cuts it to 100 characters
 });
 
 // For the cache keeper /rename is no turn (no model request, no checkpoint): its pause goes on, re-planned once the
@@ -973,7 +973,10 @@ async function slashRename(sessionId, entry, name) {
   await keeper.whenIdle(sessionId);
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    await entry.handle.rename(name); // the reply line of Copilot's /rename stays out of the window
+    // ACP: the reply line of Copilot's /rename stays out of the window. The name as set comes back (the SDK handle
+    // cuts a long one)
+    const set = await entry.handle.rename(name);
+    return typeof set === "string" && set ? set : name;
   } finally {
     if (endPrompt(entry)) {
       entry.relay?.state(false);

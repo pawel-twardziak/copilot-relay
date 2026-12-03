@@ -355,3 +355,24 @@ test("setPrompt: a new folder, the instructions pointed at it, the old one remov
   assert.deepEqual(runDir(), [], "close removes the folder of the prompt set last");
   await assert.rejects(handle.setPrompt("x"), /The session was closed/);
 });
+
+// ---- the name (3.14) --------------------------------------------------------------------------------------------
+
+test("rename: name.set with the name cut to 100 characters, the name as set back, the title from Copilot's event", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.rename("  Renamed  "), "Renamed");
+  assert.deepEqual(s.calls.filter(([c]) => c === "name.set").at(-1)[1], { name: "Renamed" });
+  await rec.wait((k, p) => k === "update" && p.sessionUpdate === "session_info_update" && p.title === "Renamed", 5000, "the title");
+  const long = "L".repeat(150);
+  assert.equal(await handle.rename(long), "L".repeat(100), "shortened, not refused");
+  await assert.rejects(handle.rename("   "), /The name can't be empty\./);
+  await handle.close();
+  await assert.rejects(handle.rename("x"), /The session was closed/);
+});
+
+test("a session created with a name has it from the start, cut as rename cuts it", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s, { name: "child-" + "c".repeat(120) });
+  assert.equal(s.stored(handle.sessionId).starts[0].options.name, ("child-" + "c".repeat(120)).slice(0, 100));
+});
