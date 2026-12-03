@@ -97,16 +97,20 @@ const TOOL_PROMPT = { shell: "commands", write: "write", read: "read", mcp: "mcp
 export function sessionApproval(request, start, promptRequest) {
   if (!request || request.managedApprovalRequired || promptRequest?.managedApprovalRequired) return null;
   if (!TOOL_PROMPT[request.kind] || promptRequest?.kind !== TOOL_PROMPT[request.kind]) return null;
+  // the prompt is the runtime's word on what it will ask: when it says no session approval, there is none
+  const offered = request.canOfferSessionApproval && promptRequest.canOfferSessionApproval !== false;
   switch (request.kind) {
     case "shell": {
-      if (!request.canOfferSessionApproval) return null;
+      if (!offered) return null;
       // the prompt's identifiers are what the runtime asks about; the request's own list is the fallback
       const fromPrompt = Array.isArray(promptRequest.commandIdentifiers) ? promptRequest.commandIdentifiers : null;
       const ids = fromPrompt ?? (Array.isArray(request.commands) ? request.commands : []).map((c) => c?.identifier);
-      return { kind: "commands", commandIdentifiers: ids.filter((id) => typeof id === "string") };
+      const commandIdentifiers = ids.filter((id) => typeof id === "string");
+      // an approval of no command would approve nothing, or something nobody named
+      return commandIdentifiers.length ? { kind: "commands", commandIdentifiers } : null;
     }
     case "write":
-      return request.canOfferSessionApproval ? { kind: "write" } : null;
+      return offered ? { kind: "write" } : null;
     case "read":
       return { kind: "read" };
     case "mcp":

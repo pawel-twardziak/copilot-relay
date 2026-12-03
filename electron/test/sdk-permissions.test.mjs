@@ -422,6 +422,31 @@ describe("the session option follows the prompt the runtime shows (hand-written 
     delete e.data.promptRequest.commandIdentifiers;
     assert.deepEqual(decide(e, {}).approval, { kind: "commands", commandIdentifiers: ["node"] }, "fallback: the request's commands");
   });
+
+  test("shell: no session option for an empty list of identifiers", () => {
+    const { event } = only("permission-shell", "shell")[0];
+    const e = structuredClone(event);
+    e.data.promptRequest.commandIdentifiers = [];
+    const decided = decide(e, {});
+    assert.deepEqual(ids(decided.card), ONCE_REJECT);
+    assert.equal(resultFor(decided, ALLOW_SESSION), null);
+    delete e.data.promptRequest.commandIdentifiers;
+    e.data.permissionRequest.commands = [];
+    assert.deepEqual(ids(decide(e, {}).card), ONCE_REJECT, "nor when the request's own list is empty");
+  });
+
+  test("shell and write: a prompt that offers no session approval wins over the request", () => {
+    for (const { event } of [only("permission-shell", "shell")[0], only("tools-edit", "write")[0]]) {
+      assert.deepEqual(ids(decide(event, {}).card), ONCE_SESSION_REJECT, "the fixture's request offers it");
+      const e = structuredClone(event);
+      e.data.promptRequest.canOfferSessionApproval = false;
+      const decided = decide(e, {});
+      assert.deepEqual(ids(decided.card), ONCE_REJECT, e.data.permissionRequest.kind);
+      assert.equal(resultFor(decided, ALLOW_SESSION), null);
+      delete e.data.promptRequest.canOfferSessionApproval; // a prompt that does not say: the request decides
+      assert.deepEqual(ids(decide(e, {}).card), ONCE_SESSION_REJECT);
+    }
+  });
 });
 
 describe("the card's owner", () => {

@@ -41,7 +41,8 @@ const endsReply = (e) => isRootMessage(e) && !isInjected(e);
 
 /** A skill a slash command invoked: stored right before the command's user.message (section 4.3). One the agent
  *  invoked, or one loaded with an agent, is part of a turn and stays with it. */
-const isCommandSkill = (e) => e?.type === "skill.invoked" && e.data?.trigger !== "agent-invoked" && e.data?.trigger !== "context-load";
+const isCommandSkill = (e) =>
+  e?.type === "skill.invoked" && !e.agentId && e.data?.trigger !== "agent-invoked" && e.data?.trigger !== "context-load";
 
 /** Where a cut before the user.message at `i` starts: before the skill.invoked events right in front of it. Told by
  *  adjacency in the stored list, not by parentId: parentId names the event emitted before, which may be an
@@ -122,14 +123,16 @@ export function cutAt(events, target) {
  * The stored events of a session from the pages of `client.rpc.sessions.readPersistedEvents` (EventsReadResult:
  * { events, cursor, hasMore, cursorStatus }), in the order they were read. A complete snapshot needs every page
  * with cursorStatus "ok" and the last one with hasMore false (rpc.d.ts): anything else throws, so a cut is never
- * made on part of a history.
+ * made on part of a history. The pages must be read forward (the default direction): a backward read gives the
+ * newest page first, and nothing here could tell. A page that says it is the last one before the last is refused.
  */
 export function completeSnapshot(pages) {
   const list = Array.isArray(pages) ? pages : [];
   if (!list.length) throw new Error("The session history was not read: no page.");
-  for (const page of list) {
+  for (const [i, page] of list.entries()) {
     if (page?.cursorStatus !== "ok") throw new Error(`The session history could not be read completely (cursor ${page?.cursorStatus ?? "missing"}). Try again.`);
     if (!Array.isArray(page.events)) throw new Error(`${FORMAT_ERROR} (a page without events)`);
+    if (i < list.length - 1 && page.hasMore === false) throw new Error(`${FORMAT_ERROR} (a page after the last one)`);
   }
   if (list.at(-1).hasMore !== false) throw new Error("The session history was not read to its end. Try again.");
   return list.flatMap((page) => page.events);

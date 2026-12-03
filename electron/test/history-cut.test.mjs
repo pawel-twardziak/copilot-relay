@@ -199,6 +199,9 @@ describe("slash commands, injected messages, keep-alives, bookkeeping (hand-writ
     // a skill without a trigger is taken for a command's
     const bare = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c" }), ev("user.message", { content: "/x" })];
     assert.equal(cutIndex(bare, { ordinal: 2, text: "/x", where: "beforeUser" }), 2);
+    // a sub-agent's skill is part of its task, whatever its trigger
+    const owned = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c" }, { agentId: "sub" }), ev("user.message", { content: "b" })];
+    assert.equal(cutIndex(owned, { ordinal: 2, text: "b", where: "beforeUser" }), 3);
   });
 
   test("an injected message neither counts nor ends the reply; a keep-alive ends it, as in history.mjs", () => {
@@ -266,6 +269,7 @@ describe("completeSnapshot: the pages of readPersistedEvents (EventsReadResult, 
     assert.throws(() => completeSnapshot([page(a, { hasMore: true }), page([], { cursorStatus: "expired" })]), /cursor expired/);
     assert.throws(() => completeSnapshot([page(a, { cursorStatus: undefined })]), /cursor missing/);
     assert.throws(() => completeSnapshot([page(undefined)]), /a page without events/);
+    assert.throws(() => completeSnapshot([page(a), page([])]), /a page after the last one/);
     assert.throws(() => completeSnapshot([]), /no page/);
     assert.throws(() => completeSnapshot(undefined), /no page/);
   });
