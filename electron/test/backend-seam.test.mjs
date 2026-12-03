@@ -134,3 +134,12 @@ test("the guard leaves alone what main.mjs may do", () => {
   ];
   for (const line of allowed) assert.deepEqual(seamViolations(line), [], line);
 });
+
+// Task 1.7: what main refuses during a prompt it also refuses while the handle is busy with a turn the app did not
+// start. main.mjs cannot be loaded in a test, so this reads its text: every refusal with that message asks turnRunning.
+test("every 'wait until Copilot finishes' refusal of main.mjs also reads the handle's busy", () => {
+  assert.match(main, /const turnRunning = \(entry\) => Boolean\(entry\?\.prompting \|\| entry\?\.handle\?\.busy\);/);
+  const refusals = main.split(/\r?\n/).filter((l) => l.includes('"Wait until Copilot finishes this turn."'));
+  assert.equal(refusals.length, 3);
+  for (const l of refusals) assert.match(l, /if \(turnRunning\(/, l.trim());
+});

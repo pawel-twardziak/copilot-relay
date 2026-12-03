@@ -935,7 +935,7 @@ handle("sessions:search", async (query, ids) => {
 handle("sessions:rename", async (sessionId, name) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
-  if (entry.prompting) throw new Error("Wait until Copilot finishes this turn.");
+  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
   name = String(name ?? "").replace(/\s+/g, " ").trim();
   if (!name) throw new Error("The name can't be empty.");
   if (name.length > 200) throw new Error("The name is too long (200 characters at most).");
@@ -1428,10 +1428,14 @@ function cutTarget(target) {
   return { ordinal, text, where };
 }
 
+/** Copilot is writing the session's history: a prompt of the app is in flight, or the backend says Copilot works on
+ *  a turn the app did not start (the handle's `busy`). What must not happen meanwhile asks this. */
+const turnRunning = (entry) => Boolean(entry?.prompting || entry?.handle?.busy);
+
 /** Waits for a running ping or compaction of the cache keeper first: the window shows the session as idle. */
 async function refuseWhilePrompting(sessionId) {
   await keeper.whenIdle(sessionId);
-  if (open.get(sessionId)?.prompting) throw new Error("Wait until Copilot finishes this turn.");
+  if (turnRunning(open.get(sessionId))) throw new Error("Wait until Copilot finishes this turn.");
 }
 
 // how many messages a delete would remove, for the confirm dialog
@@ -1591,7 +1595,7 @@ function liveTierSwitch(sessionId, value) {
  *  close (marked as a history op while it runs, so a delete or another restart is refused meanwhile). */
 function restartGuards(sessionId) {
   const refusal = () => {
-    if (open.get(sessionId)?.prompting) return "Wait until Copilot finishes this turn.";
+    if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";
     if (deleting.has(sessionId)) return "This session is being deleted.";
     if (backend.lingering(sessionId)) return LINGERING;
     if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";
