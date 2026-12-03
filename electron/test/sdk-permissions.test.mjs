@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ALLOW_ONCE, ALLOW_SESSION, REJECT_ONCE, decide, isRelayRequest, resultFor } from "../backend/sdk-permissions.mjs";
+import { createTranslator } from "../backend/sdk-events.mjs";
 import { editPaths } from "../repo-track.mjs";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
@@ -464,5 +465,50 @@ describe("the card's owner", () => {
     const e = { ...structuredClone(event), agentId: "from-event" };
     assert.deepEqual(decide(e, { start }).card.toolCall._meta, { "github.com/copilot": { agentId: "from-event" } });
     assert.deepEqual(decide(e, {}).card.toolCall._meta, { "github.com/copilot": { agentId: "from-event" } });
+  });
+});
+
+// The backend's call (task 3.11): decide(event, { relay, start: translator.start(toolCallId) }). The start comes from
+// the translator's state, in the shape decide reads (the tool.execution_start event's envelope and fields).
+describe("the translator gives decide the start of the request's tool call", () => {
+  const ID = "call_9128de05ff104b1fa7b71b1c030525a1";
+  // fixture mcp with a tool of the relay's own (probe_echo is the probe's, not one of the relay's tools)
+  const relayEvents = (edit = (e) => e) => load("mcp").map((e) => edit(JSON.parse(JSON.stringify(e).replaceAll("probe_echo", "send_message"))));
+  /** Plays the events as the backend does: each through the translator, the request then decided. */
+  function decided(events, relay = true) {
+    const t = createTranslator();
+    for (const e of events) {
+      t.push(e);
+      if (e.type === "permission.requested") return { t, d: decide(e, { relay, start: t.start(e.data.permissionRequest.toolCallId) }) };
+    }
+    throw new Error("no permission request");
+  }
+
+  test("the app's own relay server (source user): relay true, the bare tool name from the start", () => {
+    const { d } = decided(relayEvents());
+    assert.equal(d.relay, true);
+    assert.deepEqual(d.approval, { kind: "mcp", serverName: "relay", toolName: "send_message" });
+    assert.equal(d.card.toolCall._meta, undefined);
+  });
+
+  test("a server named relay from another source, or the relay off: relay false", () => {
+    const project = (e) => (e.type === "tool.execution_start" ? { ...e, data: { ...e.data, mcpConfigSource: "project" } } : e);
+    assert.equal(decided(relayEvents(project)).d.relay, false);
+    assert.equal(decided(relayEvents(), false).d.relay, false);
+  });
+
+  test("a sub-agent's tool: the card carries the owner of the start", () => {
+    // the request without an envelope agentId, so the owner can only come from the start
+    const owned = (e) => (e.type === "tool.execution_start" ? { ...e, agentId: "sub-1" } : e);
+    assert.deepEqual(decided(relayEvents(owned)).d.card.toolCall._meta, { "github.com/copilot": { agentId: "sub-1" } });
+  });
+
+  test("start() keeps no arguments and is null once the tool ended", () => {
+    const events = relayEvents();
+    const { t } = decided(events);
+    assert.deepEqual(t.start(ID), { data: { toolCallId: ID, toolName: "relay-send_message", mcpServerName: "relay", mcpConfigSource: "user", mcpToolName: "send_message" } });
+    for (const e of events.slice(events.findIndex((e) => e.type === "permission.requested") + 1)) t.push(e);
+    assert.equal(t.start(ID), null);
+    assert.equal(t.start("nope"), null);
   });
 });

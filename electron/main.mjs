@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
+import { routePermission } from "./permission-route.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
 import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
@@ -23,7 +24,7 @@ import { TURN_CONTENT } from "./session-updates.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
-import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, isRelayTool, linkCardOf, reloadWarning, resolveConfig, unreportedChildren, withDeadline } from "./delegation.mjs";
+import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, reloadWarning, resolveConfig, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
 import { fallbackNote, neededTool } from "./relay-tools.mjs";
@@ -363,17 +364,23 @@ const START_TIMEOUT_MS = Number(process.env.COPILOT_RELAY_START_TIMEOUT_MS) || 6
 const CHILD_SETUP_TIMEOUT_MS = 30_000; // from the approval until the child's agent and model are set
 const SETUP_TIMEOUT_TEXT = `Copilot did not answer within ${CHILD_SETUP_TIMEOUT_MS / 1000} seconds.`;
 
-// Copilot itself: its processes, its sessions and its session list (see backend/). Main reaches Copilot only through
-// this object and the session handles it gives out.
-const backend = createBackend({ settingsCommand, promptRoot, startTimeoutMs: START_TIMEOUT_MS, setupTimeoutText: SETUP_TIMEOUT_TEXT });
-
-// context/credits/quota figures for the window, debounced per session
-// The live quota comes from a Copilot CLI the runtime starts on demand (one at a time, stopped on quit)
+// The Copilot runtimes, one per command: the sessions' (through the backend) and the live quota's
 // COPILOT_RELAY_SDK_MODULE swaps the SDK for a test double (electron/test/fixtures/sdk/scripted-sdk.mjs), for the
 // UI checks; a packaged app never reads it
 const testSdk = !app.isPackaged && process.env.COPILOT_RELAY_SDK_MODULE;
 if (testSdk) console.log(`[runtime] a test SDK module is in use: ${testSdk}`);
 const runtime = createCopilotRuntime(testSdk ? { loadSdk: () => loadCopilotSdk() } : {});
+
+// Copilot itself: its sessions and its session list (see backend/). Main reaches Copilot only through this object and
+// the session handles it gives out.
+const backend = createBackend({ runtime, settingsCommand, promptRoot, startTimeoutMs: START_TIMEOUT_MS, setupTimeoutText: SETUP_TIMEOUT_TEXT });
+
+/** Stop a handle at once (a failed start, quitting): ACP's kill(), else the SDK handle's close(), which does not
+ *  wait for a process. */
+const stopHandle = (h) => (h.kill ? h.kill() : h.close().catch(() => {}));
+
+// context/credits/quota figures for the window, debounced per session
+// The live quota comes from a Copilot CLI the runtime starts on demand (one at a time, stopped on quit)
 const quota = createQuotaService({
   readLive: () => readLiveQuota({ runtime, command: settingsCommand().command }),
   onChange: (state) => send("quota:update", quotaView(state)),
@@ -510,23 +517,21 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
   // a line for the session's log from the backend (the ACP backend sends none)
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
-  handle.on("permission", ({ reqId, toolCall, options }) => {
+  handle.on("permission", (card) => {
+    const { reqId, toolCall, options } = card;
+    // the relay's own tools run without asking, as with the terminal extension (adopt_session and release_session
+    // too: the app's link card is their approval). Over ACP the tool_call update carries the server-prefixed name
+    // ("relay-send_message"), the permission request only the bare tool name; an SDK card says it itself (`relay`).
+    const title = entry.toolTitles.get(toolCall?.toolCallId) ?? toolCall?.title;
+    const route = routePermission({ keeping: Boolean(entry.keeping), relayOn: Boolean(entry.relay), card, title });
     // in a keeper turn: refused at once, no card and no notification, and the turn is stopped
-    const turn = entry.keeping;
-    if (turn) {
+    if (route.action === "refuse") {
       handle.answerPermission(reqId, null);
-      return stopKeeperTurn(sessionId, entry, turn);
+      return stopKeeperTurn(sessionId, entry, entry.keeping);
     }
     keeper.activity(sessionId);
     if (!entry.replaying) tracker.permission(sessionId, cwd, toolCall); // the start point before the edit runs
-    // the relay's own tools run without asking, as with the terminal extension. The tool_call update carries
-    // the server-prefixed name ("relay-send_message"), the permission request only the bare tool name.
-    const title = entry.toolTitles.get(toolCall?.toolCallId) ?? toolCall?.title;
-    // adopt_session and release_session too: the app's link card is their approval
-    if (entry.relay && isRelayTool(title)) {
-      const opt = options?.find((o) => o.kind === "allow_once");
-      if (opt) return handle.answerPermission(reqId, opt.optionId);
-    }
+    if (route.action === "approve") return handle.answerPermission(reqId, route.optionId);
     if (entry.parentSessionId) notifyIfUnfocused("A delegated session needs permission", "Open Copilot Sessions to answer.");
     send("session:permission", { sessionId, reqId, toolCall, options });
   });
@@ -581,6 +586,7 @@ async function listSessions() {
       for (const x of list) if (x.cwd) knownFolders.add(x.cwd);
     },
   });
+  for (const x of sessions) if (x.cwd) knownFolders.add(x.cwd); // the SDK backend has no pages (and no onPage)
   return { sessions: await addLastActivity(sessions), complete };
 }
 handle("sessions:list", async () => (await listSessions()).sessions);
@@ -614,9 +620,29 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     usage.refresh(handle.sessionId);
     return { sessionId: handle.sessionId, cwd, configOptions: entry.configOptions, entry };
   } catch (e) {
-    handle.kill();
+    dropFailedStart(handle.sessionId, handle);
     throw e;
   }
+}
+
+/** A start that failed: the session leaves `open` again and the handle is stopped. Over ACP the handle's kill()
+ *  also gave an `exit`, whose handler (attach) did this; an SDK handle's close() gives none. Before attach() there is
+ *  no relay client yet (attach starts it); an entry that already left `open` (closed during its replay, or its
+ *  runtime ended) was cleaned by closeEntry or the exit handler. */
+function dropFailedStart(sessionId, handle) {
+  const entry = open.get(sessionId);
+  if (entry?.handle === handle) {
+    entry.relay?.stop();
+    open.delete(sessionId);
+    keeper.closed(sessionId);
+    dropReopenCards(sessionId);
+    dropLinkCards(sessionId);
+    heldCache.drop(sessionId);
+    pendingRequests.dropForParent(sessionId);
+    usage.forget(sessionId);
+    tracker.closed(sessionId);
+  }
+  stopHandle(handle);
 }
 
 handle("sessions:new", async (cwd, own = "", command = "") => {
@@ -676,13 +702,7 @@ async function openSession(sessionId, cwd) {
     if (open.get(sessionId) === entry) usage.refresh(sessionId);
     return { sessionId, cwd, configOptions: viewConfig(sessionId, res.configOptions) };
   } catch (e) {
-    entry.relay?.stop();
-    open.delete(sessionId);
-    keeper.closed(sessionId);
-    dropReopenCards(sessionId);
-    dropLinkCards(sessionId);
-    usage.forget(sessionId);
-    handle.kill();
+    dropFailedStart(sessionId, handle);
     throw e;
   }
 }
@@ -983,6 +1003,7 @@ async function closeEntry(sessionId, { wait = false } = {}) {
   dropLinkCards(sessionId);
   heldCache.drop(sessionId);
   e.relay?.stop();
+  tracker.closed(sessionId); // an SDK handle sends no exit for a close the app asked for
   await e.handle.close({ wait });
   return e.handle;
 }
@@ -1455,7 +1476,7 @@ const LINGERING = "Copilot is still running for this session (it did not exit). 
 
 function refuseWhileDeleting(sessionId) {
   if (deleting.has(sessionId)) throw new Error("This session is being deleted.");
-  if (backend.lingering(sessionId)) throw new Error(LINGERING);
+  if (backend.lingering?.(sessionId)) throw new Error(LINGERING); // ACP only: an SDK session has no process of its own
 }
 
 /** Run a truncate of `sessionId` marked in historyBusy, so a delete of the same session is refused meanwhile
@@ -1476,7 +1497,7 @@ handle("sessions:fork", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
-  const res = backend.fork(sessionId, target);
+  const res = await backend.fork(sessionId, target); // the SDK backend's is a promise
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   keeperOptOut.copy(sessionId, res.sessionId);
@@ -1491,9 +1512,9 @@ handle("sessions:truncate", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   return historyOp(sessionId, async () => {
-    backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
+    await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
     await closeAndWait(sessionId);
-    const { removedUserMessages } = backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
+    const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
     return { removedUserMessages };
   });
@@ -1506,7 +1527,9 @@ handle("sessions:delete", async (sessionId) => {
   if (opening.has(sessionId)) return { refused: "This session is still opening. Try again when it has loaded." };
   if (historyBusy.has(sessionId)) return { refused: "Wait until the delete of a message has finished." };
   if (deleting.has(sessionId)) return { refused: "This session is already being deleted." };
-  if (backend.lingering(sessionId)) return { refused: LINGERING };
+  // task 3.25: until the SDK backend's delete is built, refuse before anything is cancelled or closed
+  if (backend.unbuilt?.delete) return { refused: backend.unbuilt.delete };
+  if (backend.lingering?.(sessionId)) return { refused: LINGERING };
   // an entry that isn't a plain session dir (a file, a link) can't be deleted here: say so before closing anything
   try {
     sessionDir(sessionId);
@@ -1581,7 +1604,9 @@ function followNativeTier(sessionId, now) {
 function liveTierSwitch(sessionId, value) {
   const entry = open.get(sessionId);
   const tier = effectiveTier(value, loadSettings().contextTier);
-  if (!entry || !entry.handle.canSetContextTier(tier)) return null;
+  // the SDK handle has no canSetContextTier: its capabilities say whether a live switch exists now
+  const live = entry && (entry.handle.canSetContextTier ? entry.handle.canSetContextTier(tier) : entry.handle.capabilities.liveContextTier);
+  if (!live) return null;
   return async () => {
     keeper.activity(sessionId); // another context window has no fresh cache entry: the keeper waits for a turn
     historyBusy.add(sessionId); // as a restart: a delete or another restart is refused meanwhile
@@ -1601,7 +1626,7 @@ function restartGuards(sessionId) {
   const refusal = () => {
     if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";
     if (deleting.has(sessionId)) return "This session is being deleted.";
-    if (backend.lingering(sessionId)) return LINGERING;
+    if (backend.lingering?.(sessionId)) return LINGERING;
     if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";
     if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";
     return null;
@@ -1679,7 +1704,7 @@ handle("settings:set", async (s) => {
   // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text
   saveSettings(applyPromptSettings(next, s));
   keeper.replan();
-  backend.settingsChanged(); // the next list starts Copilot with the new command
+  backend.settingsChanged?.(); // ACP: the next list starts Copilot with the new command (the SDK backend asks Settings at each list)
   return true;
 });
 
@@ -2135,7 +2160,7 @@ function killAll() {
   });
   for (const [sessionId, { handle, relay }] of open) {
     relay?.stop();
-    handle.kill();
+    stopHandle(handle);
     keeper.closed(sessionId);
   }
   open.clear();
@@ -2212,7 +2237,7 @@ if (!app.requestSingleInstanceLock()) {
         { role: "windowMenu" },
       ]),
     );
-    backend.purgeDeleted(); // what an earlier delete could not remove (the first list waits for it briefly)
+    backend.purgeDeleted?.(); // ACP: what an earlier delete could not remove (the first list waits for it briefly)
     createWindow();
     refreshLinks(); // a broker that is not up yet: the first registration fetches them again
     try {
@@ -2235,7 +2260,7 @@ if (!app.requestSingleInstanceLock()) {
   let promptsAwaited = false;
   app.on("will-quit", (e) => {
     if (promptsAwaited) return;
-    const exits = backend.waitForExits(3500); // null: no process with a prompt folder is left
+    const exits = backend.waitForExits?.(3500) ?? null; // null: no process with a prompt folder is left (the SDK backend removes its folders itself)
     if (!exits && !runtimeStopPending) return;
     promptsAwaited = true;
     e.preventDefault();

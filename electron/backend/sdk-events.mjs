@@ -122,7 +122,7 @@ export function createTranslator() {
   let replay = false;
   const streamedMessages = new Map(); // message id -> owner: its deltas were translated, its final event has not come
   const streamedReasoning = new Map(); // the same for reasoning ids
-  const tools = new Map(); // toolCallId -> { toolName, kind, owner, mcpServerName, mcpConfigSource, task, subagent, running, completed }
+  const tools = new Map(); // toolCallId -> { toolName, kind, owner, mcpServerName, mcpConfigSource, mcpToolName, task, subagent, running, completed }
   const recent = new Set(); // "m:<id>", "r:<id>", "t:<id>" of what ended lately
 
   // an event without an id is never remembered: it cannot be told from another one
@@ -224,6 +224,7 @@ export function createTranslator() {
           owner,
           mcpServerName: d.mcpServerName ?? null,
           mcpConfigSource: d.mcpConfigSource ?? null,
+          mcpToolName: d.mcpToolName ?? null,
           task: isTaskInput(d.arguments),
           subagent: null,
           running: false,
@@ -324,6 +325,16 @@ export function createTranslator() {
     tool(toolCallId) {
       const tool = tools.get(toolCallId);
       return tool ? { ...tool } : null;
+    },
+    /** The start of a tool call in the shape sdk-permissions.mjs `decide` reads as `context.start` (the
+     *  tool.execution_start event's envelope and the fields it compares), made from this state: never its arguments.
+     *  null once the tool ended. */
+    start(toolCallId) {
+      const tool = tools.get(toolCallId);
+      if (!tool || tool.completed) return null;
+      const data = { toolCallId, toolName: tool.toolName, mcpServerName: tool.mcpServerName, mcpConfigSource: tool.mcpConfigSource, mcpToolName: tool.mcpToolName };
+      for (const k of Object.keys(data)) if (data[k] == null) delete data[k];
+      return { ...(tool.owner ? { agentId: tool.owner } : {}), data };
     },
     /** The sizes of the state, for tests. */
     stats: () => ({ messages: streamedMessages.size, reasoning: streamedReasoning.size, tools: tools.size, recent: recent.size }),

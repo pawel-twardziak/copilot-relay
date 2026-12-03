@@ -36,7 +36,10 @@ What is open:
      notice.
    - The Context select of main shows `pending?.params.contextTier ?? liveTier` (`context-tier.mjs`,
      `withContextOption` has no parameter for it yet).
-   - Permissions: `decide(event, { start: translator.tool(toolCallId) })`; the handle's `permission` event carries
+   - Permissions: `decide(event, { relay: <the session has the relay>, start: translator.start(toolCallId) })`
+     (`start()` gives the start in the event shape `decide` reads; `tool()` is the translator's flat record, which
+     `decide` cannot read: the card would lose its owner and `relay` would always be false); the handle's
+     `permission` event carries
      `relay`; main refuses during a keeper turn first, then answers a card marked `relay: true` with `allow_once`
      when the relay is on, and its title rule (`isRelayTool(title)`) approves nothing on this path.
    - History cut: the stored events are read with `sessions.readPersistedEvents`, forward, every page given to

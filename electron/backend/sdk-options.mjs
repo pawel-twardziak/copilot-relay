@@ -1,0 +1,81 @@
+// The shapes of the SDK backend's calls (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md, sections 4.1 and
+// 4.2): the options of a session's create and resume, a prompt's send() options from today's ACP content blocks, and
+// the session list's entries. Pure: no SDK, no I/O.
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { RELAY_SERVER } from "./sdk-permissions.mjs";
+
+export const CLIENT_NAME = "copilot-relay-desktop";
+
+/** Every permission request is decided from its permission.requested event and answered by RPC (section 5): the
+ *  handler only keeps the runtime from failing the tool at once, which it does when no handler is registered. */
+const noResult = () => ({ kind: "no-result" });
+
+/**
+ * The options of `client.createSession` (`create: true`) or `client.resumeSession`. `relay` is the relay's MCP
+ * server ({ url, headers }) or null when the relay is off; `promptDir` the session's prompt folder or null; `tier`
+ * the session's stored context tier; `name` is passed on create only. No `model` (a new session runs on the
+ * account's default, as an ACP session does) and no `interaction` handler (parity scope, section 4.1).
+ */
+export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, create = false }) {
+  const options = {
+    clientName: CLIENT_NAME,
+    workingDirectory: cwd,
+    enableConfigDiscovery: true,
+    events: { streaming: true, includeSubAgentStreamingEvents: true, onEvent },
+    permissions: { onRequest: noResult },
+  };
+  // the server is always named "relay": the permission rules know the app's own server by that name (section 5)
+  if (relay) options.mcp = { servers: { [RELAY_SERVER]: { type: "http", url: relay.url, headers: { ...(relay.headers ?? {}) }, tools: ["*"] } } };
+  if (promptDir) options.instructions = { directories: [promptDir] };
+  if (tier) options.inference = { contextTier: tier };
+  if (create && typeof name === "string" && name) options.name = name;
+  return options;
+}
+
+/** The file name of an image block's uri, for the attachment's displayName; undefined when it has none. */
+function displayNameOf(uri) {
+  if (typeof uri !== "string" || !uri) return undefined;
+  try {
+    return path.basename(uri.startsWith("file:") ? fileURLToPath(uri) : uri) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `session.send` options from today's ACP content blocks (main's promptBlocks): the text blocks joined into
+ * `prompt`, each image block a blob attachment. A block of another type throws: nothing of a prompt is dropped
+ * without a word.
+ */
+export function sendOptions(blocks) {
+  const texts = [];
+  const attachments = [];
+  for (const b of Array.isArray(blocks) ? blocks : []) {
+    if (b?.type === "text" && typeof b.text === "string") texts.push(b.text);
+    else if (b?.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+      const displayName = displayNameOf(b.uri);
+      attachments.push({ type: "blob", data: b.data, mimeType: b.mimeType, ...(displayName ? { displayName } : {}) });
+    } else throw new Error(`A prompt block of type ${b?.type ?? typeof b} cannot be sent to Copilot.`);
+  }
+  return { prompt: texts.join("\n\n"), ...(attachments.length ? { attachments } : {}) };
+}
+
+/** `rpc.sessions.list` entries as the sidebar reads them; entries without a folder are left out, as today. */
+export function sessionEntries(sessions) {
+  const out = [];
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    const cwd = s?.context?.cwd;
+    if (typeof s?.sessionId !== "string" || typeof cwd !== "string" || !cwd) continue;
+    const updated = s.modifiedTime instanceof Date ? s.modifiedTime.toISOString() : s.modifiedTime;
+    out.push({ sessionId: s.sessionId, cwd, title: s.name || s.summary || "", updatedAt: updated ?? null });
+  }
+  return out;
+}
+
+/** A failed call whose connection to the runtime is gone (the fake SDK's and vscode-jsonrpc's words): the lease is
+ *  told with lost(). An answer of the runtime (a refusal, "Session not found") is not one. */
+export function isLostConnection(error) {
+  if (error?.code === "ECONNRESET" || error?.code === "EPIPE") return true;
+  return /connection is disposed|client not connected|connection (?:got )?(?:closed|lost)|socket hang up|ECONNRESET|EPIPE/i.test(String(error?.message ?? ""));
+}
