@@ -3,14 +3,23 @@
 // answers a message id at once and the end of the turn has to be read from the event stream. This module holds
 // every rule of that reading; the backend only feeds it calls and events. It is pure: no I/O, no timers, no SDK.
 //
-// A prompt is "sending" until its user.message or send()'s answer, "waiting" until its root user.message arrives,
-// "running" after it, and "settled" once. The backend gives every prompt a clientTurnId and passes it to send();
-// the runtime repeats it in the prompt's user.message, which is how a message is known to be ours whether send()
-// has answered or not. Prompts that run as one turn of the runtime (the first one and the steering messages that
-// joined it) share a run; a run settles all its prompts the same way.
+// A prompt is "queued" in the backend's send chain (one send() at a time), "sending" until its user.message or
+// send()'s answer, "waiting" until its root user.message arrives, "running" after it, and "settled" once. The
+// backend gives every prompt a clientTurnId and passes it to send(); the runtime repeats it in the prompt's
+// user.message, which is how a message is known to be ours whether send() has answered or not. Prompts that run as
+// one turn of the runtime (the first one and the steering messages that joined it) share a run; a run settles all
+// its prompts the same way.
+//
+// What the backend must know:
+// - Only live events go to event(). A replayed history (getEvents()) has no idle events, so busy would stay on.
+// - For every sending() that returned true, exactly one of sent() and sendFailed() follows. A second call is
+//   ignored.
+// - cancel() calls cancelling() first. It may bound its wait for the send() under way: that send() settles its
+//   prompt "cancelled" whenever it fails later, and a late answer is handled like any answer.
 
 const CLOSED_TEXT = "The session was closed.";
 const NOT_RUN_TEXT = "Copilot did not run this message.";
+const NO_ECHO_TEXT = "Copilot did not repeat the clientTurnId of a message; its turn was found by the message id.";
 
 /**
  * `onSettle(prompt, outcome)`: called exactly once per prompt, `outcome` is `{ result: "end_turn" | "cancelled" }`
@@ -23,6 +32,11 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   const byTurn = new Map(); // clientTurnId -> record
   const byId = new Map(); // message id -> record, kept after settling so that an error naming it is known as ours
   const held = new Map(); // message id -> { error, idlePassed }: errors that may name the prompt of an unanswered send()
+  // A runtime that does not repeat clientTurnId: plain messages taken for another client's while a send() of ours
+  // was unanswered, by message id. send()'s answer may show that one of them was ours.
+  const unclaimed = new Map(); // message id -> { stopped, error, ended }
+  let foreign = null; // the entry of `unclaimed` whose turn runs now
+  let echoMissed = false; // the notice about a missing echo was given
   let unanswered = 0;
   let running = null; // the run of the runtime's current turn, when it is ours
   let work = false; // the runtime works on a turn that is not ours (a root turn event while nothing of ours ran)
@@ -67,6 +81,20 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   /** A waiting prompt with a kept error never starts (its turn could not run), unless the runtime may go on. */
   const cannotStart = (rec) => waiting(rec) && rec.error && !rec.error.eligibleForAutoSwitch;
 
+  function noEcho() {
+    if (echoMissed) return;
+    echoMissed = true;
+    onNotice(NO_ECHO_TEXT);
+  }
+
+  /** The turn of another client's message has ended (an idle, or the runtime went on to the next message). */
+  function endForeign(aborted) {
+    if (!foreign) return;
+    if (aborted) foreign.stopped = true;
+    foreign.ended = true;
+    foreign = null;
+  }
+
   function learnId(rec, messageId) {
     if (!messageId || rec.messageId === messageId) return;
     rec.messageId = messageId;
@@ -85,6 +113,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     let run = steering ? running : null;
     if (!run) {
       if (running) settleRun(running); // the runtime went on to the next message
+      endForeign(false);
       run = running = { prompts: [], stopped: false, error: null };
     }
     run.prompts.push(rec);
@@ -94,21 +123,34 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     rec.error = null;
   }
 
+  /** A message that is not a prompt in flight: the runtime went on, and the turn that starts is not ours. */
+  function otherClient(data) {
+    if (running) settleRun(running);
+    endForeign(false);
+    work = true;
+    if (!data.clientTurnId && data.messageId && unanswered > 0) {
+      foreign = { stopped: false, error: null, ended: false };
+      unclaimed.set(data.messageId, foreign);
+    }
+  }
+
   function userMessage(data) {
     const steering = data.delivery === "steering";
     // An older runtime does not repeat clientTurnId: then only send()'s answer can name the message.
     const rec = data.clientTurnId ? byTurn.get(data.clientTurnId) : byId.get(data.messageId);
-    if (rec) {
-      if (rec.state === "settled" || rec.state === "running") return;
+    // a queued prompt has not been sent: the runtime cannot have its message
+    if (rec && rec.state !== "settled" && rec.state !== "queued") {
+      if (rec.state === "running") return;
+      if (!data.clientTurnId) noEcho();
       learnId(rec, data.messageId);
       if (rec.state !== "settled") start(rec, steering);
       return;
     }
     // A message the runtime injected (a skill's text, an autopilot continuation) or a steering one belongs to the
-    // turn that runs. Any other is another client's: the runtime went on, and that turn is not ours.
+    // turn that runs. Any other is another client's, also one of a prompt that has settled already (its send()
+    // failed, or a clear took it): its turn is nobody's prompt now.
     if (steering || data.source || data.isAutopilotContinuation) return;
-    if (running) settleRun(running);
-    work = true;
+    otherClient(data);
   }
 
   function sessionError(data) {
@@ -124,6 +166,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
       else onNotice(error.message);
       return;
     }
+    if (unclaimed.has(id) && unanswered > 0) return keep(unclaimed.get(id), error);
     if (unanswered > 0) {
       if (held.has(id)) onNotice(error.message);
       else held.set(id, { error, idlePassed: false });
@@ -156,7 +199,9 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
         }
         break;
       case "abort":
-        if (running) running.stopped = true; // text keeps arriving after a Stop: nothing settles yet
+        // text keeps arriving after a Stop: nothing settles yet
+        if (running) running.stopped = true;
+        else if (foreign) foreign.stopped = true;
         break;
       case "assistant.idle":
         work = false;
@@ -164,6 +209,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
           if (data.aborted) running.stopped = true;
           settleRun(running);
         }
+        endForeign(data.aborted);
         for (const rec of [...live]) if (cannotStart(rec)) settle(rec, outcomeOf(rec.error, false));
         idlePassed();
         break;
@@ -177,10 +223,12 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
           if (data.aborted) running.stopped = true;
           settleRun(running);
         }
+        endForeign(data.aborted);
         // an autopilot idle may be a boundary of a run that goes on: its waiting prompts may still come
         if (data.mode !== "autopilot")
           for (const rec of [...live]) if (waiting(rec)) settle(rec, rec.error ? outcomeOf(rec.error, false) : { error: new Error(NOT_RUN_TEXT) });
         idlePassed();
+        if (unanswered === 0) dropUnclaimed();
         break;
       default:
         return;
@@ -188,18 +236,27 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     updateBusy();
   }
 
+  /** Nothing of ours can claim them any more; an error kept for one was another client's. */
+  function dropUnclaimed() {
+    for (const f of unclaimed.values()) if (f.error) onNotice(f.error.message);
+    unclaimed.clear();
+    foreign = null;
+  }
+
   /**
-   * A prompt, taken right before session.send(). `clientTurnId` is the id the backend passes to send(); without
-   * one, the prompt's user.message is found by the message id send() answers.
+   * A prompt in the backend's send chain, made when prompt() is called. `clientTurnId` is the id the backend will
+   * pass to send(); it must be new. Without one, the prompt's user.message is found by the message id send()
+   * answers (an older runtime).
    */
-  function sending(clientTurnId) {
+  function queued(clientTurnId) {
+    if (clientTurnId && byTurn.has(clientTurnId)) throw new Error(`clientTurnId ${clientTurnId} is in use already`);
     let resolve, reject;
     const result = new Promise((res, rej) => {
       resolve = res;
       reject = rej;
     });
     result.catch(() => {}); // the backend returns it; a test that only watches onSettle must not see it unhandled
-    const rec = { state: "sending", answered: false, cancelOnFail: false, messageId: null, run: null, error: null, interrupts: running, resolve, reject };
+    const rec = { state: "queued", answered: false, cancelOnFail: false, messageId: null, run: null, error: null, interrupts: null, midTurn: false, resolve, reject };
     rec.token = {
       clientTurnId: clientTurnId ?? null,
       get messageId() {
@@ -208,19 +265,37 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
       get state() {
         return rec.state;
       },
-      midTurn: Boolean(running),
+      /** A prompt of the backend was running when this one was sent: the backend sends with mode "enqueue". */
+      get midTurn() {
+        return rec.midTurn;
+      },
       result,
     };
     recs.set(rec.token, rec);
     live.add(rec);
-    if (closed) {
-      rec.answered = true;
-      settle(rec, { error: closed });
-      return rec.token;
-    }
     if (clientTurnId) byTurn.set(clientTurnId, rec);
-    unanswered++;
+    if (closed) settle(rec, { error: closed });
     return rec.token;
+  }
+
+  /**
+   * The chain sends `token` now: call it right before session.send(). It answers false when the prompt is no
+   * longer queued (a cancel or the close settled it): then the backend sends nothing. A clientTurnId (or nothing)
+   * instead of a token is queued() and sending() in one, and answers the token.
+   */
+  function sending(token) {
+    if (!recs.has(token)) {
+      const made = queued(token);
+      sending(made);
+      return made;
+    }
+    const rec = recs.get(token);
+    if (rec.state !== "queued") return false;
+    rec.state = "sending";
+    rec.interrupts = running;
+    rec.midTurn = Boolean(running);
+    unanswered++;
+    return true;
   }
 
   /** The answer has come (or the send failed): an error still held names no prompt of ours. */
@@ -232,11 +307,27 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     held.clear();
   }
 
+  /** A message taken for another client's was this prompt's (a runtime without the echo). */
+  function claim(rec, f) {
+    noEcho();
+    if (!f.ended && f === foreign) {
+      foreign = null;
+      rec.state = "running";
+      rec.run = running = { prompts: [rec], stopped: f.stopped, error: f.error };
+    } else settle(rec, outcomeOf(f.error, f.stopped));
+  }
+
   function sent(token, messageId) {
     const rec = recs.get(token);
-    if (!rec || rec.answered) return;
+    if (!rec || rec.state === "queued" || rec.answered) return;
     if (rec.state === "sending") rec.state = "waiting";
-    if (!closed && rec.state !== "settled") learnId(rec, messageId);
+    if (!closed && rec.state === "waiting" && unclaimed.has(messageId)) {
+      const f = unclaimed.get(messageId);
+      unclaimed.delete(messageId);
+      rec.messageId = messageId;
+      byId.set(messageId, rec);
+      claim(rec, f);
+    } else if (!closed && rec.state !== "settled") learnId(rec, messageId);
     else if (messageId) byId.set(messageId, rec);
     answered(rec);
     updateBusy();
@@ -245,7 +336,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   /** send() threw: the prompt rejects, or settles "cancelled" when a cancel cut it off. */
   function sendFailed(token, error) {
     const rec = recs.get(token);
-    if (!rec || rec.answered) return;
+    if (!rec || rec.state === "queued" || rec.answered) return;
     // a message the runtime already took runs on; its turn settles it
     if (rec.state === "sending") settle(rec, rec.cancelOnFail ? { result: "cancelled" } : { error: error instanceof Error ? error : new Error(String(error)) });
     answered(rec);
@@ -253,11 +344,15 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   }
 
   /**
-   * cancel() started (section 4.2). The send() under way may be cut off by the clear or the abort; when it fails
-   * its prompt settles "cancelled". A send() started later is not this cancel's.
+   * cancel() started (section 4.2): the prompts still queued in the chain settle "cancelled" at once. The send()
+   * under way may be cut off by the clear or the abort; when it fails its prompt settles "cancelled". A send()
+   * started later is not this cancel's.
    */
   function cancelling() {
-    for (const rec of live) if (!rec.answered) rec.cancelOnFail = true;
+    for (const rec of [...live]) {
+      if (rec.state === "queued") settle(rec, { result: "cancelled" });
+      else if (!rec.answered) rec.cancelOnFail = true;
+    }
   }
 
   /** queue.clear() answered: the runtime no longer has the waiting prompts. */
@@ -273,6 +368,8 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     running = null;
     work = false;
     held.clear();
+    unclaimed.clear();
+    foreign = null;
     for (const rec of [...live]) settle(rec, { error: closed });
     updateBusy();
   }
@@ -284,6 +381,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   }
 
   return {
+    queued,
     sending,
     sent,
     sendFailed,
@@ -296,11 +394,11 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     get running() {
       return running?.prompts[0]?.token ?? null;
     },
-    /** Prompts not settled yet, those whose send() is unanswered included. */
+    /** Prompts not settled yet, queued ones and those whose send() is unanswered included. */
     get inFlight() {
       return live.size;
     },
-    /** Prompts whose send() has neither answered nor failed (settled ones included: their send is still under way). */
+    /** Sends under way: sending() returned true and neither sent() nor sendFailed() followed yet. */
     get unanswered() {
       return unanswered;
     },

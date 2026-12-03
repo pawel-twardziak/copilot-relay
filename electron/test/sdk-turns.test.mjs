@@ -14,6 +14,7 @@ const load = (name) =>
   fs.readFileSync(path.join(dir, `${name}.jsonl`), "utf8").split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
 
 const NOT_RUN = "Copilot did not run this message.";
+const NO_ECHO = "Copilot did not repeat the clientTurnId of a message; its turn was found by the message id.";
 
 /** The id of the root user message whose text starts with `text`. */
 function userId(events, text) {
@@ -58,8 +59,10 @@ function playFixture(events, prompts) {
     log.step = i;
     for (const p of prompts) {
       if (p.at === i) {
-        tokens[p.name] = turns.sending(`ct-${p.name}`);
+        // prompt() makes the token, the send chain sends it (at once here: one send at a time held in every run)
+        tokens[p.name] = turns.queued(`ct-${p.name}`);
         names.set(tokens[p.name], p.name);
+        assert.equal(turns.sending(tokens[p.name]), true);
       }
       if ((p.answerAt ?? p.at) === i) turns.sent(tokens[p.name], p.id);
     }
@@ -286,16 +289,24 @@ const sub = (e) => ({ ...e, agentId: "sub-agent-1" });
 /**
  * Runs steps: an event object, or an operation: `["send", name, id]` (sending and answer), `["sending", name]`,
  * `["sendingNoTurn", name]` (no clientTurnId), `["sent", name, id]`, `["fail", name, text]`, `["cancelling"]`,
- * `["clear"]`, `["close", text?]`, `["check", fn]`. Settles, notices and busy changes are recorded with the index
+ * `["clear"]`, `["close", text?]`, `["check", fn]`, `["queue", name]` (queued() only), `["chain", name]`
+ * (sending() of a queued prompt; what it answered is in `log.chain[name]`). `["send"]` and `["sending"]` use
+ * sending()'s short form, queued and sending in one. Settles, notices and busy changes are recorded with the index
  * of the step.
  */
 function run(steps) {
   const { turns, log, names } = recorder();
   const p = {};
+  log.chain = {};
   steps.forEach((step, i) => {
     log.step = i;
     if (!Array.isArray(step)) return turns.event(step);
     const [op, a, b] = step;
+    if (op === "queue") {
+      p[a] = turns.queued(`t-${a.toLowerCase()}`);
+      names.set(p[a], a);
+    }
+    if (op === "chain") log.chain[a] = turns.sending(p[a]);
     if (op === "sending" || op === "send" || op === "sendingNoTurn") {
       p[a] = turns.sending(op === "sendingNoTurn" ? undefined : `t-${a.toLowerCase()}`);
       names.set(p[a], a);
@@ -365,15 +376,168 @@ describe("the order of send()'s answer and the user.message (matched by clientTu
     await assert.rejects(p.B.result, { message: "no model", errorType: "query" });
   });
 
-  test("an older runtime without the echo: the user.message is matched by the id send() answered", () => {
-    const { settled } = run([["sendingNoTurn", "A"], ["sent", "A", "a"], old("a"), idle()]);
-    assert.deepEqual(settled, { A: { at: 3, result: "end_turn" } });
+  test("an older runtime without the echo: the user.message is matched by the id send() answered, with one notice", () => {
+    const { settled, log } = run([["sendingNoTurn", "A"], ["sent", "A", "a"], old("a"), idle(), ["sendingNoTurn", "B"], ["sent", "B", "b"], old("b"), idle()]);
+    assert.deepEqual(settled, { A: { at: 3, result: "end_turn" }, B: { at: 7, result: "end_turn" } });
+    assert.deepEqual(log.notices, [{ at: 2, text: NO_ECHO }], "one notice, the first time");
+  });
+});
+
+describe("a runtime without the echo, the user.message before the answer", () => {
+  test("the turn still runs at the answer: the prompt takes it over, busy ends", () => {
+    const { settled, log } = run([
+      ["sendingNoTurn", "A"],
+      old("a"),
+      message(),
+      ["check", (t) => (assert.equal(t.busy, true), assert.equal(t.running, null))],
+      ["sent", "A", "a"],
+      ["check", (t, p) => (assert.equal(t.running, p.A), assert.equal(p.A.state, "running"))],
+      idle(),
+    ]);
+    assert.deepEqual(log.busy, [[1, true], [4, false]]);
+    assert.deepEqual(settled, { A: { at: 6, result: "end_turn" } });
+    assert.deepEqual(log.notices, [{ at: 4, text: NO_ECHO }]);
   });
 
-  test("an older runtime, the user.message before the answer: taken for another client's, the prompt does not hang", () => {
-    const { settled, log } = run([["sendingNoTurn", "A"], old("a"), ["sent", "A", "a"], idle(), sessionIdle()]);
-    assert.deepEqual(log.busy, [[1, true], [3, false]]);
+  test("the turn took an abort before the answer and still runs: the prompt takes it over stopped", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("a"), abort(), ["sent", "A", "a"], idle()]);
+    assert.deepEqual(settled, { A: { at: 4, result: "cancelled" } });
+  });
+
+  test("the turn ended before the answer: the prompt resolves at the answer", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("a"), message(), idle(), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 4, result: "end_turn" } });
+  });
+
+  test("… cancelled when the turn was aborted", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("a"), abort(), idle(true), sessionIdle(true), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 5, result: "cancelled" } });
+  });
+
+  test("… cancelled when its idle said aborted, with no abort event", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("a"), idle(true), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 3, result: "cancelled" } });
+  });
+
+  test("… ended because a prompt of ours started after it: the prompt resolves at the answer, ours keeps running", () => {
+    const { settled } = run([
+      ["sendingNoTurn", "A"],
+      old("a"),
+      ["send", "B", "b"],
+      um("b", "queued"),
+      ["sent", "A", "a"],
+      ["check", (t, p) => assert.equal(t.running, p.B)],
+      idle(),
+    ]);
+    assert.deepEqual(settled, { A: { at: 4, result: "end_turn" }, B: { at: 6, result: "end_turn" } });
+  });
+
+  test("… rejected with the error kept for that message id", () => {
+    const { settled, log } = run([["sendingNoTurn", "A"], old("a"), error("a", "no model"), idle(), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 4, error: "no model" } });
+    assert.deepEqual(log.notices, [{ at: 4, text: NO_ECHO }]);
+  });
+
+  test("a message that nobody claims: its kept error is a notice when the ids are dropped at session.idle", () => {
+    const { settled, log } = run([["sendingNoTurn", "A"], old("x"), error("x", "theirs"), ["sent", "A", "a"], idle(), sessionIdle()]);
+    assert.deepEqual(settled, { A: { at: 5, error: NOT_RUN } });
+    assert.deepEqual(log.notices, [{ at: 5, text: "theirs" }]);
+  });
+
+  test("the ids are dropped at a session.idle with no send unanswered, and kept while one is", () => {
+    // kept: the session.idle comes while A's send() is unanswered
+    const kept = run([["sendingNoTurn", "A"], old("a"), idle(), sessionIdle(), ["sent", "A", "a"]]);
+    assert.deepEqual(kept.settled, { A: { at: 4, result: "end_turn" } });
+    // dropped: B's message, then a session.idle with nothing unanswered; B's late id no longer claims it
+    const dropped = run([["sendingNoTurn", "A"], old("b"), ["sent", "A", "a"], sessionIdle(), ["sendingNoTurn", "B"], ["sent", "B", "b"], sessionIdle()]);
+    assert.deepEqual(dropped.settled, { A: { at: 3, error: NOT_RUN }, B: { at: 6, error: NOT_RUN } });
+  });
+
+  test("a message with a clientTurnId that is not ours is never claimed by message id", () => {
+    const { settled } = run([["sendingNoTurn", "A"], um("a", "idle", { clientTurnId: "t-someone" }), idle(), ["sent", "A", "a"], sessionIdle()]);
     assert.deepEqual(settled, { A: { at: 4, error: NOT_RUN } });
+  });
+});
+
+describe("queued prompts (the backend's send chain)", () => {
+  test("a queued prompt is in flight, has no send under way, and is sent by sending(p)", () => {
+    const { settled } = run([
+      ["queue", "A"],
+      ["check", (t, p) => (assert.equal(p.A.state, "queued"), assert.equal(t.inFlight, 1), assert.equal(t.unanswered, 0))],
+      um("a"),
+      ["check", (t, p) => assert.equal(p.A.state, "queued", "a queued prompt has not been sent: its id is unknown to the runtime")],
+      ["chain", "A"],
+      ["check", (t, p, log) => (assert.equal(log.chain.A, true), assert.equal(p.A.state, "sending"), assert.equal(t.unanswered, 1))],
+      ["sent", "A", "a"],
+      um("a"),
+      idle(),
+    ]);
+    assert.deepEqual(settled, { A: { at: 8, result: "end_turn" } });
+  });
+
+  test("midTurn is read when the chain sends, not when prompt() queued it", () => {
+    run([
+      ["queue", "B"],
+      ["send", "A", "a"],
+      um("a"),
+      ["chain", "B"],
+      ["check", (t, p) => assert.equal(p.B.midTurn, true)],
+    ]);
+    run([
+      ["send", "A", "a"],
+      um("a"),
+      ["queue", "B"],
+      idle(),
+      ["chain", "B"],
+      ["check", (t, p) => assert.equal(p.B.midTurn, false)],
+    ]);
+  });
+
+  test("cancelling() settles every queued prompt cancelled at once; the chain then sends nothing", () => {
+    const { settled, log, turns } = run([["send", "A", "a"], um("a"), ["queue", "B"], ["queue", "C"], ["cancelling"], ["chain", "B"], ["clear"], abort(), idle(true)]);
+    assert.deepEqual(settled, { B: { at: 4, result: "cancelled" }, C: { at: 4, result: "cancelled" }, A: { at: 8, result: "cancelled" } });
+    assert.equal(log.chain.B, false);
+    assert.equal(turns.unanswered, 0);
+  });
+
+  test("closed() rejects queued prompts; sending(p) then answers false", () => {
+    const { settled, log } = run([["queue", "A"], ["close", "gone"], ["chain", "A"]]);
+    assert.deepEqual(settled, { A: { at: 1, error: "gone" } });
+    assert.equal(log.chain.A, false);
+  });
+
+  test("sent() and sendFailed() of a queued prompt are ignored", () => {
+    const { settled, turns } = run([["queue", "A"], ["sent", "A", "a"], ["fail", "A", "x"], ["check", (t, p) => assert.equal(p.A.state, "queued")]]);
+    assert.deepEqual(settled, {});
+    assert.equal(turns.unanswered, 0);
+  });
+
+  test("sending(p) twice: the second answers false", () => {
+    const { log } = run([["queue", "A"], ["chain", "A"], ["check", (t, p) => assert.equal(t.sending(p.A), false)], ["check", (t) => assert.equal(t.unanswered, 1)]]);
+    assert.equal(log.chain.A, true);
+  });
+
+  test("a clientTurnId in use already throws", () => {
+    const turns = createTurns();
+    turns.queued("t-1");
+    assert.throws(() => turns.queued("t-1"), /in use/);
+    assert.throws(() => turns.sending("t-1"), /in use/);
+    turns.sending("t-2");
+    assert.throws(() => turns.queued("t-2"), /in use/);
+  });
+
+  test("mutant N27: sent() twice does not count the answer twice", () => {
+    const { settled, turns } = run([
+      ["send", "A", "a"],
+      ["sent", "A", "a"],
+      ["check", (t) => assert.equal(t.unanswered, 0)],
+      ["sending", "B"],
+      error("x", "held for B"),
+      ["sent", "B", "x"],
+      idle(),
+    ]);
+    assert.deepEqual(settled, { B: { at: 6, error: "held for B" } });
+    assert.equal(turns.inFlight, 1);
   });
 });
 
@@ -728,9 +892,10 @@ describe("send() fails", () => {
     assert.equal(turns.unanswered, 0);
   });
 
-  test("a later answer and user.message for the failed prompt are ignored", () => {
-    const { settled } = run([["sending", "A"], ["fail", "A", "x"], ["sent", "A", "a"], um("a"), idle()]);
+  test("a later answer for the failed prompt is ignored; its user.message is another client's turn", () => {
+    const { settled, log } = run([["sending", "A"], ["fail", "A", "x"], ["sent", "A", "a"], um("a"), idle()]);
     assert.deepEqual(settled, { A: { at: 1, error: "x" } });
+    assert.deepEqual(log.busy, [[3, true], [4, false]]);
   });
 
   test("a failure after the runtime took the message: the prompt runs on (the spec is silent)", () => {
@@ -748,13 +913,14 @@ describe("closed()", () => {
     "running before the answer": [["sending", "A"], um("a")],
     "running and stopped": [["send", "A", "a"], um("a"), abort()],
     "running with a kept error": [["send", "A", "a"], um("a"), error("a")],
-    "one of each": [["send", "R", "r"], um("r"), ["send", "W", "w"], ["sending", "S"]],
+    queued: [["queue", "Q"]],
+    "one of each": [["send", "R", "r"], um("r"), ["send", "W", "w"], ["sending", "S"], ["queue", "Q"]],
   };
   for (const [name, steps] of Object.entries(states)) {
     test(`${name}: every prompt in flight rejects with the close error`, () => {
       const { settled, turns } = run([...steps, ["close", "Copilot exited"]]);
       for (const outcome of Object.values(settled)) assert.deepEqual(outcome, { at: steps.length, error: "Copilot exited" });
-      const names = steps.filter((s) => Array.isArray(s) && (s[0] === "send" || s[0] === "sending")).map((s) => s[1]);
+      const names = steps.filter((s) => Array.isArray(s) && ["send", "sending", "queue"].includes(s[0])).map((s) => s[1]);
       assert.deepEqual(Object.keys(settled).sort(), names.sort());
       assert.equal(turns.inFlight, 0);
       assert.equal(turns.running, null);
@@ -779,6 +945,17 @@ describe("closed()", () => {
     ]);
     assert.deepEqual(settled, { A: { at: 2, result: "end_turn" }, B: { at: 4, error: "The session was closed." } });
     assert.equal(turns.busy, false);
+    assert.deepEqual(log.notices, []);
+  });
+
+  test("mutant N32: an error held for an unanswered send() is dropped by the close, not shown after it", () => {
+    const { log } = run([["sending", "A"], error("x"), ["close"], ["sent", "A", "a"]]);
+    assert.deepEqual(log.notices, []);
+  });
+
+  test("the ids kept for a runtime without the echo are dropped by the close", () => {
+    const { log, settled } = run([["sendingNoTurn", "A"], old("a"), error("a", "theirs"), ["close"], ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 3, error: "The session was closed." } });
     assert.deepEqual(log.notices, []);
   });
 
@@ -823,10 +1000,11 @@ describe("events that settle nothing", () => {
     assert.deepEqual(log.busy, []);
   });
 
-  test("the same events again for a settled prompt", () => {
+  test("the same events again for a settled prompt: settled once; its user.message again is a turn of nobody's", () => {
     const { settled, log } = run([["send", "A", "a"], um("a"), idle(), um("a"), abort(), idle(true), error(null), sessionIdle(), um("a", "steering"), idle()]);
     assert.deepEqual(settled, { A: { at: 2, result: "end_turn" } });
     assert.deepEqual(log.notices, [{ at: 6, text: "it failed" }]);
+    assert.deepEqual(log.busy, [[3, true], [5, false]]);
   });
 
   test("the same user.message twice for the running prompt", () => {
@@ -950,9 +1128,61 @@ describe("questionable results of the rules (implemented as the spec says; see t
     assert.equal(turns.inFlight, 1);
   });
 
-  test("an older runtime whose user.message comes before the answer: the turn is shown busy, and the prompt rejects as not run although it ran", () => {
-    const { settled } = run([["sendingNoTurn", "A"], old("a"), message(), ["sent", "A", "a"], idle(), sessionIdle()]);
-    assert.deepEqual(settled, { A: { at: 5, error: NOT_RUN } });
+  test("a runtime without the echo: until send() answers, the prompt's own turn is shown busy", () => {
+    const { log } = run([["sendingNoTurn", "A"], old("a"), message(), ["sent", "A", "a"], idle()]);
+    assert.deepEqual(log.busy, [[1, true], [3, false]]);
+  });
+});
+
+describe("a user.message of a prompt that has settled is another client's", () => {
+  test("Q1b: B's send() failed, the runtime ran B anyway: A settles at B's message, B's turn is busy, B's error a notice", () => {
+    const { settled, log } = run([
+      ["send", "A", "a"],
+      um("a"),
+      ["sending", "B"],
+      ["fail", "B", "lost"],
+      um("b", "queued"),
+      turnStart(),
+      error("b", "b failed"),
+      idle(),
+    ]);
+    assert.deepEqual(settled, { B: { at: 3, error: "lost" }, A: { at: 4, result: "end_turn" } });
+    assert.deepEqual(log.busy, [[4, true], [7, false]]);
+    assert.deepEqual(log.notices, [{ at: 6, text: "b failed" }]);
+  });
+
+  test("Q1: a clear cancelled B, B's message comes after all: A does not take the abort of B's turn", () => {
+    const { settled, log } = run([
+      ["send", "A", "a"],
+      um("a"),
+      ["send", "B", "b"],
+      ["cancelling"],
+      ["clear"],
+      um("b", "queued"),
+      turnStart(),
+      abort(),
+      idle(true),
+    ]);
+    assert.deepEqual(settled, { B: { at: 4, result: "cancelled" }, A: { at: 5, result: "end_turn" } });
+    assert.deepEqual(log.busy, [[5, true], [8, false]]);
+  });
+
+  test("a steering message of a settled prompt joins the turn that runs: nothing settles", () => {
+    const { settled } = run([["send", "B", "b"], ["clear"], ["send", "A", "a"], um("a"), um("b", "steering"), idle()]);
+    assert.deepEqual(settled, { B: { at: 1, result: "cancelled" }, A: { at: 5, result: "end_turn" } });
+  });
+});
+
+describe("liveness without session.idle (mutants N19, N23)", () => {
+  test("a held error, a root assistant.idle, then the answer: the prompt rejects at the answer", () => {
+    const { settled, turns } = run([["sending", "A"], error("a", "no model"), idle(), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 3, error: "no model" } });
+    assert.equal(turns.inFlight, 0);
+  });
+
+  test("a held error, a session.idle alone, then the answer: the prompt rejects at the answer", () => {
+    const { settled } = run([["sending", "A"], error("a", "no model"), sessionIdle(), ["sent", "A", "a"]]);
+    assert.deepEqual(settled, { A: { at: 3, error: "no model" } });
   });
 });
 
@@ -969,12 +1199,18 @@ function random(seed) {
 }
 
 describe("exactly once, and no hang", () => {
-  test("random interleavings: never settled twice; after every send() answered and a session.idle, nothing in flight", () => {
+  test("random interleavings: never settled twice; no hang after every send() answered and an idle", () => {
     for (let seed = 1; seed <= 4000; seed++) {
       const rnd = random(seed);
       const pick = (list) => list[Math.floor(rnd() * list.length)];
       const counts = new Map();
-      const turns = createTurns({ onSettle: (p) => counts.set(p, (counts.get(p) ?? 0) + 1) });
+      const outcomes = new Map();
+      const turns = createTurns({
+        onSettle: (p, o) => {
+          counts.set(p, (counts.get(p) ?? 0) + 1);
+          outcomes.set(p, show(o));
+        },
+      });
       const tokens = [];
       const trace = [];
       const note = (s) => trace.push(s);
@@ -984,26 +1220,51 @@ describe("exactly once, and no hang", () => {
         return i < tokens.length ? i : "x";
       };
       const userOf = (i, delivery) => ({ type: "user.message", data: { messageId: `m${i}`, clientTurnId: `t${i}`, content: "", delivery } });
+      const open = () => tokens.filter((t) => t.sendingOk && !t.done);
       const answerOne = (fail) => {
-        const open = tokens.filter((t) => !t.done);
-        if (!open.length) return;
-        const t = pick(open);
+        if (!open().length) return;
+        const t = pick(open());
         t.done = true;
         if (fail) turns.sendFailed(t, new Error("failed"));
         else turns.sent(t, `m${t.i}`);
       };
-      const closes = rnd() < 0.2;
+      const chainOne = (t) => {
+        const wasQueued = t.state === "queued";
+        const ok = turns.sending(t);
+        assert.equal(ok, wasQueued, `seed ${seed}: sending() of a ${wasQueued ? "queued" : "settled"} prompt`);
+        if (ok) t.sendingOk = true;
+      };
+      const end = pick(["close", "sessionIdle", "sessionIdle", "assistantIdle", "assistantIdle", "answers", "answers"]);
+      // A small model of the rule "a prompt that could not start does not wait": the first error that names a
+      // sending or waiting prompt, and whether a root assistant.idle or interactive session.idle came after it.
+      // An error that came while the prompt was only queued may or may not be held: such a prompt is not judged.
+      const firstError = new Map(); // token -> { eligible, idleAfter, unknown }
+      const errorFor = (i, eligible) => {
+        const t = tokens[i];
+        if (!t || t.state === "settled" || t.state === "running" || firstError.has(t)) return;
+        firstError.set(t, { eligible, idleAfter: false, unknown: t.state === "queued" });
+      };
+      const idleSeen = () => {
+        for (const f of firstError.values()) f.idleAfter = true;
+      };
       for (let step = 0; step < 40; step++) {
-        const kind = pick(["sending", "sending", "sent", "sent", "fail", "um", "um", "steer", "abort", "idle", "idleAborted", "message", "turn", "tool", "error", "errorNoId", "eligible", "cancelling", "clear", "sub", "sessionIdle", "autopilotIdle"]);
+        const kind = pick(["sending", "queue", "chain", "sent", "sent", "fail", "um", "um", "steer", "abort", "idle", "idleAborted", "message", "turn", "tool", "error", "errorNoId", "eligible", "cancelling", "clear", "sub", "sessionIdle", "autopilotIdle"]);
         note(kind);
         switch (kind) {
           case "sending":
+          case "queue":
             if (tokens.length < 6) {
-              const t = turns.sending(`t${tokens.length}`);
+              const t = kind === "queue" ? turns.queued(`t${tokens.length}`) : turns.sending(`t${tokens.length}`);
               t.i = tokens.length;
+              t.sendingOk = kind === "sending";
               tokens.push(t);
             }
             break;
+          case "chain": {
+            const t = pick([...tokens.filter((x) => !x.sendingOk), null]);
+            if (t) chainOne(t);
+            break;
+          }
           case "sent":
             answerOne(false);
             break;
@@ -1021,9 +1282,11 @@ describe("exactly once, and no hang", () => {
             break;
           case "idle":
             turns.event(idle());
+            idleSeen();
             break;
           case "idleAborted":
             turns.event(idle(true));
+            idleSeen();
             break;
           case "message":
             turns.event(message());
@@ -1035,11 +1298,12 @@ describe("exactly once, and no hang", () => {
             turns.event(toolStart());
             break;
           case "error":
-            turns.event(error(`m${ofToken()}`));
+          case "eligible": {
+            const i = ofToken();
+            errorFor(i, kind === "eligible");
+            turns.event(kind === "eligible" ? error(`m${i}`, "rate", { eligibleForAutoSwitch: true }) : error(`m${i}`));
             break;
-          case "eligible":
-            turns.event(error(`m${ofToken()}`, "rate", { eligibleForAutoSwitch: true }));
-            break;
+          }
           case "errorNoId":
             turns.event(error(null));
             break;
@@ -1054,7 +1318,8 @@ describe("exactly once, and no hang", () => {
             break;
           case "sessionIdle":
             turns.event(sessionIdle(rnd() < 0.3));
-            for (const t of tokens) assert.ok(t.state === "settled" || !t.done, `seed ${seed}: an answered prompt ${t.state} after session.idle (${trace.join(" ")})`);
+            idleSeen();
+            for (const t of tokens) assert.ok(["settled", "queued"].includes(t.state) || !t.done, `seed ${seed}: an answered prompt ${t.state} after session.idle (${trace.join(" ")})`);
             break;
           case "autopilotIdle":
             turns.event(sessionIdle(false, "autopilot"));
@@ -1062,19 +1327,41 @@ describe("exactly once, and no hang", () => {
         }
         for (const [, n] of counts) assert.equal(n, 1, `seed ${seed}: settled ${n} times (${trace.join(" ")})`);
         assert.equal(turns.inFlight, tokens.filter((t) => t.state !== "settled").length, `seed ${seed}`);
-        assert.equal(turns.unanswered, tokens.filter((t) => !t.done).length, `seed ${seed}`);
+        assert.equal(turns.unanswered, open().length, `seed ${seed}`);
         assert.ok(!(turns.busy && turns.running), `seed ${seed}: busy while a prompt runs`);
       }
-      if (closes) {
+      const why = () => `seed ${seed}, end ${end}: ${trace.join(" ")}`;
+      if (end === "close") {
         turns.closed();
-        assert.equal(turns.inFlight, 0, `seed ${seed}`);
+        assert.equal(turns.inFlight, 0, why());
       } else {
-        // every send() answers, then the runtime says it has nothing left to do: nothing may hang
-        while (tokens.some((t) => !t.done)) answerOne(rnd() < 0.2);
+        // the chain sends what is queued, every send() answers, then one idle
+        for (const t of tokens) if (!t.sendingOk) chainOne(t);
+        while (open().length) answerOne(rnd() < 0.2);
         note("answer all");
-        turns.event(sessionIdle(false));
-        assert.equal(turns.inFlight, 0, `seed ${seed}: a prompt hangs (${trace.join(" ")})`);
+        // no event after the answers: a prompt whose error was followed by an idle must not wait for one more
+        for (const [t, f] of firstError)
+          if (t.state === "waiting" && !f.unknown && !f.eligible) assert.ok(!f.idleAfter, `a prompt that could not start waits after its idle (${why()})`);
+        if (end === "answers") {
+          // nothing more comes: what is left may still run (it waits without an error that stops it)
+          for (const t of tokens) assert.ok(["settled", "waiting", "running"].includes(t.state), why());
+        } else if (end === "sessionIdle") {
+          // the runtime says it has nothing left to do: nothing may hang
+          turns.event(sessionIdle(false));
+          assert.equal(turns.inFlight, 0, `a prompt hangs (${why()})`);
+        } else {
+          // no session.idle (background work holds it back): after the turn's idle only prompts the runtime may
+          // still run are in flight: waiting, without a kept error, or with one that allows an automatic switch
+          turns.event(idle());
+          note("idle");
+          const left = tokens.filter((t) => t.state !== "settled");
+          for (const t of left) assert.equal(t.state, "waiting", `a prompt ${t.state} after the idle (${why()})`);
+          turns.event(sessionIdle(false));
+          for (const t of left) assert.ok([NOT_RUN, "rate"].includes(outcomes.get(t)?.error), `a prompt that could not start was left waiting: ${JSON.stringify(outcomes.get(t))} (${why()})`);
+          assert.equal(turns.inFlight, 0, why());
+        }
       }
+      if (end === "answers") turns.closed();
       for (const t of tokens) assert.equal(counts.get(t), 1, `seed ${seed}: a prompt never settled`);
     }
   });
