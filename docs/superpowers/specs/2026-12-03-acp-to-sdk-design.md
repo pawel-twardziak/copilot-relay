@@ -133,9 +133,9 @@ sketch in section 4 of the master plan.
 | `listSessions()` | `{ sessions: [{ sessionId, cwd, title, updatedAt }], complete }` | main adds `lastActivityAt` as today |
 | `createSession(params)` | a handle | |
 | `openSession(params)` | a handle | |
-| `fork(sessionId, target, { cwd })` | `{ sessionId, cwd, name, prefill }` | `target` is `{ ordinal, text, where }` (section 7) |
-| `countFrom(sessionId, target)` | `{ removedUserMessages, removedEvents }` | read-only |
-| `delete(sessionId)` | `{ leftover, store }` or `{ stuck }` | today's result shape; main closes an open handle first |
+| `fork(sessionId, target, { cwd, name, command })` | `{ sessionId, cwd, name, prefill }` | `target` is `{ ordinal, text, where }` (section 7); `name` is the title main shows; `command` is the session's own command, as main resolves it to open the session (section 4.1) |
+| `countFrom(sessionId, target, { command })` | `{ removedUserMessages, removedEvents }` | read-only; `command` as for `fork` |
+| `delete(sessionId, { command })` | `{ leftover, store }` or `{ stuck }` | today's result shape; main closes an open handle first; `command` as for `fork` |
 | `needsLogin(error)` | boolean | |
 | `stopAll()` | promise | awaited at quit |
 
@@ -157,7 +157,7 @@ sketch in section 4 of the master plan.
 | `liveTier` | `"default"`, `"long_context"` or `null` | what the Context select shows when it differs from the stored tier |
 | `prompt(blocks)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
-| `cancel()` | | open permission requests are settled by it |
+| `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId)` | boolean | `optionId: null` means "dismissed" |
 | `setConfigOption(id, value)` | `configOptions` or `null` | |
 | `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | |
@@ -527,8 +527,11 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
 ### 4.1 Runtime, create, open (tasks 2.1, 3.7, 3.8, 3.17, 3.19)
 
 - One runtime per Copilot command (D4), held through a lease while any session or the session list uses it. The
-  session list, and a fork or delete of a session that is not open, need a runtime when no session is open: they
-  take the lease of the default command.
+  session list needs a runtime when no session is open: it takes the lease of the default command. A history call
+  (`fork`, `countFrom`, `delete`) of a session that is open here takes the lease of its handle's command; of a
+  session that is not open (a delete always: main closes the handle first), the lease of the session's own command,
+  which main passes as `{ command }` (the command an open of the session would start), else of the default command.
+  The ACP backend ignores `command`.
 - **Options of every session:**
 
   ```
@@ -970,13 +973,17 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   case.
 - **Delete:** as today, main cancels a running turn (which settles open requests) and closes the handle (a
   `close()` rejects whatever prompt is still in flight, section 3.5, so nothing waits for an event that cannot
-  come); then
-  `client.deleteSession(id)`, without waiting for a process. Copilot removes the folder and every row of
-  `session-store.db` **[run]**, so `forgetInStore`, `purgeDeleted`, `closeAndWait` and `lingering` are not used on
-  this path. The app's own stores are cleaned as today.
+  come). On a handle with `nativeHistory` main waits for the cancel before the close, at most 10 s (longer than
+  the 5 s the cancel waits for a send under way, section 4.2): the SDK's `disconnect()` is `session.detach`, which
+  leaves a turn running, and a closed handle sends no `queue.clear` or `abort`. Then `client.deleteSession(id)` on
+  the lease of the session's own command (section 4.1), without waiting for a process. Copilot removes the folder
+  and every row of `session-store.db` **[run]**, so `forgetInStore`, `purgeDeleted`, `closeAndWait` and
+  `lingering` are not used on this path. The app's own stores are cleaned as today.
 - **Busy sessions:** fork and truncate are refused while a prompt is in flight, as today (`refuseWhilePrompting`),
   and while the handle is `busy` with a turn the app did not start (section 3.5). Delete is not refused; it
-  cancels.
+  cancels. The handle's `truncate` checks again after it has read the history, just before the cut (a prompt, the
+  keeper's ping or a cancel may have started during the read), and the keeper counts a session whose history is
+  being cut (main's `historyBusy`) as busy.
 
 Files the app still reads (never writes) after the cut-over: `events.jsonl` for `usage.mjs`, `last-activity.mjs`,
 `messageTimes`, `countUserMessages`, content search and the reply fallback's tool lists;
@@ -1071,7 +1078,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | Where | Change |
 |---|---|
 | section 3.1, "waits for `session.idle`" | the turn end is `assistant.idle` and the next prompt's `user.message`, not `session.idle` (section 3.5 here) |
-| section 4, interface | replaced by section 2 of this spec: `start()`, `command`, `setPrompt`, `countFrom`, `fork(sessionId, target, { cwd })`, `pendingPermissions`, `busy`, `liveTier`, the `notice` and `tier` events, `promptText` and `name` in `params` |
+| section 4, interface | replaced by section 2 of this spec: `start()`, `command`, `setPrompt`, `countFrom(sessionId, target, { command })`, `fork(sessionId, target, { cwd, name, command })`, `delete(sessionId, { command })`, `pendingPermissions`, `busy`, `liveTier`, the `notice` and `tier` events, `promptText` and `name` in `params` |
 | new 1.7 | main's refusals during a prompt (`refuseWhilePrompting`, the restart guards) also read the handle's `busy`; the ACP backend answers false |
 | 1.3b | the handle's `start()` carries the held early updates and the replay; `session:replayed` stays in main |
 | 1.3d | the handle exposes `pendingPermissions` |
