@@ -78,6 +78,7 @@ function fakeSession(id, options, log) {
       name: { get: call("name.get", { name: null }), set: call("name.set", undefined) },
       plan: { readSqlTodos: call("plan.readSqlTodos", { rows: [] }) },
       options: { update: call("options.update", { success: true }) },
+      history: { truncate: call("history.truncate", { eventsRemoved: 0 }) },
     },
   };
   return s;
@@ -114,10 +115,13 @@ function fakeRuntime() {
           sessions: {
             checkInUse: async (p) => (rt.impl.checkInUse ? rt.impl.checkInUse(p) : { inUse: [] }),
             list: async (p) => (rt.impl.list ? rt.impl.list(p) : { sessions: [] }),
+            readPersistedEvents: async (p) => (rt.impl.readPersistedEvents ? rt.impl.readPersistedEvents(p) : { events: STORED, hasMore: false, cursorStatus: "ok" }),
+            fork: async (p) => (rt.impl.fork ? rt.impl.fork(p) : { sessionId: "forked" }),
           },
         },
         listModels: async () => (rt.impl.listModels ? rt.impl.listModels() : []),
         getSessionMetadata: async (id) => (rt.impl.metadata ? rt.impl.metadata(id) : undefined),
+        deleteSession: async (id) => (rt.log.push(`deleteSession ${id}`), rt.impl.deleteSession ? rt.impl.deleteSession(id) : undefined),
       },
     };
     rt.leases.push(lease);
@@ -154,6 +158,12 @@ let ids = 0;
 const userMessage = (clientTurnId, text = "x") => ({ id: `e${++ids}`, type: "user.message", data: { content: text, clientTurnId, messageId: `u${ids}` } });
 const sessionIdle = () => ({ id: `e${++ids}`, type: "session.idle", data: {} });
 const toolStart = (toolCallId) => ({ id: `e${++ids}`, type: "tool.execution_start", data: { toolCallId, toolName: "bash", arguments: { command: "ls" } } });
+// a stored history (readPersistedEvents): one message "x" and its reply
+const STORED = [
+  { id: "h1", type: "session.start", data: { context: { cwd: "/w" } } },
+  { id: "h2", type: "user.message", data: { content: "x" } },
+  { id: "h3", type: "assistant.message", data: { content: "y" } },
+];
 
 async function created(t, s, extra) {
   const handle = await s.backend.createSession(s.params(extra));
@@ -596,4 +606,93 @@ test("the todos signal: a burst reads the rows twice at most; rows that did not 
   session.emit({ id: "t9", type: "session.todos_changed", data: {}, ephemeral: true });
   await until(() => plans().length === 2);
   assert.deepEqual(plans()[1], [], "an emptied list clears the one shown");
+});
+
+// ---- history (3.22 to 3.25) -------------------------------------------------------------------------------------
+
+test("a history call whose read loses the connection tells the lease; one that never answers is bounded; both give it back", async (t) => {
+  const s = setup(t, { startTimeoutMs: 100 });
+  s.rt.impl.readPersistedEvents = async () => {
+    throw new Error("Connection is disposed.");
+  };
+  await assert.rejects(s.backend.countFrom("gone", { ordinal: 1, text: "x", where: "beforeUser" }), /Connection is disposed/);
+  assert.deepEqual([s.rt.leases[0].lostCalls, s.rt.leases[0].released], [1, 1]);
+
+  s.rt.impl.readPersistedEvents = () => new Promise(() => {});
+  await assert.rejects(s.backend.fork("s", { ordinal: 1, text: "x", where: "beforeUser" }), /did not answer within 0\.1 seconds/);
+  assert.deepEqual([s.rt.leases[1].lostCalls, s.rt.leases[1].released], [0, 1]);
+
+  // an answer of the runtime is no lost connection
+  s.rt.impl.readPersistedEvents = async () => {
+    throw new Error("Request sessions.readPersistedEvents failed with message: Session not found");
+  };
+  await assert.rejects(s.backend.countFrom("s", { ordinal: 1, text: "x", where: "beforeUser" }), /Session not found/);
+  assert.deepEqual([s.rt.leases[2].lostCalls, s.rt.leases[2].released], [0, 1]);
+});
+
+test("delete: a lost connection is told and is no delete; a failure for a session Copilot no longer lists is one", async (t) => {
+  const s = setup(t);
+  s.rt.impl.deleteSession = async () => {
+    throw new Error("Connection is disposed.");
+  };
+  let listed = 0;
+  s.rt.impl.list = async () => (listed++, { sessions: [] });
+  await assert.rejects(s.backend.delete("s"), /Connection is disposed/);
+  assert.deepEqual([s.rt.leases[0].lostCalls, s.rt.leases[0].released, listed], [1, 1, 0]);
+
+  s.rt.impl.deleteSession = async (id) => {
+    throw new Error(`Failed to delete session ${id}: Session not found`);
+  };
+  assert.deepEqual(await s.backend.delete("s"), { leftover: null, store: {} });
+  assert.equal(listed, 1);
+  // the list cannot be read: the delete's own error
+  s.rt.impl.list = async () => {
+    throw new Error("list failed");
+  };
+  const warned = t.mock.method(console, "warn", () => {});
+  await assert.rejects(s.backend.delete("s"), /Session not found/);
+  assert.ok(warned.mock.calls.some((c) => /the session list: list failed/.test(c.arguments[0])));
+});
+
+test("truncate: a close while the history is read makes no cut; a lost read tells the handle's lease and keeps it open", async (t) => {
+  const s = setup(t);
+  const { handle, session, lease } = await created(t, s);
+  const read = deferred();
+  s.rt.impl.readPersistedEvents = () => read.promise;
+  const cut = handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" });
+  await tick();
+  await handle.close();
+  read.resolve({ events: STORED, hasMore: false, cursorStatus: "ok" });
+  await assert.rejects(cut, /The session was closed\./);
+  assert.equal(session.reads["history.truncate"], undefined, "no cut");
+
+  const other = await created(t, s);
+  s.rt.impl.readPersistedEvents = async () => {
+    throw new Error("Connection is disposed.");
+  };
+  await assert.rejects(other.handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" }), /Connection is disposed/);
+  assert.equal(other.lease.lostCalls, 1);
+  assert.equal(other.handle.exited, false, "the runtime's end closes it (the exit), not the truncate");
+  assert.equal(lease.lostCalls, 0);
+
+  // the cut itself: the event history-cut names, then the handle closes
+  s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" });
+  let asked;
+  other.session.impl["history.truncate"] = async (p) => ((asked = p), { eventsRemoved: 2 });
+  assert.deepEqual(await other.handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" }), { removedUserMessages: 1, reopen: true });
+  assert.deepEqual(asked, { eventId: "h2" });
+  assert.equal(other.handle.exited, true);
+  assert.ok(s.rt.log.includes(`disconnect ${other.session.sessionId}`));
+});
+
+test("a cancel under way refuses a truncate as a turn does", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const { handle, session } = await created(t, s);
+  const clear = deferred();
+  session.impl.clear = () => clear.promise;
+  const stop = handle.cancel();
+  await assert.rejects(handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" }), /Wait until Copilot finishes this turn\./);
+  clear.resolve();
+  await stop;
+  assert.equal(handle.exited, false);
 });

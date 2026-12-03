@@ -32,14 +32,33 @@ test("a failed create or open takes the session out of `open` itself: an SDK clo
   assert.match(body("async function openSession("), /catch \(e\) \{\n\s+dropFailedStart\(sessionId, handle\);/);
 });
 
-test("a delete the backend has not built is refused before anything is cancelled or closed", () => {
+test("a delete cancels a running turn, also one the app did not start, closes the session, then asks the backend", () => {
   const del = body('handle("sessions:delete"');
-  const refusal = del.indexOf("if (backend.unbuilt?.delete) return { refused: backend.unbuilt.delete };");
-  assert.notEqual(refusal, -1);
-  for (const later of ["deleting.add(sessionId)", "cancelTurn(", "closeAndWait(", "backend.delete("]) {
-    const at = del.indexOf(later);
-    assert.ok(at > refusal, `${later} after the refusal`);
-  }
+  assert.doesNotMatch(del, /unbuilt/, "the SDK backend's delete is built (3.25)");
+  const cancel = del.indexOf("if (turnRunning(e) || e?.handle.pendingPermissions) cancelTurn(sessionId, e);");
+  assert.notEqual(cancel, -1);
+  const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await closeAndWait(sessionId)", "await backend.delete(sessionId)", "records.forget(sessionId)"].map((s) => del.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+});
+
+test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
+  const cut = body('handle("sessions:truncate"');
+  // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
+  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);");
+  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return historyOp(sessionId"));
+  assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
+  assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
+  assert.match(cut, /if \(!backend\.truncate\) throw new Error\("This session is not open\./, "a session that is not open is refused before anything changes");
+  const open = body("async function truncateOpen(");
+  assert.match(open, /await entry\.handle\.truncate\(target\)/);
+  assert.match(open, /pendingForwards\.drop\(sessionId\)/);
+  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up also after a failed cut that closed the handle");
+});
+
+test("a fork is named after the title the window shows, and gets the source's folder", () => {
+  assert.match(main, /if \(u\?\.sessionUpdate === "session_info_update" && u\.title\) entry\.title = u\.title;/);
+  const fork = body('handle("sessions:fork"');
+  assert.match(fork, /const source = open\.get\(sessionId\);\n\s+const res = await backend\.fork\(sessionId, target, \{ cwd: source\?\.cwd \?\? null, name: source\?\.title \?\? null \}\);/);
 });
 
 test("the context tier: the handle reads main's stored tier, the Context select shows its live tier, a live set that turns into a reopen is refused", () => {

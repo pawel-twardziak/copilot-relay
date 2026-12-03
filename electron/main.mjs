@@ -493,6 +493,7 @@ function attach(sessionId, handle, cwd, relay, link) {
   // one path for live and replayed updates (see sessions:new)
   entry.update = (u) => {
     if (u?.sessionUpdate === "tool_call" && u.title) entry.toolTitles.set(u.toolCallId, u.title);
+    if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -1499,7 +1500,8 @@ function refuseWhileDeleting(sessionId) {
 }
 
 /** Run a truncate of `sessionId` marked in historyBusy, so a delete of the same session is refused meanwhile
- *  (a fork is synchronous: nothing can run in between). */
+ *  (an ACP fork is synchronous: nothing can run in between; an SDK fork is a call of the runtime, which refuses a
+ *  cut point a truncate or delete removed meanwhile). */
 async function historyOp(sessionId, fn) {
   refuseWhileDeleting(sessionId);
   // a resume in flight isn't in `open` yet: closeAndWait would miss it and the history be rewritten under it
@@ -1516,7 +1518,9 @@ handle("sessions:fork", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
-  const res = await backend.fork(sessionId, target); // the SDK backend's is a promise
+  // the SDK backend's is a promise; it names the fork after the title the window shows and takes the source's folder
+  const source = open.get(sessionId);
+  const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null });
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   keeperOptOut.copy(sessionId, res.sessionId);
@@ -1531,6 +1535,10 @@ handle("sessions:truncate", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   return historyOp(sessionId, async () => {
+    const entry = open.get(sessionId);
+    if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
+    // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
+    if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
     await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
     await closeAndWait(sessionId);
     const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
@@ -1539,6 +1547,18 @@ handle("sessions:truncate", async (sessionId, target) => {
   });
 });
 
+/** The SDK's truncate (design 7): the open session cuts its own history and closes itself (`reopen`: the renderer
+ *  reloads it via sessions:open); main then cleans up as for any close. A handle still open threw before it cut. */
+async function truncateOpen(sessionId, entry, target) {
+  try {
+    const { removedUserMessages } = await entry.handle.truncate(target);
+    pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
+    return { removedUserMessages };
+  } finally {
+    if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
+  }
+}
+
 // the whole session, for good: its process is closed first (the agent may write to its files until it is gone)
 handle("sessions:delete", async (sessionId) => {
   // refusals leave the session untouched (still open if it was): the window must not reopen it
@@ -1546,8 +1566,6 @@ handle("sessions:delete", async (sessionId) => {
   if (opening.has(sessionId)) return { refused: "This session is still opening. Try again when it has loaded." };
   if (historyBusy.has(sessionId)) return { refused: "Wait until the delete of a message has finished." };
   if (deleting.has(sessionId)) return { refused: "This session is already being deleted." };
-  // task 3.25: until the SDK backend's delete is built, refuse before anything is cancelled or closed
-  if (backend.unbuilt?.delete) return { refused: backend.unbuilt.delete };
   if (backend.lingering?.(sessionId)) return { refused: LINGERING };
   // an entry that isn't a plain session dir (a file, a link) can't be deleted here: say so before closing anything
   try {
@@ -1558,8 +1576,10 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    if (e?.prompting || e?.handle.pendingPermissions) cancelTurn(sessionId, e); // a running turn would delay session/close
+    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
+    if (turnRunning(e) || e?.handle.pendingPermissions) cancelTurn(sessionId, e);
     try {
+      // an SDK handle has no process to wait for (nativeHistory): its close is a plain close, and never stuck
       await closeAndWait(sessionId);
     } catch (err) {
       return { stuck: err.message }; // the window must not reopen it while the old process lives
