@@ -287,11 +287,11 @@ const error = (id, text = "it failed", extra = {}) => ({ type: "session.error", 
 const sub = (e) => ({ ...e, agentId: "sub-agent-1" });
 
 /**
- * Runs steps: an event object, or an operation: `["send", name, id]` (sending and answer), `["sending", name]`,
+ * Runs steps: an event object, or an operation: `["send", name, id]` (send() and the answer), `["sending", name]`,
  * `["sendingNoTurn", name]` (no clientTurnId), `["sent", name, id]`, `["fail", name, text]`, `["cancelling"]`,
  * `["clear"]`, `["close", text?]`, `["check", fn]`, `["queue", name]` (queued() only), `["chain", name]`
  * (sending() of a queued prompt; what it answered is in `log.chain[name]`). `["send"]` and `["sending"]` use
- * sending()'s short form, queued and sending in one. Settles, notices and busy changes are recorded with the index
+ * send(), queued and sending in one. Settles, notices and busy changes are recorded with the index
  * of the step.
  */
 function run(steps) {
@@ -308,7 +308,7 @@ function run(steps) {
     }
     if (op === "chain") log.chain[a] = turns.sending(p[a]);
     if (op === "sending" || op === "send" || op === "sendingNoTurn") {
-      p[a] = turns.sending(op === "sendingNoTurn" ? undefined : `t-${a.toLowerCase()}`);
+      p[a] = turns.send(op === "sendingNoTurn" ? undefined : `t-${a.toLowerCase()}`);
       names.set(p[a], a);
     }
     if (op === "sent" || op === "send") turns.sent(p[a], b);
@@ -412,6 +412,57 @@ describe("a runtime without the echo, the user.message before the answer", () =>
   test("… cancelled when the turn was aborted", () => {
     const { settled } = run([["sendingNoTurn", "A"], old("a"), abort(), idle(true), sessionIdle(true), ["sent", "A", "a"]]);
     assert.deepEqual(settled, { A: { at: 5, result: "cancelled" } });
+  });
+
+  test("C3b: an error held before the message came is the claimed prompt's", () => {
+    const { settled, log } = run([["sendingNoTurn", "A"], error("x", "no model"), old("x"), turnStart(), idle(), ["sent", "A", "x"]]);
+    assert.deepEqual(settled, { A: { at: 5, error: "no model" } });
+    assert.deepEqual(log.notices, [{ at: 5, text: NO_ECHO }]);
+  });
+
+  test("C4: a claim that takes over the running turn keeps the error kept for it", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("x"), error("x", "no model"), ["sent", "A", "x"], idle()]);
+    assert.deepEqual(settled, { A: { at: 4, error: "no model" } });
+  });
+
+  test("C14: a claim records the message id: a later error naming it is the prompt's", () => {
+    const { settled } = run([["sendingNoTurn", "A"], old("x"), ["sent", "A", "x"], error("x", "no model"), idle()]);
+    assert.deepEqual(settled, { A: { at: 4, error: "no model" } });
+  });
+
+  test("C9: another client's message with a clientTurnId ends the remembered turn: the claim does not take over the new one", () => {
+    const { settled, log } = run([
+      ["sendingNoTurn", "A"],
+      old("x"),
+      um("y", "queued", { clientTurnId: "t-someone" }),
+      ["sent", "A", "x"],
+      ["check", (t) => (assert.equal(t.running, null), assert.equal(t.busy, true))],
+      idle(),
+    ]);
+    assert.deepEqual(settled, { A: { at: 3, result: "end_turn" } });
+    assert.deepEqual(log.busy, [[1, true], [5, false]]);
+  });
+
+  test("on a runtime that has shown the echo, a plain message is simply foreign and its error a notice at once", () => {
+    const { settled, log } = run([
+      ["send", "A", "a"],
+      um("a"),
+      idle(),
+      ["sending", "B"],
+      old("x"),
+      error("x", "theirs"),
+      ["sent", "B", "x"],
+      ["check", (t, p) => assert.equal(p.B.state, "waiting", "not claimed")],
+      idle(),
+      sessionIdle(),
+    ]);
+    assert.deepEqual(log.notices.filter((n) => n.text === "theirs"), [{ at: 5, text: "theirs" }]);
+    assert.deepEqual(settled, { A: { at: 2, result: "end_turn" }, B: { at: 9, error: NOT_RUN } });
+  });
+
+  test("… while no echo has been seen, the same message is remembered and claimed", () => {
+    const { settled } = run([["sending", "B"], old("x"), error("x", "theirs"), ["sent", "B", "x"], idle()]);
+    assert.deepEqual(settled, { B: { at: 4, error: "theirs" } });
   });
 
   test("… cancelled when its idle said aborted, with no abort event", () => {
@@ -521,9 +572,25 @@ describe("queued prompts (the backend's send chain)", () => {
     const turns = createTurns();
     turns.queued("t-1");
     assert.throws(() => turns.queued("t-1"), /in use/);
-    assert.throws(() => turns.sending("t-1"), /in use/);
-    turns.sending("t-2");
+    assert.throws(() => turns.send("t-1"), /in use/);
+    turns.send("t-2");
     assert.throws(() => turns.queued("t-2"), /in use/);
+  });
+
+  test("sending() takes only a prompt made by queued()", () => {
+    const turns = createTurns();
+    for (const x of ["t-1", undefined, {}, createTurns().queued("t-1")]) assert.throws(() => turns.sending(x), /queued\(\)/);
+    assert.equal(turns.inFlight, 0);
+  });
+
+  test("P8: a prompt queued during a cancel is not cancelled by the clear", () => {
+    const { settled } = run([["send", "A", "a"], ["cancelling"], ["queue", "B"], ["clear"], ["check", (t, p) => assert.equal(p.B.state, "queued")]]);
+    assert.deepEqual(settled, { A: { at: 3, result: "cancelled" } });
+  });
+
+  test("P9: a prompt waiting in the chain is not taken as not run by a session.idle", () => {
+    const { settled } = run([["queue", "B"], sessionIdle(), ["check", (t, p) => assert.equal(p.B.state, "queued")], ["chain", "B"], ["sent", "B", "b"], um("b"), idle()]);
+    assert.deepEqual(settled, { B: { at: 6, result: "end_turn" } });
   });
 
   test("mutant N27: sent() twice does not count the answer twice", () => {
@@ -966,7 +1033,7 @@ describe("closed()", () => {
 
   test("a prompt sent after the close rejects at once", async () => {
     const { turns } = run([["close", "gone"]]);
-    const p = turns.sending("t-late");
+    const p = turns.send("t-late");
     assert.equal(p.state, "settled");
     assert.equal(turns.unanswered, 0);
     await assert.rejects(p.result, { message: "gone" });
@@ -1254,7 +1321,7 @@ describe("exactly once, and no hang", () => {
           case "sending":
           case "queue":
             if (tokens.length < 6) {
-              const t = kind === "queue" ? turns.queued(`t${tokens.length}`) : turns.sending(`t${tokens.length}`);
+              const t = kind === "queue" ? turns.queued(`t${tokens.length}`) : turns.send(`t${tokens.length}`);
               t.i = tokens.length;
               t.sendingOk = kind === "sending";
               tokens.push(t);
@@ -1388,7 +1455,7 @@ describe("exactly once, and no hang", () => {
 
       let got = null;
       const turns = createTurns({ onSettle: (p, o) => (got = show(o)) });
-      const A = turns.sending("t-a");
+      const A = turns.send("t-a");
       for (const x of items) {
         if (x === "sent") turns.sent(A, "a");
         if (x === "um") turns.event(um("a"));

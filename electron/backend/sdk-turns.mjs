@@ -12,10 +12,17 @@
 //
 // What the backend must know:
 // - Only live events go to event(). A replayed history (getEvents()) has no idle events, so busy would stay on.
-// - For every sending() that returned true, exactly one of sent() and sendFailed() follows. A second call is
-//   ignored.
-// - cancel() calls cancelling() first. It may bound its wait for the send() under way: that send() settles its
-//   prompt "cancelled" whenever it fails later, and a late answer is handled like any answer.
+// - prompt() makes the token with queued(). One link of the send chain (one send() at a time) is:
+//   `if (!turns.sending(t)) return;` then session.send(), then sent() or sendFailed(), then the interrupt of a
+//   mid-turn send (section 4.2) inside the same link. For every sending() that returned true, exactly one of
+//   sent() and sendFailed() follows; a second call is ignored.
+// - cancel() is a gate the chain awaits before each sending(), not a link of it: cancelling(), a bounded wait for
+//   the send() under way, queue.clear(), queueCleared(), abort(), then the gate opens. The backend keeps the
+//   promise of the send() under way itself. A send() cut off by the cancel settles its prompt "cancelled" whenever
+//   it fails, also after the wait gave up; a late answer is handled like any answer.
+// - A runtime that does not repeat clientTurnId is repaired by message id (see otherClient and claim). A steering
+//   message without the echo that arrives before send() answers is neither matched nor remembered: the parity
+//   backend never steers.
 
 const CLOSED_TEXT = "The session was closed.";
 const NOT_RUN_TEXT = "Copilot did not run this message.";
@@ -36,7 +43,9 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   // was unanswered, by message id. send()'s answer may show that one of them was ours.
   const unclaimed = new Map(); // message id -> { stopped, error, ended }
   let foreign = null; // the entry of `unclaimed` whose turn runs now
+  const others = new Set(); // message ids of other clients' messages, once the runtime has shown the echo
   let echoMissed = false; // the notice about a missing echo was given
+  let echoSeen = false; // a user.message repeated a clientTurnId of ours: the runtime echoes, nothing to repair
   let unanswered = 0;
   let running = null; // the run of the runtime's current turn, when it is ours
   let work = false; // the runtime works on a turn that is not ours (a root turn event while nothing of ours ran)
@@ -128,7 +137,9 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     if (running) settleRun(running);
     endForeign(false);
     work = true;
-    if (!data.clientTurnId && data.messageId && unanswered > 0) {
+    // on a runtime that echoes, a message without the echo is surely not ours: an error naming it is shown at once
+    if (echoSeen && !data.clientTurnId && data.messageId) others.add(data.messageId);
+    if (!echoSeen && !data.clientTurnId && data.messageId && unanswered > 0) {
       foreign = { stopped: false, error: null, ended: false };
       unclaimed.set(data.messageId, foreign);
     }
@@ -138,6 +149,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     const steering = data.delivery === "steering";
     // An older runtime does not repeat clientTurnId: then only send()'s answer can name the message.
     const rec = data.clientTurnId ? byTurn.get(data.clientTurnId) : byId.get(data.messageId);
+    if (rec && data.clientTurnId) echoSeen = true;
     // a queued prompt has not been sent: the runtime cannot have its message
     if (rec && rec.state !== "settled" && rec.state !== "queued") {
       if (rec.state === "running") return;
@@ -166,6 +178,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
       else onNotice(error.message);
       return;
     }
+    if (others.has(id)) return onNotice(error.message);
     if (unclaimed.has(id) && unanswered > 0) return keep(unclaimed.get(id), error);
     if (unanswered > 0) {
       if (held.has(id)) onNotice(error.message);
@@ -240,6 +253,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   function dropUnclaimed() {
     for (const f of unclaimed.values()) if (f.error) onNotice(f.error.message);
     unclaimed.clear();
+    others.clear();
     foreign = null;
   }
 
@@ -279,23 +293,25 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   }
 
   /**
-   * The chain sends `token` now: call it right before session.send(). It answers false when the prompt is no
-   * longer queued (a cancel or the close settled it): then the backend sends nothing. A clientTurnId (or nothing)
-   * instead of a token is queued() and sending() in one, and answers the token.
+   * The chain sends `token` (made by queued()) now: call it right before session.send(). It answers false when the
+   * prompt is no longer queued (a cancel or the close settled it): then the backend sends nothing.
    */
   function sending(token) {
-    if (!recs.has(token)) {
-      const made = queued(token);
-      sending(made);
-      return made;
-    }
     const rec = recs.get(token);
+    if (!rec) throw new Error("sending() takes a prompt made by queued()");
     if (rec.state !== "queued") return false;
     rec.state = "sending";
     rec.interrupts = running;
     rec.midTurn = Boolean(running);
     unanswered++;
     return true;
+  }
+
+  /** queued() and sending() in one, for a caller without a chain: answers the token. */
+  function send(clientTurnId) {
+    const token = queued(clientTurnId);
+    sending(token);
+    return token;
   }
 
   /** The answer has come (or the send failed): an error still held names no prompt of ours. */
@@ -324,6 +340,12 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     if (!closed && rec.state === "waiting" && unclaimed.has(messageId)) {
       const f = unclaimed.get(messageId);
       unclaimed.delete(messageId);
+      // an error held for this id before the message came is that message's
+      const h = held.get(messageId);
+      if (h) {
+        held.delete(messageId);
+        keep(f, h.error);
+      }
       rec.messageId = messageId;
       byId.set(messageId, rec);
       claim(rec, f);
@@ -369,6 +391,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     work = false;
     held.clear();
     unclaimed.clear();
+    others.clear();
     foreign = null;
     for (const rec of [...live]) settle(rec, { error: closed });
     updateBusy();
@@ -383,6 +406,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   return {
     queued,
     sending,
+    send,
     sent,
     sendFailed,
     event,
