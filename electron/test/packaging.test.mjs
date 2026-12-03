@@ -35,3 +35,22 @@ test("the SDK is pinned and its platform runtimes are excluded", () => {
   assert.equal(pkg.dependencies["@microsoft/copilot-sdk"], "2.0.1");
   assert.ok(pkg.build.files.includes("!node_modules/@microsoft/copilot-sdk-*/**"));
 });
+
+test("the broker pins the same SDK version as the app", () => {
+  const app = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const broker = JSON.parse(readFileSync(path.join(ROOT, "..", "package.json"), "utf8"));
+  assert.equal(broker.dependencies["@microsoft/copilot-sdk"], app.dependencies["@microsoft/copilot-sdk"]);
+});
+
+test("the broker's install leaves out only the SDK's bundled runtime and koffi's binary", () => {
+  // the broker installs with --omit=optional --ignore-scripts (broker-restart.mjs): a dependency that needs an install
+  // script or an optional package would silently not work there
+  const lock = JSON.parse(readFileSync(path.join(ROOT, "..", "package-lock.json"), "utf8"));
+  const entries = Object.entries(lock.packages).filter(([where]) => where);
+  const scripts = entries.filter(([, p]) => p.hasInstallScript).map(([where]) => where);
+  const optional = entries.filter(([, p]) => p.optional).map(([where]) => where);
+  assert.deepEqual(scripts, ["node_modules/koffi"]);
+  const known = /^node_modules\/(@microsoft\/copilot-sdk-[a-z0-9]+-[a-z0-9]+|@koromix\/koffi-[a-z0-9_]+-[a-z0-9_]+)$/;
+  assert.deepEqual(optional.filter((where) => !known.test(where)), []);
+  assert.ok(optional.length > 0, "the SDK's platform packages are expected in the lock");
+});

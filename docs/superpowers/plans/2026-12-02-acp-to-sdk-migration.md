@@ -411,15 +411,16 @@ There is no "SDK by default" phase: without a switch (D2) the cut-over is task 3
 The design is `docs/superpowers/specs/2026-12-03-broker-sdk-agent-design.md` (task 6.1); where it and the rows
 below differ, the design holds. From it: 6.2 also moves `killTree` into `electron/kill-tree.mjs`, adds the guard
 test of the broker's import graph, the flags `--omit=optional --ignore-scripts` on the broker's two install
-commands (no root `.npmrc`), the config key `copilotCommand` and an asynchronous `shutdown`, and is merged only
-after the install run W1; 6.3 to 6.5 need the pure modules of Phase 3, so they are built after task 3.34 or on a
+commands (no root `.npmrc`) and in the CI's root install, and is merged only after the install run W1 (done on
+Windows, 2026-12-03); the runtime in `server.mjs`, the config key `copilotCommand` and an asynchronous `shutdown`
+move to 6.3, where the broker first starts a runtime; 6.3 to 6.5 need the pure modules of Phase 3, so they are built after task 3.34 or on a
 branch of `feat/sdk-backend`; 6.4 also sends `brokerSessions` to the app, removes an exited session with the
 reason `"exited"` and warns about `autoApproveTools` names that are not relay tools.
 
 | ID | Task | Files | Done when |
 |---|---|---|---|
 | 6.1 | (done, see above) Spec of the broker's SDK agent: how the runtime is started (the installed CLI through the shell, as the app does, so an npm `copilot.cmd` works), how the role text reaches the session (today a prefix of the first prompt), how the web page's permission options map to SDK results. | `docs/superpowers/specs/` | owner's approval |
-| 6.2 | The SDK as a dependency of the broker; the runtime start shared with the app (a module both import, or a compared copy as `child-command.mjs`). The SDK's optional platform packages (about 208 MB) must stay out of the broker's install, also in the app's "Update and restart broker". | root `package.json`, `src/`, `electron/broker-restart.mjs` | broker starts a runtime; an update of the broker downloads no bundled runtime |
+| 6.2 | The SDK as a dependency of the broker; the runtime start shared with the app (a module both import, or a compared copy as `child-command.mjs`). The SDK's optional platform packages (about 208 MB) must stay out of the broker's install, also in the app's "Update and restart broker". | root `package.json`, `src/`, `electron/broker-restart.mjs` | broker starts a runtime; an update of the broker downloads no bundled runtime (the runtime start: 6.3) |
 | 6.3 | `src/sdk-agent.mjs` with the events and methods of `AcpAgent` (`status`, `update`, `queue`, `turn_end`, `permission`; `enqueue`, `answerPermission`, `cancel`, `stop`). | `src/` | unit test with the fake SDK |
 | 6.4 | `server.mjs` on the new agent, `src/acp-agent.mjs` deleted; peer kind and `/health` field renamed, the old field kept for one release (A25). | `server.mjs`, `src/registry.mjs`, `main.mjs`, `renderer/broker-restart.js` | broker tests |
 | 6.5 | Web page: permission options and wording. | `public/index.html` | manual check |

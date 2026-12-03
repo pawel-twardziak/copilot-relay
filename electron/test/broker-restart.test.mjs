@@ -202,7 +202,7 @@ test("npm ci runs on every run, in the repo, also when nothing was pulled", asyn
   const npm = calls.runs.find((r) => r.kind === "npm");
   assert.equal(npm.opts.cwd, repo);
   assert.equal(npm.opts.timeoutMs, 300_000);
-  assert.deepEqual(npm.args, ["ci"]);
+  assert.deepEqual(npm.args, ["ci", "--omit=optional", "--ignore-scripts"]);
 });
 
 test("installer arguments and env", async (t) => {
@@ -306,7 +306,7 @@ test("npm ci fails: the detail says the dependencies may be incomplete, nothing 
   const { fx, calls, input } = fakeFx(t, { errors: { npm: new Error("npm ci failed (exit 1): ECONNRESET") } });
   const out = await runRestart(input, fx);
   assert.deepEqual(out.steps.map((s) => s.status), ["done", "done", "failed", "pending", "pending", "pending"]);
-  assert.equal(out.steps[2].detail, "npm ci failed (exit 1): ECONNRESET Dependencies may now be incomplete. The running broker is not affected, but it will not start again until this step succeeds.");
+  assert.equal(out.steps[2].detail, "npm ci failed (exit 1): ECONNRESET Dependencies may now be incomplete. The running broker keeps running, but it will not start again until this step succeeds.");
   assert.equal(out.summary, "Stopped at Install. The broker was not restarted.");
   noLater(calls, "installer", "shutdown", "spawn");
 });
@@ -499,11 +499,11 @@ test("npmCommand", () => {
   const no = () => false;
   const winNode = "C:\\node\\node.exe";
   assert.deepEqual(npmCommand(winNode, { platform: "win32", exists: yes }),
-    { program: winNode, args: ["C:\\node\\node_modules\\npm\\bin\\npm-cli.js", "ci"], shell: false });
-  assert.deepEqual(npmCommand(winNode, { platform: "win32", exists: no }), { program: "npm", args: ["ci"], shell: true });
+    { program: winNode, args: ["C:\\node\\node_modules\\npm\\bin\\npm-cli.js", "ci", "--omit=optional", "--ignore-scripts"], shell: false });
+  assert.deepEqual(npmCommand(winNode, { platform: "win32", exists: no }), { program: "npm", args: ["ci", "--omit=optional", "--ignore-scripts"], shell: true });
   assert.deepEqual(npmCommand("/opt/node/bin/node", { platform: "linux", exists: yes }),
-    { program: "/opt/node/bin/node", args: ["/opt/node/lib/node_modules/npm/bin/npm-cli.js", "ci"], shell: false });
-  assert.deepEqual(npmCommand("/opt/node/bin/node", { platform: "linux", exists: no }), { program: "npm", args: ["ci"], shell: false });
+    { program: "/opt/node/bin/node", args: ["/opt/node/lib/node_modules/npm/bin/npm-cli.js", "ci", "--omit=optional", "--ignore-scripts"], shell: false });
+  assert.deepEqual(npmCommand("/opt/node/bin/node", { platform: "linux", exists: no }), { program: "npm", args: ["ci", "--omit=optional", "--ignore-scripts"], shell: false });
 });
 
 test("reconnectClients bounds the wait and counts only true answers", async () => {

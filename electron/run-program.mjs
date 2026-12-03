@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { killTree } from "./job-runner.mjs";
+import { killTree } from "./kill-tree.mjs";
 
 const isWin = process.platform === "win32";
 const CAP = 64 * 1024;

@@ -26,7 +26,7 @@ sessions, sessions started from the web GUI, and any MCP client.
 ## Setup
 
 ```bash
-npm install
+npm install --omit=optional --ignore-scripts
 npm run install-extension     # → ~/.copilot/extensions/copilot-relay (respects $COPILOT_HOME)
 npm start                     # optional: the extension auto-starts the broker if it isn't running
 ```
@@ -129,9 +129,13 @@ git clone copilot-relay.bundle copilot-relay
 
 ```bash
 cd copilot-relay
-npm install
+npm install --omit=optional --ignore-scripts
 npm run install-extension
 ```
+
+The two flags keep the Copilot SDK's bundled runtime (about 200 MB) out: the broker uses the Copilot CLI you have
+installed. A plain `npm install` works too, and downloads it. The app's "Update and restart broker" uses the same
+flags.
 
 `install-extension` writes absolute paths (repo location and the current `node` executable) into the installed
 extension's `config.json`. **Run it again after you move the repo or switch Node versions** (nvm, nvm-windows,
