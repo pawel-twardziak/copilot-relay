@@ -628,6 +628,12 @@ test("a history call whose read loses the connection tells the lease; one that n
   };
   await assert.rejects(s.backend.countFrom("s", { ordinal: 1, text: "x", where: "beforeUser" }), /Session not found/);
   assert.deepEqual([s.rt.leases[2].lostCalls, s.rt.leases[2].released], [0, 1]);
+
+  // a runtime that starts too slowly: the same bound, and the lease that comes late is given back
+  s.rt.impl.acquire = () => sleep(300);
+  await assert.rejects(s.backend.delete("s"), /did not answer within 0\.1 seconds/);
+  await until(() => s.rt.leases.length === 4 && s.rt.leases[3].released === 1);
+  assert.equal(s.rt.log.includes("deleteSession s"), false);
 });
 
 test("delete: a lost connection is told and is no delete; a failure for a session Copilot no longer lists is one", async (t) => {

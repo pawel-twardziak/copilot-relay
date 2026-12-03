@@ -1065,9 +1065,10 @@ export function createSdkBackend({
    *  hangs cannot hold main's history guards for ever; a lost connection is told, the lease given back. */
   async function onHistoryLease(sessionId, work) {
     const open = [...shared.handles].find((h) => h.sessionId === sessionId && !h.exited);
-    const held = await lease(open?._command ?? settingsCommand());
+    const deadline = Date.now() + startTimeoutMs; // the lease and the calls together (main's delete guard waits for it)
+    const held = await bounded(lease(open?._command ?? settingsCommand()), deadline, START_TIMEOUT_TEXT, (l) => l.release());
     try {
-      return await bounded(Promise.resolve().then(() => work(held.client)), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT);
+      return await bounded(Promise.resolve().then(() => work(held.client)), deadline, START_TIMEOUT_TEXT);
     } catch (e) {
       if (isLostConnection(e)) held.lost();
       throw e;
