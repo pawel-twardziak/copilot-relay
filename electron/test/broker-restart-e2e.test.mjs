@@ -12,12 +12,19 @@ import { isolatedRun, repoWithRemote } from "./git-helper.mjs";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const COPIED = ["server.mjs", "src", "public", "scripts", "extension", "package.json", "package-lock.json", ".gitignore"];
+// The electron/ modules the broker loads (broker-imports.test.mjs walks them): the folder's own modules and backend/.
+const ELECTRON = path.join(ROOT, "electron");
+const brokerModule = (src) => {
+  const parts = path.relative(ELECTRON, src).split(path.sep);
+  return parts[0] === "" || parts[0] === "backend" || (parts.length === 1 && parts[0].endsWith(".mjs"));
+};
 
 test("the run updates a repo copy and replaces its running broker", { timeout: 60_000 }, async (t) => {
   const { tmp, repo, git, upstream } = await repoWithRemote(t, "copilot-relay");
   for (const name of COPIED) {
     cpSync(path.join(ROOT, name), path.join(repo, name), { recursive: true, filter: (src) => path.basename(src) !== "node_modules" });
   }
+  cpSync(ELECTRON, path.join(repo, "electron"), { recursive: true, filter: brokerModule });
   // Not the developer's file: a local startupSessions entry would start real agents. The run's broker reads this one.
   writeFileSync(path.join(repo, "relay.config.json"), "{}\n");
   await git("add", ".");
