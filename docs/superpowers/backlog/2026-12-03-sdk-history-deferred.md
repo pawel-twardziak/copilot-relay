@@ -33,8 +33,10 @@ The whole suite ran once at the end on this machine:
 
 Reviewed 2026-12-03 (Opus 5.5, high). The fix round fixed:
 - **A delete during a turn never sent `abort()`.** `sessions:delete` cancelled and closed at once, and the handle's
-  cancel gate stops at a closed handle before `queue.clear` and `abort`. The SDK's `disconnect()` is
-  `session.detach`, so the turn went on in the runtime while the session was deleted. On a handle with
+  cancel gate stops at a closed handle before `queue.clear` and `abort`. Design 7 asks for the cancel first. (The
+  review took `disconnect()`, `session.detach`, to leave the turn running; a probe run measured the opposite, design
+  4.6: a disconnect during a turn ends it at once. So the turn did not go on, but the cancel the design asks for was
+  never sent, and `queue.clear` never ran for prompts queued in the runtime.) On a handle with
   `nativeHistory` main now waits for the cancel, at most `DELETE_CANCEL_WAIT_MS` (10 s, longer than the handle's own
   5 s wait for a send under way). This was A2 of this file.
 - **A delete, fork or count of a session that is not open ran on the Settings command's runtime.** Main closes the
@@ -203,13 +205,15 @@ What is open:
        runtime. The reload then shows the history cut or not, which the design accepts for a failed call.
    - Proposal: pass an "expired" flag (or an `AbortSignal`) into `work`, so that `readStored` stops paging and
      `fork` names a late fork in a log line (or deletes it). The truncate case needs nothing more.
-7. **A close (not a delete) during a turn leaves the turn running in the runtime.**
+7. **A close (not a delete) during a turn: no cancel first.**
    - Where: `main.mjs` `sessions:close` (it cancels only a keeper turn, `e?.keeping`, without waiting), and
      `SdkSession.close`.
-   - Analysis: the SDK's `disconnect()` is `session.detach`, which keeps a turn running for a later resume. ACP's
-     close stopped the process, and with it the turn. The fix round made only the delete wait for its cancel.
-   - Proposal: decide whether a close should stop the turn. If yes, the same bounded wait for the cancel as the
-     delete has, for a `turnRunning` session too. Not measured: what the runtime does with a detached turn.
+   - Measured (design 4.6, the probe's spec10 run): a disconnect during a turn ends the turn at once,
+     `assistant.turn_end` and `session.shutdown` are stored within milliseconds and the streamed text is not; so a
+     close needs no `abort()` first. The SDK's description of `session.detach` ("can still be resumed later") is
+     about the session, not the turn.
+   - Open: prompts queued in the runtime (a mid-turn send's `enqueue`) at the close were not measured; whether they
+     run on a later resume. Proposal: one probe run; if they survive, the close sends `queue.clear` first.
 8. **The handle does not hold a prompt while `history.truncate` is under way.**
    - Where: `SdkSession.truncate` and `prompt`.
    - Analysis: after the second check the cut goes out at once, so nothing sneaks in before it. A prompt sent while
