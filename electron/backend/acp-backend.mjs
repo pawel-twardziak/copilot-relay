@@ -100,6 +100,11 @@ class AcpSession extends EventEmitter {
     return this.#pending.size;
   }
 
+  /** Copilot works on the session although no prompt of the app is in flight. ACP has no signal for that. */
+  get busy() {
+    return false;
+  }
+
   /** The tier Copilot's own context option is set to now, or null (no such option, or a value of neither tier). */
   get liveTier() {
     return nativeTierOf(nativeContextOption(this.configOptions));

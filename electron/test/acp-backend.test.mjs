@@ -172,6 +172,7 @@ test("a permission request is an event with a reqId; the answer goes back throug
   assert.equal(toolCall.title, "rm x");
   assert.deepEqual(options.map((o) => o.kind), ["allow_once", "reject_once"]);
   assert.equal(handle.pendingPermissions, 1);
+  assert.equal(handle.busy, false, "ACP never reports a turn the app did not start");
   assert.equal(handle.answerPermission(reqId, "allow"), true);
   assert.equal(handle.answerPermission(reqId, "allow"), false, "a request is answered once");
   assert.equal(handle.pendingPermissions, 0);
