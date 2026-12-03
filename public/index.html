@@ -79,7 +79,7 @@ function relabel(key) {
   for (const e of document.querySelectorAll(`span.peer[data-key="${CSS.escape(key)}"]`)) e.textContent = names[key];
 }
 
-const KIND = { acp: "GUI", cli: "terminal", mcp: "MCP" };
+const KIND = { broker: "GUI", cli: "terminal", mcp: "MCP" };
 function infoText(p) { return `${KIND[p.kind] ?? p.kind}${p.role ? " · " + p.role : ""} · ${p.cwd || "?"}${p.model ? " · " + p.model : ""}`; }
 
 function emptyCheck() {
@@ -108,16 +108,16 @@ function makeCol(p) {
     };
   }
   const state = el("span", "state"); const q = el("span", "q");
-  const stop = el("button", null, "stop"); stop.style.marginLeft = "auto"; stop.title = "session/cancel";
+  const stop = el("button", null, "stop"); stop.style.marginLeft = "auto"; stop.title = "stop the turn";
   stop.onclick = () => post("/api/cancel", { agent: names[key] });
-  if (kind !== "acp") stop.style.visibility = "hidden";
+  if (kind !== "broker") stop.style.visibility = "hidden";
   const close = el("button", null, "×");
-  close.title = kind === "acp" ? "close session" : "remove from relay (the terminal session keeps running)";
+  close.title = kind === "broker" ? "close session" : "remove from relay (the terminal session keeps running)";
   close.onclick = () => {
     const u = ui[key];
     if (u?.gone) { removeCol(key); return; } // already gone from the broker → just hide the column
     const n = names[key];
-    if (confirm(kind === "acp" ? `Close session ${n}?` : `Remove ${n} from the relay?`)) fetch(`/api/sessions?name=${encodeURIComponent(n)}`, { method:"DELETE" });
+    if (confirm(kind === "broker" ? `Close session ${n}?` : `Remove ${n} from the relay?`)) fetch(`/api/sessions?name=${encodeURIComponent(n)}`, { method:"DELETE" });
   };
   h.append(state, q, stop, close);
   const info = el("div", "cwd");
@@ -128,7 +128,7 @@ function makeCol(p) {
   form.onsubmit = (e) => { e.preventDefault(); const text = ta.value.trim(); if (!text) return; ta.value = ""; post("/api/send", { to: names[key], text }); };
   col.append(h, info, log, form); cols.append(col);
   ui[key] = { col, log, state, q, info, ta, kind, cur: null, gone: false };
-  if (kind !== "acp") log.append(el("div", "tool", kind === "cli" ? "Terminal session: only relay messages are shown here." : "MCP client: messages go to its inbox."));
+  if (kind !== "broker") log.append(el("div", "tool", kind === "cli" ? "Terminal session: only relay messages are shown here." : "MCP client: messages go to its inbox."));
   updateCol(p);
 }
 
@@ -138,7 +138,7 @@ function updateCol(p) {
   u.gone = false; u.col.classList.remove("gone");
   u.info.textContent = u.info.title = infoText(p);
   u.ta.placeholder = `Message to ${p.name} (Enter sends, Shift+Enter = new line)`;
-  if (u.kind !== "acp") setState(u, p.online ? "online" : "offline", p.online ? "idle" : "exited");
+  if (u.kind !== "broker") setState(u, p.online ? "online" : "offline", p.online ? "idle" : "exited");
   else if (!u.state.textContent) setState(u, "start…", "");
 }
 
