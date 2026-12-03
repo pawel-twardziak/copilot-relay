@@ -58,3 +58,31 @@ test("a failed save of the command restores the prompt", async () => {
   await assert.rejects(setup({ own: "p2", command: "c2", commands: broken }), /disk/);
   assert.equal(prompts.get("s"), "p");
 });
+test("a prompt change alone is applied live when the handle can: saved first, nothing closed", async () => {
+  prompts.set("s", "p");
+  commands.set("s", "c");
+  let closed = 0;
+  let seen = null;
+  const live = async () => ((seen = prompts.get("s")), { applied: true });
+  assert.deepEqual(await setup({ own: "p2", command: "c", close: async () => void closed++, live }), { applied: true });
+  assert.deepEqual([seen, prompts.get("s"), commands.get("s"), closed], ["p2", "p2", "c", 0], "live() reads the saved prompt");
+});
+test("a live change the handle cannot make, or that fails, restarts the session with the saved prompt", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const live of [async () => ({ reopen: true }), async () => { throw new Error("lost"); }]) {
+    prompts.set("s", "p");
+    commands.set("s", "c");
+    let closed = 0;
+    assert.deepEqual(await setup({ own: "p2", command: "c", close: async () => void closed++, live }), { reopen: true });
+    assert.deepEqual([prompts.get("s"), closed], ["p2", 1]);
+  }
+  assert.match(warn.mock.calls[0].arguments[0], /could not be changed live, the session restarts: lost/);
+});
+test("a command change is never live: the session restarts", async () => {
+  prompts.set("s", "p");
+  commands.set("s", "c");
+  let calls = 0;
+  let closed = 0;
+  assert.deepEqual(await setup({ own: "p2", command: "c2", close: async () => void closed++, live: async () => (calls++, { applied: true }) }), { reopen: true });
+  assert.deepEqual([calls, closed, commands.get("s")], [0, 1, "c2"]);
+});

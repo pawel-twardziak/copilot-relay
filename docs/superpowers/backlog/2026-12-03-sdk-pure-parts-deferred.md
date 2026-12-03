@@ -34,8 +34,9 @@ What is open:
    - At the root `assistant.idle` with `pending` still set: send `pending.params` once more, `pending =
      pendingAfter(null, thatCall, itsAnswer)`, rebuild from `getCurrent()`; a failure gives the "not changed"
      notice.
-   - The Context select of main shows `pending?.params.contextTier ?? liveTier` (`context-tier.mjs`,
-     `withContextOption` has no parameter for it yet).
+   - The Context select of main shows `pending?.params.contextTier ?? liveTier`. **Done in `feat/sdk-config`:**
+     the handle's `liveTier` is that, and `withContextOption` takes it as a fourth parameter. The config rules
+     above are followed by `SdkSession` there (`2026-12-03-sdk-config-deferred.md`).
    - Permissions: `decide(event, { relay: <the session has the relay>, start: translator.start(toolCallId) })`
      (`start()` gives the start in the event shape `decide` reads; `tool()` is the translator's flat record, which
      `decide` cannot read: the card would lose its owner and `relay` would always be false); the handle's

@@ -14,6 +14,13 @@ let dirs = 0;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tick = () => new Promise((r) => setImmediate(r));
+async function until(pred, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error("timed out");
+    await sleep(5);
+  }
+}
 const state = (p) => Promise.race([p.then((v) => ({ value: v }), (e) => ({ error: e.message })), tick().then(() => "pending")]);
 function deferred() {
   let resolve, reject;
@@ -22,8 +29,15 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-/** A fake SDK session: `impl.send(o)`, `impl.getEvents()`, `impl.disconnect()` ... replace the defaults. */
+/** A fake SDK session: `impl.send(o)`, `impl.getEvents()`, `impl.disconnect()` ... replace the defaults. The calls the
+ *  config options are read with answer a session on no named model with the default permissions; `impl[path]`
+ *  ("model.getCurrent", ...) replaces one, and `reads` counts them by path. */
 function fakeSession(id, options, log) {
+  const reads = {};
+  const call = (p, fallback) => async (params) => {
+    reads[p] = (reads[p] ?? 0) + 1;
+    return s.impl[p] ? s.impl[p](params) : fallback;
+  };
   const s = {
     sessionId: id,
     options,
@@ -45,6 +59,7 @@ function fakeSession(id, options, log) {
       log.push(`disconnect ${id}`);
       if (s.impl.disconnect) return s.impl.disconnect();
     },
+    reads,
     rpc: {
       queue: {
         clear: async () => {
@@ -52,7 +67,17 @@ function fakeSession(id, options, log) {
           if (s.impl.clear) return s.impl.clear();
         },
       },
-      permissions: { handlePendingPermissionRequest: async () => ({ success: true }) },
+      permissions: {
+        handlePendingPermissionRequest: async () => ({ success: true }),
+        getMode: call("permissions.getMode", { mode: "manual" }),
+        getCapabilities: call("permissions.getCapabilities", { assistedApproval: false }),
+      },
+      model: { getCurrent: call("model.getCurrent", {}), switchTo: call("model.switchTo", { status: "applied" }) },
+      mode: { get: call("mode.get", "interactive") },
+      agent: { list: call("agent.list", { agents: [] }), getCurrent: call("agent.getCurrent", { agent: null }) },
+      name: { get: call("name.get", { name: null }), set: call("name.set", undefined) },
+      plan: { readSqlTodos: call("plan.readSqlTodos", { rows: [] }) },
+      options: { update: call("options.update", { success: true }) },
     },
   };
   return s;
@@ -91,6 +116,8 @@ function fakeRuntime() {
             list: async (p) => (rt.impl.list ? rt.impl.list(p) : { sessions: [] }),
           },
         },
+        listModels: async () => (rt.impl.listModels ? rt.impl.listModels() : []),
+        getSessionMetadata: async (id) => (rt.impl.metadata ? rt.impl.metadata(id) : undefined),
       },
     };
     rt.leases.push(lease);
@@ -411,4 +438,162 @@ test("the resume bound: a resume that never answers fails after startTimeoutMs, 
   await sleep(10);
   assert.ok(s.rt.log.includes("disconnect old-1"));
   assert.equal(s.backend._openCount(), 0);
+});
+
+// ---- config options (3.12, 3.13) --------------------------------------------------------------------------------
+
+const modelChange = (data, extra = {}) => ({ id: `e${++ids}`, type: "session.model_change", data, ...extra });
+const idle = () => ({ id: `e${++ids}`, type: "assistant.idle", data: {}, ephemeral: true });
+const MODELS = [{ id: "m-a", name: "M-A", supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }, { id: "m-b", name: "M-B" }];
+
+test("close while start() reads the options: start() rejects closed, nothing is told", async (t) => {
+  const s = setup(t);
+  const read = deferred();
+  s.rt.impl.listModels = () => read.promise;
+  const handle = await s.backend.createSession(s.params());
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  await handle.close();
+  read.resolve(MODELS);
+  await assert.rejects(starting, /The session was closed/);
+  assert.deepEqual(seen, []);
+});
+
+test("a burst of config signals reads the options twice at most", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session, seen } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
+  const reads = session.reads["model.getCurrent"];
+  // three config signals while the first read waits: one more read after it, not three
+  const held = deferred();
+  session.impl["mode.get"] = () => held.promise;
+  for (let i = 0; i < 3; i++) session.emit({ id: `x${i}`, type: "session.custom_agents_updated", data: {} });
+  await tick();
+  held.resolve("plan");
+  await until(() => session.reads["model.getCurrent"] === reads + 2);
+  await sleep(50);
+  assert.equal(session.reads["model.getCurrent"], reads + 2);
+  assert.equal(handle.configOptions.find((o) => o.id === "mode").currentValue, "plan");
+  assert.equal(seen.filter(([k, p]) => k === "update" && p.sessionUpdate === "config_option_update").length, 1);
+});
+
+test("Copilot's model change wins over the last getCurrent() when the read after it fails: the next switch names the new model", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a", reasoningEffort: "low" });
+  await handle.setConfigOption("model", "m-a"); // reads the model: m-a
+  session.impl["model.getCurrent"] = () => Promise.reject(new Error("Request session.model.getCurrent failed with message: busy"));
+  const warn = t.mock.method(console, "warn", () => {});
+  session.emit({ id: "mc1", type: "session.model_change", data: { previousModel: "m-a", newModel: "m-b", source: "agent" } });
+  await sleep(50);
+  const calls = [];
+  session.impl["model.switchTo"] = (p) => (calls.push(p), { status: "applied", modelState: { modelId: p.modelId, reasoningEffort: p.reasoningEffort } });
+  await handle.setContextTier("long_context").catch(() => {});
+  assert.equal(calls[0]?.modelId, "m-b", "the switch names the model Copilot changed to, not the stale answer");
+  warn.mock.restore();
+});
+
+test("a sub-agent's assistant.idle does not send a queued switch again; the root's does", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
+  await handle.setConfigOption("model", "m-a");
+  session.impl["model.switchTo"] = (p) => ({ status: "applied", deferred: true, modelState: { modelId: "m-a" }, ...p });
+  await handle.setConfigOption("model", "m-b"); // queued: the turn is still running
+  const n = session.reads["model.switchTo"];
+  session.emit({ ...idle(), agentId: "sub-1" });
+  await sleep(50);
+  assert.equal(session.reads["model.switchTo"], n, "nothing sent again at a sub-agent's idle");
+  session.emit(idle());
+  await until(() => session.reads["model.switchTo"] === n + 1);
+});
+
+test("a switchTo that throws ends what was queued: the error goes to the caller, the header reads again", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
+  await handle.setConfigOption("model", "m-a"); // reads the model: m-a
+  // a deferred switch, then one that throws: pending ends, the header shows what runs
+  session.impl["model.switchTo"] = (p) => ({ status: "applied", deferred: true, modelState: { modelId: "m-a" }, ...p });
+  assert.equal((await handle.setConfigOption("model", "m-b")).find((o) => o.id === "model").currentValue, "m-b");
+  session.impl["model.switchTo"] = () => Promise.reject(new Error("Request session.model.switchTo failed with message: nope"));
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "high"), /nope/);
+  assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-a");
+  // nothing is queued now: the idle sends nothing again
+  const n = session.reads["model.switchTo"];
+  session.emit(idle());
+  await sleep(50);
+  assert.equal(session.reads["model.switchTo"], n);
+});
+
+test("a switch sent again at the idle is deferred once more (a new turn began): it stays queued until its drain", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session, seen } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
+  const sent = [];
+  session.impl["model.switchTo"] = (p) => (sent.push(p), { status: "applied", deferred: true, modelState: { modelId: "m-a" } });
+  await handle.setConfigOption("model", "m-b");
+  session.emit(idle());
+  await until(() => sent.length === 2);
+  assert.deepEqual(sent[1], { modelId: "m-b", contextTier: "default", requireAvailable: true }); // getCurrent without a tier: the default window
+  await sleep(20);
+  assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b", "still queued: still shown");
+  // its drain ends it; the next idle sends nothing
+  session.impl["model.getCurrent"] = () => ({ modelId: "m-b" });
+  session.emit(modelChange({ source: "sdk", previousModel: "m-a", newModel: "m-b" }));
+  session.emit(idle());
+  await sleep(50);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+  // a sub-agent's change and a checkpoint record count for nothing
+  session.emit(modelChange({ source: "sdk", previousModel: "m-b", newModel: "m-a" }, { agentId: "sub" }));
+  await sleep(20);
+  assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
+});
+
+// ---- the state after a replay (3.6) -----------------------------------------------------------------------------
+
+test("open: a name.get that fails falls back to the list entry; to-do rows that never come do not hold start()", async (t) => {
+  const s = setup(t, { configReadMs: 200 });
+  const warn = t.mock.method(console, "warn", () => {});
+  const asked = [];
+  s.rt.impl.metadata = (id) => (asked.push(id), { sessionId: id, summary: "From the list" });
+  s.rt.impl.resume = (session) => {
+    session.impl["name.get"] = () => Promise.reject(new Error("unknown method"));
+    session.impl["plan.readSqlTodos"] = () => new Promise(() => {});
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const t0 = Date.now();
+  await handle.start();
+  assert.ok(Date.now() - t0 < 2000);
+  assert.deepEqual(asked, ["old"]);
+  assert.deepEqual(seen.filter(([k]) => k === "update").map(([, u]) => u), [{ sessionUpdate: "session_info_update", title: "From the list" }]);
+  assert.ok(warn.mock.calls.some((c) => /name\.get: unknown method/.test(c.arguments[0])));
+});
+
+test("the todos signal: a burst reads the rows twice at most; rows that did not change are not shown again", async (t) => {
+  const s = setup(t);
+  const { session, seen } = await created(t, s);
+  const held = deferred();
+  let rows = [{ id: "a", title: "A", status: "pending" }];
+  session.impl["plan.readSqlTodos"] = () => held.promise.then(() => ({ rows }));
+  for (let i = 0; i < 3; i++) session.emit({ id: `t${i}`, type: "session.todos_changed", data: {}, ephemeral: true });
+  await tick();
+  held.resolve();
+  await until(() => session.reads["plan.readSqlTodos"] === 2);
+  await sleep(20);
+  const plans = () => seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "plan").map(([, u]) => u.entries);
+  assert.deepEqual(plans(), [[{ content: "A", status: "pending" }]]);
+  rows = [];
+  session.emit({ id: "t9", type: "session.todos_changed", data: {}, ephemeral: true });
+  await until(() => plans().length === 2);
+  assert.deepEqual(plans()[1], [], "an emptied list clears the one shown");
 });

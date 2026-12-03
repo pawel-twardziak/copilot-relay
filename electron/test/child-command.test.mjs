@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { COMMAND_MAX } from "../copilot-command.mjs";
+import { COMMAND_MAX, RUNTIME_ARGS } from "../copilot-command.mjs";
 import * as electronCopy from "../child-command.mjs";
 import * as relayCopy from "../../src/child-command.mjs";
 
@@ -57,7 +57,7 @@ for (const [name, { childCommandArgs, CHILD_COMMAND_MAX }] of [["electron", elec
   });
 
   test(`${name}: refuses the flags the app sets itself`, () => {
-    for (const w of ["--acp", "--stdio", "--context", "--context=long_context"]) {
+    for (const w of ["--acp", "--stdio", "--context", "--context=long_context", "--headless", "--no-auto-update", "--port", "--port=0", "--acp=x"]) {
       assert.deepEqual(childCommandArgs(`copilot ${w}`), { refused: appFlag(w) }, w);
     }
   });
@@ -70,4 +70,10 @@ test("both copies are byte-identical", () => {
 
 test("CHILD_COMMAND_MAX equals COMMAND_MAX", () => {
   assert.equal(electronCopy.CHILD_COMMAND_MAX, COMMAND_MAX);
+});
+
+test("every flag the app adds to run the headless runtime is refused in a child's command (both copies)", () => {
+  const flags = RUNTIME_ARGS.filter((a) => a.startsWith("--"));
+  assert.ok(flags.length >= 3);
+  for (const copy of [electronCopy, relayCopy]) for (const f of flags) assert.deepEqual(copy.childCommandArgs(`copilot ${f}`), { refused: appFlag(f) }, f);
 });

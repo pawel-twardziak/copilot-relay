@@ -1,0 +1,464 @@
+// Tests for the session state of backend/sdk-backend.mjs on the double (sdk-backend-helper.mjs): the config options
+// and their sets (design section 6), the context tier (4.5), the session's setup, its name, and its state after a
+// replay. The pure rules are tested in sdk-config.test.mjs; here they run through the handle, the fake SDK and the
+// scripted runtime, and where the double cannot answer as a test needs, a session RPC is answered in its place
+// (spyRpc's impl, named in the test).
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+import { readCacheExpiry } from "../usage.mjs";
+import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, textOf, until } from "./sdk-backend-helper.mjs";
+
+const select = (id, currentValue, values, describe = (v) => ({ name: v ? v.toUpperCase() : "Default" })) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, ...describe(v) })) });
+/** Copilot's options as the scripted runtime keeps them: the model list and the agents are made from them. */
+const OPTIONS = (model) => [
+  select("mode", "interactive", ["interactive", "plan", "autopilot"]),
+  select("model", model, ["m-a", "m-b", "small"], (v) => ({ name: v.toUpperCase(), description: v === "small" ? "Lightweight · Low cost" : "Versatile · Medium cost", _meta: { copilotEnablement: "enabled" } })),
+  select("reasoning_effort", "medium", ["low", "medium", "high"]),
+  select("agent", "", ["", "limited", "open"]),
+  select("allow_all", "off", ["off", "auto", "on"]),
+];
+
+/**
+ * The scenario of this file: the options above (the model "m-a" unless `model` says otherwise), a switch to "small"
+ * and the mode "autopilot" ask for a confirmation; `more` is more scenario source ("startupModel: ...,"). Prompts:
+ *   "wait"        a chunk, a short pause, a chunk (a switch during it is deferred)
+ *   "long"        a chunk and a long pause (for Stop)
+ *   "auto tier"   Copilot sets the long context window by itself, on the same model
+ *   "auto model"  Copilot switches to m-b by itself (a sub-agent's model change too, which is not the session's)
+ *   "todo"        a plan of two rows, then a chunk
+ *   "usage"       the context figures, a chunk and a usage checkpoint for m-a (5 minutes)
+ *   "theirs"      a chunk and the end; then a turn nobody sent (another client's, for `busy`)
+ *   anything else "Answer to <text>."
+ */
+function scenario({ model = "m-a", more = "" } = {}) {
+  return scenarioFile(`{
+    configOptions: ${JSON.stringify(OPTIONS(model))},
+    agentTools: { limited: ["read"] },
+    refuse: { model: ["small"], mode: ["autopilot"] },
+    ${more}
+    prompts: (text, n) => {
+      const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
+      if (text === "wait") return [chunk("Working"), { wait: 600 }, chunk(" done."), { end: "end_turn" }];
+      if (text === "long") return [chunk("Working"), { wait: 10000 }, { end: "end_turn" }];
+      if (text === "auto tier") return [{ switch: { contextTier: "long_context" } }, chunk("Done."), { end: "end_turn" }];
+      if (text === "auto model") {
+        const sub = { type: "session.model_change", agentId: "sub-1", data: { source: "agent", previousModel: "m-a", newModel: "small" } };
+        return [{ e: sub }, { switch: { modelId: "m-b", source: "agent" } }, chunk("Done."), { end: "end_turn" }];
+      }
+      if (text === "usage") return [{ u: { sessionUpdate: "usage_update", used: 120000, size: 200000 } }, chunk("Counted."), { checkpoint: { ttlMs: 300000, model: "m-a" } }, { end: "end_turn" }];
+      if (text === "theirs") {
+        const other = { u: { sessionUpdate: "agent_message_chunk", messageId: "b" + n, content: { type: "text", text: "Theirs." } } };
+        return [chunk("Mine."), { end: "end_turn" }, { wait: 50 }, other, { wait: 50 }, { end: "end_turn" }];
+      }
+      if (text === "todo") return [{ u: { sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "completed" }, { content: "Sum up", status: "in_progress" }] } }, chunk("Planned."), { end: "end_turn" }];
+      return [chunk("Answer to " + text + "."), { end: "end_turn" }];
+    },
+  }`);
+}
+
+const opt = (options, id) => options.find((o) => o.id === id);
+const cur = (options) => Object.fromEntries(options.map((o) => [o.id, o.currentValue]));
+const configUpdates = (rec) => rec.updates().filter((u) => u.sessionUpdate === "config_option_update");
+const switches = (calls) => calls.filter(([p]) => p === "model.switchTo").map(([, p]) => p);
+const text = (t) => [{ type: "text", text: t }];
+/** The prompt's turn runs: its first chunk arrived (a switch now is deferred). */
+const turnRuns = (rec) => rec.wait((k, p) => k === "update" && p.sessionUpdate === "agent_message_chunk", 5000, "the turn");
+
+/** A backend on this file's scenario whose session RPCs are recorded in `calls` (spyRpc). */
+async function setup(t, { scenario: sc = scenario(), impl = {}, ...deps } = {}) {
+  const calls = [];
+  const s = await setupWith(t, { scenario: sc, wrap: { session: { rpc: spyRpc(calls, impl) } }, ...deps });
+  return { ...s, calls };
+}
+
+// ---- config options (3.12, 3.13) --------------------------------------------------------------------------------
+
+test("start: Copilot's options in ACP's order and shape, read from the RPCs; the answer carries them, no update does", async (t) => {
+  const s = await setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const rec = record(handle);
+  const started = await handle.start();
+  assert.deepEqual(started.configOptions.map((o) => [o.id, o.category, o.currentValue]), [
+    ["mode", "mode", "interactive"],
+    ["model", "model", "m-a"],
+    ["reasoning_effort", "thought_level", "medium"],
+    ["agent", "_agent", ""],
+    ["allow_all", "permissions", "off"],
+  ]);
+  assert.deepEqual(opt(started.configOptions, "model").options.map((o) => [o.value, o.name, o.description]), [
+    ["m-a", "M-A", "Versatile · Medium cost"],
+    ["m-b", "M-B", "Versatile · Medium cost"],
+    ["small", "SMALL", "Lightweight · Low cost"],
+  ]);
+  assert.deepEqual(opt(started.configOptions, "agent").options.map((o) => [o.value, o.name]), [["", "Copilot"], ["limited", "LIMITED"], ["open", "OPEN"]]);
+  assert.deepEqual(opt(started.configOptions, "allow_all").options.map((o) => o.value), ["off", "auto", "on"]);
+  assert.deepEqual(handle.configOptions, started.configOptions);
+  await sleep(100);
+  assert.deepEqual(configUpdates(rec), [], "the window has them from start()'s answer");
+  assert.equal(handle.capabilities.images, true);
+  // every read the options are built from
+  for (const p of ["model.getCurrent", "mode.get", "agent.list", "agent.getCurrent", "permissions.getMode", "permissions.getCapabilities"]) assert.ok(s.calls.some(([c]) => c === p), p);
+  assert.deepEqual(s.calls.find(([c]) => c === "agent.list")[1], { includeBuiltInAgents: false });
+});
+
+test("a set answers the options after it and tells the window once; a model switch that is not applied comes back as it was, another option with a notice", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  let after = await handle.setConfigOption("model", "m-b");
+  assert.equal(cur(after).model, "m-b");
+  // the tier the session has, and requireAvailable, on every switch (design 4.5, 6)
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-b", contextTier: "default", requireAvailable: true });
+  await sleep(100);
+  assert.equal(configUpdates(rec).length, 1, "one update for the switch and its model_change");
+  assert.deepEqual(configUpdates(rec)[0].configOptions, after);
+
+  after = await handle.setConfigOption("model", "small");
+  assert.equal(cur(after).model, "m-b", "a switch that asks for a confirmation is not applied: the model that runs comes back");
+  assert.deepEqual(rec.of("notice"), [], "the window's own line says so (configNotApplied)");
+  after = await handle.setConfigOption("mode", "autopilot");
+  assert.equal(cur(after).mode, "interactive");
+  assert.match(rec.of("notice").at(-1).text, /^Mode was not changed: Copilot asks for a confirmation/);
+
+  after = await handle.setConfigOption("mode", "plan");
+  assert.equal(cur(after).mode, "plan");
+  after = await handle.setConfigOption("reasoning_effort", "high");
+  assert.deepEqual([cur(after).model, cur(after).reasoning_effort], ["m-b", "high"]);
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-b", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
+  after = await handle.setConfigOption("agent", "limited");
+  assert.equal(cur(after).agent, "limited");
+  after = await handle.setConfigOption("agent", "");
+  assert.equal(cur(after).agent, "");
+  assert.ok(s.calls.some(([c]) => c === "agent.deselect"));
+  after = await handle.setConfigOption("allow_all", "on");
+  assert.equal(cur(after).allow_all, "on");
+  assert.deepEqual(s.calls.filter(([c]) => c === "permissions.setMode").at(-1)[1], { mode: "allow-all" });
+  await sleep(100);
+  assert.deepEqual(configUpdates(rec).at(-1).configOptions, handle.configOptions);
+
+  // nothing to do, and what cannot be done
+  const n = s.calls.length;
+  assert.deepEqual(await handle.setConfigOption("model", ""), handle.configOptions, "Default is not a model");
+  assert.equal(s.calls.length, n);
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "ultra"), /this model has no "ultra" effort/);
+  await assert.rejects(handle.setConfigOption("mode", "nope"), /Unknown mode: nope/);
+  await assert.rejects(handle.setConfigOption("nope", "x"), /Unknown option: nope/);
+});
+
+test("a switch during a turn is shown at once, each next one builds on it, and the drain's model_change ends it: nothing is sent again", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  const turn = handle.prompt(text("wait"));
+  await turnRuns(rec);
+  let after = await handle.setConfigOption("model", "m-b");
+  assert.equal(cur(after).model, "m-b", "a deferred switch is shown as current");
+  after = await handle.setConfigOption("reasoning_effort", "high");
+  assert.deepEqual([cur(after).model, cur(after).reasoning_effort], ["m-b", "high"]);
+  assert.deepEqual(switches(s.calls), [
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+    { modelId: "m-b", reasoningEffort: "high", contextTier: "default", requireAvailable: true },
+  ]);
+  assert.ok(!s.w.raw.some((e) => e.type === "session.model_change" && e.data.source === "sdk"), "nothing applied yet");
+  assert.equal(await turn, "end_turn");
+  await until(() => s.w.raw.filter((e) => e.type === "session.model_change").length === 2, 5000, "both switches drained");
+  await sleep(150);
+  assert.equal(switches(s.calls).length, 2, "drained: nothing is sent again at the idle");
+  assert.deepEqual([cur(handle.configOptions).model, cur(handle.configOptions).reasoning_effort], ["m-b", "high"]);
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("a switch a Stop dropped is sent once more at the idle and applies there", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  const turn = handle.prompt(text("long"));
+  await turnRuns(rec);
+  assert.equal(cur(await handle.setConfigOption("model", "m-b")).model, "m-b");
+  await handle.cancel();
+  assert.equal(await turn, "cancelled");
+  await until(() => s.w.raw.some((e) => e.type === "session.model_change"), 5000, "the switch applied");
+  assert.deepEqual(switches(s.calls), [
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+  ]);
+  await sleep(150);
+  assert.equal(cur(handle.configOptions).model, "m-b");
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("a switch sent again at the idle that is not applied: a notice names it, the header shows the model that runs", async (t) => {
+  // the runtime answers the second switchTo with a confirmation (the double asks for none on an idle m-b)
+  const s = await setup(t, {
+    impl: {
+      "model.switchTo": (p, original) =>
+        s.calls.filter(([c]) => c === "model.switchTo").length === 2 ? Promise.resolve({ status: "confirmation_required", modelId: p.modelId, confirmation: { targetLimit: 1 } }) : original(p),
+    },
+  });
+  const { handle, rec } = await created(t, s);
+  const turn = handle.prompt(text("long"));
+  await turnRuns(rec);
+  await handle.setConfigOption("model", "m-b");
+  await handle.cancel();
+  assert.equal(await turn, "cancelled");
+  await rec.wait((k) => k === "notice", 5000, "the notice");
+  assert.equal(rec.of("notice")[0].text, "The switch to m-b (default) asked for during the turn was not applied: Copilot asks for a confirmation that this window cannot show yet.");
+  await until(() => cur(handle.configOptions).model === "m-a", 5000, "the header back on m-a");
+  assert.equal(cur(configUpdates(rec).at(-1).configOptions).model, "m-a");
+});
+
+test("a session on no named model shows Default until its first turn names it; an effort cannot be set before", async (t) => {
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-b",` }) });
+  const { handle, rec } = await created(t, s);
+  const model = opt(handle.configOptions, "model");
+  assert.equal(model.currentValue, "");
+  assert.deepEqual(model.options[0], { value: "", name: "Default" });
+  assert.equal(opt(handle.configOptions, "reasoning_effort"), undefined, "no model, no efforts");
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "high"), /not known yet: send a prompt first/);
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await until(() => configUpdates(rec).some((u) => cur(u.configOptions).model === "m-b"), 5000, "the model named");
+  assert.equal(cur(handle.configOptions).reasoning_effort, "medium");
+});
+
+test("Copilot's own model change is told, a sub-agent's is not; the model's vision flag decides images", async (t) => {
+  const models = [
+    { id: "m-a", name: "M-A", capabilities: { supports: { vision: true }, limits: {} }, policy: { state: "enabled" } },
+    { id: "m-b", name: "M-B", capabilities: { supports: { vision: false }, limits: {} }, policy: { state: "enabled" } },
+  ];
+  const s = await setup(t, { scenario: scenario({ more: `models: ${JSON.stringify(models)},` }) });
+  const { handle, rec } = await created(t, s);
+  assert.equal(handle.capabilities.images, true);
+  assert.equal(await handle.prompt(text("auto model")), "end_turn");
+  await until(() => configUpdates(rec).length > 0, 5000, "the update");
+  await sleep(150);
+  assert.deepEqual(configUpdates(rec).map((u) => cur(u.configOptions).model), ["m-b"], "one update, the session's own model");
+  assert.equal(handle.capabilities.images, false, "m-b declares no vision");
+});
+
+test("a config read that fails keeps what was known; one that never answers does not hold start()", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const s = await setup(t, {
+    configReadMs: 300,
+    impl: { "agent.list": () => Promise.reject(new Error("no agents today")), "permissions.getMode": () => new Promise(() => {}) },
+  });
+  const t0 = Date.now();
+  const { handle } = await created(t, s);
+  assert.ok(Date.now() - t0 < 3000);
+  assert.deepEqual(handle.configOptions.map((o) => o.id), ["mode", "model", "reasoning_effort"], "no agents read, no permission mode read");
+  assert.ok(warn.mock.calls.some((c) => /agent\.list: no agents today/.test(c.arguments[0])));
+});
+
+// ---- context tier (3.20) ----------------------------------------------------------------------------------------
+
+test("the tier a session starts or resumes with is the runtime's option and the handle's liveTier", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const { handle } = await created(t, s, { cwd, tier: "long_context" });
+  assert.equal(handle.liveTier, "long_context");
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId, tier: "default" }));
+  await again.start();
+  assert.equal(again.liveTier, "default", "the resume option replaces the tier the session was left with");
+  assert.deepEqual(s.stored(handle.sessionId).starts.map((st) => st.options.inference?.contextTier), ["long_context", "default"]);
+});
+
+test("setContextTier switches live on the model with the known effort; the window learns the live tier; a switch names the stored tier", async (t) => {
+  let stored = "default";
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s, { tierOf: () => stored });
+  assert.equal(handle.capabilities.liveContextTier, true);
+  await handle.setConfigOption("reasoning_effort", "high");
+  const n = configUpdates(rec).length;
+  stored = "long_context"; // main stores the tier before it calls the handle (switchTier)
+  const res = await handle.setContextTier("long_context");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-a", contextTier: "long_context", reasoningEffort: "high", requireAvailable: true });
+  assert.deepEqual(res, { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "long_context");
+  await sleep(100);
+  assert.equal(configUpdates(rec).length, n + 1, "the options are the same, the live tier is not: main rebuilds the Context select");
+  assert.equal(cur(handle.configOptions).reasoning_effort, "high", "the effort stays");
+  // a model change names the stored (effective) tier
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-b", contextTier: "long_context", requireAvailable: true });
+  assert.equal(handle.liveTier, "long_context");
+  assert.deepEqual(rec.of("tier"), [], "the app's own switches are not Copilot's");
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("setContextTier: a reopen while the model is not known; a refusal with Copilot's reason, or when the model keeps another tier", async (t) => {
+  let answer = null;
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }), impl: { "model.switchTo": (p, original) => (answer ? answer(p) : original(p)) } });
+  const { handle } = await created(t, s);
+  assert.equal(handle.capabilities.liveContextTier, false);
+  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
+  assert.deepEqual(await handle.setContextTier("huge"), { refused: "Unknown context window: huge" });
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await until(() => handle.capabilities.liveContextTier, 5000, "the model named");
+
+  answer = (p) => ({ status: "confirmation_required", modelId: p.modelId, confirmation: { targetLimit: 1 } });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot asks for a confirmation that this window cannot show yet." });
+  answer = () => Promise.reject(new Error("Request session.model.switchTo failed with message: no"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Request session.model.switchTo failed with message: no" });
+  // applied, with the default window all the same: this model has no long one
+  answer = (p) => ({ status: "applied", modelId: p.modelId, modelState: { modelId: p.modelId } });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot did not set the long context window for m-a: the session runs with the default context window." });
+  assert.equal(handle.liveTier, "default");
+});
+
+test("a model switch applied without the tier it named gives a notice; the session goes on", async (t) => {
+  // the runtime switches the model and drops the tier (the double's model-only switch does: a model without the tier)
+  const s = await setup(t, { impl: { "model.switchTo": (p, original) => original(p.modelId === "m-b" ? { modelId: "m-b", requireAvailable: true } : p) } });
+  const { handle, rec } = await created(t, s, { tier: "long_context" });
+  assert.equal(cur(await handle.setConfigOption("model", "m-b")).model, "m-b");
+  assert.deepEqual(rec.of("notice").map((n) => n.text), ["Copilot did not set the long context window for m-b: the session runs with the default context window."]);
+  assert.equal(handle.liveTier, "default");
+});
+
+test("Copilot's own tier change is told once as `tier`; a start-up change is not", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.prompt(text("auto tier")), "end_turn");
+  await rec.wait((k) => k === "tier", 5000, "the tier event");
+  assert.deepEqual(rec.of("tier"), [{ tier: "long_context" }]);
+  assert.equal(handle.liveTier, "long_context");
+  await until(() => configUpdates(rec).length > 0, 5000, "the update for the live tier");
+  // the same change again is the session's tier now: nothing to tell
+  assert.equal(await handle.prompt(text("auto tier")), "end_turn");
+  await sleep(100);
+  assert.equal(rec.of("tier").length, 1);
+
+  const s2 = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }) });
+  const other = await created(t, s2, { tier: "long_context" });
+  assert.equal(await other.handle.prompt(text("hi")), "end_turn");
+  await sleep(100);
+  assert.deepEqual(other.rec.of("tier"), []);
+  assert.equal(other.handle.liveTier, "long_context");
+});
+
+// ---- the session's setup (3.18, 3.21) ---------------------------------------------------------------------------
+
+test("setPrompt: a new folder, the instructions pointed at it, the old one removed; no restart", async (t) => {
+  let fail = false;
+  const s = await setup(t, { impl: { "options.update": (p, original) => (fail ? Promise.reject(new Error("Request session.options.update failed with message: no")) : original(p)) } });
+  const runDir = () => readdirSync(path.join(s.promptRoot, "run"));
+  const { handle } = await created(t, s, { promptText: "Old." });
+  const [first] = runDir();
+  assert.deepEqual(await handle.setPrompt("New."), { applied: true });
+  const [second, ...more] = runDir();
+  assert.deepEqual(more, []);
+  assert.notEqual(second, first, "a new folder, not the old one rewritten");
+  const update = s.stored(handle.sessionId).starts.at(-1);
+  assert.deepEqual([update.kind, update.instructions, update.options.instructions.directories], ["update", ["New."], [path.join(s.promptRoot, "run", second)]]);
+  // a failed update keeps the session on its prompt and folder
+  fail = true;
+  await assert.rejects(handle.setPrompt("Newer."), /options\.update failed/);
+  assert.deepEqual(runDir(), [second]);
+  fail = false;
+  // an empty prompt: no folder
+  assert.deepEqual(await handle.setPrompt(""), { applied: true });
+  assert.deepEqual(runDir(), []);
+  assert.deepEqual(s.stored(handle.sessionId).starts.at(-1).options.instructions, { directories: [] });
+  assert.deepEqual(await handle.setPrompt("Again."), { applied: true });
+  await handle.close();
+  assert.deepEqual(runDir(), [], "close removes the folder of the prompt set last");
+  await assert.rejects(handle.setPrompt("x"), /The session was closed/);
+});
+
+// ---- the name (3.14) --------------------------------------------------------------------------------------------
+
+test("rename: name.set with the name cut to 100 characters, the name as set back, the title from Copilot's event", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.rename("  Renamed  "), "Renamed");
+  assert.deepEqual(s.calls.filter(([c]) => c === "name.set").at(-1)[1], { name: "Renamed" });
+  await rec.wait((k, p) => k === "update" && p.sessionUpdate === "session_info_update" && p.title === "Renamed", 5000, "the title");
+  const long = "L".repeat(150);
+  assert.equal(await handle.rename(long), "L".repeat(100), "shortened, not refused");
+  await assert.rejects(handle.rename("   "), /The name can't be empty\./);
+  await handle.close();
+  await assert.rejects(handle.rename("x"), /The session was closed/);
+});
+
+test("a session created with a name has it from the start, cut as rename cuts it", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s, { name: "child-" + "c".repeat(120) });
+  assert.equal(s.stored(handle.sessionId).starts[0].options.name, ("child-" + "c".repeat(120)).slice(0, 100));
+});
+
+// ---- the state after a replay, the to-do rows (3.4, 3.6) --------------------------------------------------------
+
+test("open: after the replay the title (the user's name, else the summary) and the to-do rows, once; the todos signal shows changes", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const { handle } = await created(t, s, { cwd });
+  assert.equal(await handle.prompt(text("todo")), "end_turn");
+  await handle.close();
+
+  // named: the name wins over the summary
+  const named = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec = record(named);
+  await named.start();
+  const state = rec.updates().filter((u) => ["session_info_update", "plan"].includes(u.sessionUpdate));
+  assert.deepEqual(state, [{ sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "completed" }, { content: "Sum up", status: "in_progress" }] }], "no name and no summary yet: no title");
+  assert.equal(await named.rename("Mine"), "Mine");
+  // the same rows again on the signal: nothing new; new rows: a plan update
+  assert.equal(await named.prompt(text("todo")), "end_turn");
+  await sleep(150);
+  assert.equal(rec.updates().filter((u) => u.sessionUpdate === "plan").length, 1, "the rows did not change");
+  await named.close();
+
+  const again = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec2 = record(again);
+  await again.start();
+  assert.deepEqual(rec2.updates().filter((u) => u.sessionUpdate === "session_info_update"), [{ sessionUpdate: "session_info_update", title: "Mine" }]);
+  assert.ok(s.calls.some(([c]) => c === "name.get"));
+});
+
+test("the todos signal reads the rows and shows them as a plan; a summary titles a session without a name", async (t) => {
+  const s = await setup(t, { scenario: scenario({ more: `early: [{ sessionUpdate: "session_info_update", title: "Summed up" }],` }) });
+  const cwd = fresh();
+  const { handle, rec } = await created(t, s, { cwd });
+  assert.equal(await handle.prompt(text("todo")), "end_turn");
+  await rec.wait((k, u) => k === "update" && u.sessionUpdate === "plan", 5000, "the plan");
+  assert.deepEqual(rec.updates().find((u) => u.sessionUpdate === "plan").entries.map((e) => e.status), ["completed", "in_progress"]);
+  await handle.close();
+  const opened = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  const rec2 = record(opened);
+  await opened.start();
+  assert.deepEqual(rec2.updates().filter((u) => u.sessionUpdate === "session_info_update").map((u) => u.title), ["Summed up"]);
+});
+
+// ---- the keeper's inputs (3.29) ---------------------------------------------------------------------------------
+
+test("the keeper's inputs: the meter's figures live, the checkpoint in the history file for the model of the header, \"\" read as any model", async (t) => {
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }) });
+  // a folder named by a UUID: the double takes it as the session id, which usage.mjs requires
+  const cwd = path.join(fresh(), randomUUID());
+  mkdirSync(cwd);
+  const { handle, rec } = await created(t, s, { cwd });
+  assert.equal(handle.sessionId, path.basename(cwd));
+  const modelOf = () => cur(handle.configOptions).model;
+  assert.equal(modelOf(), "", "not known before the first turn");
+  assert.equal(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: modelOf() }), null, "no checkpoint yet");
+  const t0 = Date.now();
+  assert.equal(await handle.prompt(text("usage")), "end_turn");
+  assert.deepEqual(rec.updates().filter((u) => u.sessionUpdate === "usage_update"), [{ sessionUpdate: "usage_update", used: 120000, size: 200000 }]);
+  // "" reads the entry of any model, as "auto" does
+  const any = await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: "" });
+  assert.equal(any.modelId, "m-a");
+  assert.ok(any.expiresAt >= t0 + 290000 && any.expiresAt <= Date.now() + 300000);
+  await until(() => modelOf() === "m-a", 5000, "the model named");
+  assert.deepEqual(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: modelOf() }), any);
+  assert.equal(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: "m-b" }), null, "another model's cache is not this one");
+});
+
+test("busy: a turn the app did not start is told as busy, then not busy", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.prompt(text("theirs")), "end_turn");
+  await until(() => rec.of("busy").length === 2, 5000, "the other turn's start and end");
+  assert.deepEqual(rec.of("busy"), [{ busy: true }, { busy: false }]);
+  assert.equal(handle.busy, false);
+  assert.match(textOf(rec.updates()), /Mine\.Theirs\./);
+});

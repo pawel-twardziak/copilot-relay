@@ -657,6 +657,42 @@ test("a deferred switch waits in the queue as a command, in call order with the 
   assert.equal((await rpc.model.getCurrent()).modelId, "m-a");
 });
 
+test("startupModel: a session on no named model learns it at its first prompt, before the user message, with its tier", async (t) => {
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn, turn] }) });
+  const client = await rt.connect();
+  assert.deepEqual((await client.listModels()).map((m) => m.id), ["m-a", "m-b"]);
+  const { session, rec } = await newSession(client, freshDir(), { inference: { contextTier: "long_context" } });
+  assert.equal(rec.events[0].data.selectedModel, undefined);
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  let from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const types = rec.types(from);
+  assert.deepEqual(types.slice(0, 2), ["session.model_change", "user.message"]);
+  assert.deepEqual(rec.events.find(isType("session.model_change")).data, { previousModel: null, newModel: "m-b", source: "startup", contextTier: "long_context" });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", contextTier: "long_context" });
+  // only once: the second prompt runs on the model
+  from = rec.events.length;
+  await session.send({ prompt: "again" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
+});
+
+test("a switch step: Copilot changes the model state by itself, one root model_change with the source and what changed", async (t) => {
+  const steps = [{ switch: { contextTier: "default" } }, { switch: { modelId: "m-b", reasoningEffort: "high", source: "agent" } }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], prompts: [steps] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { inference: { contextTier: "long_context" } });
+  const from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.slice(from).filter(isType("session.model_change")).map((e) => [e.data, e.agentId]), [
+    [{ source: "automatic", contextTier: "default", previousModel: "m-a", newModel: "m-a", reasoningEffort: null }, undefined],
+    [{ source: "agent", previousModel: "m-a", newModel: "m-b", reasoningEffort: "high" }, undefined],
+  ]);
+  assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", reasoningEffort: "high", contextTier: "default" });
+});
+
 test("the scenario's models option is the model list as given; no auto value means no assisted approval", async (t) => {
   const models = [{ id: "x", name: "X", capabilities: { supports: {}, limits: { max_context_window_tokens: 1 } }, policy: { state: "disabled", terms: "" } }];
   const rt = await startRuntime(t, { scenario: scenarioFile({ models, configOptions: [select("allow_all", "off", ["off", "on"])] }) });

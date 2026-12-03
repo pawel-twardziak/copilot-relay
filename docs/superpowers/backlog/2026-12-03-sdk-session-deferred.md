@@ -34,18 +34,18 @@ What is open:
    answered elsewhere stays. Clicking it gets `false` from `answerPermission` while the window marks it done.
    Proposal: a `permission_done` event of the handle (`{ reqId }`) and a channel to the window for it.
 3. **What the placeholders cost someone running the branch** (`SdkSession`, `createSdkBackend`):
-   - `command` (3.9a), `rename` (3.14), `compact` (3.15), `truncate` (3.24), `fork` (3.23), `countFrom` (3.22) and
-     `delete` (3.25) reject with an error naming the task. Main's sessions:countFrom, fork and truncate refuse;
-     sessions:delete refuses up front with `backend.unbuilt.delete`.
+   - `command` (3.9a), `compact` (3.15), `truncate` (3.24), `fork` (3.23), `countFrom` (3.22) and `delete` (3.25)
+     reject with an error naming the task. Main's sessions:countFrom, fork and truncate refuse; sessions:delete
+     refuses up front with `backend.unbuilt.delete`. **Done in `feat/sdk-config`:** `rename` (3.14).
    - The keeper's compaction step fails ("Compacting a session is not built yet (task 3.15).").
-   - A delegated child with a chosen model or agent fails `resolveConfig` ("does not expose a model option"),
-     since `configOptions` is `[]`. A child's rename fails and is only logged.
-   - The state after a replay in the design's section 3.6 (`session_info_update`, `available_commands_update`,
-     `plan`) is not emitted. The `tier` event is never emitted (task 3.20). `setConfigOption` answers `null`,
-     `setContextTier` and `setPrompt` answer `{ reopen: true }`, `liveTier` is `null`.
-4. **Not carried from the translator to the window yet**: the `commands` signal (the slash command list), the
-   `todos` signal (the plan), and the `config` signal (model and mode options). The handle ignores them, and logs
-   only `error` signals. They belong to tasks 3.12, 3.13 and 3.18.
+   - **Done in `feat/sdk-config`:** a delegated child's `resolveConfig` reads real config options, and its rename
+     works.
+   - The state after a replay in the design's section 3.6: `available_commands_update` is not emitted (task 3.9a).
+     **Done in `feat/sdk-config`:** `session_info_update` and `plan` after the replay, the `tier` event,
+     `setConfigOption`, `setContextTier`, `setPrompt` and `liveTier` (see `2026-12-03-sdk-config-deferred.md`).
+4. **Not carried from the translator to the window yet**: the `commands` signal (the slash command list, task
+   3.9a). **Done in `feat/sdk-config`:** the `todos` signal (the plan) and the `config` signal (model and mode
+   options).
 
 ## B. Window and wording
 
@@ -70,11 +70,12 @@ What is open:
    - A shutdown of type error also disconnects the session.
    - A send that Stop gave up on (after `cancelWaitMs`) settles `"cancelled"`; its late answer is ignored by
      `sent()`, and its late `user.message` counts as another client's turn (`busy`).
-2. `capabilities.images` is `true` without asking the model (no model data in this wave; task 3.18).
+2. **Done in `feat/sdk-config`:** `capabilities.images` follows the model's `capabilities.supports.vision` (false
+   only when the model says so).
 3. The relay server's key in the session options is always `"relay"` (`RELAY_SERVER`), whatever name the relay
    bridge gives; `decide()` relies on it.
-4. The child session's `name` is passed by `sessionOptions` only on a create, but main does not hand one over yet
-   (task 3.14).
+4. **Done in `feat/sdk-config`:** main creates a delegated child with its `name` (cut to 100 characters, as
+   `rename` cuts it).
 5. `listSessions()` returns `complete: true` and has no pages: main also adds the folders of the returned list to
    `knownFolders` (`main.mjs`, `listSessions`).
 6. `checkInUse` failing or not answering within `checkInUseMs` (5 s) only warns; the open goes on without the

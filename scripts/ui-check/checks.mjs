@@ -4829,7 +4829,7 @@ export const checks = [
       await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
       const hint = await app.ev(`document.querySelector("#set-hint").textContent`);
       assert.match(hint, /May carry arguments/);
-      assert.match(hint, /--acp --stdio/);
+      assert.match(hint, /--headless --no-auto-update --port 0/);
       assert.match(hint, /Currently used:/);
       assert.equal(await app.ev(`document.querySelector("#set-command").maxLength`), 4000);
     },

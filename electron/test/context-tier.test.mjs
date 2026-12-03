@@ -138,6 +138,19 @@ test("withContextOption shows Copilot's live tier when it differs from the store
   assert.equal(ctx(withContextOption([at("other")], "long_context", "default")), "long_context", "an unknown value: the stored one");
 });
 
+test("withContextOption takes the handle's live tier when Copilot's options carry no context option (the SDK path)", () => {
+  const model = { id: "model", currentValue: "m" };
+  const ctx = (options) => options.find((o) => o.id === "context_tier").currentValue;
+  assert.equal(ctx(withContextOption([model], null, "default", "long_context")), "long_context", "Copilot runs the long one");
+  assert.equal(ctx(withContextOption([model], null, "default", "default")), "inherit", "the same: Default stays");
+  assert.equal(ctx(withContextOption([model], "long_context", "default", "default")), "default", "reset by Copilot");
+  assert.equal(ctx(withContextOption([model], "long_context", "default", null)), "long_context", "nothing reported: the stored one");
+  assert.equal(ctx(withContextOption([model], "long_context", "default", "huge")), "long_context", "not a tier: the stored one");
+  // Copilot's own option wins over the handle's tier (ACP)
+  const native = { id: "context_size", type: "select", currentValue: "default", options: [{ value: "default" }, { value: "long_context" }] };
+  assert.equal(ctx(withContextOption([native], null, "default", "long_context")), "inherit");
+});
+
 test("store: set, get, inherit removes, copy, delete, and a new instance sees the same", () => {
   const s = createTierStore(file);
   s.set("a", "long_context");

@@ -11,7 +11,7 @@
 
   /** The hint under a command field; on Windows (platform "win32") it also names the quoting rule. */
   function commandHint(platform) {
-    const hint = "Empty: the command from Settings. May carry arguments; the app adds --acp --stdio at the end.";
+    const hint = "Empty: the command from Settings. May carry arguments; the app adds --headless --no-auto-update --port 0 at the end.";
     return platform === "win32" ? `${hint} ${WINDOWS_QUOTES}` : hint;
   }
 

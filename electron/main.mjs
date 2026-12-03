@@ -110,7 +110,9 @@ const heldCache = createHeldCache();
 const HELD_NOTICE = { child: "A sub-session replied", parent: "Your parent session sent a message", other: "Another session sent a message" };
 const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSettings().contextTier);
 /** The config options as the window gets them: Copilot's own plus the Context select. */
-const viewConfig = (sessionId, configOptions) => withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier);
+// the Context select shows the tier Copilot runs with when it differs: the SDK handle reports it as liveTier (an ACP
+// handle's options carry Copilot's own context option, which withContextOption reads first)
+const viewConfig = (sessionId, configOptions) => withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, open.get(sessionId)?.handle?.liveTier);
 // The system prompt per session: the Settings parts plus the session's own part, given to each Copilot process in an
 // instructions folder of its own under promptRoot/run (see session-prompts.mjs)
 const prompts = createPromptStore(path.join(app.getPath("userData"), "session-prompts.json"));
@@ -413,7 +415,7 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || e.handle.pendingPermissions > 0 || card,
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card,
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -515,6 +517,19 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
+  // a turn the app did not start (the SDK handle's `busy`; an ACP handle never emits it): as for a prompt of the
+  // window, the keeper's pause ends and the turn's end starts a new one with the checkpoint it wrote, and the meter
+  // reads the session's figures again
+  handle.on("busy", ({ busy }) => {
+    if (open.get(sessionId) !== entry) return;
+    if (busy) {
+      keeper.activity(sessionId);
+      if (keeperOn(sessionId)) keeper.turnStarted(sessionId);
+    } else {
+      usage.refresh(sessionId);
+      keeper.turnEnded(sessionId);
+    }
+  });
   // a line for the session's log from the backend (the ACP backend sends none)
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
   handle.on("permission", (card) => {
@@ -607,6 +622,8 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     cwd,
     deadline,
     tier: tier ?? effectiveTier(null, loadSettings().contextTier),
+    tierOf: sessionTier,
+    name: link.name, // a delegated child is named at its create; the relay's final name follows (createChild)
     promptText: prompt,
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
@@ -692,7 +709,7 @@ async function resumeSession(sessionId, cwd) {
 async function openSession(sessionId, cwd) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
-  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
+  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
@@ -963,8 +980,7 @@ handle("sessions:rename", async (sessionId, name) => {
   name = String(name ?? "").replace(/\s+/g, " ").trim();
   if (!name) throw new Error("The name can't be empty.");
   if (name.length > 200) throw new Error("The name is too long (200 characters at most).");
-  await slashRename(sessionId, entry, name);
-  return name;
+  return slashRename(sessionId, entry, name); // the name as set: the SDK handle cuts it to 100 characters
 });
 
 // For the cache keeper /rename is no turn (no model request, no checkpoint): its pause goes on, re-planned once the
@@ -973,7 +989,10 @@ async function slashRename(sessionId, entry, name) {
   await keeper.whenIdle(sessionId);
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    await entry.handle.rename(name); // the reply line of Copilot's /rename stays out of the window
+    // ACP: the reply line of Copilot's /rename stays out of the window. The name as set comes back (the SDK handle
+    // cuts a long one)
+    const set = await entry.handle.rename(name);
+    return typeof set === "string" && set ? set : name;
   } finally {
     if (endPrompt(entry)) {
       entry.relay?.state(false);
@@ -1599,6 +1618,8 @@ function followNativeTier(sessionId, now) {
   }
 }
 
+const LIVE_TIER_LOST = "Copilot cannot switch the context window of this session right now. Try again.";
+
 /** How the open session switches to the tier `value` stands for without a restart, or null: when its handle can
  *  (over ACP: through Copilot's own context option, when it has one with a value for that tier). */
 function liveTierSwitch(sessionId, value) {
@@ -1613,6 +1634,9 @@ function liveTierSwitch(sessionId, value) {
     try {
       const res = await entry.handle.setContextTier(tier);
       if (res.refused) throw new Error(res.refused);
+      // the handle could not switch live after all (the SDK one while its model is not known): nothing changed, and
+      // the stored tier goes back; a later try takes the reopen
+      if (res.reopen || !Array.isArray(res.configOptions)) throw new Error(LIVE_TIER_LOST);
       return viewConfig(sessionId, res.configOptions);
     } finally {
       historyBusy.delete(sessionId);
@@ -1655,7 +1679,17 @@ handle("sessions:getPrompt", async (sessionId) => {
 handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
-  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands });
+  // a new prompt alone goes to the open session live when its handle can (the SDK one: design 4.5); an ACP handle
+  // answers { reopen: true } and the session restarts as before
+  const entry = open.get(sessionId);
+  const live = entry
+    ? async () => {
+        const res = await entry.handle.setPrompt(promptFor(sessionId));
+        if (res?.applied) keeper.activity(sessionId); // another prompt has no fresh cache entry: the keeper waits for a turn
+        return res;
+      }
+    : null;
+  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live });
 });
 
 handle("permission:answer", async (sessionId, reqId, optionId) => {

@@ -18,6 +18,10 @@
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
 //   sendDelay: ms        holds every send() back that long; a queue.clear() or abort() meanwhile fails it with
 //                        "Plugin admission was canceled", as the runtime does (design 3.5, [run])
+//   startupModel: id     a session whose model option has the value "" runs on no named model (getCurrent() {},
+//                        no selectedModel) until its first prompt starts: then a root session.model_change
+//                        { previousModel: null, newModel: id, source: "startup", contextTier } comes before the
+//                        prompt's user.message and the model is set (design 3.4, [run])
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -32,6 +36,10 @@
 //   { error: message }   the turn fails: session.error { originatingMessageId } and idle. As the first step the
 //                        prompt never starts (no user.message), as fixture `error` shows
 //   { checkpoint }       a session.usage_checkpoint with the cache entry (stored, so it reaches events.jsonl)
+//   { switch: change }   Copilot changes the session's model state by itself ({ modelId?, contextTier?,
+//                        reasoningEffort?, source = "automatic" }; what is left out stays): the state is set and a
+//                        root session.model_change carries it, its contextTier key only when the change names one
+//                        (a guess at the shape: the sources are rpc.d.ts ModelChangeSource, no run showed one)
 //   { relay: "prompt" }  the relay tool the prompt names, the real way (fixture mcp): an MCP tool of the server
 //                        "relay" of the session options, its permission request, the call after an approval, its
 //                        completion, then the tool's text as the agent's message
@@ -83,7 +91,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0 } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null } = scenario;
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
@@ -386,6 +394,24 @@ function applySwitch(s, target) {
   save(s);
 }
 
+/** A change of the model state Copilot makes by itself (a scenario's `switch` step): what the change leaves out stays. */
+function copilotSwitch(s, change = {}) {
+  const before = modelState(s);
+  const target = {
+    modelId: change.modelId ?? before.modelId,
+    contextTier: change.contextTier !== undefined ? change.contextTier : (s.record.model.contextTier ?? null),
+    reasoningEffort: change.reasoningEffort !== undefined ? change.reasoningEffort : (before.reasoningEffort ?? null),
+  };
+  applySwitch(s, target);
+  emit(s, {
+    type: "session.model_change",
+    data: {
+      source: change.source ?? "automatic", ...(change.contextTier !== undefined ? { contextTier: change.contextTier } : {}), previousModel: before.modelId ?? null, newModel: target.modelId,
+      ...(before.reasoningEffort ? { previousReasoningEffort: before.reasoningEffort } : {}), reasoningEffort: target.reasoningEffort,
+    },
+  });
+}
+
 /** session.idle only when nothing runs: the runtime sends it late when work goes on after a turn (design 3.5). */
 function settleIdle(s) {
   if (!s.idleOwed || s.turn || s.queue.length || s.players.size) return;
@@ -440,6 +466,12 @@ function startPrompt(s, job) {
     return afterTurn(s);
   }
   const player = createPlayer(s, job.steps, job.text);
+  if (startupModel && !modelState(s).modelId) {
+    // a session created without a model learns it at its first turn, before the turn's user.message; the change
+    // carries the tier the session has, null for none (design 3.4, [run] spec6.log)
+    applySwitch(s, { modelId: startupModel, contextTier: s.record.model.contextTier ?? null, reasoningEffort: s.record.model.reasoningEffort ?? null });
+    emit(s, { type: "session.model_change", data: { previousModel: null, newModel: startupModel, source: "startup", contextTier: s.record.model.contextTier ?? null } });
+  }
   // the messages of a turn name the prompt that began it; a prompt sent "immediate" joins the chain of the prompt
   // before it (fixtures queue 221 and 252, interrupt-queued 87)
   s.origin = job.mode === "immediate" ? (s.origin ?? job.messageId) : job.messageId;
@@ -525,6 +557,10 @@ function createPlayer(s, steps, text) {
         await relay();
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
+      else if ("switch" in step) {
+        emitAll(s, s.converter.flush());
+        copilotSwitch(s, step.switch);
+      }
       else if ("error" in step) {
         await turn();
         if (stopped) return;

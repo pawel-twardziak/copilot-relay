@@ -29,8 +29,21 @@ export function sessionOptions({ cwd, relay = null, promptDir = null, tier = nul
   if (relay) options.mcp = { servers: { [RELAY_SERVER]: { type: "http", url: relay.url, headers: { ...(relay.headers ?? {}) }, tools: ["*"] } } };
   if (promptDir) options.instructions = { directories: [promptDir] };
   if (tier) options.inference = { contextTier: tier };
-  if (create && typeof name === "string" && name) options.name = name;
+  const named = cutName(name);
+  if (create && named) options.name = named;
   return options;
+}
+
+/** The longest name the SDK takes (name.set and the create option refuse more: [run]). */
+export const NAME_MAX = 100;
+
+/** A session name as the SDK takes it (design 4.4): at most NAME_MAX characters, cut rather than refused, without a
+ *  half of a surrogate pair at the cut and without the spaces the cut leaves at the end; "" for what is no text. */
+export function cutName(name) {
+  if (typeof name !== "string") return "";
+  let cut = name.trim().slice(0, NAME_MAX);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return cut.trimEnd();
 }
 
 /** The file name of an image block's uri, for the attachment's displayName; undefined when it has none. */
