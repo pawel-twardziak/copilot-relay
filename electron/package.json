@@ -41,6 +41,7 @@
       "content-search.mjs",
       "search-worker.mjs",
       "cache-keeper.mjs",
+      "session-updates.mjs",
       "cache-keeper-runner.mjs",
       "usage.mjs",
       "paths.mjs",

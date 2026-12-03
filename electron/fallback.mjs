@@ -4,9 +4,10 @@ import { agentIsLastSelected, agentRelayTools, isRelayCall, neededTool } from ".
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { jsonFileMap } from "./json-file-map.mjs";
+import { ownerOf } from "./session-updates.mjs";
 
 const ABORT_TEXT = "Info: Operation cancelled by user"; // the chunk Copilot writes for a cancelled turn
-const topLevel = (u) => !u?._meta?.["github.com/copilot"]?.agentId; // a subagent's updates carry its agentId
+const topLevel = (u) => !ownerOf(u); // a subagent's updates carry its agent id
 
 /** The chain origin as the window sent it, kept only in a known shape: a relay sender with a key, or the owner. */
 export function originOf(o) {
