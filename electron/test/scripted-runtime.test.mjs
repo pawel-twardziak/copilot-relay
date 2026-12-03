@@ -995,6 +995,30 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   await assert.rejects(rpc.name.set({ name: "x".repeat(101) }), /between 1 and 100/);
 });
 
+test("commandResults: the scenario's own commands are listed as built-ins, and invoke answers their result as given", async (t) => {
+  const rt = await startRuntime(t, {
+    scenario: scenarioFile(`{ commandResults: {
+      model: { kind: "completed" },
+      plan: { kind: "completed", message: "Plan mode on.", mode: "plan" },
+      compact: { kind: "completed", message: "Mine." },
+      echo: (input) => { if (input === "bad") throw new Error("no echo of bad"); return { kind: "text", text: "echo " + input }; },
+    } }`),
+  });
+  const client = await rt.connect();
+  const { session } = await newSession(client, freshDir());
+  const rpc = session.rpc;
+  const listed = (await rpc.commands.list({ includeBuiltins: true, includeSkills: true })).commands;
+  assert.deepEqual(listed.map((c) => c.name), ["compact", "usage", "model", "plan", "echo"], "a built-in of the double's own is listed once");
+  assert.deepEqual(listed.find((c) => c.name === "echo"), { name: "echo", description: "Scripted /echo", kind: "builtin", allowDuringAgentExecution: false });
+  assert.deepEqual((await rpc.commands.list({ includeBuiltins: false, includeSkills: true })).commands, []);
+  assert.deepEqual(await rpc.commands.invoke({ name: "model" }), { kind: "completed" });
+  assert.deepEqual(await rpc.commands.invoke({ name: "plan" }), { kind: "completed", message: "Plan mode on.", mode: "plan" });
+  assert.deepEqual(await rpc.commands.invoke({ name: "compact" }), { kind: "completed", message: "Mine." }, "the scenario's answer wins");
+  assert.deepEqual(await rpc.commands.invoke({ name: "echo", input: "hi" }), { kind: "text", text: "echo hi" });
+  await assert.rejects(rpc.commands.invoke({ name: "echo", input: "bad" }), /failed with message: no echo of bad/);
+  assert.equal((await rpc.commands.invoke({ name: "usage" })).kind, "text", "the double's own answers stay for the rest");
+});
+
 test("prompts as a function play what it returns for each prompt's text and index; a relay step without a relay server says so", async (t) => {
   const byText = scenarioFile(`{ prompts: (text, n) => text === "adopt_session x" ? [{ relay: "prompt" }] : [{ u: { sessionUpdate: "agent_message_chunk", messageId: "f" + n, content: { type: "text", text: n + ":" + text } } }] }`);
   const rt = await startRuntime(t, { scenario: byText });

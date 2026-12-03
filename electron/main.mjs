@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
 import { routePermission } from "./permission-route.mjs";
+import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
 import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
@@ -493,6 +494,8 @@ function attach(sessionId, handle, cwd, relay, link) {
   // one path for live and replayed updates (see sessions:new)
   entry.update = (u) => {
     if (u?.sessionUpdate === "tool_call" && u.title) entry.toolTitles.set(u.toolCallId, u.title);
+    // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
+    if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -928,10 +931,16 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
   const entry = getOpen(sessionId);
   const { handle: session, relay, cwd } = entry;
   if (source === "app" || source === "human") relay?.human();
-  const { blocks, notes } = await promptBlocks(text, cwd, {
-    attachImages: source === "app",
-    imagesSupported: session.capabilities.images,
-  });
+  // `/<name> [input]` with a name of the session's command list, typed by the owner: Copilot's command, not prompt
+  // text (design 4.3). A relay message or the keeper never runs one (O3). A command takes no images (commands.invoke
+  // has no attachments). Over ACP (capabilities.commands false) every text is a prompt, as before.
+  const cmd = session.capabilities.commands ? commandCall({ source, text, names: entry.commandNames }) : null;
+  const { blocks, notes } = cmd
+    ? { blocks: [], notes: [] }
+    : await promptBlocks(text, cwd, {
+        attachImages: source === "app",
+        imagesSupported: session.capabilities.images,
+      });
   for (const note of notes) send("session:notice", { sessionId, text: note });
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
@@ -940,7 +949,7 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    const stop = await session.prompt(blocks);
+    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks);
     if (chainN) entry.chain.stopped(stop, chainN);
     return stop;
   } catch (e) {

@@ -22,6 +22,10 @@
 //                        no selectedModel) until its first prompt starts: then a root session.model_change
 //                        { previousModel: null, newModel: id, source: "startup", contextTier } comes before the
 //                        prompt's user.message and the model is set (design 3.4, [run])
+//   commandResults: { name: result | (input) => result }  built-in commands of the scenario's own: commands.list
+//                        lists each name (kind "builtin"), and commands.invoke answers the result as given (any kind
+//                        of rpc.d.ts SlashCommandInvocationResult); a function gets the input and may throw (the call
+//                        fails with its message). They win over the double's own answers (compact, usage, the skills)
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -700,6 +704,13 @@ const BUILTIN_COMMANDS = [
   { name: "compact", description: "Summarize the conversation history to free context", kind: "builtin", allowDuringAgentExecution: true },
   { name: "usage", description: "Show the session's usage", kind: "builtin", allowDuringAgentExecution: true },
 ];
+/** The scenario's own built-ins (its option commandResults), as commands.list lists them; a name of the double's own
+ *  built-ins is listed once, with the scenario's answer. */
+const commandResults = scenario.commandResults ?? {};
+const scenarioCommands = () =>
+  Object.keys(commandResults)
+    .filter((name) => !BUILTIN_COMMANDS.some((c) => c.name === name))
+    .map((name) => ({ name, description: `Scripted /${name}`, kind: "builtin", allowDuringAgentExecution: false }));
 
 function modelState(s) {
   const modelId = optionOf(s, "model")?.currentValue || s.record.model.modelId || undefined;
@@ -926,9 +937,13 @@ const sessionCalls = {
   },
   "permissions.pendingRequests": (s) => ({ items: [...s.perms].map(([requestId, p]) => ({ requestId, request: p.request })) }),
   "commands.list": (s, p) => ({
-    commands: [...(p.includeBuiltins === false ? [] : BUILTIN_COMMANDS), ...(p.includeSkills === false ? [] : s.record.commands)],
+    commands: [...(p.includeBuiltins === false ? [] : [...BUILTIN_COMMANDS, ...scenarioCommands()]), ...(p.includeSkills === false ? [] : s.record.commands)],
   }),
   "commands.invoke"(s, p) {
+    if (Object.hasOwn(commandResults, p.name)) {
+      const result = commandResults[p.name];
+      return typeof result === "function" ? result(p.input ?? "") : structuredClone(result);
+    }
     if (p.name === "compact") {
       compact(s);
       return { kind: "text", text: "Compacted conversation history." };

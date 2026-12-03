@@ -77,6 +77,7 @@ function fakeSession(id, options, log) {
       agent: { list: call("agent.list", { agents: [] }), getCurrent: call("agent.getCurrent", { agent: null }) },
       name: { get: call("name.get", { name: null }), set: call("name.set", undefined) },
       plan: { readSqlTodos: call("plan.readSqlTodos", { rows: [] }) },
+      commands: { list: call("commands.list", { commands: [] }), invoke: call("commands.invoke", { kind: "completed" }) },
       options: { update: call("options.update", { success: true }) },
     },
   };

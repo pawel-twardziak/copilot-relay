@@ -58,6 +58,22 @@ test("a new prompt alone goes to the open session live; the restart stays for th
   assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live \}\)/);
 });
 
+test("a slash command of the session's list that the owner typed runs as Copilot's command; anything else is a prompt", () => {
+  // which text is a command is sdk-commands.mjs commandCall's (tested there): the owner's sources, the session's names
+  const prompt = body('handle("sessions:prompt"');
+  assert.match(prompt, /const cmd = session\.capabilities\.commands \? commandCall\(\{ source, text, names: entry\.commandNames \}\) : null;/);
+  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks\);/);
+  // a command takes no images and makes no notes about them
+  assert.match(prompt, /cmd\n\s+\? \{ blocks: \[\], notes: \[\] \}\n\s+: await promptBlocks\(text, cwd,/);
+  // the command and the prompt share the rest: whenIdle, the keeper's turn, beginPrompt, the reply fallback's chain
+  assert.ok(prompt.indexOf("await keeper.whenIdle(sessionId)") < prompt.indexOf("const cmd ="));
+  assert.ok(prompt.indexOf("if (beginPrompt(entry))") < prompt.indexOf("const stop = cmd ?"));
+  // the names come from the session's last list, also one that arrives during a keeper turn
+  const attach = body("function attach(");
+  assert.match(attach, /if \(u\?\.sessionUpdate === "available_commands_update"\) entry\.commandNames = commandNames\(u\.availableCommands\);/);
+  assert.ok(attach.indexOf("entry.commandNames =") < attach.indexOf("const turn = entry.keeping;"));
+});
+
 test("rename gives back the name as the handle set it; a delegated child is created with its name", () => {
   assert.match(body('handle("sessions:rename"'), /return slashRename\(sessionId, entry, name\);/);
   assert.match(body("async function slashRename("), /const set = await entry\.handle\.rename\(name\);\n\s+return typeof set === "string" && set \? set : name;/);
