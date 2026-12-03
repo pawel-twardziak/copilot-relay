@@ -36,6 +36,8 @@ fixes, and all three were made with tests:
   interrupt-queued 87);
 - a deferred switch waits in the session's queue as a `/model` command, in call order with the prompts.
 
+Those three fixes were not reviewed on their own; the final review of the whole migration covers them.
+
 Its other findings are below.
 
 What is left is below. Nothing here blocks the SDK backend's tasks: the double is good enough to drive them, and
