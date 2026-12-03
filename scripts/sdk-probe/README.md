@@ -70,8 +70,8 @@ prompts, whole tool output, account figures, the service's request ids). These f
 test fixtures and **must not leave the machine as they are**. Keep them under `results/` (ignored by git): with
 `--out` somewhere else nothing keeps them out of a commit.
 
-`node make-fixtures.mjs results/<time> [--only a,b] [--out <dir>] [--deny word,word] [--name raw=fixture]` turns
-them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
+`node make-fixtures.mjs results/<time> [--only a,b] [--out <dir>] [--name raw=fixture] [--login <copilot login>]
+[--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
 
 - It drops what the app never reads and what is Copilot's own text, removes quota snapshots and the service's
   request ids, writes the home folder as `~`, and replaces the folder, repository, branch and commit of the session
@@ -79,7 +79,10 @@ them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
 - It writes all fixtures or none. It refuses when a file still holds the user name, the machine or domain name,
   the Copilot login, the git user name or e-mail, the owner of `origin`, a token, a request id of the service or
   an e-mail address. `--deny` adds words: on a company PC add the organisation and the repository name. It stops
-  when it cannot read the Copilot login from the CLI's config file and no `--deny` was given.
+  when the CLI's config file gives no Copilot login (no file, another `COPILOT_HOME`, a login by token) and
+  `--login` did not name one.
+- Two raw files that give the same fixture (the same scenario in two results folders) are refused: name one
+  folder, or choose with `--only`. An `--only` name that no raw file gives is refused too.
 - A raw file without a fixture name is listed and skipped; `--name <raw>=<fixture>` names it, or gives a second
   fixture of a scenario its own name (`--name tool-shapes-tool-shapes=tools-edit-<model>`).
 

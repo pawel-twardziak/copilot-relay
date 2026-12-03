@@ -2,20 +2,24 @@
 // Turns the raw event files of a probe run (`node probe.mjs --raw-events`, results/<time>/events-raw/*.jsonl) into
 // test fixtures for the app's SDK event translator: electron/test/fixtures/sdk/events/<name>.jsonl.
 //
-//   node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--deny word,word] [--name raw=fixture]
+//   node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture]
+//                                           [--login <copilot login>] [--deny word,word]
 //
 // A fixture line is the event envelope as the SDK delivered it ({ id, timestamp, parentId, type, data, agentId?,
-// ephemeral? }), with these changes:
+// ephemeral? }), with these changes (the lists are in fixture-rules.mjs):
 //   - the data of events the app never reads (system prompt, instructions, tool, skill and agent definitions, policy
 //     and model-routing details, the runtime's model.* and prompt-cache diagnostics) is replaced by
 //     { _dropped: true }: Copilot's own texts do not belong in this repository
-//   - telemetry, quota snapshots, the service's ids of one request and the model's opaque reasoning state are
-//     removed; figures of one request's usage and cost stay (the usage code reads them)
+//   - telemetry, quota snapshots and the model's opaque reasoning state are removed; an opaque reasoning id becomes
+//     opaque-<hash>; figures of one request's usage and cost stay (the usage code reads them)
+//   - the service's ids of one request are removed, and where such an id stands in another text of the same event
+//     (an error message) it is replaced by "service-request-id"
 //   - the home folder is written as ~; the folder, repository, branch and commit a session ran in are placeholders
 //   - of the two progress events nobody reads (assistant.streaming_delta, assistant.tool_call_delta) only the first
 //     three of a file are kept, so a parentId may name an event that is not in the file
-// It refuses to write anything when one file still holds the user name, the machine or domain name, the Copilot or
-// git identity, a token, a service request id or an e-mail address: all fixtures of a call are written, or none.
+// It writes all fixtures of a call or none. It refuses when one file still holds the user name, the machine or
+// domain name, the Copilot login, the git identity, the owner of a repository involved, a token, a service request
+// id or an e-mail address, and it stops when it cannot learn the Copilot login (give it with --login).
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -23,18 +27,20 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { CONTEXT, CONTEXT_KEPT, CONTEXT_OTHER, DROP_KEYS, REQUEST_ID_IN_TEXT, SECRETS, SERVICE_ID, SERVICE_ID_KEYS, SERVICE_ID_TEXT, dropsData } from "./fixture-rules.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { values: opt, positionals } = parseArgs({
   allowPositionals: true,
-  options: { out: { type: "string" }, only: { type: "string" }, deny: { type: "string" }, name: { type: "string", multiple: true } },
+  options: { out: { type: "string" }, only: { type: "string" }, deny: { type: "string" }, login: { type: "string" }, name: { type: "string", multiple: true } },
 });
-if (!positionals.length) {
-  console.error("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--deny word,word] [--name raw=fixture]");
-  process.exit(2);
-}
+const stop = (message, code = 2) => {
+  console.error(message);
+  process.exit(code);
+};
+if (!positionals.length) stop("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture] [--login <copilot login>] [--deny word,word]");
 const outDir = path.resolve(opt.out ?? path.join(here, "..", "..", "electron", "test", "fixtures", "sdk", "events"));
-const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim())) : null;
+const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim()).filter(Boolean)) : null;
 
 // raw file name (scenario id + label) -> fixture name; --name raw=fixture adds or replaces an entry, for a second
 // fixture of the same scenario (another model's edit tools: --name tool-shapes-tool-shapes=tools-edit-<model>)
@@ -60,53 +66,14 @@ const NAMES = {
 };
 for (const pair of opt.name ?? []) {
   const [raw, fixture] = pair.split("=").map((x) => x.trim());
-  if (!raw || !/^[a-z0-9][a-z0-9-]*$/.test(fixture ?? "")) {
-    console.error(`--name ${pair}: expected <raw file name without .jsonl>=<fixture name in lower case>`);
-    process.exit(2);
-  }
+  if (!raw || !/^[a-z0-9][a-z0-9.-]*$/.test(fixture ?? "")) stop(`--name ${pair}: expected <raw file name without .jsonl>=<fixture name in lower case>`);
   NAMES[raw] = fixture;
 }
 
-// events whose data the app never reads: Copilot's prompts and definitions, and the runtime's diagnostics
-const DROP_TYPES = new Set([
-  "system.message",
-  "instruction.update",
-  "session.skills_loaded",
-  "session.tools_updated",
-  "session.custom_agents_updated",
-  "session.managed_settings_resolved",
-  "session.auto_mode_resolved",
-  "prompt_cache_break",
-  "prompt_cache_prefix_change",
-]);
-const DROP_DATA = (type) => /^model\./.test(type) || DROP_TYPES.has(type);
-const DROP_KEYS = new Set([
-  "toolTelemetry",
-  "telemetry",
-  "restrictedProperties",
-  // Copilot's wrapping of a user message (date, reminders) and an MCP server's own instructions
-  "transformedContent",
-  "serverMetadata",
-  // the model's opaque state and the service's ids for one request
-  "reasoningBlocks",
-  "reasoningOpaque",
-  "encrypted_content",
-  "apiCallId",
-  "usageId",
-  "model_call_id",
-  "serviceRequestId",
-  "logicalRequestId",
-  "clientRequestId",
-  // the account's quota and the runtime's prompt-cache bookkeeping
-  "quotaSnapshots",
-  "promptCacheBreakState",
-]);
-/** A request id of the GitHub service, wherever it stands (a value, or inside an error text). The SDK's own request
- *  ids are UUIDs; the app uses those and they stay. */
-const SERVICE_ID = /\b[0-9A-F]{4}(?::[0-9A-F]{4,8}){3,5}\b/g;
-const SERVICE_ID_TEXT = "service-request-id";
-/** Where a session ran: the app reads none of it from an event. */
-const CONTEXT = { cwd: "~/repo", gitRoot: "~/repo", repository: "owner/repo", branch: "branch", headCommit: "0".repeat(40), repositoryHost: "github.com" };
+const DROPPED = new Set(DROP_KEYS);
+const ID_KEYS = new Set([...SERVICE_ID_KEYS, "apiCallId", "usageId", "model_call_id", "serviceRequestId", "logicalRequestId", "clientRequestId"]);
+const SERVICE_ID_ALL = new RegExp(SERVICE_ID.source, "g");
+const REQUEST_ID_IN_TEXT_ALL = new RegExp(REQUEST_ID_IN_TEXT.source, "gi");
 /** Progress events the app ignores; a turn has hundreds. */
 const THINNED = new Set(["assistant.streaming_delta", "assistant.tool_call_delta"]);
 const KEEP_THINNED = 3;
@@ -120,113 +87,165 @@ const homePattern = () => {
 };
 const HOME = homePattern();
 
-function clean(value, key) {
-  if (typeof value === "string") {
-    if (key === "providerCallId") return SERVICE_ID_TEXT;
-    // an id that is the model's opaque state: shortened, and still equal wherever it stood
-    if (key === "reasoningId" && value.length > 64) return `opaque-${createHash("sha256").update(value).digest("hex").slice(0, 12)}`;
-    return value.replace(SERVICE_ID, SERVICE_ID_TEXT).replace(HOME, "~");
-  }
-  if (Array.isArray(value)) return value.map((v) => clean(v));
-  if (value && typeof value === "object") {
-    const out = {};
-    const place = key === "context" && ("cwd" in value || "gitRoot" in value || "repository" in value);
+/** The service's ids an event carries, as values: where one of them stands in another text of the event (an error
+ *  message quotes the request id) it is replaced too, whatever its shape. */
+function serviceIds(value, found = new Set()) {
+  if (Array.isArray(value)) for (const v of value) serviceIds(v, found);
+  else if (value && typeof value === "object")
     for (const [k, v] of Object.entries(value)) {
-      if (DROP_KEYS.has(k)) continue;
-      out[k] = place && k in CONTEXT && typeof v === "string" ? CONTEXT[k] : clean(v, k);
+      if (ID_KEYS.has(k) && typeof v === "string" && v.length >= 8) found.add(v);
+      else serviceIds(v, found);
     }
-    return out;
-  }
-  return value;
+  return found;
 }
 
-/** The logins of the Copilot CLI's config file (JSON with // comment lines), or null when it cannot be read. */
-function copilotLogins() {
+function cleaner(event) {
+  const ids = [...serviceIds(event.data)].sort((a, b) => b.length - a.length);
+  const text = (value) => {
+    let out = value;
+    for (const id of ids) out = out.split(id).join(SERVICE_ID_TEXT);
+    return out.replace(SERVICE_ID_ALL, SERVICE_ID_TEXT).replace(REQUEST_ID_IN_TEXT_ALL, `$1${SERVICE_ID_TEXT}`).replace(HOME, "~");
+  };
+  const clean = (value, key) => {
+    if (typeof value === "string") {
+      if (SERVICE_ID_KEYS.includes(key)) return SERVICE_ID_TEXT;
+      // the service's id of a compaction request (the SDK's own request ids, of permissions and questions, stay)
+      if (key === "requestId" && event.type === "session.compaction_complete") return SERVICE_ID_TEXT;
+      // an id that is the model's opaque state: shortened, and still equal wherever it stood
+      if (key === "reasoningId" && value.length > 64) return `opaque-${createHash("sha256").update(value).digest("hex").slice(0, 12)}`;
+      return text(value);
+    }
+    if (Array.isArray(value)) return value.map((v) => clean(v));
+    if (value && typeof value === "object") {
+      const out = {};
+      const place = key === "context" && ("cwd" in value || "gitRoot" in value || "repository" in value);
+      for (const [k, v] of Object.entries(value)) {
+        if (DROPPED.has(k)) continue;
+        if (place && typeof v === "string" && !CONTEXT_KEPT.includes(k)) out[k] = CONTEXT[k] ?? CONTEXT_OTHER;
+        else out[k] = clean(v, k);
+      }
+      return out;
+    }
+    return value;
+  };
+  return clean(event);
+}
+
+/** JSON with // comment lines, as the Copilot CLI writes its config file. */
+const jsonc = (file) => JSON.parse(fs.readFileSync(file, "utf8").split(/\r?\n/).filter((line) => !/^\s*\/\//.test(line)).join("\n"));
+
+/** The logins and the hosts of the Copilot CLI's config file; logins is null when none can be read. */
+function copilotAccount() {
   const file = path.join(process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot"), "config.json");
-  if (!fs.existsSync(file)) return [];
+  const logins = new Set();
+  const hosts = new Set();
   try {
-    const text = fs.readFileSync(file, "utf8").split(/\r?\n/).filter((line) => !/^\s*\/\//.test(line)).join("\n");
-    const found = new Set();
     const walk = (v) => {
       if (!v || typeof v !== "object") return;
       for (const [k, x] of Object.entries(v)) {
-        if (/^(login|user|username)$/i.test(k) && typeof x === "string") found.add(x);
+        if (/^(login|user|username)$/i.test(k) && typeof x === "string") logins.add(x);
+        else if (/^host$/i.test(k) && typeof x === "string") hosts.add(x);
         else walk(x);
       }
     };
-    walk(JSON.parse(text));
-    return found.size ? [...found] : null;
+    walk(jsonc(file));
   } catch {
-    return null;
+    // no file, or not readable: the caller decides
   }
+  return { logins: logins.size ? [...logins] : null, hosts: [...hosts] };
 }
 
-function git(...args) {
+function git(cwd, ...args) {
   try {
-    return execFileSync("git", args, { cwd: here, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim();
   } catch {
     return "";
   }
 }
+/** { owner, name } of a folder's `origin`, or null. */
+function origin(cwd) {
+  const m = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(git(cwd, "remote", "get-url", "origin"));
+  return m ? { owner: m[1], name: m[2] } : null;
+}
+const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").replace(/ł/g, "l").replace(/Ł/g, "L");
 
 /** Words that must not be in a fixture. Matched as substrings, without case: a word that is part of a longer name
  *  (a login that contains the user name) is found too. A very common word here refuses every file; that is loud,
  *  and safe. */
-function denyWords() {
-  const logins = copilotLogins();
-  if (logins === null && !opt.deny) {
-    console.error("The Copilot config file was found but no login could be read from it, so a login in a fixture would not be noticed.\nPass the login yourself: --deny <login>");
-    process.exit(2);
-  }
-  const email = git("config", "user.email");
-  const origin = /[:/]([^/:]+)\/[^/]+?(?:\.git)?$/.exec(git("remote", "get-url", "origin"))?.[1] ?? "";
+function denyWords(resultDirs) {
+  const account = copilotAccount();
+  if (!account.logins && !opt.login)
+    stop("No login could be read from the Copilot CLI's config file, so a login in a fixture would not be noticed.\nGive it yourself: --login <the Copilot login of the account the probe ran with>");
+  const logins = [...(account.logins ?? []), ...(opt.login ? opt.login.split(",") : [])];
+  const email = git(here, "config", "user.email");
+  const name = git(here, "config", "user.name").split(/\s+/);
+  const own = origin(here);
   const words = [
     os.userInfo().username,
     path.basename(os.homedir()),
     os.hostname(),
     process.env.USERDOMAIN,
     process.env.USERDNSDOMAIN,
-    ...(logins ?? []),
-    ...git("config", "user.name").split(/\s+/),
+    // the organisation's label of a domain (corp.example.com -> corp, example)
+    ...String(process.env.USERDNSDOMAIN ?? "").split(".").slice(0, -1),
+    ...logins,
+    // a managed account's login is <name>_<organisation>
+    ...logins.flatMap((l) => l.split("_")),
+    // an enterprise host names the organisation
+    ...account.hosts.map((h) => h.replace(/^https?:\/\//, "").replace(/\/.*$/, "")).filter((h) => h !== "github.com").flatMap((h) => [h, h.split(".")[0]]),
+    ...name,
+    ...name.map(fold),
     email,
     email.split("@")[0],
-    origin,
+    own?.owner,
     ...(opt.deny ? opt.deny.split(",") : []),
   ];
+  // the repository the probe ran in (--cwd), when it is another one than this
+  for (const dir of resultDirs) {
+    try {
+      const cwd = JSON.parse(fs.readFileSync(path.join(dir, "report.json"), "utf8")).meta?.cwd;
+      const repo = cwd && fs.existsSync(cwd) ? origin(cwd) : null;
+      if (repo && (repo.owner !== own?.owner || repo.name !== own?.name)) words.push(repo.owner, repo.name);
+    } catch {
+      // a results folder without a report: nothing to learn from it
+    }
+  }
   return [...new Set(words.map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => x.length > 2))];
 }
-const deny = denyWords();
-const SECRETS = [/gh[opsur]_[A-Za-z0-9]{20,}/, /github_pat_[A-Za-z0-9_]{20,}/, /Bearer\s+[A-Za-z0-9._-]{20,}/, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/, new RegExp(SERVICE_ID.source)];
+const resultDirs = positionals.map((d) => path.resolve(d));
+const deny = denyWords(resultDirs);
+const SHAPES = [...SECRETS, SERVICE_ID];
 
 /** What must not be in a fixture and still is. The finding is described, never printed. */
 function problems(text) {
   const out = [];
   const lower = text.toLowerCase();
   for (const word of deny) if (lower.includes(word)) out.push(`contains a denied word (${word.length} characters, starts with "${word.slice(0, 2)}")`);
-  for (const re of SECRETS) {
+  for (const re of SHAPES) {
     const m = re.exec(text);
     if (m) out.push(`matches ${re} (${m[0].length} characters, starts with "${m[0].slice(0, 6)}")`);
   }
   return out;
 }
 
-const made = []; // { name, text, note }
+const made = new Map(); // fixture name -> { text, note, source }
 const refused = [];
 const skipped = [];
-for (const dir of positionals) {
-  const rawDir = path.join(path.resolve(dir), "events-raw");
-  if (!fs.existsSync(rawDir)) {
-    console.error(`${dir}: no events-raw folder (run the probe with --raw-events)`);
-    process.exit(2);
-  }
+const seen = new Set();
+for (const dir of resultDirs) {
+  const rawDir = path.join(dir, "events-raw");
+  if (!fs.existsSync(rawDir)) stop(`${dir}: no events-raw folder (run the probe with --raw-events)`);
   for (const file of fs.readdirSync(rawDir).filter((f) => f.endsWith(".jsonl")).sort()) {
     const base = file.replace(/\.jsonl$/, "");
     const name = NAMES[base];
+    const source = `${path.basename(dir)}/${file}`;
     if (!name) {
-      skipped.push(file);
+      skipped.push(source);
       continue;
     }
+    seen.add(name);
     if (only && !only.has(name)) continue;
+    if (made.has(name)) stop(`Nothing was written: two raw files give the fixture "${name}" (${made.get(name).source} and ${source}).\nName one results folder, or choose with --only.`, 1);
     const lines = [];
     const types = {};
     fs.readFileSync(path.join(rawDir, file), "utf8").split(/\r?\n/).forEach((line, index) => {
@@ -235,33 +254,29 @@ for (const dir of positionals) {
       try {
         e = JSON.parse(line);
       } catch (err) {
-        console.error(`${path.join(rawDir, file)}:${index + 1}: not JSON (${err.message}). Nothing was written.`);
-        process.exit(1);
+        stop(`${path.join(rawDir, file)}:${index + 1}: not JSON (${err.message}). Nothing was written.`, 1);
       }
       if (!e || typeof e !== "object") return;
-      types[e.type] = (types[e.type] ?? 0) + 1;
-      if (THINNED.has(e.type) && types[e.type] > KEEP_THINNED) return;
-      lines.push(JSON.stringify(DROP_DATA(e.type ?? "") ? { ...e, data: { _dropped: true } } : clean(e)));
+      const type = String(e.type ?? "");
+      types[type] = (types[type] ?? 0) + 1;
+      if (THINNED.has(type) && types[type] > KEEP_THINNED) return;
+      lines.push(JSON.stringify(dropsData(type) ? { ...e, data: { _dropped: true } } : cleaner(e)));
     });
     const text = `${lines.join("\n")}\n`;
     const found = [...new Set(problems(text))];
     if (found.length) refused.push(`${name}: ${found.join("; ")}`);
-    else made.push({ name, text, note: `${name.padEnd(20)} ${String(lines.length).padStart(5)} events, ${(text.length / 1024).toFixed(0).padStart(5)} KB, ${Object.keys(types).length} types  (${path.basename(path.resolve(dir))}/${file})` });
+    made.set(name, { source, text, note: `${name.padEnd(22)} ${String(lines.length).padStart(5)} events, ${(text.length / 1024).toFixed(0).padStart(5)} KB, ${Object.keys(types).length} types  (${source})` });
   }
 }
 
 if (skipped.length) console.log(`Raw files without a fixture name (add one with --name <raw>=<fixture>): ${skipped.join(", ")}\n`);
-if (refused.length) {
-  console.error(`Nothing was written: ${refused.length} of ${refused.length + made.length} fixtures still hold something personal.\n${refused.join("\n")}`);
-  process.exit(1);
-}
-if (!made.length) {
-  console.error("Nothing was written: no raw file matched a fixture name.");
-  process.exit(1);
-}
+const unknown = only ? [...only].filter((n) => !seen.has(n)) : [];
+if (unknown.length) stop(`Nothing was written: --only names no raw file of these folders gives: ${unknown.join(", ")}`, 1);
+if (refused.length) stop(`Nothing was written: ${refused.length} of ${made.size} fixtures still hold something that must not be in them.\n${refused.join("\n")}`, 1);
+if (!made.size) stop("Nothing was written: no raw file matched a fixture name.", 1);
 fs.mkdirSync(outDir, { recursive: true });
-for (const f of made) {
-  fs.writeFileSync(path.join(outDir, `${f.name}.jsonl`), f.text);
+for (const [name, f] of made) {
+  fs.writeFileSync(path.join(outDir, `${name}.jsonl`), f.text);
   console.log(f.note);
 }
-console.log(`\n${made.length} fixtures written to ${outDir}\nRead the diff of that folder before you commit it.`);
+console.log(`\n${made.size} fixtures written to ${outDir}\nRead the diff of that folder before you commit it.`);

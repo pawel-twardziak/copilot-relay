@@ -1,11 +1,13 @@
 // The SDK event fixtures (test/fixtures/sdk/events, see its README) hold the facts the migration design relies on
 // (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md, section 3). These tests pin those facts, so a fixture
 // made again from a newer Copilot shows at once what changed, and they keep personal data out of the files.
+// What must not be in a fixture is listed once, in scripts/sdk-probe/fixture-rules.mjs, for the script and for this test.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as rules from "../../scripts/sdk-probe/fixture-rules.mjs";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
 const names = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.replace(/\.jsonl$/, ""));
@@ -20,9 +22,6 @@ const indexOf = (events, pred, from = 0) => {
   assert.ok(at >= 0, `no event matches ${pred}`);
   return at;
 };
-// what make-fixtures.mjs leaves out (its DROP_KEYS and DROP_TYPES)
-const REMOVED_KEYS = ["toolTelemetry", "telemetry", "restrictedProperties", "transformedContent", "serverMetadata", "reasoningBlocks", "reasoningOpaque", "encrypted_content", "apiCallId", "usageId", "model_call_id", "serviceRequestId", "logicalRequestId", "clientRequestId", "quotaSnapshots", "promptCacheBreakState"];
-const EMPTIED = ["system.message", "instruction.update", "session.skills_loaded", "session.tools_updated", "session.custom_agents_updated", "session.managed_settings_resolved", "session.auto_mode_resolved"];
 
 describe("every fixture", () => {
   test("the fixtures the translator tasks name exist", () => {
@@ -43,15 +42,19 @@ describe("every fixture", () => {
       }
       assert.doesNotMatch(text, /[A-Za-z]:(?:\\\\|\/)+Users(?:\\\\|\/)/i, "a Windows home folder");
       assert.doesNotMatch(text, /\/(?:home|Users)\/[^/"\\ ]+\//i, "a home folder");
-      assert.doesNotMatch(text, /gh[opsur]_[A-Za-z0-9]{20,}|github_pat_/, "a token");
-      assert.doesNotMatch(text, /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z]{2,}/, "an e-mail address");
-      assert.doesNotMatch(text, /\b[0-9A-F]{4}(?::[0-9A-F]{4,8}){3,5}\b/, "a request id of the service");
-      assert.doesNotMatch(text, /"[A-Za-z0-9+/]{200,}={0,2}"/, "an opaque blob");
-      assert.doesNotMatch(text, new RegExp(`"(?:${REMOVED_KEYS.join("|")})"`), "a field the fixtures leave out");
+      for (const shape of [...rules.SECRETS, rules.SERVICE_ID, rules.REQUEST_ID_IN_TEXT]) assert.doesNotMatch(text, shape);
+      assert.doesNotMatch(text, /"[A-Za-z0-9+/]{65,}={0,2}"/, "an opaque blob");
+      assert.doesNotMatch(text, new RegExp(`"(?:${rules.DROP_KEYS.join("|")})"`), "a field the fixtures leave out");
       for (const e of events) {
-        if (e.type.startsWith("model.") || e.type.startsWith("prompt_cache_") || EMPTIED.includes(e.type)) assert.deepEqual(e.data, { _dropped: true }, e.type);
-        if (typeof e.data.providerCallId === "string") assert.equal(e.data.providerCallId, "service-request-id");
-        if (e.data.context?.cwd) assert.deepEqual([e.data.context.cwd, e.data.context.repository ?? "owner/repo"], ["~/repo", "owner/repo"]);
+        if (rules.dropsData(e.type)) assert.deepEqual(e.data, { _dropped: true }, e.type);
+        for (const key of rules.SERVICE_ID_KEYS) if (key in e.data) assert.equal(e.data[key], rules.SERVICE_ID_TEXT);
+        if (e.type === "session.compaction_complete" && "requestId" in e.data) assert.equal(e.data.requestId, rules.SERVICE_ID_TEXT);
+        if ("reasoningId" in e.data) assert.ok(rules.UUID.test(e.data.reasoningId) || rules.OPAQUE_ID.test(e.data.reasoningId), "a reasoning id that is neither a UUID nor hashed");
+        // where the session ran: placeholders only
+        for (const [key, value] of Object.entries(e.data.context ?? {})) {
+          if (typeof value !== "string" || rules.CONTEXT_KEPT.includes(key)) continue;
+          assert.equal(value, rules.CONTEXT[key] ?? rules.CONTEXT_OTHER, `context.${key} of ${e.type}`);
+        }
       }
     });
   }

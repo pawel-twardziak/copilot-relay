@@ -20,16 +20,20 @@ hand; run the probe and the script again. Against the raw events a fixture diffe
 - Removed fields: telemetry, quota snapshots, the prompt-cache state of a checkpoint, the model's opaque reasoning
   state, Copilot's wrapping of a user message (`transformedContent`), an MCP server's own instructions. The
   figures of one request's usage and cost stay: the usage code reads them.
-- A request id of the GitHub service is `service-request-id`, as a value and inside an error text. A
-  `reasoningId` that is an opaque blob is `opaque-<hash>` (equal blobs stay equal).
-- The home folder is `~`. Where the session ran (`context` of `session.start`) is a placeholder: `~/repo`,
-  `owner/repo`, `branch`, a commit of zeros.
+- The service's ids of one request are removed. `providerCallId` and the `requestId` of a compaction are
+  `service-request-id`, and so is such an id where another text of the same event quotes it (the "Request ID: …"
+  of an error message). A `reasoningId` that is an opaque blob is `opaque-<hash>` (equal blobs stay equal).
+- The home folder is `~`. Where the session ran (`context` of `session.start`): every text field is a
+  placeholder (`~/repo`, `owner/repo`, `branch`, a commit of zeros), except `hostType`.
 - Random ids of sessions, interactions, messages and tool calls stay as they were.
 - Of `assistant.streaming_delta` and `assistant.tool_call_delta` (progress events nobody reads) only the first three
   of a file are kept. A `parentId` may therefore name an event that is not in the file.
 
 The script writes all fixtures or none: it refuses when a file still holds the user name, the machine or domain
-name, the Copilot login, the git identity, a token, a request id of the service or an e-mail address.
+name, the Copilot login, the git identity, the owner of `origin` (of this repository and of the one the probe ran
+in), a token, a request id of the service or an e-mail address, and when two raw files would give the same
+fixture. It stops when it cannot read a Copilot login and none was given with `--login`. The lists of what is
+dropped and replaced are in `scripts/sdk-probe/fixture-rules.mjs`; the test reads the same file.
 
 | Fixture | Scenario of the probe | What happens in it |
 |---|---|---|

@@ -12,7 +12,24 @@ most of the others were fixed on the branch before the merge:
 - the raw write of the probe has its own error message, and the run's last line names the unsanitized folder;
 - test assertions that could pass on a broken fixture were tightened.
 
-That fix round was not reviewed again.
+That fix round was reviewed again (Opus 5.5, high). The reviewer walked every key and value of the 16 fixtures
+against the raw run and found no personal value and no service id left. Its findings were about the script on
+another machine, and were fixed in a second round:
+
+- two raw files that give one fixture are refused (they used to overwrite each other); an unknown `--only` name is
+  refused;
+- `--deny` no longer switches off the "no login" stop: `--login` names a login, and a missing config file stops too;
+- the service's ids are replaced by their exact values in every text of the event that carries them, the
+  `requestId` of a compaction always, and whatever follows "Request ID:" in a text; the shape pattern is narrower
+  (five groups, the last of eight digits), so it no longer eats other colon-separated hex;
+- the deny list gained the labels of the DNS domain, the hosts of the Copilot config and their first label, the
+  parts of a managed login (`name_org`), the git name without diacritics, and the `origin` of the repository the
+  probe ran in (`report.json`, `meta.cwd`);
+- every text field of `context` is a placeholder except an allow-list (`hostType`);
+- the lists moved to `scripts/sdk-probe/fixture-rules.mjs`, which the script and the test both read; the test
+  checks every `context` field, every `reasoningId`, the `requestId` of a compaction and the secret shapes.
+
+The second round was not reviewed again. Its open points are in the lists below, marked (round 2).
 
 ## A. Worth doing first
 
@@ -32,6 +49,12 @@ That fix round was not reviewed again.
    everything below the home folder (a project folder name, a file name).
    - Proposal: when the fixtures are made on the company PC, run the probe with `--cwd` on a throw-away clone in a
      neutral folder, pass `--deny`, and read the diff. Consider a `--deny-file` kept outside the repository.
+   - (round 2) The folder names of the probe's `--cwd` are not denied when it lies outside the home folder: a
+     list of path segments would hold words like `src` and refuse every file. Only the `origin` owner and name of
+     that repository are denied. A project folder name outside home therefore stays in tool arguments.
+   - (round 2) Not verified by any run: an enterprise login or host, a domain-joined `USERDNSDOMAIN`, a session
+     over the websocket transport whose error text or compaction carries a request id in UUID form (the exact-value
+     and "Request ID:" rules are written for it, no raw file has one).
 
 ## B. Window and wording
 
@@ -40,8 +63,9 @@ Nothing: the task has no user interface.
 ## C. Small behaviour
 
 1. `make-fixtures.mjs`, `denyWords`: words are matched as substrings. A user name that is a common word (`user`,
-   `admin`, `dev`) refuses every fixture. That is loud and safe, but the only way out is to rename nothing and
-   give up; a `--allow word` option would be the fix. Words of one or two characters are ignored.
+   `admin`, `dev`) refuses every fixture. That is loud and safe, but there is no way around it short of editing
+   the script; a `--allow word` option would be the fix. Words of one or two characters are ignored. (round 2)
+   The new words make this more likely: a part of a managed login or a DNS label can be a common word.
 2. `make-fixtures.mjs`, `homePattern`: the home folder is recognised with `\` or `/` separators, escaped any
    number of times. Not recognised: URL-encoded paths, MSYS (`/c/Users/…`) and WSL (`/mnt/c/…`) spellings, 8.3
    short names, UNC paths. Such a spelling would still be refused by the deny list as long as the user name is
@@ -54,6 +78,16 @@ Nothing: the task has no user interface.
    service can map an `interactionId` to an account. If that matters, remap them consistently per file.
 5. `probe.mjs --raw-events` with `--out` outside `results/` writes the raw files where `.gitignore` does not
    cover them. The README says so; the probe does not warn.
+6. (round 2) `make-fixtures.mjs`, `--name`: it keys on the raw file name only. The same scenario in two results
+   folders is refused, and cannot be given two fixture names in one call; run the script once per folder with
+   `--only`. A `--name <folder>/<raw>=<fixture>` form would lift that.
+7. (round 2) `make-fixtures.mjs`, `origin`: an Azure DevOps URL gives the owner `_git`, so the organisation of such
+   a remote is not denied. `--deny` is the way until the pattern knows that host.
+8. (round 2) `fixture-rules.mjs`, `SERVICE_ID`: text that happens to be five colon-separated groups of upper-case
+   hex with a last group of eight digits is still rewritten. No such text was in any run.
+9. (round 2) `fixture-rules.mjs`, `REQUEST_ID_IN_TEXT`: everything after "Request ID:" up to a space is replaced,
+   also when a model writes those words in its own answer. Harmless in a fixture, but the text then differs from
+   what the model said.
 
 ## D. Tests and housekeeping
 
@@ -69,3 +103,8 @@ Nothing: the task has no user interface.
    `steering-immediate`. Add them with `--name` if a task needs them.
 5. `scripts/sdk-probe/selftest.mjs` does not exercise `--raw-events` (it has its own runner); the option ran in
    the real run `20261202-234341` only.
+6. (round 2) `make-fixtures.mjs` has no test of its own. Its refusals (duplicate fixture, unknown `--only`, no
+   login, a bad line) were checked by hand on 2026-12-03; the fixture test only proves that the committed files
+   are clean and that a re-run gives the same bytes when someone runs it.
+7. (round 2) The test's blob check (`"[A-Za-z0-9+/]{65,}"`) would also refuse a legitimate value of 65 or more
+   letters and digits without any other character. None exists today.
