@@ -239,7 +239,9 @@ call its tool name, owner and what its completion needs of the start (a completi
 its arguments; a completed task for as long as its sub-agent runs (section 3.3 needs to know whether a task had
 completed when its sub-agent failed); and the last 256 ids that ended, so a late or repeated event of one of them
 is dropped. A root `session.idle` drops what the root still holds open: a message cut by a Stop gets no final
-event and a cancelled tool no completion **[run]**.
+event and a cancelled tool no completion **[run]**. A sub-agent's end (`subagent.completed`, `subagent.failed`)
+drops what that sub-agent holds open. An end that arrives after that is taken for a repeat and its card stays
+open; no run showed such an order (backlog).
 
 - A final `assistant.reasoning` either repeats the id of its deltas or has no text (its id is then an opaque blob)
   **[run]**; it is ephemeral, so a stored history has none.
@@ -494,7 +496,9 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
 - A stored `session.error` (a failed prompt has no other trace) is not shown in a replay.
 - A stored root `abort` becomes the chunk `Info: Operation cancelled by user`, where the live turn showed it
   **[run]** (the `session.info` that made the live line is ephemeral). Not for `abort { user_abort }`: that is
-  the app's own mid-turn switch, whose line the live window uses as a marker and never shows (section 4.2). The
+  the reason of `interruptMainTurn`, the app's own mid-turn switch, whose line the live window uses as a marker
+  and never shows (section 4.2). Another client's interrupt has the same reason and loses its line in a replay
+  (backlog). The
   text a Stop cut off is not stored (no `assistant.message` follows its deltas **[run]**), so a replay shows less
   of that turn than the live window did.
 - Every `user_message_chunk` carries its `messageId` and the renderer starts a new bubble per id: two messages
