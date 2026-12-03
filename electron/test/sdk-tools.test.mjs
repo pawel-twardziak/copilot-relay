@@ -139,3 +139,31 @@ test("toolResult: a failure carries the error's message and code", () => {
   assert.equal(toolResult(null, {}).status, "failed");
   assert.equal(toolResult(null, undefined).status, "failed");
 });
+
+test("fix round: a shell title is the first non-blank line; a title is never empty", () => {
+  assert.equal(describeTool({ toolName: "bash", arguments: { command: "\n  \nls -la\npwd" }, shellToolInfo: {} }).title, "ls -la");
+  assert.equal(describeTool({ toolName: "bash", toolTitle: "Running command", arguments: { command: "\n \n" }, shellToolInfo: {} }).title, "Running command");
+  assert.equal(describeTool({ toolName: "sql", toolTitle: "  " }).title, "sql");
+  assert.equal(describeTool({ toolName: "task", arguments: { description: " " } }).title, "task");
+  assert.equal(describeTool(null).title, "tool");
+});
+
+test("fix round: paths are unique, at start and at completion", () => {
+  const patch = "*** Begin Patch\n*** Update File: /r/a\n@@\n-x\n+y\n*** Update File: /r/a\n@@\n-p\n+q\n*** End Patch\n";
+  assert.deepEqual(describeTool({ toolName: "apply_patch", arguments: patch }).locations, [{ path: "/r/a" }]);
+  assert.deepEqual(toolResult({ toolName: "edit", kind: "edit" }, { success: true, fileEdits: [{ path: "/r/a" }, { path: "/r/a" }], result: { content: "ok" } }).locations, [{ path: "/r/a" }]);
+});
+
+test("fix round: no rawOutput when no content items were sent", () => {
+  assert.deepEqual(toolResult({ toolName: "rg", kind: "search" }, { success: true, result: { content: "" } }), { status: "completed", content: [] });
+  assert.deepEqual(toolResult({ toolName: "rg", kind: "search" }, { success: true }), { status: "completed", content: [] });
+});
+
+test("fix round: a failure that changed files still names them, with an edit kind for a tool that is no edit", () => {
+  assert.deepEqual(toolResult({ toolName: "apply_patch", kind: "edit" }, { success: false, fileEdits: [{ path: "/r/a", kind: "edit" }], error: { message: "hunk 2 failed" } }), {
+    status: "failed",
+    rawOutput: { message: "hunk 2 failed", code: undefined },
+    locations: [{ path: "/r/a" }],
+  });
+  assert.equal(toolResult({ toolName: "write_file", kind: "other" }, { success: false, fileEdits: [{ path: "/r/a" }], error: { message: "x" } }).kind, "edit");
+});

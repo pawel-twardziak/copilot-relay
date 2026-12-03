@@ -7,7 +7,7 @@ const SHELLS = new Set(["powershell", "bash"]);
 const FILE_KINDS = new Set(["edit", "delete", "move"]);
 
 const str = (v) => (typeof v === "string" && v ? v : null);
-const firstLine = (s) => s.split(/\r?\n/)[0];
+const firstLine = (s) => s.split(/\r?\n/).find((l) => l.trim()) ?? "";
 const textItem = (t) => ({ type: "content", content: { type: "text", text: t } });
 const uniquePaths = (paths) => [...new Set(paths.filter((p) => typeof p === "string" && p))].map((path) => ({ path }));
 
@@ -30,7 +30,13 @@ export function patchFiles(patch) {
  * The card of a tool at its start: `{ title, kind, locations }`. The paths of an edit are known here, before the file
  * changes, because the changes tracker takes its starting point from them. A tool not in the table gets `other`.
  */
-export function describeTool({ toolName, toolTitle, arguments: args, mcpServerName, shellToolInfo } = {}) {
+export function describeTool(start = {}) {
+  const card = describe(start ?? {});
+  // a card always has a title: the window would show an empty badge
+  return card.title.trim() ? card : { ...card, title: str(start?.toolName) ?? "tool" };
+}
+
+function describe({ toolName, toolTitle, arguments: args, mcpServerName, shellToolInfo }) {
   const name = str(toolName) ?? "tool";
   const a = args && typeof args === "object" && !Array.isArray(args) ? args : {};
   const label = str(toolTitle) ?? name;
@@ -58,7 +64,7 @@ export function describeTool({ toolName, toolTitle, arguments: args, mcpServerNa
   if (shellToolInfo || SHELLS.has(name)) {
     // ACP showed the command; Copilot's own title is a generic "Running command"
     const command = str(a.command);
-    return { title: command ? firstLine(command) : label, kind: "execute", locations: [] };
+    return { title: (command && firstLine(command)) || label, kind: "execute", locations: [] };
   }
   if (mcpServerName) return { title: name, kind: "other", locations: [] }; // already <server>-<tool>, as isRelayTool expects
   return { title: label, kind: "other", locations: [] };
@@ -102,23 +108,27 @@ export function diffContent(unifiedDiff, paths) {
  */
 export function toolResult(start, data) {
   const d = data ?? {};
+  const edits = (Array.isArray(d.fileEdits) ? d.fileEdits : []).filter((f) => typeof f?.path === "string" && f.path);
+  /** The files a tool changed, also when it failed half-way: the changes tracker must still see them. */
+  const files = (out) => {
+    if (!edits.length) return out;
+    out.locations = uniquePaths(edits.map((f) => f.path));
+    // a tool the table does not know still changed files: the changes tracker acts on edit kinds only
+    if (!FILE_KINDS.has(start?.kind)) out.kind = "edit";
+    return out;
+  };
   if (d.success !== true) {
     const error = d.error ?? {};
-    return { status: "failed", rawOutput: { message: error.message, code: error.code } };
+    return files({ status: "failed", rawOutput: { message: error.message, code: error.code } });
   }
   const result = d.result ?? {};
   const content = typeof result.content === "string" ? result.content : "";
-  const edits = (Array.isArray(d.fileEdits) ? d.fileEdits : []).filter((f) => typeof f?.path === "string" && f.path);
   const out = { status: "completed" };
   const detailed = typeof result.detailedContent === "string" ? result.detailedContent : "";
   // a view result is a diff text too (context lines only): only an edit's diff becomes diff items
   if ((edits.length || start?.toolName === "apply_patch") && detailed.includes("diff --git")) out.content = diffContent(detailed, edits);
   else out.content = content ? [textItem(content)] : [];
-  if (edits.length) {
-    out.locations = uniquePaths(edits.map((f) => f.path));
-    // a tool the table does not know still changed files: the changes tracker acts on edit kinds only
-    if (!FILE_KINDS.has(start?.kind)) out.kind = "edit";
-  }
-  if (d.result) out.rawOutput = { content };
-  return out;
+  // rawOutput is activity's fallback reader of the result text; without content items the window would print it raw
+  if (out.content.length) out.rawOutput = { content };
+  return files(out);
 }
