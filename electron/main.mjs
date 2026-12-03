@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
-import { countUserMessages, deleteSession, describeCut, forkSession, isSessionId, messageTimes, purgeDeleted, readEvents, sessionCreatedAt, sessionDir, sessionStateDir, truncateSession } from "./history.mjs";
+import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime } from "./copilot-runtime.mjs";
@@ -1432,7 +1432,7 @@ async function refuseWhilePrompting(sessionId) {
 }
 
 // how many messages a delete would remove, for the confirm dialog
-handle("sessions:countFrom", async (sessionId, target) => describeCut(sessionId, cutTarget(target)));
+handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target)));
 
 /** Close a session's process and wait until it is gone: until then the agent may still write to its files, and
  *  could recreate a deleted session dir. One that does not exit is "lingering" (backend.lingering) and this throws. */
@@ -1465,7 +1465,7 @@ handle("sessions:fork", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
-  const res = forkSession(sessionId, target);
+  const res = backend.fork(sessionId, target);
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   keeperOptOut.copy(sessionId, res.sessionId);
@@ -1480,11 +1480,11 @@ handle("sessions:truncate", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   return historyOp(sessionId, async () => {
-    describeCut(sessionId, target); // throws for a target that doesn't match, before anything is closed
+    backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
     await closeAndWait(sessionId);
-    const res = truncateSession(sessionId, target);
+    const { removedUserMessages } = backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return res;
+    return { removedUserMessages };
   });
 });
 
@@ -1511,8 +1511,8 @@ handle("sessions:delete", async (sessionId) => {
     } catch (err) {
       return { stuck: err.message }; // the window must not reopen it while the old process lives
     }
-    // missingOk: a session that never wrote its dir (or is already gone) just has its store rows removed
-    const res = await deleteSession(sessionId, { missingOk: true });
+    // a session that never wrote its dir (or is already gone) just has its store rows removed
+    const res = await backend.delete(sessionId);
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
     pendingForwards.drop(sessionId);
