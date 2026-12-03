@@ -2,6 +2,8 @@
 // cache of a paused session does not expire unused. Pure: no timers, no files, no Electron. The runner feeds it
 // events and facts and asks `next` what to do and when.
 
+import { TURN_CONTENT } from "./session-updates.mjs";
+
 export const PING_LEAD_MS = 60_000; // a ping goes out this long before the cache expires
 export const COUNTDOWN_LEAD_MS = 120_000; // the "compacting soon" countdown starts this long before expiry
 export const COMPACT_LEAD_MS = 60_000; // compaction starts this long before expiry
@@ -97,8 +99,6 @@ export function next({ state, now, settings, facts, leads }) {
 const COMPACT_REPLY = "Compacted conversation history";
 /** An agent message that is the reply to `/compact`. */
 export const isCompactReply = (text) => String(text ?? "").startsWith(COMPACT_REPLY);
-// what a turn produces; session state (command list, usage, config, title) is not turn content and always passes
-export const TURN_CONTENT = new Set(["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"]);
 
 /** Filter for the updates `session/load` replays: keep-alive prompts, the turn content the session produced in answer to them, and
  *  the `/compact` reply are not part of the chat the user sees. One filter per replay. */
