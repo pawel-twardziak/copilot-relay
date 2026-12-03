@@ -599,8 +599,8 @@ test("a caller's deadline bounds the create", async (t) => {
 test("the members not built yet answer honestly", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
+  // the model is not known before the first turn here (no model option): the tier changes by a reopen
   assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: false });
-  assert.equal(handle.liveTier, null);
   assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
   assert.deepEqual(await handle.setPrompt("p"), { reopen: true });
   await assert.rejects(handle.command("compact", ""), /task 3\.9a/);

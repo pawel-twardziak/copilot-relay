@@ -110,7 +110,9 @@ const heldCache = createHeldCache();
 const HELD_NOTICE = { child: "A sub-session replied", parent: "Your parent session sent a message", other: "Another session sent a message" };
 const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSettings().contextTier);
 /** The config options as the window gets them: Copilot's own plus the Context select. */
-const viewConfig = (sessionId, configOptions) => withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier);
+// the Context select shows the tier Copilot runs with when it differs: the SDK handle reports it as liveTier (an ACP
+// handle's options carry Copilot's own context option, which withContextOption reads first)
+const viewConfig = (sessionId, configOptions) => withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, open.get(sessionId)?.handle?.liveTier);
 // The system prompt per session: the Settings parts plus the session's own part, given to each Copilot process in an
 // instructions folder of its own under promptRoot/run (see session-prompts.mjs)
 const prompts = createPromptStore(path.join(app.getPath("userData"), "session-prompts.json"));
@@ -607,6 +609,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     cwd,
     deadline,
     tier: tier ?? effectiveTier(null, loadSettings().contextTier),
+    tierOf: sessionTier,
     promptText: prompt,
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
@@ -689,7 +692,7 @@ async function resumeSession(sessionId, cwd) {
 async function openSession(sessionId, cwd) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
-  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
+  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
@@ -1596,6 +1599,8 @@ function followNativeTier(sessionId, now) {
   }
 }
 
+const LIVE_TIER_LOST = "Copilot cannot switch the context window of this session right now. Try again.";
+
 /** How the open session switches to the tier `value` stands for without a restart, or null: when its handle can
  *  (over ACP: through Copilot's own context option, when it has one with a value for that tier). */
 function liveTierSwitch(sessionId, value) {
@@ -1610,6 +1615,9 @@ function liveTierSwitch(sessionId, value) {
     try {
       const res = await entry.handle.setContextTier(tier);
       if (res.refused) throw new Error(res.refused);
+      // the handle could not switch live after all (the SDK one while its model is not known): nothing changed, and
+      // the stored tier goes back; a later try takes the reopen
+      if (res.reopen || !Array.isArray(res.configOptions)) throw new Error(LIVE_TIER_LOST);
       return viewConfig(sessionId, res.configOptions);
     } finally {
       historyBusy.delete(sessionId);

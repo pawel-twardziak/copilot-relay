@@ -95,14 +95,16 @@ export function contextOption(override, globalDefault) {
 }
 
 /** Copilot's config options plus the Context select (an earlier copy of it is replaced); Copilot's own context option
- *  is left out, so the window has one. */
-export function withContextOption(configOptions, override, globalDefault) {
+ *  is left out, so the window has one. `liveTier`: the tier the session's handle says Copilot runs with (the SDK
+ *  handle's `liveTier`), for options that carry no context option of Copilot's own; that option wins when there is
+ *  one (ACP). */
+export function withContextOption(configOptions, override, globalDefault, liveTier = null) {
   const native = nativeContextOption(configOptions);
   const own = Array.isArray(configOptions) ? configOptions.filter((o) => o?.id !== CONTEXT_OPTION_ID && o !== native) : [];
   const ours = contextOption(override, globalDefault);
   // Copilot's live tier wins when it differs (a model change or Copilot itself reset it): the select shows the truth,
   // and picking the other tier again repairs it
-  const live = nativeTierOf(native);
+  const live = nativeTierOf(native) ?? normalizeTier(liveTier);
   if (live && live !== effectiveTier(override, globalDefault)) ours.currentValue = live;
   return [...own, ours];
 }

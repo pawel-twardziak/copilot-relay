@@ -37,3 +37,11 @@ test("a delete the backend has not built is refused before anything is cancelled
     assert.ok(at > refusal, `${later} after the refusal`);
   }
 });
+
+test("the context tier: the handle reads main's stored tier, the Context select shows its live tier, a live set that turns into a reopen is refused", () => {
+  assert.match(main, /const viewConfig = \(sessionId, configOptions\) => withContextOption\(configOptions, tiers\.get\(sessionId\), loadSettings\(\)\.contextTier, open\.get\(sessionId\)\?\.handle\?\.liveTier\);/);
+  assert.match(body("async function createSession("), /tierOf: sessionTier,/);
+  assert.match(body("async function openSession("), /tierOf: sessionTier,/);
+  const live = body("function liveTierSwitch(");
+  assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(res\.reopen \|\| !Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
+});

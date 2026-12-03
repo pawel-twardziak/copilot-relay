@@ -6,13 +6,14 @@
 // node --test drives it against the scripted runtime.
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
-// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13). The other members exist with honest
-// placeholders that name their task.
+// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20). The other members
+// exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
+import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
-import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall } from "./sdk-config.mjs";
+import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { createTranslator } from "./sdk-events.mjs";
 import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
@@ -90,13 +91,15 @@ const CONFIRMATION = "Copilot asks for a confirmation that this window cannot sh
 const notAppliedReason = (r) =>
   (typeof r?.message === "string" && r.message) || (r?.status === "confirmation_required" || r?.confirmation ? CONFIRMATION : null) || (typeof r?.warning === "string" && r.warning) || String(r?.status ?? "Copilot kept the setting.");
 
+const TIER_WORDS = { default: "default context window", long_context: "long context window" };
+
 /** A switch's parameters in words, for a notice: "gpt-6 (high, long_context)". */
 const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.contextTier].some(Boolean) ? ` (${[p.reasoningEffort, p.contextTier].filter(Boolean).join(", ")})` : ""}`;
 
 /**
- * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `notice` ({ text }) and
- * `exit` ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start(). `tier` is
- * never emitted yet (task 3.20).
+ * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `notice` ({ text }), `tier`
+ * ({ tier }: Copilot changed the context tier by itself, design 4.5) and `exit` ({ code, signal, stderr }: only for
+ * an end the app did not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
  * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
@@ -139,13 +142,17 @@ class SdkSession extends EventEmitter {
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
   #shown = null; // the options and the live tier the window was last given, as JSON
   #resending = false; // the switch still pending at an idle is being sent again
+  #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
+  #knownTier; // the effective tier as this handle last learned it: the create or resume option, a set, a `tier` event
   #refresh = coalesced(async () => {
     await this.#readConfig();
     this.#build();
   });
 
-  constructor(shared, lease, { cwd, promptDir, relayOn, replay }) {
+  constructor(shared, lease, { cwd, promptDir, relayOn, replay, tier = null, tierOf = null }) {
     super();
+    this.#knownTier = normalizeTier(tier);
+    this.#tierOf = typeof tierOf === "function" ? tierOf : null;
     this.#shared = shared;
     this.#lease = lease;
     this.#promptDir = promptDir;
@@ -182,7 +189,8 @@ class SdkSession extends EventEmitter {
   get capabilities() {
     return {
       images: this.#vision(),
-      liveContextTier: false, // setContextTier answers { reopen: true } until task 3.20
+      // switchTo needs a model: while the session has none yet the tier changes by a reopen (design 4.5)
+      liveContextTier: this.#baseModel() !== DEFAULT_MODEL,
       nativeHistory: false, // fork, truncate and delete are not built (tasks 3.23 to 3.25)
       modelConfirmation: false,
       commands: false, // task 3.9a
@@ -197,8 +205,10 @@ class SdkSession extends EventEmitter {
     return this.#busy;
   }
 
+  /** The tier the session runs with as Copilot last reported it (a switch still queued shows its own), null while
+   *  nothing reported one (design 4.5); main's Context select shows it when it differs from the stored tier. */
   get liveTier() {
-    return null; // task 3.20
+    return normalizeTier(this.#cfg.pending?.params?.contextTier) ?? this.#cfg.tracked.liveTier ?? null;
   }
 
   get exited() {
@@ -244,6 +254,12 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
     c.pending = pendingSeen(c.pending, event);
+    // Copilot changed the tier by itself: main stores it (followNativeTier), so the next start has it too
+    const tier = tierEvent(event, this.#effectiveTier());
+    if (tier) {
+      this.#knownTier = tier;
+      this.#emit("tier", { tier });
+    }
   }
 
   #sessionEvent(event) {
@@ -502,7 +518,7 @@ class SdkSession extends EventEmitter {
    *  which images are refused (design 4.2). */
   #vision() {
     const c = this.#cfg;
-    const id = c.pending?.params?.modelId || currentModelId(c.current, c.tracked);
+    const id = this.#baseModel();
     const model = (c.models ?? []).find((m) => m?.id === id);
     return model?.capabilities?.supports?.vision !== false;
   }
@@ -524,9 +540,33 @@ class SdkSession extends EventEmitter {
     };
   }
 
-  /** The session's effective tier as the app sees it (task 3.20 reads main's store); null while not known. */
+  /** The session's effective tier as the app sees it: main's store when main gave a reader, else what this handle
+   *  learned; null while neither knows one (a switch then names the live tier). */
   #effectiveTier() {
-    return null;
+    let stored = null;
+    try {
+      stored = normalizeTier(this.#tierOf?.(this.sessionId));
+    } catch (e) {
+      console.warn(`[sdk] the stored context tier: ${e?.message ?? e}`);
+    }
+    return stored ?? this.#knownTier;
+  }
+
+  /** The model a switch builds on: a queued one, else the live one (DEFAULT_MODEL while none is known). */
+  #baseModel() {
+    const c = this.#cfg;
+    return c.pending?.params?.modelId || currentModelId(c.current, c.tracked);
+  }
+
+  /** A switch that named a tier and was applied with another one (the model has no such tier): the line that says
+   *  so, else null. The answer's modelState is a snapshot: no tier there is the default window (design 4.5). */
+  #tierKept(call, result) {
+    const asked = normalizeTier(call?.params?.contextTier);
+    if (!asked || result?.deferred === true || !result?.modelState || typeof result.modelState !== "object") return null;
+    const got = normalizeTier(result.modelState.contextTier) ?? "default";
+    if (got === asked) return null;
+    const model = result.modelState.modelId || call.params.modelId;
+    return `Copilot did not set the ${TIER_WORDS[asked]} for ${model}: the session runs with the ${TIER_WORDS[got]}.`;
   }
 
   /** An SDK call as setCall / tierCall describe it: `method` is the path under session.rpc. */
@@ -577,8 +617,44 @@ class SdkSession extends EventEmitter {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     const outcome = outcomeOf(id, result);
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    const kept = outcome.status === "applied" ? this.#tierKept(call, result) : null;
+    if (kept) this.#emit("notice", { text: kept });
     await this.#refresh();
     return this.configOptions;
+  }
+
+  /**
+   * The context tier, live (design 4.5): a switchTo on the base model with the tier and the known effort.
+   * { configOptions } when applied (or queued behind a turn), { refused } with the reason when not, { reopen: true }
+   * while the session has no model yet (the reopen passes the tier as the resume option).
+   */
+  async setContextTier(tier) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const call = tierCall(tier, this.#switchState());
+    if (call.reopen) return { reopen: true };
+    if (call.refused) return { refused: call.refused };
+    let result;
+    try {
+      result = await this.#switch(call);
+    } catch (e) {
+      await this.#refresh();
+      return { refused: e?.message ?? String(e) };
+    }
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const outcome = outcomeOf("context_tier", result);
+    if (outcome.status === "not_applied") {
+      await this.#refresh();
+      return { refused: notAppliedReason(result) };
+    }
+    const kept = this.#tierKept(call, result);
+    if (kept) {
+      await this.#refresh();
+      return { refused: kept };
+    }
+    this.#knownTier = normalizeTier(tier);
+    if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    await this.#refresh();
+    return { configOptions: this.configOptions };
   }
 
   /** At the root assistant.idle a switch is still queued (a Stop emptied the queue it waited in, or it did not apply
@@ -612,9 +688,6 @@ class SdkSession extends EventEmitter {
 
   command() {
     return notBuilt("Running Copilot's slash commands", "3.9a");
-  }
-  async setContextTier() {
-    return { reopen: true }; // task 3.20
   }
   async setPrompt() {
     return { reopen: true }; // task 3.21
@@ -738,7 +811,7 @@ export function createSdkBackend({
 
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
    *  folder and the handle. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay }, { deadline, replay }) {
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay }) {
     const held = await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release());
     let promptDir = null;
     try {
@@ -750,7 +823,7 @@ export function createSdkBackend({
           throw Object.assign(new Error(`Could not write this session's prompt to ${promptRoot}: ${e.message}`), { startFailure: true });
         }
       }
-      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay });
+      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, tier, tierOf });
       return { lease: held, handle, server, promptDir };
     } catch (e) {
       shared.removeDir(promptDir);
@@ -799,9 +872,11 @@ export function createSdkBackend({
       }
     },
 
-    /** A new session. `params`: { cwd, command ({ command, source }), tier, promptText, name?, relay ({ url,
-     *  headers } | null, or a function that gives it once the runtime runs), deadline? }. Events that arrive before
-     *  the create answers are held until start(). */
+    /** A new session. `params`: { cwd, command ({ command, source }), tier, tierOf?, promptText, name?, relay ({ url,
+     *  headers } | null, or a function that gives it once the runtime runs), deadline? }. `tier` is the effective
+     *  tier the session starts with; `tierOf(sessionId)` reads the one main stores later (a set, Settings), for the
+     *  switches and the `tier` event (design 4.5). Events that arrive before the create answers are held until
+     *  start(). */
     async createSession(params) {
       const deadline = params.deadline ?? Date.now() + startTimeoutMs;
       const text = params.deadline != null ? setupTimeoutText : START_TIMEOUT_TEXT;

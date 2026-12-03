@@ -5,7 +5,7 @@
 // (spyRpc's impl, named in the test).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { created, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
+import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
 
 const select = (id, currentValue, values, describe = (v) => ({ name: v ? v.toUpperCase() : "Default" })) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, ...describe(v) })) });
 /** Copilot's options as the scripted runtime keeps them: the model list and the agents are made from them. */
@@ -235,4 +235,92 @@ test("a config read that fails keeps what was known; one that never answers does
   assert.ok(Date.now() - t0 < 3000);
   assert.deepEqual(handle.configOptions.map((o) => o.id), ["mode", "model", "reasoning_effort"], "no agents read, no permission mode read");
   assert.ok(warn.mock.calls.some((c) => /agent\.list: no agents today/.test(c.arguments[0])));
+});
+
+// ---- context tier (3.20) ----------------------------------------------------------------------------------------
+
+test("the tier a session starts or resumes with is the runtime's option and the handle's liveTier", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const { handle } = await created(t, s, { cwd, tier: "long_context" });
+  assert.equal(handle.liveTier, "long_context");
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId, tier: "default" }));
+  await again.start();
+  assert.equal(again.liveTier, "default", "the resume option replaces the tier the session was left with");
+  assert.deepEqual(s.stored(handle.sessionId).starts.map((st) => st.options.inference?.contextTier), ["long_context", "default"]);
+});
+
+test("setContextTier switches live on the model with the known effort; the window learns the live tier; a switch names the stored tier", async (t) => {
+  let stored = "default";
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s, { tierOf: () => stored });
+  assert.equal(handle.capabilities.liveContextTier, true);
+  await handle.setConfigOption("reasoning_effort", "high");
+  const n = configUpdates(rec).length;
+  stored = "long_context"; // main stores the tier before it calls the handle (switchTier)
+  const res = await handle.setContextTier("long_context");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-a", contextTier: "long_context", reasoningEffort: "high", requireAvailable: true });
+  assert.deepEqual(res, { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "long_context");
+  await sleep(100);
+  assert.equal(configUpdates(rec).length, n + 1, "the options are the same, the live tier is not: main rebuilds the Context select");
+  assert.equal(cur(handle.configOptions).reasoning_effort, "high", "the effort stays");
+  // a model change names the stored (effective) tier
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "m-b", contextTier: "long_context", requireAvailable: true });
+  assert.equal(handle.liveTier, "long_context");
+  assert.deepEqual(rec.of("tier"), [], "the app's own switches are not Copilot's");
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("setContextTier: a reopen while the model is not known; a refusal with Copilot's reason, or when the model keeps another tier", async (t) => {
+  let answer = null;
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }), impl: { "model.switchTo": (p, original) => (answer ? answer(p) : original(p)) } });
+  const { handle } = await created(t, s);
+  assert.equal(handle.capabilities.liveContextTier, false);
+  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
+  assert.deepEqual(await handle.setContextTier("huge"), { refused: "Unknown context window: huge" });
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await until(() => handle.capabilities.liveContextTier, 5000, "the model named");
+
+  answer = (p) => ({ status: "confirmation_required", modelId: p.modelId, confirmation: { targetLimit: 1 } });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot asks for a confirmation that this window cannot show yet." });
+  answer = () => Promise.reject(new Error("Request session.model.switchTo failed with message: no"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Request session.model.switchTo failed with message: no" });
+  // applied, with the default window all the same: this model has no long one
+  answer = (p) => ({ status: "applied", modelId: p.modelId, modelState: { modelId: p.modelId } });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot did not set the long context window for m-a: the session runs with the default context window." });
+  assert.equal(handle.liveTier, "default");
+});
+
+test("a model switch applied without the tier it named gives a notice; the session goes on", async (t) => {
+  // the runtime switches the model and drops the tier (the double's model-only switch does: a model without the tier)
+  const s = await setup(t, { impl: { "model.switchTo": (p, original) => original(p.modelId === "m-b" ? { modelId: "m-b", requireAvailable: true } : p) } });
+  const { handle, rec } = await created(t, s, { tier: "long_context" });
+  assert.equal(cur(await handle.setConfigOption("model", "m-b")).model, "m-b");
+  assert.deepEqual(rec.of("notice").map((n) => n.text), ["Copilot did not set the long context window for m-b: the session runs with the default context window."]);
+  assert.equal(handle.liveTier, "default");
+});
+
+test("Copilot's own tier change is told once as `tier`; a start-up change is not", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.prompt(text("auto tier")), "end_turn");
+  await rec.wait((k) => k === "tier", 5000, "the tier event");
+  assert.deepEqual(rec.of("tier"), [{ tier: "long_context" }]);
+  assert.equal(handle.liveTier, "long_context");
+  await until(() => configUpdates(rec).length > 0, 5000, "the update for the live tier");
+  // the same change again is the session's tier now: nothing to tell
+  assert.equal(await handle.prompt(text("auto tier")), "end_turn");
+  await sleep(100);
+  assert.equal(rec.of("tier").length, 1);
+
+  const s2 = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }) });
+  const other = await created(t, s2, { tier: "long_context" });
+  assert.equal(await other.handle.prompt(text("hi")), "end_turn");
+  await sleep(100);
+  assert.deepEqual(other.rec.of("tier"), []);
+  assert.equal(other.handle.liveTier, "long_context");
 });
