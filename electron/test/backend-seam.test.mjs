@@ -56,6 +56,7 @@ function seamViolations(src) {
     if (i.kind === "dynamic" && i.spec === null) found.push("a dynamic import of a computed module");
     if (i.spec === "history.mjs" && i.kind !== "named") found.push("history.mjs other than by a named import");
     for (const n of i.spec === "history.mjs" ? i.names : []) if (HISTORY_WRITERS.includes(n)) found.push(`imports ${n} of history.mjs`);
+    if (i.spec === "context-tier.mjs" && i.kind !== "named") found.push("context-tier.mjs other than by a named import");
     for (const n of i.spec === "context-tier.mjs" ? i.names : []) if (TIER_ACP_ONLY.includes(n)) found.push(`imports ${n} of context-tier.mjs`);
   }
   check(/\bAcpConnection\b/, "AcpConnection");
@@ -111,6 +112,9 @@ test("the guard catches each way around the backend it knows", () => {
     'const h = await import("./backend/../history.mjs");': "history.mjs other than by a named import",
     'import { tierArgs } from "./context-tier.mjs";': "imports tierArgs of context-tier.mjs",
     'import { nativeTierOf } from "./context-tier.mjs";': "imports nativeTierOf of context-tier.mjs",
+    'import * as tiers from "./context-tier.mjs";': "context-tier.mjs other than by a named import",
+    'import ct, { effectiveTier } from "./context-tier.mjs";': "context-tier.mjs other than by a named import",
+    'const { nativeTierOf } = await import("./context-tier.mjs");': "context-tier.mjs other than by a named import",
     'import { nativeContextOption, nativeValueFor } from "./context-tier.mjs";': "imports nativeContextOption of context-tier.mjs",
     'import { followedTier } from "./context-tier.mjs";': "imports followedTier of context-tier.mjs",
   };

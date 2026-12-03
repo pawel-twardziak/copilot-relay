@@ -119,10 +119,12 @@ test("the relay MCP server reaches session/new and session/load in ACP's shape; 
 });
 
 test("a permission request that arrives before start() is held until start(), after the updates before it", async (t) => {
-  const handle = cleanup(t, await backend.createSession(params(freshCwd())));
+  const b = logged();
+  const handle = cleanup(t, await b.createSession(params(freshCwd())));
   const seen = record(handle);
   const turn = handle.prompt([{ type: "text", text: "perm" }]); // a turn before start(): the agent asks at once
-  await sleep(300);
+  await waitFor(() => b.log().some((l) => l.message.method === "session/prompt")); // the agent has the prompt
+  await sleep(300); // and time to send its tool call and its request
   assert.deepEqual(seen, [], "nothing before start()");
   await handle.start();
   assert.deepEqual(seen.map(([n, p]) => (n === "update" ? p.sessionUpdate : n)), ["available_commands_update", "tool_call", "permission"]);
@@ -368,10 +370,13 @@ test("listSessions lists through a lister process of its own; settingsChanged st
   const res = await b.listSessions({ onPage: (list) => pages.push(list) });
   assert.deepEqual(res, { sessions: [], complete: true });
   assert.deepEqual(pages, [[]]);
-  const { pid } = b.log().find((l) => l.message.method === "session/list");
-  const alive = () => {
+  await b.listSessions({ onPage: () => {} });
+  const listers = () => [...new Set(b.log().filter((l) => l.message.method === "session/list").map((l) => l.pid))];
+  assert.equal(listers().length, 1, "both lists went through one lister");
+  const [pid] = listers();
+  const alive = (p) => {
     try {
-      process.kill(pid, 0);
+      process.kill(p, 0);
       return true;
     } catch {
       return false;
@@ -379,9 +384,13 @@ test("listSessions lists through a lister process of its own; settingsChanged st
   };
   b.settingsChanged();
   try {
-    await waitFor(() => !alive()); // fails (rather than hangs) when it was not stopped
+    await waitFor(() => !alive(pid)); // fails (rather than hangs) when it was not stopped
+    await b.listSessions({ onPage: () => {} }); // a new lister, for the new settings
+    assert.equal(listers().length, 2);
+    await b.stopAll();
+    await waitFor(() => !alive(listers()[1])); // stopAll stops the lister
   } finally {
-    if (alive()) process.kill(pid); // a lister left running would keep node --test from exiting
+    for (const p of listers()) if (alive(p)) process.kill(p); // a lister left running would keep node --test from exiting
     await b.stopAll();
   }
 });

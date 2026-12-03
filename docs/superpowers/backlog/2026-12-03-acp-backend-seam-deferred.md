@@ -1,10 +1,12 @@
 # The ACP backend behind the seam (tasks 1.3a to 1.6): deferred findings
 
-Branch `refactor/acp-backend`, reviewed 2026-12-03 (Opus 5.5, high). The review compared old and new effect by
-effect and found the backend equivalent to the code it replaced, with one exception (an empty option id of a relay
-approval, fixed). Its two real findings were about the tests: eleven of thirteen seeded faults of the backend left
-every test green, and the guard test could be got round. Both are fixed on the branch: each of the faults now fails
-a test, `conn` is private, and the guard knows the ways round it that the review named.
+Branch `refactor/acp-backend`, reviewed 2026-12-03 (Opus 5.5, high) and once more after the fix round. The review
+compared old and new effect by effect and found the backend equivalent to the code it replaced, with one exception
+(a relay approval whose option id is the empty string, fixed) and one fragile spot (`relayStart` with no relay
+value, fixed). Its two real findings were about the tests: twelve seeded faults of the backend left every test
+green and a thirteenth made the test file hang, and the guard test could be got round. Both are fixed on the
+branch: each of the faults now fails a test, `conn` is private, and the guard knows the ways round it that the
+reviews named.
 
 What is open:
 
@@ -42,6 +44,8 @@ Nothing: no text changed.
    round before the move); the same microtask chain, no effect seen.
 5. Request ids (`reqId`) now have gaps: a request the relay approves by itself, or a keeper turn refuses, uses one
    up. The ids are opaque to the window and the UI checks.
+6. `main.mjs`, the relay's own approval: an `allow_once` option without any `optionId` (`undefined`) is now
+   answered "cancelled"; before the move it was answered "selected" with no id. ACP's schema requires the id.
 
 ## D. Tests and housekeeping
 
@@ -55,9 +59,11 @@ Nothing: no text changed.
    with this backend in task 3.33.
 2. Dead members in this build: `setPrompt()` and `liveTier` (main does not call them), `truncate`'s
    `reopen: true` (main drops it). `stopAll()` is `async` and only stops the lister: main stops sessions itself.
-3. `electron/test/backend-seam.test.mjs`, `seamViolations`: it does not catch `require` / `createRequire`, or ACP
-   reached through another module main imports; its comment stripping also drops a ` // ` inside a string on a
-   code line.
+3. `electron/test/backend-seam.test.mjs`, `seamViolations`: it does not catch `const acp = require("./acp.mjs")`
+   through `createRequire` (a destructured `AcpConnection` is caught by its name), ACP reached through another
+   module main imports, a slash command other than `/rename` and `/compact` sent as prompt text (`/clear`,
+   `/model …`), or the handle's public `_loadOnStart`; its comment stripping also drops a ` // ` inside a string
+   on a code line.
 4. `electron/test/acp-backend.test.mjs`: the environment check reads only what `SCRIPTED_ENV_FILE` records
    (`COPILOT_RELAY_MANAGED`); nothing asserts what the agent's environment must not have. The test of a config
    set that moves the context option relies on the scripted agent keeping its options unchanged by updates; a
@@ -68,3 +74,13 @@ Nothing: no text changed.
 6. The scripted agent gained `$SCRIPTED_LOG_FILE`, the scenario options `early` and `setDelay`; the scripted
    runtime of task 2.3 needs the same if a UI check comes to use them.
 7. No packaged build was made of this branch.
+8. `electron/test/acp-backend.test.mjs`: no test sees that the caller's deadline also bounds `session/new` (the
+   only deadline test uses one that has already passed, which fails in `connect()`). It is the delegated child's
+   setup path. A scenario option that delays the `session/new` answer (as `setDelay` does for a config set) and a
+   200 ms deadline would cover it.
+9. Faults the second review seeded that no test catches (the backend goes in task 3.33; the UI checks cover most
+   of these paths): `listSessions` reading one page only; the wiring of `truncate`, `fork` and `delete`
+   (arguments swapped, `missingOk`); a late tier answer after `close()` (the `#gone` checks); `capabilities.images`
+   true; `login` in the start-failure text; `start()` called twice; the purge not waited for before a list;
+   updates of another session id; `waitForExits` without its filter; the prompt folder not released after a
+   failed start; two corner cases of `setContextTier`.
