@@ -1,10 +1,19 @@
-// Runs the UI checks against the real app (xvfb, the scripted agent): node scripts/ui-check/run.mjs [name…]
-// runs all checks or the named ones, each in every mode it lists, one line per check; exit code 1 if any failed.
+// Runs the UI checks against the real app (the scripted agent; on Linux under xvfb, on Windows off the screen of the
+// user's desktop, see driver.mjs): node scripts/ui-check/run.mjs [name…] runs all checks or the named ones, each in
+// every mode it lists, one line per check; exit code 1 if any failed.
 // --record writes the baseline files (electron/test/fixtures/ui-baseline) from the code as it is, in mode "off".
+import { copyFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { checks, PANEL_SCENARIO, setRecording } from "./checks.mjs";
 import { launch } from "./driver.mjs";
 
 const DEFAULT_MODES = ["off", "subagents", "all"];
+
+// the app runs the relay only with its copy of the extension's relay client, which `npm start` makes (copy-relay in
+// electron/package.json): without it every check with a broker fails, and an old copy would check old code
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+copyFileSync(path.join(ROOT, "extension", "copilot-relay", "relay-client.mjs"), path.join(ROOT, "electron", "relay-client.mjs"));
 
 const args = process.argv.slice(2);
 const record = args.includes("--record");
