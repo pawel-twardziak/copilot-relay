@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createBackend } from "../backend/index.mjs";
+// the ACP backend itself: backend/index.mjs gives the SDK backend since task 3.7
+import { createAcpBackend as createBackend } from "../backend/acp-backend.mjs";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "acp");
 const AGENT = `"${process.execPath}" "${path.join(FIXTURES, "scripted-agent.mjs")}"`;
