@@ -49,7 +49,7 @@ describe("3.1 text", () => {
     const m = "c02f502c-546a-4bb0-8cc5-d40bc6c2fcc4";
     const { updates } = run(load("turn"));
     assert.deepEqual(turnContent(updates).map(brief), [
-      [USER, "Reply with exactly: PROBE-OK. Do not use any tools.", null, null],
+      [USER, "Reply with exactly: PROBE-OK. Do not use any tools.", "435c4349-bf6a-444b-a0de-461de10538dd", null],
       [AGENT, "PRO", m, null],
       [AGENT, "BE", m, null],
       [AGENT, "-", m, null],
@@ -57,8 +57,8 @@ describe("3.1 text", () => {
       [AGENT, ".", m, null],
     ]);
     for (const u of updates) assert.ok(UPDATE_KINDS.has(u.sessionUpdate), u.sessionUpdate);
-    // a user message has no owner and no message id (neither is read)
-    assert.deepEqual(Object.keys(updates.find((u) => u.sessionUpdate === USER)).sort(), ["content", "sessionUpdate"]);
+    // a user message has no owner; its message id keeps it a bubble of its own in the window
+    assert.deepEqual(Object.keys(updates.find((u) => u.sessionUpdate === USER)).sort(), ["content", "messageId", "sessionUpdate"]);
   });
 
   test("abort: the deltas go on after the Stop; the cancellation line sits where the abort came; the aborted message has no final event", () => {
@@ -68,11 +68,11 @@ describe("3.1 text", () => {
     const before = ["1", "\n", "2", "\n", "3", "\n", "4", "\n", "5", "\n", "6", "\n", "7"];
     const after = ["\n", "8", "\n", "9\n", "10\n", "11\n", "12\n", "13\n"];
     assert.deepEqual(turnContent(updates).map(brief), [
-      [USER, "Write the numbers from 1 to 250, one per line, and nothing else. Do not use any tools.", null, null],
+      [USER, "Write the numbers from 1 to 250, one per line, and nothing else. Do not use any tools.", "fc7d9cf8-b054-442a-8c0b-e5fa9359009c", null],
       ...before.map((t) => [AGENT, t, m1, null]),
       [AGENT, CANCELLED_TEXT, null, null],
       ...after.map((t) => [AGENT, t, m1, null]),
-      [USER, "Reply with exactly: AFTER-ABORT. Do not use any tools.", null, null],
+      [USER, "Reply with exactly: AFTER-ABORT. Do not use any tools.", "824c75dd-828a-4a4c-9ccf-cab8200909fb", null],
       ...["AF", "TER", "-", "AB", "ORT", "."].map((t) => [AGENT, t, m2, null]),
     ]);
   });
@@ -127,7 +127,7 @@ describe("3.1 text", () => {
       { type: "user.message", data: { content: "skill text", source: "skill-x" } },
       { type: "user.message", data: { content: "go on", isAutopilotContinuation: true } },
     ]);
-    assert.deepEqual(updates.map(brief), [[USER, "typed", null, null]]);
+    assert.deepEqual(updates.map(brief), [[USER, "typed", "u1", null]]);
   });
 
   test("subagents: the task's prompt, a stored user.message of the sub-agent, is not shown", () => {
@@ -423,7 +423,7 @@ describe("3.3 sub-agents", () => {
     const events = load("subagents");
     const { updates } = run(events);
     assert.deepEqual(joined(updates), [
-      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", null, null],
+      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", "284ddfa0-a602-4b3b-8202-88e15d7fbb87", null],
       [THOUGHT, "I'm going to hand this off to the explore agent via the task tool. The sandbox reminder came in a user turn, so I'll treat it as coming from the harness and follow it, though it doesn't change much here. Next I'm calling the task tool with the explore agent.\n\n", "9e761dad-2cdb-405b-94ee-95837619d4c0", null],
       started(task, "Count txt files in cwd", "other"),
       { ...started(shell, "(Get-ChildItem -LiteralPath '~\\AppData\\Local\\Temp\\copilot-sdk-probe-JjdKOB\\sub-cz3Nvp' -File -Filter '*.txt' | Measure-Object).Count", "execute"), ...meta(A) },
@@ -461,7 +461,7 @@ describe("3.3 sub-agents", () => {
     const events = load("subagents-failed");
     const { updates } = run(events);
     assert.deepEqual(joined(updates), [
-      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", null, null],
+      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", "da1dd0b3-ce4f-4b4b-b7ba-f77c941b21b0", null],
       started(first, "Count current-directory text files", "other"),
       failed(first),
       [THOUGHT, events.find((e) => e.type === "assistant.reasoning" && e.data.reasoningId === "e0087f5f-fa7a-421f-8000-aed9f10dc63d").data.content, "e0087f5f-fa7a-421f-8000-aed9f10dc63d", null],
@@ -490,7 +490,7 @@ describe("3.3 sub-agents", () => {
     assert.match(resultOf(read), new RegExp(`^Agent is idle \\(waiting for messages\\)\\. agent_id: ${B}, agent_type: explore, status: idle, .*\\n\\n\\[Turn 0\\]\\n3$`));
     const { updates } = run(events);
     assert.deepEqual(joined(updates), [
-      [USER, "Start a sub-agent with the task tool in background mode (agent_type explore, mode background): it must count the .txt files in the current directory. After starting it, fetch its result with read_agent (wait for it). Then reply with the number only.", null, null],
+      [USER, "Start a sub-agent with the task tool in background mode (agent_type explore, mode background): it must count the .txt files in the current directory. After starting it, fetch its result with read_agent (wait for it). Then reply with the number only.", "34d8f587-005c-40e0-b634-d98d088ee4f4", null],
       [THOUGHT, "I'm checking the system reminder about the sandbox; it sits after the user message, so it comes from the harness and needs no change in approach. Next I'm starting an explore task agent in the background.\n\n", "3f687891-b834-4f30-8dee-6946cc23ae9c", null],
       started(task, "Count txt files in cwd", "other"),
       done(task, resultOf(task)),
@@ -760,7 +760,7 @@ describe("3.6 history replay", () => {
   test("turn: the stored history replays as the user's message and the whole answer with its id", () => {
     const { updates, signals } = run(storedHistory(load("turn")), { replay: true });
     assert.deepEqual(updates.map(brief), [
-      [USER, "Reply with exactly: PROBE-OK. Do not use any tools.", null, null],
+      [USER, "Reply with exactly: PROBE-OK. Do not use any tools.", "435c4349-bf6a-444b-a0de-461de10538dd", null],
       [AGENT, "PROBE-OK.", "c02f502c-546a-4bb0-8cc5-d40bc6c2fcc4", null],
     ]);
     assert.deepEqual(signals, []);
@@ -872,17 +872,62 @@ function userBubbles(updates) {
 }
 
 describe("fix round: replay, state, signals", () => {
-  test("M1: a stored abort is the cancellation line in a replay, so the prompts before and after it stay two messages", () => {
-    for (const name of ["abort", "interrupt-queued", "permission-abort"]) {
+  test("M1: a stored abort of a Stop is the cancellation line in a replay; the app's own mid-turn switch (user_abort) is not", () => {
+    for (const [name, reason, lines] of [["abort", "user_initiated", 1], ["interrupt-queued", "user_abort", 0], ["permission-abort", "user_initiated", 1]]) {
       const events = load(name);
       const aborts = events.filter((e) => e.type === "abort" && !e.ephemeral && !e.agentId);
-      assert.ok(aborts.length > 0, `${name}: the abort is stored`);
+      assert.deepEqual(aborts.map((e) => e.data.reason), [reason], `${name}: the abort is stored with its reason`);
       const { updates } = run(storedHistory(events), { replay: true });
-      assert.equal(updates.filter((u) => u.content?.text === CANCELLED_TEXT).length, aborts.length, name);
+      assert.equal(updates.filter((u) => u.content?.text === CANCELLED_TEXT).length, lines, name);
     }
+    // a reason the fixtures do not have draws the line too: only the switch is left out
+    assert.equal(run([{ type: "abort", data: {} }], { replay: true }).updates[0].content.text, CANCELLED_TEXT);
     // live the abort itself gives nothing: the session.info after it is the line
     assert.deepEqual(run([{ type: "abort", data: { reason: "user_initiated" } }]).updates, []);
     assert.deepEqual(run([{ type: "abort", agentId: "a1", data: {} }], { replay: true }).updates, []);
+  });
+
+  test("M1: the window's queue still finds the live switch point of a user_abort (its session.info)", () => {
+    const events = load("interrupt-queued");
+    const at = events.findIndex((e) => e.type === "abort");
+    assert.equal(events[at + 1].type, "session.info");
+    const chain = MessageQueue.createChain();
+    chain.start();
+    chain.start({ midTurn: true, delivery: "d1" });
+    const line = run(events).updates.find((u) => u.content?.text === CANCELLED_TEXT);
+    assert.equal(chain.marker(line.content.text)?.record.delivery, "d1");
+  });
+
+  // histories the fixtures lack (review-ev2/join.mjs): nothing shown between two prompts
+  const JOINED = {
+    "a stored session.error mid-turn": [{ type: "assistant.turn_start", data: {} }, { type: "session.error", data: { message: "network" } }],
+    "the app killed mid-turn, then resumed": [{ type: "assistant.turn_start", data: {} }, { type: "session.resume", data: {} }],
+    "a turn of an empty message": [{ type: "assistant.message", data: { messageId: "m1", content: "" } }],
+    "a switch (user_abort)": [{ type: "assistant.turn_start", data: {} }, { type: "abort", data: { reason: "user_abort" } }],
+  };
+  for (const [what, between] of Object.entries(JOINED)) {
+    test(`M1: ${what}: the two user messages of a replay stay two bubbles`, () => {
+      const history = [{ type: "user.message", id: "e1", data: { content: "A", messageId: "u1" } }, ...between, { type: "user.message", id: "e2", data: { content: "B", messageId: "u2" } }];
+      const { updates } = run(history, { replay: true });
+      assert.deepEqual(updates.filter((u) => u.sessionUpdate === USER).map((u) => u.messageId), ["u1", "u2"]);
+      assert.deepEqual(userBubbles(updates), ["A", "B"]);
+    });
+  }
+
+  test("M1: a user message without a messageId takes the event's id; without either it has none", () => {
+    const { updates } = run([
+      { type: "user.message", id: "e1", data: { content: "A" } },
+      { type: "user.message", id: "e2", data: { content: "B" } },
+      { type: "user.message", data: { content: "C" } },
+    ], { replay: true });
+    assert.deepEqual(updates.map(brief), [[USER, "A", "e1", null], [USER, "B", "e2", null], [USER, "C", null, null]]);
+    assert.deepEqual(userBubbles(updates), ["A", "B", "C"]);
+  });
+
+  test("M1: ACP's user chunks (no message id) join as before until something else is appended; an id after them starts a block", () => {
+    const user = (t, messageId) => ({ sessionUpdate: USER, content: { type: "text", text: t }, ...(messageId ? { messageId } : {}) });
+    assert.deepEqual(userBubbles([user("A"), user("B")]), ["AB"]);
+    assert.deepEqual(userBubbles([user("A"), user("B"), user("C", "u3"), user("D", "u3"), user("E")]), ["AB", "CD", "E"]);
   });
 
   for (const name of fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.replace(/\.jsonl$/, ""))) {
@@ -1065,4 +1110,125 @@ test("S5: a task kept after its completion (its sub-agent runs on) never goes ba
     { type: "permission.completed", data: { toolCallId: "t1", result: { kind: "approved" } } },
   ]);
   assert.deepEqual(updates.map((u) => u.status), ["pending", "completed"]);
+});
+
+describe("fix round 2: state that never ends, test gaps", () => {
+  const sizes = (t) => {
+    const s = t.stats();
+    return [s.messages, s.reasoning, s.tools];
+  };
+
+  test("a root session.idle ends what a Stop or a cancelled request left open: abort, interrupt-queued, permission-abort", () => {
+    for (const name of ["abort", "interrupt-queued", "permission-abort"]) {
+      const events = load(name);
+      const idle = events.findIndex((e) => e.type === "session.idle" && !e.agentId);
+      const t = createTranslator();
+      for (const e of events.slice(0, idle)) t.push(e);
+      assert.notDeepEqual(sizes(t), [0, 0, 0], `${name}: something is open before the first session.idle`);
+      for (const e of events.slice(idle)) t.push(e);
+      assert.deepEqual(sizes(t), [0, 0, 0], name);
+    }
+  });
+
+  test("after a root session.idle late events of what it ended are dropped; a sub-agent's session.idle ends nothing of the root", () => {
+    const t = createTranslator();
+    const push = (e) => t.push(e).updates;
+    push({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "cut" } });
+    push({ type: "assistant.reasoning_delta", data: { reasoningId: "r1", deltaContent: "think" } });
+    push({ type: "tool.execution_start", data: { toolCallId: "x", toolName: "powershell", arguments: { command: "ls" } } });
+    // a task whose request was cancelled: no sub-agent ever ran for it
+    push({ type: "tool.execution_start", data: { toolCallId: "t0", toolName: "task", arguments: { agent_type: "x", prompt: "p" } } });
+    push({ type: "session.idle", agentId: "a1", data: {} });
+    assert.deepEqual(sizes(t), [1, 1, 2]);
+    push({ type: "session.idle", data: {} });
+    assert.deepEqual(sizes(t), [0, 0, 0]);
+    assert.deepEqual([t.tool("x"), t.tool("t0")], [null, null]);
+    for (const e of [
+      { type: "assistant.message", data: { messageId: "m1", content: "cut short" } },
+      { type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "late" } },
+      { type: "assistant.reasoning", data: { reasoningId: "r1", content: "think" } },
+      { type: "tool.execution_complete", data: { toolCallId: "x", success: true, result: { content: "late" } } },
+      { type: "tool.execution_start", data: { toolCallId: "x", toolName: "powershell", arguments: { command: "ls" } } },
+    ]) assert.deepEqual(push(e), [], e.type);
+  });
+
+  test("a root session.idle keeps a background task whose sub-agent runs on, and a sub-agent's open entries", () => {
+    // no fixture has this shape: in subagents-background the only session.idle (ephemeral, never in a history) comes
+    // after subagent.completed
+    const events = load("subagents-background");
+    assert.ok(events.findIndex((e) => e.type === "subagent.completed") < events.findIndex((e) => e.type === "session.idle"));
+    const B = "b";
+    const t = createTranslator();
+    for (const e of [
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p", mode: "background" } } },
+      { type: "subagent.started", agentId: B, data: { toolCallId: "t1" } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: "started" } } },
+      { type: "tool.execution_start", agentId: B, data: { toolCallId: "v1", toolName: "view", arguments: { path: "/r" } } },
+      { type: "assistant.message_delta", agentId: B, data: { messageId: "s1", deltaContent: "working" } },
+      { type: "session.idle", data: {} },
+    ]) t.push(e);
+    assert.deepEqual(t.tool("t1"), { owner: null, task: true, subagent: "running", completed: true });
+    assert.equal(t.tool("v1").owner, B);
+    assert.deepEqual(sizes(t), [1, 0, 2]);
+    // its failure after the idle is still shown
+    assert.deepEqual(t.push({ type: "subagent.failed", agentId: B, data: { toolCallId: "t1", error: "boom" } }).updates.map(brief), [[AGENT, "Error: boom", null, B]]);
+    // the sub-agent ended: its open message and tool go too, and their late events are dropped
+    assert.deepEqual(sizes(t), [0, 0, 0]);
+    assert.deepEqual(t.push({ type: "assistant.message_delta", agentId: B, data: { messageId: "s1", deltaContent: "late" } }).updates, []);
+    assert.deepEqual(t.push({ type: "tool.execution_complete", agentId: B, data: { toolCallId: "v1", success: true, result: { content: "late" } } }).updates, []);
+  });
+
+  test("a sub-agent's end drops only its own entries; a nested task whose sub-agent runs on stays, with its owner", () => {
+    const t = createTranslator();
+    for (const e of [
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "x", prompt: "p" } } },
+      { type: "subagent.started", agentId: "A", data: { toolCallId: "t1" } },
+      { type: "tool.execution_start", agentId: "A", data: { toolCallId: "t2", toolName: "task", arguments: { agent_type: "y", prompt: "q", mode: "background" } } },
+      { type: "subagent.started", agentId: "C", data: { toolCallId: "t2" } },
+      { type: "tool.execution_complete", agentId: "A", data: { toolCallId: "t2", success: true, result: { content: "started" } } },
+      { type: "tool.execution_start", agentId: "A", data: { toolCallId: "a1", toolName: "view", arguments: { path: "/r" } } },
+      { type: "tool.execution_start", agentId: "C", data: { toolCallId: "c1", toolName: "view", arguments: { path: "/r" } } },
+      { type: "assistant.reasoning_delta", agentId: "A", data: { reasoningId: "ra", deltaContent: "x" } },
+      { type: "assistant.reasoning_delta", agentId: "C", data: { reasoningId: "rc", deltaContent: "y" } },
+    ]) t.push(e);
+    // the kept nested task keeps the sub-agent that started it as its owner
+    assert.deepEqual(t.tool("t2"), { owner: "A", task: true, subagent: "running", completed: true });
+    t.push({ type: "subagent.completed", agentId: "A", data: { toolCallId: "t1" } });
+    assert.equal(t.tool("a1"), null);
+    assert.deepEqual(t.tool("t2"), { owner: "A", task: true, subagent: "running", completed: true });
+    assert.equal(t.tool("c1").owner, "C");
+    assert.equal(t.tool("t1").owner, null, "the root's task waits for its own completion");
+    assert.deepEqual(sizes(t), [0, 1, 3]);
+    t.push({ type: "subagent.completed", agentId: "C", data: { toolCallId: "t2" } });
+    assert.deepEqual([t.tool("t2"), t.tool("c1")], [null, null]);
+    assert.deepEqual(sizes(t), [0, 0, 1]);
+  });
+
+  test("the recent ids forget the oldest first", () => {
+    const t = createTranslator();
+    const final = (i) => t.push({ type: "assistant.message", data: { messageId: `m${i}`, content: `x${i}` } }).updates;
+    for (let i = 0; i < 300; i++) final(i);
+    assert.deepEqual(final(299), [], "the newest is remembered");
+    assert.deepEqual(final(0).map(brief), [[AGENT, "x0", "m0", null]], "the oldest is forgotten");
+  });
+
+  test("a repeated stored assistant.message in a replay shows its thought and its text once", () => {
+    const m = { type: "assistant.message", data: { messageId: "m1", content: "answer", reasoningText: "why" } };
+    assert.deepEqual(run([m, m], { replay: true }).updates.map(brief), [[THOUGHT, "why", "m1:reasoning", null], [AGENT, "answer", "m1", null]]);
+  });
+
+  test("a start after a tool that is no task completed is dropped", () => {
+    const start = { type: "tool.execution_start", data: { toolCallId: "x", toolName: "view", arguments: { path: "/r" } } };
+    const { updates } = run([start, { type: "tool.execution_complete", data: { toolCallId: "x", success: true, result: { content: "y" } } }, start]);
+    assert.deepEqual(updates.map((u) => [u.sessionUpdate, u.status]), [["tool_call", "pending"], ["tool_call_update", "completed"]]);
+  });
+
+  test("a completion whose start was never seen, repeated, is shown once", () => {
+    const end = { type: "tool.execution_complete", data: { toolCallId: "y", success: true, result: { content: "ok" } } };
+    assert.deepEqual(run([end, end]).updates.map((u) => [u.toolCallId, u.status]), [["y", "completed"]]);
+  });
+
+  test("an event type named like an Object property gives no signal", () => {
+    for (const type of ["constructor", "toString", "__proto__", "hasOwnProperty"]) assert.deepEqual(createTranslator().push({ type, data: {} }), { updates: [], signals: [] }, type);
+  });
 });

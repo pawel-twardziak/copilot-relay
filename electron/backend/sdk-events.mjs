@@ -93,27 +93,35 @@ const RECENT = 256;
 /**
  * One translator per session handle. It starts live; `replaying(true)` while the stored history (`session.getEvents()`
  * after a resume, section 3.6) goes through it, then `replaying(false)`, so what the replay taught it (the owner of a
- * tool, whether a task completed) serves the live events that follow.
+ * tool, whether a task completed) serves the live events that follow. `replaying(true)` may only wrap one synchronous
+ * loop over the stored events: a live event pushed while it is on is taken for history and loses its signals.
  *
  * A replay follows the same rules, in the history's order; it differs only where the history does: a message's
- * reasoningText is its thought, a stored root `abort` is the cancellation line (the session.info that followed it live
- * is not stored, nor is the answer it cut), no tool is marked running, and it gives no session state and no signals
- * (the backend sends the current state once after it). A tool without an end in the history stays pending for the
- * window to settle.
+ * reasoningText is its thought, a stored root `abort` of a Stop is the cancellation line (the session.info that
+ * followed it live is not stored, nor is the answer it cut), no tool is marked running, and it gives no session state
+ * and no signals (the backend sends the current state once after it). A tool without an end in the history stays
+ * pending for the window to settle.
+ *
+ * Every user message chunk carries the message's id, so the window starts a bubble per message: two prompts stay two
+ * messages also when nothing shown lies between them (a turn that failed, was killed or only called tools).
  *
  * `push(event)` returns `{ updates, signals }`; an event the translator does not know gives neither.
  *
  * State, and when it shrinks:
- * - message and reasoning ids whose deltas were translated, until their final event;
+ * - message and reasoning ids whose deltas were translated, with their owner, until their final event;
  * - per tool call: its name, kind, owner and MCP source, until its completion (a permission may name it until then);
  *   after it only a task whose sub-agent still runs is kept, as `{ owner, task, completed, subagent }`, until the
  *   sub-agent ends (a background task's failure comes after its completion);
+ * - what never gets its end (a message cut by Stop, a tool whose request was cancelled, a reasoning whose final event
+ *   has another id) goes when its agent is done: the root's at a root `session.idle`, a sub-agent's when its task's
+ *   sub-agent ends. A task whose sub-agent still runs stays. Their ids join the recent ones, so late events for them
+ *   are still dropped;
  * - the last RECENT ended ids.
  */
 export function createTranslator() {
   let replay = false;
-  const streamedMessages = new Set(); // message ids whose deltas were translated and whose final event has not come
-  const streamedReasoning = new Set(); // the same for reasoning ids
+  const streamedMessages = new Map(); // message id -> owner: its deltas were translated, its final event has not come
+  const streamedReasoning = new Map(); // the same for reasoning ids
   const tools = new Map(); // toolCallId -> { toolName, kind, owner, mcpServerName, mcpConfigSource, task, subagent, running, completed }
   const recent = new Set(); // "m:<id>", "r:<id>", "t:<id>" of what ended lately
 
@@ -137,13 +145,30 @@ export function createTranslator() {
   function delta(prefix, streamed, id, kind, t, owner, out) {
     // empty text shows nothing and does not stand for the final text; a delta after the final event is late
     if (typeof t !== "string" || !t || isRecent(prefix, id)) return;
-    if (id != null) streamed.add(id);
+    if (id != null) streamed.set(id, owner);
     out.updates.push(chunk(kind, t, id, owner));
   }
 
   /** A task's sub-agent ended, or its tool call did: the entry goes once both are over. */
   function forgetTask(id, tool) {
     if (tool.completed && tool.subagent !== "running") tools.delete(id);
+  }
+
+  /** An agent (null: the root) has nothing left to do: what it left open never ends. Its streamed messages and
+   *  thoughts and its tools go, all but a task whose sub-agent still runs; their ids count as ended. */
+  function settle(who) {
+    for (const [prefix, streamed] of [["m", streamedMessages], ["r", streamedReasoning]]) {
+      for (const [id, o] of streamed) {
+        if (o !== who) continue;
+        streamed.delete(id);
+        ended(prefix, id);
+      }
+    }
+    for (const [id, tool] of tools) {
+      if (tool.owner !== who || (tool.task && tool.subagent === "running")) continue;
+      tools.delete(id);
+      ended("t", id);
+    }
   }
 
   function translate(e, out) {
@@ -170,16 +195,22 @@ export function createTranslator() {
       case "user.message":
         // a sub-agent's user message is the prompt of its task; an injected one was never typed
         if (owner || injected(d) || typeof d.content !== "string") return;
-        out.updates.push({ sessionUpdate: "user_message_chunk", content: text(d.content) });
+        // its id keeps it a bubble of its own in the window (the event's id when the message has none)
+        out.updates.push(chunk("user_message_chunk", d.content, d.messageId ?? e.id, null));
         return;
       case "session.info":
         // every abort is followed by one: the line a Stop shows, and the marker of a mid-turn send (section 4.2)
         if (!owner && d.infoType === "cancellation") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
         return;
       case "abort":
-        // live the session.info above shows it. A history has only the abort: without its line two prompts would
-        // follow each other with nothing between them, and the window would join them into one message
-        if (replay && !owner) out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
+        // live the session.info above shows it; a history has only the abort. Its line is drawn for every reason but
+        // "user_abort" (the reason of a Stop is "user_initiated"): "user_abort" is the app's own switch of a mid-turn
+        // send (session.rpc.interruptMainTurn), whose line the live window takes as the switch point and never shows
+        if (replay && !owner && d.reason !== "user_abort") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
+        return;
+      case "session.idle":
+        // the runtime has nothing left to do for the root
+        if (!owner) settle(null);
         return;
       case "tool.execution_start": {
         const id = d.toolCallId;
@@ -206,6 +237,8 @@ export function createTranslator() {
       }
       case "subagent.completed":
       case "subagent.failed": {
+        // the sub-agent is done: what it left open never ends
+        if (owner) settle(owner);
         const task = tools.get(d.toolCallId);
         if (!owner || !task) return;
         // a background task completed long ago: the window learns of the failure from this line. A sync task's own
@@ -253,8 +286,8 @@ export function createTranslator() {
   /** The signals of an event: they depend on its type and envelope only, so a translation that throws keeps them. */
   function signals(e) {
     if (replay) return [];
+    if (!Object.hasOwn(SIGNALS, e.type)) return []; // "constructor" is no event of ours
     const type = SIGNALS[e.type];
-    if (!type) return [];
     const owned = typeof e.agentId === "string" && e.agentId;
     return type === "permission" || !owned ? [{ type, event: e }] : [];
   }

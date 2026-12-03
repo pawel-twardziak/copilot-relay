@@ -2175,7 +2175,7 @@ class SessionView {
     switch (u.sessionUpdate) {
       case "user_message_chunk":
         // our own prompt is already shown; only replayed history (session/load) is rendered
-        if (!this.prompting) this.stream("user", text);
+        if (!this.prompting) this.stream("user", text, u.messageId);
         break;
       case "agent_message_chunk": {
         // the switch point of a mid-turn send is not shown (a Stop of yours still shows whatever Copilot sends)
