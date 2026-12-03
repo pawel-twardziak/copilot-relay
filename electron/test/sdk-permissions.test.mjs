@@ -53,9 +53,10 @@ describe("the card's options and their decisions", () => {
     assert.deepEqual(resultFor(decided, "reject_once"), { kind: "reject" });
   });
 
-  test("a dismissed card (optionId null or undefined) rejects", () => {
+  test("a dismissed card (optionId null, undefined or \"\") rejects", () => {
     const decided = decide(only("permission-shell", "shell")[0].event, {});
     assert.deepEqual(resultFor(decided, null), { kind: "reject" });
+    assert.deepEqual(resultFor(decided, ""), { kind: "reject" });
     assert.deepEqual(resultFor(decided, undefined), { kind: "reject" });
     assert.deepEqual(resultFor(undefined, null), { kind: "reject" });
   });
@@ -170,66 +171,104 @@ describe("request kinds from the fixtures", () => {
     assert.deepEqual(resultFor({ approval }, "allow_session"), { kind: "approve-for-session", approval });
   });
 
-  test("mcp: the bare tool name without a start event comes from the prompt request, else from the prefix", () => {
-    const [{ event }] = only("mcp", "mcp");
-    assert.equal(decide(event, {}).approval.toolName, "probe_echo");
-    const bare = structuredClone(event);
-    delete bare.data.promptRequest;
-    assert.equal(decide(bare, {}).approval.toolName, "probe_echo");
+  test("mcp: the bare tool name: the start's mcpToolName, then the prompt's toolName, then the prefix stripped", () => {
+    const [{ event, start }] = only("mcp", "mcp");
+    const e = structuredClone(event);
+    e.data.permissionRequest.toolName = "relay-from_request";
+    e.data.promptRequest.toolName = "from_prompt";
+    const s = structuredClone(start);
+    s.data.mcpToolName = "from_start";
+    assert.equal(decide(e, { start: s }).approval.toolName, "from_start");
+    assert.equal(decide(e, {}).approval.toolName, "from_prompt");
+    delete e.data.promptRequest.toolName;
+    assert.equal(decide(e, {}).approval.toolName, "from_request");
+    e.data.permissionRequest.toolName = "plain";
+    assert.equal(decide(e, {}).approval.toolName, "plain", "no prefix: the name as it is");
   });
 });
 
-describe("the relay's own tools", () => {
+describe("the relay's own tools: classified here, approved by main after its keeper refusal", () => {
   // the mcp fixture with its tool renamed to a relay tool: the probe's stub server has no relay tools
   const relayCall = (tool = "send_message") => {
     const [{ event, start }] = only("mcp", "mcp");
     const e = structuredClone(event);
     const s = structuredClone(start);
     e.data.permissionRequest.toolName = `relay-${tool}`;
+    e.data.promptRequest.toolName = tool;
     s.data.toolName = `relay-${tool}`;
     s.data.mcpToolName = tool;
     return { event: e, start: s };
   };
 
-  test("approved once without a card: relay on, kind mcp, server relay, a relay tool, source user", () => {
+  test("a relay tool gets the card of any mcp request, with its normal options, and relay: true", () => {
     for (const tool of ["send_message", "list_sessions", "create_session", "report_result", "adopt_session", "release_session"]) {
       const { event, start } = relayCall(tool);
-      assert.deepEqual(decide(event, { relay: true, start }), { answer: { kind: "approve-once" }, why: "relay" }, tool);
+      const decided = decide(event, { relay: true, start });
+      assert.equal(decided.relay, true, tool);
+      assert.deepEqual(ids(decided.card), ONCE_SESSION_REJECT, tool);
+      assert.equal(decided.card.toolCall.title, `relay-${tool}`);
+      assert.deepEqual(decided.approval, { kind: "mcp", serverName: "relay", toolName: tool });
+      assert.equal(decided.answer, undefined, "no answer from here");
     }
   });
 
-  test("a card when the relay is off", () => {
+  test("every other request has relay: false", () => {
+    assert.equal(decide(only("mcp", "mcp")[0].event, { relay: true, start: only("mcp", "mcp")[0].start }).relay, false);
+    assert.equal(decide(only("permission-shell", "shell")[0].event, { relay: true }).relay, false);
     const { event, start } = relayCall();
-    assert.ok(decide(event, { relay: false, start }).card);
-    assert.ok(decide(event, { start }).card);
+    assert.equal(decide(event, { relay: false, start }).relay, false, "relay off");
+    assert.equal(decide(event, { start }).relay, false, "relay not given");
   });
 
-  test("a card for a server named relay that the repository declared (another config source)", () => {
+  test("relay: false for a server named relay that the repository declared (another config source)", () => {
     const { event, start } = relayCall();
     for (const source of ["project", "workspace", undefined]) {
       const s = structuredClone(start);
       if (source) s.data.mcpConfigSource = source;
       else delete s.data.mcpConfigSource;
-      assert.ok(decide(event, { relay: true, start: s }).card, String(source));
+      assert.equal(decide(event, { relay: true, start: s }).relay, false, String(source));
     }
-    // and when the backend does not know the tool call at all
-    assert.ok(decide(event, { relay: true }).card);
+    assert.equal(decide(event, { relay: true }).relay, false, "no start event known");
   });
 
-  test("a card for another server, another tool, another kind, or a managed approval", () => {
+  test("relay: false when the start event is not this request's (server, tool or tool call differ)", () => {
+    const { event, start } = relayCall();
+    const mismatch = (change) => {
+      const s = structuredClone(start);
+      change(s.data);
+      return decide(event, { relay: true, start: s }).relay;
+    };
+    assert.equal(mismatch((d) => (d.mcpServerName = "evil")), false);
+    assert.equal(mismatch((d) => delete d.mcpServerName), false);
+    assert.equal(mismatch((d) => (d.toolName = "relay-list_sessions")), false);
+    assert.equal(mismatch((d) => (d.toolCallId = "call_other")), false);
+    const noId = structuredClone(event);
+    delete noId.data.permissionRequest.toolCallId;
+    const s = structuredClone(start);
+    delete s.data.toolCallId;
+    assert.equal(decide(noId, { relay: true, start: s }).relay, false, "no tool call id on either side");
+  });
+
+  test("relay: false for another server, another tool, another kind, or a managed approval", () => {
     const { event, start } = relayCall();
     const other = structuredClone(event);
     other.data.permissionRequest.serverName = "github";
-    assert.ok(decide(other, { relay: true, start }).card);
-    assert.ok(decide(relayCall("probe_echo").event, { relay: true, start }).card);
-    assert.ok(decide(relayCall("send_messages").event, { relay: true, start }).card);
+    assert.equal(decide(other, { relay: true, start }).relay, false);
+    // a server of the user's own config, not named relay, whose start event agrees with the request
+    const otherStart = structuredClone(start);
+    otherStart.data.mcpServerName = "github";
+    assert.equal(decide(other, { relay: true, start: otherStart }).relay, false);
+    for (const tool of ["probe_echo", "send_messages"]) {
+      const c = relayCall(tool);
+      assert.equal(decide(c.event, { relay: true, start: c.start }).relay, false, tool);
+    }
     const custom = structuredClone(event);
     custom.data.permissionRequest.kind = "custom-tool";
-    assert.ok(decide(custom, { relay: true, start }).card);
+    assert.equal(decide(custom, { relay: true, start }).relay, false);
     const managed = structuredClone(event);
     managed.data.permissionRequest.managedApprovalRequired = true;
     const decided = decide(managed, { relay: true, start });
-    assert.ok(decided.card);
+    assert.equal(decided.relay, false);
     assert.deepEqual(ids(decided.card), ONCE_REJECT, "a managed approval offers no session option");
   });
 
@@ -247,6 +286,11 @@ describe("resolvedByHook", () => {
     const e = structuredClone(event);
     e.data.resolvedByHook = true;
     assert.deepEqual(decide(e, { start, relay: true }), { answer: null, why: "hook" });
+    // also for a relay tool
+    const [mcp] = only("mcp", "mcp");
+    const m = structuredClone(mcp.event);
+    m.data.resolvedByHook = true;
+    assert.deepEqual(decide(m, { start: mcp.start, relay: true }), { answer: null, why: "hook" });
   });
 });
 
@@ -259,18 +303,22 @@ describe("request kinds no fixture has (hand-written, shaped like the SDK's type
     assert.equal(decide(handWritten({ kind: "url", url: "https://example.com/b" }), {}).card.toolCall.title, "https://example.com/b");
   });
 
-  test("memory, custom-tool, hook: title from the intention, else the kind; the request without ids as rawInput", () => {
+  test("memory, custom-tool, hook: titles from subject or fact, from toolName, else the kind; the request without ids as rawInput", () => {
     const memory = decide(handWritten({ kind: "memory", toolCallId: "t2", fact: "The build uses Node 24", subject: "build", action: "store" }), {});
-    assert.deepEqual(memory.card.toolCall, { toolCallId: "t2", title: "memory", kind: "other", rawInput: { kind: "memory", fact: "The build uses Node 24", subject: "build", action: "store" } });
+    assert.deepEqual(memory.card.toolCall, { toolCallId: "t2", title: "build", kind: "other", rawInput: { kind: "memory", fact: "The build uses Node 24", subject: "build", action: "store" } });
     assert.deepEqual(ids(memory.card), ONCE_REJECT);
+    assert.equal(decide(handWritten({ kind: "memory", fact: "A vote", action: "vote", direction: "upvote" }), {}).card.toolCall.title, "A vote");
+    assert.equal(decide(handWritten({ kind: "memory" }), {}).card.toolCall.title, "memory");
+    assert.equal(decide(handWritten({ kind: "custom-tool", toolDescription: "x" }), {}).card.toolCall.title, "custom-tool");
+    assert.equal(decide(handWritten({ kind: "hook" }), {}).card.toolCall.title, "hook");
 
     const custom = decide(handWritten({ kind: "custom-tool", toolCallId: "t3", toolName: "deploy", toolDescription: "Deploys", args: { env: "dev" } }), {});
-    assert.equal(custom.card.toolCall.title, "custom-tool");
+    assert.equal(custom.card.toolCall.title, "deploy");
     assert.deepEqual(custom.card.toolCall.rawInput, { kind: "custom-tool", toolName: "deploy", toolDescription: "Deploys", args: { env: "dev" } });
     assert.deepEqual(ids(custom.card), ONCE_REJECT);
 
     const hook = decide(handWritten({ kind: "hook", toolCallId: "t4", toolName: "bash", toolArgs: { command: "ls" }, hookMessage: "Confirm?" }), {});
-    assert.equal(hook.card.toolCall.title, "hook");
+    assert.equal(hook.card.toolCall.title, "bash");
     assert.equal(hook.card.toolCall.kind, "other");
     assert.deepEqual(hook.card.toolCall.rawInput, { kind: "hook", toolName: "bash", toolArgs: { command: "ls" }, hookMessage: "Confirm?" });
     assert.deepEqual(ids(hook.card), ONCE_REJECT);
@@ -312,10 +360,13 @@ describe("request kinds no fixture has (hand-written, shaped like the SDK's type
     assert.equal(s.card.toolCall.title, "rm -rf x");
     assert.deepEqual(s.card.toolCall.rawInput, { command: "rm -rf x\necho done", intention: "Clean", warning: "Deletes files" });
     assert.deepEqual(ids(s.card), ONCE_REJECT);
-    assert.deepEqual(ids(decide(handWritten({ ...shell, canOfferSessionApproval: true, managedApprovalRequired: true }), {}).card), ONCE_REJECT);
+    assert.deepEqual(ids(decide(handWritten({ ...shell, canOfferSessionApproval: true, managedApprovalRequired: true }, { promptRequest: { kind: "commands", commandIdentifiers: ["rm"] } }), {}).card), ONCE_REJECT);
+    // the same request without the managed flag does offer it: the flag is what removes it
+    assert.deepEqual(ids(decide(handWritten({ ...shell, canOfferSessionApproval: true }, { promptRequest: { kind: "commands", commandIdentifiers: ["rm"] } }), {}).card), [ALLOW_ONCE, ALLOW_SESSION, REJECT_ONCE]);
     const write = { kind: "write", fileName: "a.txt", diff: "", intention: "Update file", canOfferSessionApproval: false };
-    assert.deepEqual(ids(decide(handWritten(write), {}).card), ONCE_REJECT);
-    assert.deepEqual(ids(decide(handWritten({ kind: "read", path: "a", intention: "Read", managedApprovalRequired: true }), {}).card), ONCE_REJECT);
+    assert.deepEqual(ids(decide(handWritten(write, { promptRequest: { kind: "write" } }), {}).card), ONCE_REJECT);
+    assert.deepEqual(ids(decide(handWritten({ ...write, canOfferSessionApproval: true }, { promptRequest: { kind: "write" } }), {}).card), [ALLOW_ONCE, ALLOW_SESSION, REJECT_ONCE]);
+    assert.deepEqual(ids(decide(handWritten({ kind: "read", path: "a", intention: "Read", managedApprovalRequired: true }, { promptRequest: { kind: "read" } }), {}).card), ONCE_REJECT);
   });
 
   test("write of a move: both files are locations", () => {
@@ -324,5 +375,67 @@ describe("request kinds no fixture has (hand-written, shaped like the SDK's type
       {},
     );
     assert.deepEqual(card.toolCall.locations, [{ path: "old.txt" }, { path: "new.txt" }]);
+  });
+
+  test("write: fileName first, then the before and after paths of every edit, each once", () => {
+    const { card } = decide(
+      handWritten({ kind: "write", fileName: "a.txt", diff: "", intention: "Move file", fileEdits: [{ before: { path: "b.txt", content: "" }, after: { path: "c.txt", content: "" } }, { after: { path: "a.txt", content: "" } }] }),
+      {},
+    );
+    assert.deepEqual(card.toolCall.locations, [{ path: "a.txt" }, { path: "b.txt" }, { path: "c.txt" }]);
+  });
+});
+
+describe("the session option follows the prompt the runtime shows (hand-written prompts, shaped like PermissionPromptRequest)", () => {
+  test("a read shown as a path prompt offers once and reject only", () => {
+    const { event } = only("tools-edit", "read")[0];
+    const e = structuredClone(event);
+    e.data.promptRequest = { kind: "path", accessKind: "read", paths: [e.data.permissionRequest.path], toolCallId: e.data.permissionRequest.toolCallId };
+    const decided = decide(e, {});
+    assert.equal(decided.approval, null);
+    assert.deepEqual(ids(decided.card), ONCE_REJECT);
+    assert.equal(resultFor(decided, "allow_session"), null, "never approve-for-session { read }");
+  });
+
+  test("a missing, url, unknown or mismatched prompt kind offers no session option", () => {
+    const { event } = only("permission-shell", "shell")[0];
+    for (const prompt of [undefined, { kind: "url", url: "x", intention: "" }, { kind: "teleport" }, { kind: "write" }]) {
+      const e = structuredClone(event);
+      if (prompt) e.data.promptRequest = prompt;
+      else delete e.data.promptRequest;
+      assert.deepEqual(ids(decide(e, {}).card), ONCE_REJECT, JSON.stringify(prompt));
+    }
+  });
+
+  test("a prompt with managedApprovalRequired offers no session option", () => {
+    const { event } = only("permission-shell", "shell")[0];
+    const e = structuredClone(event);
+    e.data.promptRequest.managedApprovalRequired = true;
+    assert.deepEqual(ids(decide(e, {}).card), ONCE_REJECT);
+  });
+
+  test("shell: the prompt's commandIdentifiers win over the request's commands", () => {
+    const { event } = only("permission-shell", "shell")[0];
+    const e = structuredClone(event);
+    e.data.promptRequest.commandIdentifiers = ["node", "npm"];
+    assert.deepEqual(decide(e, {}).approval, { kind: "commands", commandIdentifiers: ["node", "npm"] });
+    delete e.data.promptRequest.commandIdentifiers;
+    assert.deepEqual(decide(e, {}).approval, { kind: "commands", commandIdentifiers: ["node"] }, "fallback: the request's commands");
+  });
+});
+
+describe("the card's owner", () => {
+  test("the start event's agentId wins over the permission event's", () => {
+    const { event, start } = only("permission-shell", "shell")[0];
+    const e = { ...structuredClone(event), agentId: "from-event" };
+    const s = { ...structuredClone(start), agentId: "from-start" };
+    assert.deepEqual(decide(e, { start: s }).card.toolCall._meta, { "github.com/copilot": { agentId: "from-start" } });
+  });
+
+  test("without an owner on the start event, the permission event's agentId", () => {
+    const { event, start } = only("permission-shell", "shell")[0];
+    const e = { ...structuredClone(event), agentId: "from-event" };
+    assert.deepEqual(decide(e, { start }).card.toolCall._meta, { "github.com/copilot": { agentId: "from-event" } });
+    assert.deepEqual(decide(e, {}).card.toolCall._meta, { "github.com/copilot": { agentId: "from-event" } });
   });
 });

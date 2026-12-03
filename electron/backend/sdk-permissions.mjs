@@ -2,12 +2,14 @@
 // backend feeds it a `permission.requested` event and what it knows about the tool call, and sends what comes back
 // with `session.rpc.permissions.handlePendingPermissionRequest`. Nothing here throws on a request it does not know.
 //
-// What is decided without a card, in this order:
+// This module only classifies. What is decided without showing a card, in this order:
 //   1. `resolvedByHook`: a hook of Copilot answered already, nothing to send (here).
 //   2. A keeper turn is running: main refuses the request and stops the turn, as it does today. Only main knows
-//      which prompt is the keeper's, so the backend emits the card and main answers it before the window sees it.
-//   3. The relay's own tools run without asking (here): the backend answers approve-once.
-// Everything else becomes the card the window shows today: { reqId, toolCall, options }.
+//      which prompt is the keeper's.
+//   3. The relay's own tools run without asking: main answers the card's allow_once without showing it. The card
+//      says `relay: true` for them. It is main's step and comes after 2, so a relay tool called in a keeper ping
+//      is refused like any other while the user is away.
+// Everything else is the card the window shows today: { reqId, toolCall, options }.
 import { isRelayTool } from "../delegation.mjs";
 
 /** The server name and config source the app's own relay server gets: it is passed in the session options as
@@ -33,15 +35,15 @@ const firstLine = (s) => text(s).split(/\r?\n/)[0];
  * What to do with a `permission.requested` event.
  * `context.relay`: the relay is on for this session. `context.start`: the `tool.execution_start` event of the
  * request's tool call (found by `toolCallId`; it always comes first), or nothing.
- * Returns `{ answer, why }` when no card is needed (`answer: null`: nothing to send), else `{ card, approval }`:
- * `card` is the window's payload, `approval` what "Allow for this session" approves (null when not offered).
+ * Returns `{ answer: null, why: "hook" }` when there is nothing to send, else `{ card, approval, relay }`: `card` is
+ * the window's payload, `approval` what "Allow for this session" approves (null when not offered), `relay` true when
+ * the request is the relay's own tool and the relay is on (main approves it, after the keeper refusal).
  */
 export function decide(event, context = {}) {
   const data = event?.data && typeof event.data === "object" ? event.data : {};
   const request = data.permissionRequest && typeof data.permissionRequest === "object" ? data.permissionRequest : {};
   const start = context?.start ?? null;
   if (data.resolvedByHook) return { answer: null, why: "hook" };
-  if (context?.relay && isRelayRequest(request, start)) return { answer: { kind: "approve-once" }, why: "relay" };
   const approval = sessionApproval(request, start, data.promptRequest);
   const owner = start?.agentId ?? event?.agentId; // the tool call's owner; ownerAgentId is a remote agent, not this
   return {
@@ -51,39 +53,58 @@ export function decide(event, context = {}) {
       options: [OPTION[ALLOW_ONCE], ...(approval ? [OPTION[ALLOW_SESSION]] : []), OPTION[REJECT_ONCE]].map((o) => ({ ...o })),
     },
     approval,
+    relay: Boolean(context?.relay) && isRelayRequest(request, start),
   };
 }
 
 /** The relay's own tool, on the server the app passed: by kind, server name, tool name AND the server's config
- *  source. With config discovery a repository can declare a server named "relay" too; its source is not "user". */
+ *  source. With config discovery a repository can declare a server named "relay" too; its source is not "user".
+ *  The source is read from the tool call's start event, so that event must be this request's: the same tool call,
+ *  server and tool (the fixture `mcp` names the server `mcpServerName` and the tool `toolName` on both). */
 export function isRelayRequest(request, start) {
+  const s = start?.data;
   return (
     request?.kind === "mcp" &&
     request.serverName === RELAY_SERVER &&
     isRelayTool(request.toolName) &&
     !request.managedApprovalRequired &&
-    start?.data?.mcpConfigSource === RELAY_CONFIG_SOURCE
+    typeof request.toolCallId === "string" &&
+    s?.toolCallId === request.toolCallId &&
+    s.mcpServerName === request.serverName &&
+    s.toolName === request.toolName &&
+    s.mcpConfigSource === RELAY_CONFIG_SOURCE
   );
 }
 
 /** The decision for the option the user chose on a card: `decided` is what `decide` returned for it. `optionId`
- *  null (the card was dismissed: a mid-turn switch, a dead session) rejects. An option the card did not offer is
+ *  null or "" (the card was dismissed: a mid-turn switch, a dead session) rejects, as ACP took a falsy id for
+ *  cancelled. An option the card did not offer is
  *  not an answer: null, so the backend answers false and the request stays open. */
 export function resultFor(decided, optionId) {
-  if (optionId == null) return { kind: "reject" };
+  if (optionId == null || optionId === "") return { kind: "reject" };
   if (optionId === ALLOW_ONCE) return { kind: "approve-once" };
   if (optionId === REJECT_ONCE) return { kind: "reject" };
   if (optionId === ALLOW_SESSION && decided?.approval) return { kind: "approve-for-session", approval: decided.approval };
   return null;
 }
 
-/** What "Allow for this session" approves, or null when the request does not offer it. */
+// The prompt the runtime shows for a request kind that can be approved for the session. The SDK takes a session
+// approval for tool prompts only ("omitted for path/url prompts", rpc.d.ts): a read may come as a `path` prompt.
+const TOOL_PROMPT = { shell: "commands", write: "write", read: "read", mcp: "mcp" };
+
+/** What "Allow for this session" approves, or null when the request does not offer it: only for a tool prompt of
+ *  the request's kind (a missing, `path`, `url` or unknown prompt offers once and reject only). */
 export function sessionApproval(request, start, promptRequest) {
-  if (!request || request.managedApprovalRequired) return null;
+  if (!request || request.managedApprovalRequired || promptRequest?.managedApprovalRequired) return null;
+  if (!TOOL_PROMPT[request.kind] || promptRequest?.kind !== TOOL_PROMPT[request.kind]) return null;
   switch (request.kind) {
-    case "shell":
+    case "shell": {
       if (!request.canOfferSessionApproval) return null;
-      return { kind: "commands", commandIdentifiers: (Array.isArray(request.commands) ? request.commands : []).map((c) => c?.identifier).filter((id) => typeof id === "string") };
+      // the prompt's identifiers are what the runtime asks about; the request's own list is the fallback
+      const fromPrompt = Array.isArray(promptRequest.commandIdentifiers) ? promptRequest.commandIdentifiers : null;
+      const ids = fromPrompt ?? (Array.isArray(request.commands) ? request.commands : []).map((c) => c?.identifier);
+      return { kind: "commands", commandIdentifiers: ids.filter((id) => typeof id === "string") };
+    }
     case "write":
       return request.canOfferSessionApproval ? { kind: "write" } : null;
     case "read":
@@ -128,6 +149,11 @@ function describe(r) {
       return { title: text(r.toolName), kind: "other", rawInput: r.args ?? null };
     case "url":
       return { title: text(r.intention) || text(r.url), kind: "fetch", rawInput: { url: text(r.url) } };
+    case "custom-tool":
+    case "hook":
+      return { title: text(r.toolName) || r.kind, kind: "other", rawInput: withoutIds(r) };
+    case "memory":
+      return { title: text(r.subject) || text(r.fact) || r.kind, kind: "other", rawInput: withoutIds(r) };
     default:
       return { title: text(r.intention) || text(r.kind) || "Permission request", kind: "other", rawInput: withoutIds(r) };
   }
@@ -150,7 +176,7 @@ function withoutMarkers(diff) {
 
 /** A request of a kind the card has no row for, without its ids, as plain JSON (nothing that cannot cross IPC). */
 function withoutIds(r) {
-  const { toolCallId, requestId, ...rest } = r;
+  const { toolCallId, ...rest } = r;
   try {
     return JSON.parse(JSON.stringify(rest)) ?? {};
   } catch {
