@@ -1,0 +1,340 @@
+// Live smoke test of the SDK backend (task 3.32 of docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md): the
+// backend of the build (backend/index.mjs, createSdkBackend) over the real createCopilotRuntime and the real Copilot CLI
+// (`copilot`, or $COPILOT_PATH), signed in, with the user's own Copilot home folder. Opt-in like
+// copilot-runtime-live.test.mjs: skipped unless COPILOT_LIVE_TEST=1.
+//
+// NO MODEL REQUESTS: nothing here calls prompt(), command() or compact(), or anything else that starts a turn (the
+// owner's premium requests). What runs: the session list, a create in a fresh temporary folder, the config options and
+// the command list, a mode change and back, a rename, a prompt change, the Context tier answer, a close (disconnect),
+// an open, two deletes, the runtime's stop. Only the session this test created is changed or deleted; the list of the
+// user's sessions is read, never printed.
+//
+// The runtime is wrapped only to record: every lease (released or not), the ids of the sessions the SDK created (so
+// the clean-up deletes a session even when the backend gave up on its create) and what client.deleteSession answered.
+// Main reads its Settings file for the command; this test takes `copilot` or $COPILOT_PATH as main does without one.
+//
+// What it checks live, by section of docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md:
+// - 2: a handle emits nothing before start(); start() resolves { configOptions }; `capabilities` of a new session
+//   (`liveContextTier` false while its model is not known); `busy` false, no open permission; close() emits no `exit`,
+//   leaves `exited` true and the backend holds no handle.
+// - 3.4: the command list is read after the create and sent once as `available_commands_update` (built-ins included);
+//   a set sends `config_option_update`; a rename arrives as `session_info_update`.
+// - 4.1: one runtime per command (one process for the list, the create, the open and the deletes; every lease is given
+//   back); the list's shape and `complete: true`; an open that fails gives everything back (handle, lease, prompt
+//   folder).
+// - 4.4: rename() returns the name as set.
+// - 4.5: the tier passed at create is the live tier at once (`liveTier` "default"); setContextTier() while the model is
+//   not known answers { reopen: true }; one prompt folder per handle, a prompt change is a new folder and
+//   { applied: true }, the folder goes at close.
+// - 4.6: close() disconnects, removes the prompt folder, releases the lease.
+// - 6: the options in ACP's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
+//   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
+//   model is not known; no context option of Copilot's own, and main's Context select (withContextOption, fed with
+//   `liveTier`) shows "inherit"; a mode change applies and goes back.
+// - 7: delete() answers { leftover: null, store: {} }, Copilot removes the session's folder; a second delete, of a
+//   session Copilot no longer has, counts as done.
+// - The runtime's process tree is gone after stopAll().
+//
+// Measured, not in the design (docs/superpowers/backlog/2026-12-03-sdk-live-smoke-deferred.md, A1): Copilot (CLI
+// 1.0.119) stores no events for a session before its first turn. Such a session is not in the list, its resume fails,
+// and its folder stays after the close until a delete. So the open with the replay cannot be checked without a turn:
+// the test checks that the open fails and leaves nothing behind, and fails with a pointer to A1 when Copilot changes.
+// Not checked here, because each needs a turn: the session approvals of section 5 (backlog A2), the replay of a stored
+// history, fork and truncate (D1, D2).
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { createBackend } from "../backend/index.mjs";
+import { resolveCommand } from "../copilot-command.mjs";
+import { createCopilotRuntime } from "../copilot-runtime.mjs";
+import { CONTEXT_OPTION_ID, INHERIT, nativeContextOption, withContextOption } from "../context-tier.mjs";
+
+const LIVE = process.env.COPILOT_LIVE_TEST === "1";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(pred, ms, what) {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(25);
+  }
+}
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+};
+
+/** Every process as [pid, parent pid]. */
+function processTable() {
+  const out =
+    process.platform === "win32"
+      ? execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"], { encoding: "utf8", windowsHide: true, timeout: 60_000 })
+      : execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 60_000 });
+  return out
+    .split(/\r?\n/)
+    .map((l) => l.trim().split(/\s+/).map(Number))
+    .filter((p) => p.length === 2 && p.every(Number.isInteger));
+}
+/** The process `root` and its descendants, as they are now. */
+function treeOf(root) {
+  const table = processTable();
+  const tree = new Set([root]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [pid, ppid] of table) {
+      if (tree.has(ppid) && !tree.has(pid)) {
+        tree.add(pid);
+        grew = true;
+      }
+    }
+  }
+  return tree;
+}
+
+const copilotHome = () => process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
+const NAME = "copilot-relay live smoke test";
+
+test("live: the SDK backend on the real Copilot CLI, without a model request: list, create, options, close, open, delete", { skip: LIVE ? false : "set COPILOT_LIVE_TEST=1 to run it", timeout: 180_000 }, async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-live-"));
+  const cwd = path.join(tmp, "work");
+  const promptRoot = path.join(tmp, "prompts");
+  mkdirSync(cwd);
+  const runDirs = () => (existsSync(path.join(promptRoot, "run")) ? readdirSync(path.join(promptRoot, "run")) : []);
+
+  // the real runtime, as main makes it; its spawns are counted (copilot-runtime-live.test.mjs)
+  const pids = [];
+  const rt = createCopilotRuntime({ spawn: (...a) => { const c = spawn(...a); pids.push(c.pid); return c; } });
+  const leases = [];
+  const created = new Set(); // ids of every session the SDK created for this test
+  const deleted = new Set(); // of those, the ones whose delete was seen to work
+  const deletes = []; // what client.deleteSession did: "ok" or "refused"
+  const runtime = {
+    async acquire(command) {
+      const l = await rt.acquire(command);
+      const client = new Proxy(l.client, {
+        get(target, key) {
+          if (key === "createSession")
+            return async (options) => {
+              const session = await target.createSession(options);
+              created.add(session.sessionId);
+              return session;
+            };
+          if (key === "deleteSession")
+            return async (id) => {
+              try {
+                const r = await target.deleteSession(id);
+                deletes.push("ok");
+                return r;
+              } catch (e) {
+                deletes.push("refused");
+                throw e;
+              }
+            };
+          const v = target[key];
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      const lease = { ...l, client, released: false, release: () => ((lease.released = true), l.release()) };
+      leases.push(lease);
+      return lease;
+    },
+    stopAll: () => rt.stopAll(),
+  };
+  const settings = resolveCommand({ envPath: process.env.COPILOT_PATH });
+  const backend = createBackend({ runtime, settingsCommand: () => settings, promptRoot });
+  const handles = [];
+  const tree = new Set();
+
+  // whatever happened: the open handles closed, the sessions of this test deleted, the runtime stopped, the folder gone
+  t.after(async () => {
+    for (const h of handles) await h.close().catch(() => {});
+    for (const id of created) {
+      if (deleted.has(id)) continue;
+      try {
+        await backend.delete(id, { command: settings });
+      } catch (e) {
+        console.warn(`[live] could not delete the test's session ${id}: ${e?.message ?? e}`);
+      }
+    }
+    await backend.stopAll().catch(() => {});
+    rt.killAllSync();
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  /** fn(), with its time in the test's output. */
+  const timed = async (what, fn) => {
+    const start = performance.now();
+    try {
+      return await fn();
+    } finally {
+      t.diagnostic(`${what}: ${Math.round(performance.now() - start)} ms`);
+    }
+  };
+  const params = { cwd, command: settings, tier: "default", tierOf: () => "default", promptText: "A live smoke test of copilot-relay.", relay: null };
+
+  // ---- the list (4.1): it starts the runtime --------------------------------------------------------------------
+  const before = await timed("the runtime's start and the session list", () => backend.listSessions());
+  assert.equal(before.complete, true);
+  assert.ok(Array.isArray(before.sessions));
+  const misshaped = before.sessions.filter((s) => typeof s?.sessionId !== "string" || typeof s.cwd !== "string" || !s.cwd || typeof s.title !== "string" || !(s.updatedAt === null || typeof s.updatedAt === "string"));
+  assert.equal(misshaped.length, 0, "every entry is { sessionId, cwd, title, updatedAt }");
+  assert.equal(pids.length, 1, "one runtime");
+
+  // ---- create (2, 4.1) --------------------------------------------------------------------------------------------
+  const handle = await timed("create", () => backend.createSession(params));
+  handles.push(handle);
+  const id = handle.sessionId;
+  assert.equal(typeof id, "string");
+  assert.ok(created.has(id));
+  assert.equal(handle.cwd, cwd);
+  const seen = [];
+  for (const kind of ["update", "permission", "notice", "exit", "tier", "busy"]) handle.on(kind, (p) => seen.push([kind, p]));
+  const updates = () => seen.filter(([k]) => k === "update").map(([, u]) => u);
+  await sleep(200);
+  assert.deepEqual(seen, [], "nothing before start()");
+  const started = await timed("start (the options and the commands)", () => handle.start());
+  assert.ok(Array.isArray(started.configOptions));
+  assert.deepEqual(started.configOptions, handle.configOptions);
+  assert.deepEqual(seen.filter(([k]) => k !== "update"), [], "no notice, permission, exit, tier or busy at the start");
+  const content = updates().filter((u) => /_chunk$|^tool_call|^plan$/.test(u.sessionUpdate));
+  assert.deepEqual(content, [], "a new session shows no content");
+
+  // the command list, read after the create (3.4) and sent once
+  const lists = updates().filter((u) => u.sessionUpdate === "available_commands_update");
+  assert.equal(lists.length, 1, "one available_commands_update");
+  const commands = lists[0].availableCommands;
+  assert.ok(commands.length > 0, "Copilot has commands");
+  assert.equal(commands.filter((c) => typeof c?.name !== "string" || !c.name || typeof c.description !== "string").length, 0, "every command has a name and a description");
+  for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
+
+  // the handle's state (2, 4.5)
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true });
+  assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
+  assert.equal(handle.busy, false);
+  assert.equal(handle.pendingPermissions, 0);
+  assert.equal(handle.exited, false);
+  assert.equal(backend._openCount(), 1);
+  const firstDir = runDirs();
+  assert.equal(firstDir.length, 1, "one prompt folder for the handle");
+
+  // ---- the config options (6) -------------------------------------------------------------------------------------
+  const options = handle.configOptions;
+  const ids = options.map((o) => o.id);
+  const byId = (opts, oid) => opts.find((o) => o.id === oid);
+  assert.equal(ids[0], "mode");
+  assert.equal(ids[1], "model");
+  assert.equal(ids.at(-1), "allow_all");
+  assert.deepEqual(ids.filter((x) => !["mode", "model", "agent", "allow_all"].includes(x)), [], "no other option (no reasoning effort while the model is not known)");
+  for (const o of options) {
+    assert.equal(o.type, "select", o.id);
+    assert.ok(Array.isArray(o.options) && o.options.length > 0, o.id);
+    assert.ok(o.options.some((v) => v.value === o.currentValue), `${o.id}: the current value is one of its values`);
+  }
+  const mode = byId(options, "mode");
+  assert.deepEqual([mode.name, mode.category], ["Mode", "mode"]);
+  assert.deepEqual(mode.options.map((v) => [v.value, v.name]), [["interactive", "Agent"], ["plan", "Plan"], ["autopilot", "Autopilot"]]);
+  assert.equal(mode.currentValue, "interactive");
+  const model = byId(options, "model");
+  assert.deepEqual([model.name, model.category], ["Model", "model"]);
+  assert.equal(model.currentValue, "", "the model of a new session is not known before its first turn (O9)");
+  assert.deepEqual(model.options[0], { value: "", name: "Default" });
+  const models = model.options.slice(1).map((v) => v.value);
+  assert.ok(models.length > 0, "the account has models");
+  assert.ok(models.every((v) => typeof v === "string" && v), "every model has an id");
+  assert.equal(new Set(models).size, models.length, "each model once");
+  const agent = byId(options, "agent");
+  if (agent) {
+    assert.deepEqual([agent.name, agent.category, agent.options[0].value], ["Agent", "_agent", ""]);
+    assert.equal(ids.indexOf("agent"), ids.length - 2, "the agent before the permissions");
+  }
+  const perms = byId(options, "allow_all");
+  assert.deepEqual([perms.name, perms.category], ["Permissions", "permissions"]);
+  const permValues = perms.options.map((v) => v.value);
+  assert.ok(["off", "on"].every((v) => permValues.includes(v)) && permValues.every((v) => ["off", "auto", "on"].includes(v)), `the Permissions values: ${permValues}`);
+  // the Context select is main's own: Copilot's options have none, and main's view shows the live tier as "inherit"
+  assert.equal(nativeContextOption(options), null, "no context option of Copilot's own");
+  const view = withContextOption(options, null, "default", handle.liveTier);
+  assert.deepEqual(view.slice(0, -1), options);
+  assert.equal(view.at(-1).id, CONTEXT_OPTION_ID);
+  assert.equal(view.at(-1).currentValue, INHERIT);
+
+  // ---- free changes: the tier, the mode and back, the name, the prompt (4.4, 4.5, 6) ----------------------------
+  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true }, "no model yet: the tier goes by a reopen");
+  assert.equal(handle.liveTier, "default");
+  const permsBefore = perms.currentValue;
+  for (const value of ["plan", "interactive"]) {
+    const after = await timed(`mode ${value}`, () => handle.setConfigOption("mode", value));
+    assert.equal(byId(after, "mode").currentValue, value, `mode ${value}: applied`);
+    await until(() => updates().some((u) => u.sessionUpdate === "config_option_update" && byId(u.configOptions, "mode")?.currentValue === value), 5000, `the config_option_update of mode ${value}`);
+  }
+  assert.equal(byId(handle.configOptions, "mode").currentValue, "interactive");
+  assert.equal(byId(handle.configOptions, "allow_all").currentValue, permsBefore, "the permissions are left alone");
+  assert.equal(await timed("rename", () => handle.rename(NAME)), NAME);
+  await until(() => updates().some((u) => u.sessionUpdate === "session_info_update" && u.title === NAME), 5000, "the title of the rename");
+  assert.deepEqual(await timed("prompt change", () => handle.setPrompt("A live smoke test of copilot-relay, changed.")), { applied: true });
+  const secondDir = runDirs();
+  assert.equal(secondDir.length, 1, "the old prompt folder is gone");
+  assert.notEqual(secondDir[0], firstDir[0], "a prompt change is a new folder");
+  assert.deepEqual(seen.filter(([k]) => k !== "update"), [], "no notice, permission, exit, tier or busy");
+
+  // a session without a turn is not in the list (measured, backlog A1)
+  const listed = await backend.listSessions();
+  assert.equal(listed.sessions.some((s) => s.sessionId === id), false, "Copilot now lists a session without a turn: see backlog A1 of 2026-12-03-sdk-live-smoke-deferred.md");
+  assert.equal(pids.length, 1, "one runtime");
+  for (const pid of treeOf(pids[0])) tree.add(pid);
+
+  // ---- close (4.6) ------------------------------------------------------------------------------------------------
+  await timed("close", () => handle.close());
+  await sleep(200);
+  assert.equal(handle.exited, true);
+  assert.deepEqual(seen.filter(([k]) => k === "exit"), [], "a close is no exit");
+  assert.equal(backend._openCount(), 0);
+  assert.deepEqual(runDirs(), [], "the prompt folder went with the close");
+  assert.ok(leases.every((l) => l.released), "every lease given back");
+  const folder = path.join(copilotHome(), "session-state", id);
+  assert.equal(existsSync(folder), true, "Copilot keeps the folder of a closed session (backlog A1)");
+
+  // ---- open (4.1): without a turn Copilot cannot resume the session (backlog A1); nothing is left behind ----------
+  const opened = await timed("open (refused)", () =>
+    backend.openSession({ ...params, sessionId: id }).then(
+      (h) => {
+        handles.push(h);
+        return h;
+      },
+      (e) => e,
+    ),
+  );
+  assert.ok(opened instanceof Error, "Copilot now resumes a session without a turn: check the replay here, see backlog A1 of 2026-12-03-sdk-live-smoke-deferred.md");
+  assert.equal(backend._openCount(), 0, "no handle of a failed open");
+  assert.deepEqual(runDirs(), [], "no prompt folder of a failed open");
+  assert.ok(leases.every((l) => l.released), "every lease given back");
+
+  // ---- delete (7) -------------------------------------------------------------------------------------------------
+  assert.deepEqual(await timed("delete", () => backend.delete(id, { command: settings })), { leftover: null, store: {} });
+  assert.deepEqual(deletes, ["ok"], "Copilot deleted it");
+  assert.equal(existsSync(folder), false, "Copilot removed the session's folder");
+  deleted.add(id);
+  assert.equal((await backend.listSessions()).sessions.some((s) => s.sessionId === id), false, "not listed");
+  assert.deepEqual(await backend.delete(id, { command: settings }), { leftover: null, store: {} }, "a session Copilot no longer has counts as deleted");
+  assert.deepEqual(deletes, ["ok", "refused"]);
+  assert.ok(leases.every((l) => l.released), "every lease given back");
+  assert.deepEqual([...created], [id], "the test created one session");
+  assert.equal(pids.length, 1, "one runtime for the list, the create, the open and the deletes");
+
+  // ---- the runtime's stop: no process of this test is left ---------------------------------------------------------
+  for (const pid of treeOf(pids[0])) tree.add(pid);
+  if (process.platform === "win32") assert.ok(tree.size >= 2, "the shell and Copilot under it");
+  t.diagnostic(`the runtime's process tree: ${tree.size} processes`);
+  await timed("stop, until no process of the runtime runs", async () => {
+    await backend.stopAll();
+    await until(() => [...tree].every((pid) => !alive(pid)), 15_000, "the runtime's processes to end").catch(() => {});
+  });
+  assert.equal(rt.size(), 0);
+  assert.deepEqual([...tree].filter(alive), [], "no process of the runtime is left");
+});
