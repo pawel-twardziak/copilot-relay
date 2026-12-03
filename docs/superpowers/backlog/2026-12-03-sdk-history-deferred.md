@@ -6,14 +6,16 @@ on what the SDK backend gives them.
 
 Code:
 - `electron/backend/sdk-backend.mjs`:
-  - `SdkSession.truncate` and the `nativeHistory` capability;
+  - `SdkSession.truncate` (with `#refuseCut`) and the `nativeHistory` capability;
   - `readStored`, `cutOf` and `listEntry`;
   - the backend's `countFrom`, `fork` and `delete`, and `onHistoryLease`;
   - the new dependency `cutRetryMs`;
   - `unbuilt` is removed.
 - `electron/main.mjs`:
   - `attach` keeps `entry.title`;
-  - `sessions:fork`, `sessions:truncate` with `truncateOpen`, and `sessions:delete`.
+  - `sessions:fork`, `sessions:countFrom`, `sessions:truncate` with `truncateOpen`, and `sessions:delete` (with
+    `settledOrAfter` and `DELETE_CANCEL_WAIT_MS`);
+  - `cancelTurn` returns the handle's cancel; `keeperFacts` reads `historyBusy`; `historyOp` re-plans the keeper.
 - `electron/renderer/app.js`: the truncate confirm text.
 
 Tasks 3.26 to 3.28 needed no code change. Waves A and B had already built what they use.
@@ -21,14 +23,30 @@ Tasks 3.26 to 3.28 needed no code change. Waves A and B had already built what t
 Tests ran on the fake SDK and the scripted runtime through the real `createCopilotRuntime`:
 - `electron/test/sdk-backend-history.test.mjs`: 16 tests.
 - `electron/test/sdk-backend-consumers.test.mjs`: 4 tests.
-- `sdk-backend-orders.test.mjs`: 4 new tests on the hand-made fake.
-- `main-sdk-backend.test.mjs`: three checks that read main's text.
+- `sdk-backend-orders.test.mjs`: 4 new tests on the hand-made fake, and 3 more from the fix round.
+- `main-sdk-backend.test.mjs`: three checks that read main's text, and 2 more from the fix round.
 
 The whole suite ran once at the end on this machine:
-- 2052 tests: 2026 passed, 19 skipped, 7 failed.
+- Before the review: 2052 tests: 2026 passed, 19 skipped, 7 failed.
+- After the fix round: 2057 tests: 2031 passed, 19 skipped, 7 failed.
 - All 7 failures are the known symlink EPERM tests of `file-access.test.mjs` (5) and `history.test.mjs` (2).
 
-No review has run on this branch yet.
+Reviewed 2026-12-03 (Opus 5.5, high). The fix round fixed:
+- **A delete during a turn never sent `abort()`.** `sessions:delete` cancelled and closed at once, and the handle's
+  cancel gate stops at a closed handle before `queue.clear` and `abort`. The SDK's `disconnect()` is
+  `session.detach`, so the turn went on in the runtime while the session was deleted. On a handle with
+  `nativeHistory` main now waits for the cancel, at most `DELETE_CANCEL_WAIT_MS` (10 s, longer than the handle's own
+  5 s wait for a send under way). This was A2 of this file.
+- **A delete, fork or count of a session that is not open ran on the Settings command's runtime.** Main closes the
+  handle before `backend.delete`, so `onHistoryLease` never saw the session's own command. Main now passes
+  `{ command: commandFor(sessionId) }` to `countFrom`, `fork` and `delete`. The backend leases the open handle's
+  command, else that one, else the Settings command. Design sections 2, 4.1 and 10 say so now.
+- **Truncate did not check again for a turn after reading the history.** A prompt that started during the read
+  (the keeper's ping is the realistic one) had `history.truncate` called under it. `SdkSession.truncate` now
+  checks a prompt in flight, `busy` and the cancel gate again just before the cut (`#refuseCut`). `keeperFacts`
+  counts a session in `historyBusy` as busy, and `historyOp` re-plans the keeper when the session is still open
+  afterwards.
+- Every new test was checked against its fix undone (seeded faults): 14 seeds, all caught.
 
 What is open:
 
@@ -41,26 +59,13 @@ What is open:
    - Not seen in a window:
      - the reload after a truncate;
      - the fork opening with its prefill;
-     - the delete of an open session during a turn.
+     - the delete of an open session during a turn (now with the wait for the cancel).
    - Proposal: task 3.31's checks on the double (`COPILOT_RELAY_SDK_MODULE`). Run at least:
      - delete-from-message and edit-message, which cover truncate and the reload;
      - fork from a prompt and from an answer;
      - the delete of a busy session.
 
-2. **A delete during a turn does not wait for the cancel.**
-   - Where: `main.mjs` `sessions:delete`, and `SdkSession.cancel`.
-   - Analysis:
-     - Main calls `cancelTurn` without awaiting it, then `closeAndWait` at once, as it did over ACP.
-     - The SDK handle's cancel gate returns at `#gone` before `abort()`. Copilot therefore gets `queue.clear` (when
-       no send is under way), then the disconnect, then `deleteSession`, with its turn possibly still running.
-     - V11 measured `deleteSession` on a connected session, not on one with a running turn.
-     - The double stops the turn's players on `session.delete`. What the real runtime does with the turn is not
-       known.
-   - Proposal: measure first (a probe: `deleteSession` during a long tool).
-     - If the turn goes on writing, await the cancel on the SDK path before the close: `await atMost(handle.cancel(),
-       cancelWaitMs)`, or a backend `delete` that aborts first.
-
-3. **A fork can run at the same time as a delete or a truncate of its source.**
+2. **A fork can run at the same time as a delete or a truncate of its source.**
    - Where: `main.mjs` `sessions:fork`, and `historyOp`, which only a truncate takes.
    - Analysis:
      - An ACP fork was synchronous, so nothing could run in between. An SDK fork reads and forks over the
@@ -69,10 +74,14 @@ What is open:
        the source is gone. Either way an error is shown and nothing breaks.
      - A delete that finishes after the fork RPC but before main's `holds.copy(…)`, `tiers.copy(…)` and the other
        copies leaves the fork without the source's held replies, tier, prompt and command.
+     - The renderer already keeps the two apart for a session open in a view: `deleteRefusal` (`app.js` ~3782,
+       used by `deleteOne` ~3792) refuses while `v.historyOp` is set, and `forkFrom` (~1242) releases `historyOp`
+       only after the `sessions:fork` IPC has answered. The race needs a fork of a session that is not open in a
+       view, which no UI path offers.
    - Proposal: mark a fork in `historyBusy` too, or in a `forking` set that `sessions:delete` refuses on. Then
-     `sessions:delete` needs a wording for "a fork is being made".
+     `sessions:delete` needs a wording for "a fork is being made". Low priority while no UI path reaches it.
 
-4. **A truncate of a session that is not open is refused on the SDK path.**
+3. **A truncate of a session that is not open is refused on the SDK path.**
    - Where: `main.mjs` `sessions:truncate`: `if (!backend.truncate) throw …`.
    - Analysis:
      - The design puts truncate on the open handle.
@@ -81,8 +90,21 @@ What is open:
        closed between the confirm and the call. The renderer then reopens the view and shows the error, so the user
        can try again.
    - Proposal: keep the refusal until task 4.3, which keeps the view open after a truncate. Alternatively, a
-     backend-level truncate that resumes the session briefly on the Settings lease. That needs the relay and
+     backend-level truncate that resumes the session briefly on the session's own command. That needs the relay and
      prompt options, which only main has.
+
+4. **A session Copilot no longer lists counts as deleted, whatever is left on disk.**
+   - Where: `sdk-backend.mjs`, the backend's `delete` (~1178): a `deleteSession` that fails counts as done when
+     `listEntry` answers `undefined`.
+   - Analysis:
+     - "Not listed" is not the same as "the folder is gone". A runtime that removed `workspace.yaml` (so the list
+       no longer has the session) and then failed on a locked `events.jsonl` leaves a folder behind, and the
+       delete answers `{ leftover: null }`.
+     - Main then forgets the session in its own stores, and the sidebar no longer shows it. The folder stays until
+       someone removes it by hand. ACP's `deleteSession` reported such a folder as `leftover`.
+   - Proposal: after the backend's delete, main checks the session folder (`sessionDir`, as the ACP path did) and
+     reports what is still there as `leftover`, so the window's "deleted with problems" line names it. Main
+     already logs `res.leftover`.
 
 ## B. Window and wording
 
@@ -105,9 +127,11 @@ What is open:
 
 1. **Decisions the design does not state** (the coordinator adds them to the design):
 
-   Leases (design 4.1):
+   Leases (design 4.1 now states the command; the rest is here):
    - A history call on a session that is open in this backend takes a lease of that session's own command. The
-     command is kept on the handle as `_command` at `prepare`. Otherwise it takes the lease of the Settings command.
+     command is kept on the handle as `_command` at `prepare`. Otherwise it takes the lease of the command main
+     passes (`{ command }`, from `commandFor`), else of the Settings command. A `command` without its text counts
+     as none.
    - The acquire and the calls share one bound, `startTimeoutMs`, with the start's words. A lease that comes late
      is given back.
    - A lost connection is told with `lost()`.
@@ -119,8 +143,7 @@ What is open:
    - The second read after `cutRetryMs` (500 ms) applies to `countFrom`, `fork` and `truncate` alike.
 
    Fork:
-   - Arguments: `fork(sessionId, target, { cwd, name })`. Section 2 of the design lists only `{ cwd }`, and
-     section 7 says main passes the name too.
+   - Arguments: `fork(sessionId, target, { cwd, name, command })`, as section 2 of the design now lists them.
    - The name:
      - main's `entry.title`;
      - else the list entry's `name`, then its `summary`;
@@ -132,7 +155,8 @@ What is open:
    - An answer without a `sessionId` throws.
 
    Truncate:
-   - Refused while a prompt is in flight, while the handle is `busy`, and while a cancel is under way.
+   - Refused while a prompt is in flight, while the handle is `busy`, and while a cancel is under way: before the
+     history is read and again after it, just before the cut.
    - A read or cut that fails leaves the handle open.
    - Once the `history.truncate` call has been made, the handle closes whether it succeeded or failed.
    - A cut with no event id makes no call and still closes: `{ removedUserMessages: 0, reopen: true }`.
@@ -141,15 +165,20 @@ What is open:
    - For an open SDK session, main skips the `countFrom` pre-check and `closeAndWait`.
    - `truncateOpen` runs `closeEntry` in `finally` when the handle has ended.
    - `pendingForwards.drop` runs only after a cut that succeeded.
+   - While it runs the keeper counts the session as busy (`historyBusy` in `keeperFacts`); `historyOp` re-plans
+     the keeper afterwards when the session is still open.
 
    Delete:
    - A `deleteSession` that fails counts as done when Copilot's list no longer has the session (ACP's
-     `missingOk`).
+     `missingOk`; see A4).
    - A lost connection, or a session that is still listed, throws.
    - The answer is `{ leftover: null, store: {} }`.
    - Main still runs `closeAndWait` and the `sessionDir` check. On the SDK path the close never waits and is
      never `stuck`.
    - Main now also cancels for `handle.busy`: `turnRunning(e) || pendingPermissions`.
+   - On a handle with `nativeHistory`, main waits for that cancel before the close, at most 10 s. Meanwhile the
+     session stays in `open` (and `deleting` refuses another delete); a cancel that does not settle in time is
+     cut off by the close as before. `sessions:cancel` (Stop) still answers at once.
 2. **The "list at rest" rule covers only this window's turns.** A cut is refused while this app's handle runs a turn,
    or while it is `busy` with a turn another client started on the same runtime. A session held by another
    process (a terminal Copilot) is not covered: its turn may still be writing. The retry after 500 ms is the only
@@ -162,6 +191,32 @@ What is open:
    - Not done: the design lists the tool lists among the files the app still reads.
 5. **The handle field `_command` is internal,** as `_attach` and `_event` are. Task 3.33, which removes the ACP
    backend, can make it a private field passed to the constructor.
+6. **The time limits of the history calls end the wait, not the work.**
+   - Where: `sdk-backend.mjs` `onHistoryLease` (~1074), `readStored` (~912), `SdkSession.truncate` (~829).
+   - Analysis:
+     - A `sessions.fork` that answers after the 60 s bound still creates the fork in the runtime. Main never got its
+       id, so it copies none of its stores (held replies, tier, prompt, command), and the window never opens it:
+       an orphan fork that shows up in the list at the next refresh.
+     - `readStored` keeps paging after the bound, on a lease that `onHistoryLease` has given back already: up to
+       `PAGES_MAX` (10 000) pages nobody reads.
+     - A truncate that times out on `history.truncate` closes the handle, while the call may still land in the
+       runtime. The reload then shows the history cut or not, which the design accepts for a failed call.
+   - Proposal: pass an "expired" flag (or an `AbortSignal`) into `work`, so that `readStored` stops paging and
+     `fork` names a late fork in a log line (or deletes it). The truncate case needs nothing more.
+7. **A close (not a delete) during a turn leaves the turn running in the runtime.**
+   - Where: `main.mjs` `sessions:close` (it cancels only a keeper turn, `e?.keeping`, without waiting), and
+     `SdkSession.close`.
+   - Analysis: the SDK's `disconnect()` is `session.detach`, which keeps a turn running for a later resume. ACP's
+     close stopped the process, and with it the turn. The fix round made only the delete wait for its cancel.
+   - Proposal: decide whether a close should stop the turn. If yes, the same bounded wait for the cancel as the
+     delete has, for a `turnRunning` session too. Not measured: what the runtime does with a detached turn.
+8. **The handle does not hold a prompt while `history.truncate` is under way.**
+   - Where: `SdkSession.truncate` and `prompt`.
+   - Analysis: after the second check the cut goes out at once, so nothing sneaks in before it. A prompt sent while
+     the call is under way goes out after it and is rejected by the close that follows, while the runtime may
+     already have taken it. No path of the app sends one: the window holds its queue while `historyOp` is set, and
+     the keeper now sees `historyBusy`.
+   - Proposal: none until a path that can send appears. Then a `#cutting` flag that the send chain waits on.
 
 ## D. Tests and housekeeping
 
@@ -173,14 +228,20 @@ What is open:
      - a stored list `STORED`.
    - Each was added next to the entries of its kind.
 2. **Main's handlers have no unit test.** Main cannot be loaded without Electron, so `main-sdk-backend.test.mjs`
-   reads its text. Three behaviours are checked only that way:
+   reads its text. These behaviours are checked only that way:
    - the clean-up after a truncate whose call failed;
-   - the cancel of a busy session before a delete;
-   - the fork's `{ cwd, name }`.
+   - the cancel of a busy session before a delete, and the bounded wait for it on an SDK handle;
+   - the fork's `{ cwd, name }`, and the `{ command }` of fork, delete and countFrom;
+   - `historyBusy` in `keeperFacts`, and the keeper's re-plan after `historyOp`.
+   - The orders test "a delete during a turn, in main's order" plays main's order on the fake; it is not main's
+     code.
 3. **Not verified on a real runtime:**
-   - `readPersistedEvents` over more than one page: the cursor's format (the double's is an index), and a
-     `cursorStatus` other than `ok`.
-   - `deleteSession` during a running turn (A2).
+   - `readPersistedEvents` over more than one page: the real cursor's format (the double's is an index), and a
+     `cursorStatus` of `expired` or anything else other than `ok`.
+   - What the runtime does on `session.detach` or `session.delete` while a turn runs. The fix waits for the cancel
+     first, but a cancel that does not land within 10 s still ends in a detach and a delete.
+   - A delete from another runtime process: a session open in a runtime of another command, or in a terminal
+     Copilot.
    - Whether a fork named by `sessions.fork({ name })` keeps that name after its first prompt, or gets Copilot's
      title. ACP set `user_named: true`.
    - Whether `history.truncate` ever answers `checkpointCleanupFailed`.
@@ -191,3 +252,11 @@ What is open:
    - The tracker's permission path with a real `write` request whose `fileEdits` name several files.
 4. **The relay link flow (`link`) was not tested on the SDK path.** It does not depend on the backend apart from
    the permission route of the relay's own tools, which `permission-route.mjs` and wave A's tests cover.
+5. **Gaps the review's seeded faults found in the tests.**
+   - No test catches dropping the `res.sessionId` check in `fork` (~1169): the double and the fake always answer
+     one. Proposal: an orders test whose `sessions.fork` answers `{}`.
+   - The first closed-handle check of `truncate` (now the first `#refuseCut()`) is redundant for the result: on a
+     closed handle the read runs and the second check throws the same "closed" error. No test can tell them apart,
+     except one that counts the reads.
+   - `sdk-backend-consumers.test.mjs` (line 72) asserts `Valid agents: "" (default), limited, open.`, which writes
+     the C3 quirk into the test. The fix of C3 must change that line.
