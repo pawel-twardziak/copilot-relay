@@ -620,9 +620,26 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     usage.refresh(handle.sessionId);
     return { sessionId: handle.sessionId, cwd, configOptions: entry.configOptions, entry };
   } catch (e) {
-    stopHandle(handle);
+    dropFailedStart(handle.sessionId, handle, relay);
     throw e;
   }
+}
+
+/** A start that failed: the session leaves `open` again and the handle is stopped. Over ACP the handle's kill()
+ *  also gave an `exit`, whose handler (attach) did this; an SDK handle's close() gives none. `relay`: the relay
+ *  client prepared for it, for a failure before attach(). */
+function dropFailedStart(sessionId, handle, relay = null) {
+  const entry = open.get(sessionId);
+  if (entry?.handle === handle) {
+    entry.relay?.stop();
+    open.delete(sessionId);
+    keeper.closed(sessionId);
+    dropReopenCards(sessionId);
+    dropLinkCards(sessionId);
+    usage.forget(sessionId);
+    tracker.closed(sessionId);
+  } else relay?.stop();
+  stopHandle(handle);
 }
 
 handle("sessions:new", async (cwd, own = "", command = "") => {
@@ -682,13 +699,7 @@ async function openSession(sessionId, cwd) {
     if (open.get(sessionId) === entry) usage.refresh(sessionId);
     return { sessionId, cwd, configOptions: viewConfig(sessionId, res.configOptions) };
   } catch (e) {
-    entry.relay?.stop();
-    open.delete(sessionId);
-    keeper.closed(sessionId);
-    dropReopenCards(sessionId);
-    dropLinkCards(sessionId);
-    usage.forget(sessionId);
-    stopHandle(handle);
+    dropFailedStart(sessionId, handle, relay);
     throw e;
   }
 }
@@ -1513,6 +1524,8 @@ handle("sessions:delete", async (sessionId) => {
   if (opening.has(sessionId)) return { refused: "This session is still opening. Try again when it has loaded." };
   if (historyBusy.has(sessionId)) return { refused: "Wait until the delete of a message has finished." };
   if (deleting.has(sessionId)) return { refused: "This session is already being deleted." };
+  // task 3.25: until the SDK backend's delete is built, refuse before anything is cancelled or closed
+  if (backend.unbuilt?.delete) return { refused: backend.unbuilt.delete };
   if (backend.lingering?.(sessionId)) return { refused: LINGERING };
   // an entry that isn't a plain session dir (a file, a link) can't be deleted here: say so before closing anything
   try {
