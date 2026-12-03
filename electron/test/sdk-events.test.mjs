@@ -8,6 +8,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { CANCELLED_TEXT, commandsUpdate, createTranslator, planUpdate } from "../backend/sdk-events.mjs";
+import { createReplayFilter, isKeepAlive, keepAliveText } from "../cache-keeper.mjs";
 import { createChainState } from "../fallback.mjs";
 import { createRepoTracker, editPaths } from "../repo-track.mjs";
 import { TURN_CONTENT, UPDATE_KINDS } from "../session-updates.mjs";
@@ -697,4 +698,124 @@ test("an event that makes the translator throw becomes an error signal, and the 
   assert.deepEqual(out.updates, []);
   assert.deepEqual(out.signals.map((s) => [s.type, s.error.message, s.event === bad]), [["error", "odd shape", true]]);
   assert.deepEqual(t.push({ type: "assistant.message", data: { messageId: "m", content: "ok" } }).updates.map(brief), [[AGENT, "ok", "m", null]]);
+});
+
+/**
+ * What `session.getEvents()` returns for a session after a resume (spec, sections 3.6 and 8): the live events without
+ * the ephemeral ones, without the two bookkeeping types and without the live-only `system.message` events (only the
+ * first turn's is stored), plus the `session.resume` of this open.
+ */
+function storedHistory(events) {
+  let systemMessages = 0;
+  const kept = events.filter((e) => {
+    if (e.ephemeral || e.type === "session.tool_baseline" || e.type === "session.usage_record") return false;
+    return e.type !== "system.message" || systemMessages++ === 0;
+  });
+  return [...kept, { id: "resume", timestamp: "2026-12-03T00:00:00.000Z", parentId: null, type: "session.resume", data: { eventCount: kept.length } }];
+}
+
+/**
+ * What a run of updates shows, comparable between a live run and its replay: the chunks of one message joined, a
+ * thought by its text alone (live its id is the reasoning id, in a replay the message id plus ":reasoning"; live text
+ * ends with a blank line the stored one lacks), every tool by its fields after the last update, at the place of its
+ * first one. Left out: in_progress (the tool's end replaces it), the cancellation line (an ephemeral event).
+ */
+function shown(updates) {
+  const out = [];
+  const tools = new Map();
+  for (const u of turnContent(updates)) {
+    if (isTool(u)) {
+      if (u.status === "in_progress") continue;
+      if (!tools.has(u.toolCallId)) {
+        const t = { tool: u.toolCallId };
+        tools.set(u.toolCallId, t);
+        out.push(t);
+      }
+      const t = tools.get(u.toolCallId);
+      for (const [k, v] of Object.entries(u)) if (k !== "sessionUpdate" && v != null) t[k] = v;
+      continue;
+    }
+    if (u.content?.text === CANCELLED_TEXT) continue;
+    const [kind, text, messageId, who] = brief(u);
+    const id = kind === THOUGHT ? "thought" : messageId;
+    const last = out.at(-1);
+    if (last?.kind === kind && last.owner === who && last.id === id && id != null) last.text += text;
+    else out.push({ kind, owner: who, id, text });
+  }
+  for (const x of out) if (typeof x.text === "string") x.text = x.text.trimEnd();
+  return out;
+}
+
+describe("3.6 history replay", () => {
+  test("turn: the stored history replays as the user's message and the whole answer with its id", () => {
+    const { updates, signals } = run(storedHistory(load("turn")), { replay: true });
+    assert.deepEqual(updates.map(brief), [
+      [USER, "Reply with exactly: PROBE-OK. Do not use any tools.", null, null],
+      [AGENT, "PROBE-OK.", "c02f502c-546a-4bb0-8cc5-d40bc6c2fcc4", null],
+    ]);
+    assert.deepEqual(signals, []);
+  });
+
+  test("tools-edit-claude: a stored message's reasoning is one thought before it, with the message id plus :reasoning; tools come as a call and its end", () => {
+    const { updates } = run(storedHistory(load("tools-edit-claude")), { replay: true });
+    const view = "toolu_011jurYQtniZwZMMw8gTQ5za";
+    const at = updates.findIndex((u) => u.toolCallId === view);
+    const thought = updates[at - 1];
+    assert.deepEqual([thought.sessionUpdate, thought.messageId, owner(thought)], [THOUGHT, "641564b4-b8f2-4887-bde2-faea8f56aacb:reasoning", null]);
+    assert.match(thought.content.text, /^I'm checking whether the system reminder/);
+    assert.deepEqual(updates.filter((u) => u.toolCallId === view).map((u) => u.status), ["pending", "completed"]);
+    assert.ok(!updates.some((u) => u.status === "in_progress"), "no in_progress in a replay");
+    assert.ok(updates.every((u) => TURN_CONTENT.has(u.sessionUpdate)), "no session state in a replay");
+  });
+
+  // every live fixture: the replay shows what the live run showed, except what was never stored
+  const NOT_STORED = {
+    // Stop and an interrupt cut a streamed answer: its deltas were shown, its message was never stored
+    abort: ["dbd83f99-462e-44c0-bacc-3f5c6dc1e84e"],
+    "interrupt-queued": ["255626d0-140f-4fae-b7d3-c37dfce64a40"],
+  };
+  const names = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => f.replace(/\.jsonl$/, ""));
+  for (const name of names) {
+    test(`${name}: the replay of the stored history shows what the live run showed`, () => {
+      const events = load(name);
+      const live = shown(run(events).updates);
+      const replayed = shown(run(storedHistory(events), { replay: true }).updates);
+      const lost = NOT_STORED[name] ?? [];
+      for (const id of lost) assert.ok(live.some((x) => x.id === id), `${name}: ${id} is not in the live run`);
+      assert.deepEqual(replayed, live.filter((x) => !lost.includes(x.id)));
+    });
+  }
+
+  test("permission-abort: a tool whose request was cancelled has no end in the history and stays pending for the window to settle", () => {
+    const events = load("permission-abort");
+    const asked = events.filter((e) => e.type === "permission.requested").at(-1).data.permissionRequest.toolCallId;
+    const mine = run(storedHistory(events), { replay: true }).updates.filter((u) => u.toolCallId === asked);
+    assert.deepEqual(mine.map((u) => [u.sessionUpdate, u.status]), [["tool_call", "pending"]]);
+  });
+
+  test("error: a stored session.error is not shown", () => {
+    assert.deepEqual(run(storedHistory(load("error")), { replay: true }).updates, []);
+  });
+
+  test("consumers: replayed sub-agents group in activity as live ones do", () => {
+    const sync = routeAll(run(storedHistory(load("subagents")), { replay: true }).updates, { replaying: true }).groups;
+    assert.deepEqual(sync.map((g) => [g.mode, g.agentId, g.status, g.lastText]), [["sync", "03984f13-54bd-4eab-8005-2a166ebef086", "completed", "3"]]);
+    const background = routeAll(run(storedHistory(load("subagents-background")), { replay: true }).updates, { replaying: true }).groups;
+    assert.deepEqual(background.map((g) => [g.mode, g.agentId, g.status]), [["background", "2265b289-c9cc-4654-afe8-a6e76e558ea5", "completed"]]);
+  });
+
+  test("consumers: main's replay filter drops a keeper ping's turn from a replayed history", () => {
+    const ping = keepAliveText();
+    assert.ok(isKeepAlive(ping));
+    const history = [
+      { type: "user.message", data: { content: "real question", messageId: "u1" } },
+      { type: "assistant.message", data: { messageId: "m1", content: "real answer" } },
+      { type: "user.message", data: { content: ping, messageId: "u2" } },
+      { type: "assistant.message", data: { messageId: "m2", content: "." } },
+      { type: "user.message", data: { content: "next", messageId: "u3" } },
+    ];
+    const filter = createReplayFilter();
+    const passed = run(history, { replay: true }).updates.filter((u) => filter.pass(u));
+    assert.deepEqual(passed.map((u) => u.content.text), ["real question", "real answer", "next"]);
+  });
 });

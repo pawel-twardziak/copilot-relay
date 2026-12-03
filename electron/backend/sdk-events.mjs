@@ -82,7 +82,10 @@ function taskInput(args) {
 }
 
 /**
- * `replay`: the events are a stored history (`session.getEvents()` after a resume), not a live stream.
+ * `replay`: the events are a stored history (`session.getEvents()` after a resume, section 3.6), not a live stream.
+ * The same rules hold, in the history's order; a replay differs only where the history does: a message's
+ * reasoningText is its thought, no tool is marked running, and it gives no session state and no signals (the backend
+ * sends the current state once after it). A tool without an end in the history stays pending for the window to settle.
  * `push(event)` returns `{ updates, signals }`; an event the translator does not know gives neither.
  */
 export function createTranslator({ replay = false } = {}) {
