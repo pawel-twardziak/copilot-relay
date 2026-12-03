@@ -476,7 +476,8 @@ describe("a switch queued during a turn (deferred)", () => {
     const p = { params: { modelId: "gpt-6-luna", contextTier: "long_context" }, count: 2 };
     assert.deepEqual(pendingSeen(p, sdkChange()), { params: p.params, count: 1 });
     assert.equal(pendingSeen({ ...p, count: 1 }, sdkChange({ newModel: "anything" })), null, "no field is compared");
-    for (const e of [sdkChange({ source: "startup" }), { ...sdkChange(), agentId: "a" }, { ...sdkChange(), checkpoint: true }, { type: "assistant.idle", data: {} }, undefined]) {
+    const other = { type: "session.mode_changed", data: { source: "sdk", newMode: "plan" } }; // another event that says "sdk"
+    for (const e of [sdkChange({ source: "startup" }), { ...sdkChange(), agentId: "a" }, { ...sdkChange(), checkpoint: true }, { type: "assistant.idle", data: {} }, other, undefined]) {
       assert.equal(pendingSeen(p, e), p, JSON.stringify(e));
     }
     assert.equal(pendingSeen(null, sdkChange()), null);
@@ -491,9 +492,16 @@ describe("a switch queued during a turn (deferred)", () => {
     const effort = byId(options, "reasoning_effort");
     assert.deepEqual(values(effort), ["low", "medium", "high", "xhigh"], "the coming model's efforts");
     assert.equal(effort.currentValue, "high");
-    // no queued effort: that model's default, not the live effort of the other model
+    // no queued effort: the runtime carries the live effort over (spec6.log H), when the coming model lists it
     const noEffort = buildConfigOptions(base({ pending: { params: { modelId: "gpt-6-luna" }, count: 1 } }));
-    assert.equal(byId(noEffort, "reasoning_effort").currentValue, "medium");
+    assert.equal(byId(noEffort, "reasoning_effort").currentValue, "low");
+    // the live effort ("none") is not one of the coming model's: its default
+    const current = { modelId: "claude-haiku-5.5", reasoningEffort: "none", contextTier: "default" };
+    const unlisted = buildConfigOptions(base({ current, pending: { params: { modelId: "gpt-6-luna" }, count: 1 } }));
+    assert.equal(byId(unlisted, "reasoning_effort").currentValue, "medium");
+    // only a tier is queued (the same model): the live effort stays
+    const tierOnly = buildConfigOptions(base({ pending: { params: { modelId: "claude-haiku-5.5", contextTier: "long_context" }, count: 1 } }));
+    assert.equal(byId(tierOnly, "reasoning_effort").currentValue, "low");
     // without pending nothing changes
     assert.equal(byId(buildConfigOptions(base({ pending: null })), "model").currentValue, "claude-haiku-5.5");
     assert.equal(byId(buildConfigOptions(base({ pending: { params: {}, count: 1 } })), "reasoning_effort").currentValue, "low");

@@ -117,7 +117,10 @@ export function buildConfigOptions(s = {}) {
 
   const efforts = (Array.isArray(model?.supportedReasoningEfforts) ? model.supportedReasoningEfforts : []).filter(isString);
   if (efforts.length) {
-    const shown = queued ? queued.reasoningEffort : s.current?.reasoningEffort;
+    // a queued switch that names no effort: the runtime carries the live one over to the coming model (spec6.log,
+    // H: "low" stayed on the new model), so that is what the session will have, when that model lists it
+    const live = s.current?.reasoningEffort;
+    const shown = queued ? (queued.reasoningEffort ?? (efforts.includes(live) ? live : null)) : live;
     const effort = (isString(shown) && shown ? shown : null) ?? model.defaultReasoningEffort ?? efforts[0];
     out.push(select("reasoning_effort", "Reasoning Effort", "thought_level", effort, efforts.map((e) => ({ value: e, name: e }))));
   }
@@ -169,18 +172,19 @@ function permissionValue(mode) {
   return PERMISSIONS.find(([, , sdk]) => sdk === mode)?.[0] ?? mode;
 }
 
+/** The parameters of a pending switch ({ params, count }), or null. The flat shape of an earlier draft
+ *  ({ modelId, … } without `params`) is not read: it counts as nothing pending. */
+function pendingParams(pending) {
+  const p = pending?.params;
+  return p && typeof p === "object" && isString(p.modelId) && p.modelId ? p : null;
+}
+
 /**
  * The base of a switch: the parameters of the switch still queued (`state.pending`), else the live state. A
  * deferred switch is resolved against the state at the moment of the CALL, and the fields it leaves out are applied
  * at the drain with the values of that moment (spec6b.log: an effort switch queued after a tier switch put the old
  * tier back). So every switchTo names everything the app wants, on top of what is still queued.
  */
-/** The parameters of a pending switch ({ params, count }), or null. */
-function pendingParams(pending) {
-  const p = pending?.params;
-  return p && typeof p === "object" && isString(p.modelId) && p.modelId ? p : null;
-}
-
 function switchBase(state) {
   const s = state && typeof state === "object" ? state : {};
   const p = pendingParams(s.pending);
@@ -268,7 +272,12 @@ const SWITCH_FIELDS = ["modelId", "reasoningEffort", "contextTier"];
  * - after every root session event: `pending = pendingSeen(pending, event)`;
  * - when the call throws: `pending = null` (nothing was queued that it knows of);
  * - at the root `assistant.idle` with `pending` still set (a switch that did not drain): sends `params` once more
- *   as a switchTo (with requireAvailable; idle, it applies at once), then sets `pending = null`.
+ *   as a switchTo (with requireAvailable) and sets `pending = pendingAfter(null, thatCall, itsAnswer)`: null when
+ *   it applied or failed, and tracked again when a new turn had started and the answer is deferred once more
+ *   (`null` when the resend throws).
+ * Known limits: a `source: "sdk"` change made by another SDK client of the session is counted as a drain; and a
+ * drain that arrives after an applied answer ended `pending` would be counted against the next queue (only if an
+ * answer could overtake events sent before it).
  */
 
 /** `pending` after a call and its result. A model.switchTo answered `deferred: true` puts its parameters over the
