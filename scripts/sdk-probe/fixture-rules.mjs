@@ -65,14 +65,18 @@ export const STREAMS = {
   "assistant.reasoning_delta": ["reasoningId", "deltaContent"],
   "assistant.tool_call_delta": ["toolCallId", "inputDelta"],
 };
+/** The stream an event is a piece of (one type, one agent, one id), or null when it is not a piece of a stream. */
+export function streamOf(e) {
+  const keys = STREAMS[e?.type];
+  if (!keys || typeof e.data?.[keys[1]] !== "string") return null;
+  return `${e.type} ${e.agentId ?? ""} ${e.data[keys[0]] ?? ""}`;
+}
 /** The joined texts of the streams of a list of events. */
 export function joinedStreams(events) {
   const groups = new Map();
   for (const e of events) {
-    const keys = STREAMS[e?.type];
-    if (!keys || typeof e.data?.[keys[1]] !== "string") continue;
-    const id = `${e.type} ${e.agentId ?? ""} ${e.data[keys[0]] ?? ""}`;
-    groups.set(id, (groups.get(id) ?? "") + e.data[keys[1]]);
+    const id = streamOf(e);
+    if (id !== null) groups.set(id, (groups.get(id) ?? "") + e.data[STREAMS[e.type][1]]);
   }
   return [...groups.values()];
 }

@@ -71,7 +71,7 @@ test fixtures and **must not leave the machine as they are**. Keep them under `r
 `--out` somewhere else nothing keeps them out of a commit.
 
 `node make-fixtures.mjs results/<time> [--only a,b] [--out <dir>] [--name raw=fixture] [--login <copilot login>]
-[--repo <owner>/<name>|none] [--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
+[--repo <owner>/<name>,...|none] [--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
 
 - It drops what the app never reads and what is Copilot's own text, removes quota snapshots and the service's
   request ids, writes the home folder as `~` (also where a streamed answer, thought or tool argument cut the path
@@ -81,8 +81,9 @@ test fixtures and **must not leave the machine as they are**. Keep them under `r
   an e-mail address. `--deny` adds words: on a company PC add the organisation and the repository name. It stops
   when the CLI's config file gives no Copilot login (no file, another `COPILOT_HOME`, a login by token) and
   `--login` did not name one, and when the folder the probe ran in (`report.json`, `meta.cwd`) is not on this
-  machine: its repository's owner and name are then given with `--repo <owner>/<name>` (`--repo none` when it
-  had no `origin`).
+  machine (or was removed): its repository's owner and name are then given with `--repo <owner>/<name>`, several
+  with commas (`--repo none` when it had no `origin`). A folder that can be read is looked at in any case. The
+  deny words and the secret shapes are also looked for in the joined text of every stream.
 - Two raw files that give the same fixture (the same scenario in two results folders) are refused: name one
   folder, or choose with `--only`. An `--only` name that no raw file gives is refused too.
 - A raw file without a fixture name is listed and skipped; `--name <raw>=<fixture>` names it, or gives a second

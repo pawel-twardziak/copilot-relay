@@ -1404,7 +1404,7 @@ export const migrationScenarios = [
         s.check("… a user.message for the failed prompt", null, s.data.userMessages ? `${s.data.userMessages} recorded` : "none: the prompt never became a message of the conversation");
         s.saveEvents("turn-error", w);
         // the session must still work with a real model
-        const back = await attempt("switchTo back", () => session.rpc.model.switchTo({ modelId: (before.ok && before.value?.modelId) || G.opt.model || "auto" }));
+        const back = await attempt("switchTo back", () => session.rpc.model.switchTo({ modelId: (before.ok && before.result?.modelId) || G.opt.model || "auto" }));
         const r = back.ok ? await turn(session, w, "Reply with exactly: BACK. Do not use any tools.").catch((e) => ({ text: "", error: cleanText(e.message, 200) })) : { text: "", error: back.error };
         s.check("The session answers again after a switch to a model that exists", has(r.text, "BACK"), r.error ?? head(r.text, 60));
       } finally {

@@ -3,7 +3,7 @@
 // test fixtures for the app's SDK event translator: electron/test/fixtures/sdk/events/<name>.jsonl.
 //
 //   node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture]
-//                                           [--login <copilot login>] [--repo <owner>/<name>|none] [--deny word,word]
+//                                           [--login <copilot login>] [--repo <owner>/<name>,...|none] [--deny word,word]
 //
 // A fixture line is the event envelope as the SDK delivered it ({ id, timestamp, parentId, type, data, agentId?,
 // ephemeral? }), with these changes (the lists are in fixture-rules.mjs):
@@ -29,7 +29,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { CONTEXT, CONTEXT_KEPT, CONTEXT_OTHER, DROP_KEYS, REQUEST_ID_IN_TEXT, SECRETS, SERVICE_ID, SERVICE_ID_KEYS, SERVICE_ID_TEXT, STREAMS, dropsData } from "./fixture-rules.mjs";
+import { CONTEXT, CONTEXT_KEPT, CONTEXT_OTHER, DROP_KEYS, REQUEST_ID_IN_TEXT, SECRETS, SERVICE_ID, SERVICE_ID_KEYS, SERVICE_ID_TEXT, STREAMS, dropsData, joinedStreams, streamOf } from "./fixture-rules.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { values: opt, positionals } = parseArgs({
@@ -40,7 +40,7 @@ const stop = (message, code = 2) => {
   console.error(message);
   process.exit(code);
 };
-if (!positionals.length) stop("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture] [--login <copilot login>] [--repo <owner>/<name>|none] [--deny word,word]");
+if (!positionals.length) stop("usage: node make-fixtures.mjs <results dir>... [--out <dir>] [--only a,b] [--name raw=fixture] [--login <copilot login>] [--repo <owner>/<name>,...|none] [--deny word,word]");
 const outDir = path.resolve(opt.out ?? path.join(here, "..", "..", "electron", "test", "fixtures", "sdk", "events"));
 const only = opt.only ? new Set(opt.only.split(",").map((x) => x.trim()).filter(Boolean)) : null;
 
@@ -97,9 +97,8 @@ const HOME = homePattern();
 function cleanStreams(events) {
   const groups = new Map();
   for (const e of events) {
-    const keys = STREAMS[e?.type];
-    if (!keys || typeof e.data?.[keys[1]] !== "string") continue;
-    const id = `${e.type} ${e.agentId ?? ""} ${e.data[keys[0]] ?? ""}`;
+    const id = streamOf(e);
+    if (id === null) continue;
     if (!groups.has(id)) groups.set(id, []);
     groups.get(id).push(e);
   }
@@ -262,17 +261,19 @@ function denyWords(resultDirs) {
   const other = (repo) => {
     if (repo && (repo.owner !== own?.owner || repo.name !== own?.name)) words.push(repo.owner, repo.name);
   };
-  if (opt.repo && opt.repo !== "none") {
-    const m = /^([^/\s]+)\/([^/\s]+)$/.exec(opt.repo.trim());
-    if (!m) stop(`--repo ${opt.repo}: expected <owner>/<name>, or none`);
-    other({ owner: m[1], name: m[2] });
+  // --repo adds to what the folders themselves tell; it never replaces a folder that can be read
+  if (opt.repo && opt.repo.trim() !== "none") {
+    for (const one of opt.repo.split(",")) {
+      const m = /^([^/\s]+)\/([^/\s]+?)(?:\.git)?$/.exec(one.trim());
+      if (!m) stop(`--repo ${opt.repo}: expected <owner>/<name> (several with commas), or none`);
+      other({ owner: m[1], name: m[2] });
+    }
   }
   for (const dir of resultDirs) {
-    if (opt.repo) break; // named by hand
     const cwd = probeCwd(dir);
-    if (!cwd)
-      stop(`${dir}: the folder the probe ran in cannot be found from report.json, so the owner and the name of its repository would not be noticed in a fixture.\nName the repository yourself: --repo <owner>/<name>, or --repo none when that folder had no origin.`);
-    other(origin(cwd));
+    if (cwd) other(origin(cwd));
+    else if (!opt.repo)
+      stop(`${dir}: the folder the probe ran in cannot be found from report.json (another machine, or the folder was removed), so the owner and the name of its repository would not be noticed in a fixture.\nName the repository yourself: --repo <owner>/<name>, or --repo none when that folder had no origin.`);
   }
   return [...new Set(words.map((x) => String(x ?? "").trim().toLowerCase()).filter((x) => x.length > 2))];
 }
@@ -280,14 +281,17 @@ const resultDirs = positionals.map((d) => path.resolve(d));
 const deny = denyWords(resultDirs);
 const SHAPES = [...SECRETS, SERVICE_ID];
 
-/** What must not be in a fixture and still is. The finding is described, never printed. */
-function problems(text) {
+/** What must not be in a fixture and still is: in the file's text, and in the joined text of every stream of its
+ *  events (a word or a token cut between two pieces is in no line). The finding is described, never printed. */
+function problems(text, events) {
   const out = [];
-  const lower = text.toLowerCase();
-  for (const word of deny) if (lower.includes(word)) out.push(`contains a denied word (${word.length} characters, starts with "${word.slice(0, 2)}")`);
-  for (const re of SHAPES) {
-    const m = re.exec(text);
-    if (m) out.push(`matches ${re} (${m[0].length} characters, starts with "${m[0].slice(0, 6)}")`);
+  for (const [where, one] of [["", text], ...joinedStreams(events).map((joined) => [" (in a streamed text)", joined])]) {
+    const lower = one.toLowerCase();
+    for (const word of deny) if (lower.includes(word)) out.push(`contains a denied word${where} (${word.length} characters, starts with "${word.slice(0, 2)}")`);
+    for (const re of SHAPES) {
+      const m = re.exec(one);
+      if (m) out.push(`matches ${re}${where} (${m[0].length} characters, starts with "${m[0].slice(0, 6)}")`);
+    }
   }
   return out;
 }
@@ -322,16 +326,17 @@ for (const dir of resultDirs) {
       if (e && typeof e === "object") events.push(e);
     });
     cleanStreams(events);
-    const lines = [];
+    const kept = [];
     const types = {};
     for (const e of events) {
       const type = String(e.type ?? "");
       types[type] = (types[type] ?? 0) + 1;
       if (THINNED.has(type) && types[type] > KEEP_THINNED) continue;
-      lines.push(JSON.stringify(dropsData(type) ? { ...e, data: { _dropped: true } } : cleaner(e)));
+      kept.push(dropsData(type) ? { ...e, data: { _dropped: true } } : cleaner(e));
     }
+    const lines = kept.map((e) => JSON.stringify(e));
     const text = `${lines.join("\n")}\n`;
-    const found = [...new Set(problems(text))];
+    const found = [...new Set(problems(text, kept))];
     if (found.length) refused.push(`${name}: ${found.join("; ")}`);
     made.set(name, { source, text, note: `${name.padEnd(22)} ${String(lines.length).padStart(5)} events, ${(text.length / 1024).toFixed(0).padStart(5)} KB, ${Object.keys(types).length} types  (${source})` });
   }
