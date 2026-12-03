@@ -103,6 +103,8 @@ describe("request kinds from the fixtures", () => {
     assert.deepEqual(ids(decided.card), ONCE_REJECT);
     const offered = structuredClone(event);
     offered.data.permissionRequest.canOfferSessionApproval = true;
+    assert.equal(decide(offered, { start }).approval, null, "the prompt still says no");
+    offered.data.promptRequest.canOfferSessionApproval = true;
     assert.deepEqual(decide(offered, { start }).approval, { kind: "commands", commandIdentifiers: ["Get-ChildItem", "Measure-Object"] });
     const del = only("tools-edit-claude", "shell").find((r) => r.event.data.permissionRequest.intention === "Delete new.txt");
     // tools-edit-claude: Copilot offers no session approval for deleting a file with Remove-Item
