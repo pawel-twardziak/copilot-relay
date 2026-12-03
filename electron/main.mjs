@@ -42,6 +42,15 @@ import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+
+// A UI-check run (scripts/ui-check/driver.mjs sets COPILOT_RELAY_UI_CHECK=1 on Windows; a packaged app never reads
+// it). The checks run on the user's own desktop while they work, so the window must not take the focus or cover
+// anything (see createWindow), and notifications only go to the log (see notification). Off the screen Chromium
+// counts the window as occluded and stops drawing it (requestAnimationFrame never fires): the switch, set before the
+// app is ready (so before the first await), keeps it drawing.
+const UI_CHECK = !app.isPackaged && process.env.COPILOT_RELAY_UI_CHECK === "1";
+if (UI_CHECK) app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
+
 let win = null;
 let scheduler = null;
 const open = new Map(); // sessionId -> { handle, cwd, relay, configOptions (the handle's), chain, parentSessionId?, reported?, adopted?, replaying? }
@@ -1994,9 +2003,10 @@ function startScheduler() {
     onRunFinished: (run, job, notify) => {
       const payload = { jobId: job.id, runId: run.id, status: run.status };
       sendToWindow("jobs:runFinished", payload);
-      if (!notify || !Notification.isSupported()) return;
+      if (!notify) return;
       const icon = JOB_ICONS[run.status] ?? "✗";
-      const n = new Notification({ title: `${icon} ${job.name}`, body: run.summary });
+      const n = notification({ title: `${icon} ${job.name}`, body: run.summary });
+      if (!n) return;
       jobNotifications.add(n);
       n.on("click", () => {
         jobNotifications.delete(n);
@@ -2020,6 +2030,12 @@ handle("jobs:previewSchedule", (expr) => scheduleInfo(expr, new Date(), 3));
 
 // ---------- window ----------
 
+// A UI-check run's window (UI_CHECK): shown without being activated, off every screen, never focusable (nothing can
+// activate it later either) and without a taskbar button; its page is drawn and its timers run at full pace all the
+// same (backgroundThrottling, and the switch at UI_CHECK). The page itself is the same: the driver sets its size and
+// makes it act as a focused one over the DevTools protocol.
+const UI_CHECK_WINDOW = { show: false, x: -10000, y: -10000, focusable: false, skipTaskbar: true };
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1280,
@@ -2030,13 +2046,16 @@ function createWindow() {
     backgroundColor: "#0d1117",
     autoHideMenuBar: true,
     icon: path.join(here, "build", "icon.png"), // window/taskbar icon on Windows and Linux (macOS uses the bundle icon)
+    ...(UI_CHECK ? UI_CHECK_WINDOW : {}),
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      ...(UI_CHECK ? { backgroundThrottling: false } : {}),
     },
   });
+  if (UI_CHECK) win.showInactive();
   // The renderer handles link clicks (it knows the session folder) through open:link. These are the fallback for
   // anything that still tries to navigate: web links use the same allowlist, everything else is blocked.
   // no zoom of the whole window (pinch, Ctrl+wheel): the renderer scales only the chat text
@@ -2116,8 +2135,17 @@ async function confirmedReload(reload) {
 
 function notifyIfUnfocused(title, body) {
   if (win && !win.isDestroyed() && win.isFocused()) return;
-  if (!Notification.isSupported()) return;
-  new Notification({ title, body }).show();
+  notification({ title, body })?.show();
+}
+
+/** A system notification, not shown yet; null where there is none. In a UI-check run only a line in the log: the
+ *  checks show nothing on the user's desktop. */
+function notification(options) {
+  if (UI_CHECK) {
+    console.info(`[ui-check] notification not shown: ${options.title} | ${options.body}`);
+    return null;
+  }
+  return Notification.isSupported() ? new Notification(options) : null;
 }
 
 // The Copilot CLI of the quota query: quitting waits for it to be gone. Every killAll() adds its stopAll() to the
