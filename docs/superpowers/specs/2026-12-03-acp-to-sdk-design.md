@@ -201,7 +201,9 @@ behind the `permission` event; section 5 says where each lives on the SDK path.
 `{ updates: [], signals: [] }`, `replaying(on)`, `tool(toolCallId)` (what a tool call's start event said: its
 name, owner and MCP source) and `start(toolCallId)` (the same in the shape of the start event, `{ agentId, data: {
 toolCallId, toolName, mcpServerName, mcpConfigSource, mcpToolName } }`, which is what `decide` of section 5
-reads; no arguments are kept). It is pure and holds only the small state named below, so it runs on
+reads; no arguments are kept). The backend gives every live event to the turn rules (section 3.5 also reads events that carry no `turn`
+signal, such as a `tool.execution_start` of a turn the app did not start); the signals are for its other
+duties. It is pure and holds only the small state named below, so it runs on
 the fixture files of task 0.2.
 
 - **One translator per handle**, for its whole life: the replay and the live events share its state, so an event
@@ -548,12 +550,19 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   ask the user (`exit_plan_mode` was never called without a handler **[run]**), and the SDK itself answers "no" to
   a request to switch models after a rate limit **[types]**. That is what ACP sessions do today. Questions from
   the agent, the plan-exit card and the automatic model switch are tasks 4.4, 4.5 and a new candidate in 4.7.
-- `createSession`: `client.createSession(options)`. Events that arrive before it resolves are held (A10) and
-  emitted by `start()`.
+- `createSession`: `client.createSession(options)`, bounded by the start timeout (ACP's `session/new` had no
+  bound). Events that arrive before it resolves are held (A10) and emitted by `start()`.
 - `openSession`: `client.rpc.sessions.checkInUse({ sessionIds: [id] })` first; when the session is in use the
   handle emits a `notice` ("This session is also open in another Copilot. Changes made there are not shown here.")
   and the open goes on **[owner]**: today nothing prevents it either, and a session held through ACP is not even
-  reported **[run]**. Then `client.resumeSession(id, options)`.
+  reported **[run]**. The check only warns, so it may not hold an open up: it is given 5 s, and a check that
+  fails or does not answer is skipped without the notice. Then `client.resumeSession(id, options)`.
+- **Live events during an open** are held and handed out after `start()` has resolved (in a later task of the
+  event loop, so main has ended its replay state and sent `session:replayed` first), in order. One that the
+  replay already showed (the same event id) is not shown again; its signals still run. A resume and the read of
+  the history are not bounded, as `session/load` was not.
+- A listener of the handle that throws must not stop the backend: the throw is logged, and the event's turn
+  rules and signals still run.
 - `listSessions`: `client.rpc.sessions.list({ source: "local" })`; an entry becomes `{ sessionId, cwd:
   context.cwd, title: name ?? summary ?? "", updatedAt: modifiedTime }`; entries without `context.cwd` are left out
   as today; `complete: true`. `client.listSessions()` is not used: it drops `name` **[run]**. Speed with hundreds
@@ -573,8 +582,10 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
 - `prompt()` sends with a new `clientTurnId` and through the session's send chain: one `send()` at a time
   (section 3.5).
 - `cancel()`: the prompts still queued in the send chain settle `"cancelled"`; wait for the `send()` that is
-  under way to answer or fail, 5 s at most (a send that answers or fails later is covered by the cut-off rule of
-  section 3.5); `await queue.clear()`, then
+  under way to answer or fail, 5 s at most (a send that fails later is covered by the cut-off rule of
+  section 3.5; one that has not answered when the wait ends is given up: its prompt settles `"cancelled"`, a
+  late answer is ignored, and if the runtime runs the message after all, it is a turn of another client);
+  `await queue.clear()`, then
   `session.abort()`. The prompts that were still waiting settle `"cancelled"` when `clear()` has answered, the
   running one by the abort (section 3.5). Open permission requests
   are cancelled by the runtime itself **[run]**; the backend drops its cards' entries when `permission.completed`
@@ -728,7 +739,9 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   handle of that runtime. A call that fails with a lost connection while the process still lives is treated the
   same way after the lease confirms the client is unusable.
 - `session.shutdown { shutdownType: "error" }` on a live session emits `exit` with `errorReason` as `stderr`
-  **[types]**.
+  **[types]**; the backend disconnects the session and releases its lease.
+- A session whose runtime ended while its create or resume was still in flight is not handed out: the call
+  fails with the end's text.
 - Quit: `stopAll()` as today.
 
 ---
