@@ -503,6 +503,8 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
+  // a line for the session's log from the backend (the ACP backend sends none)
+  handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
   handle.on("permission", ({ reqId, toolCall, options }) => {
     // in a keeper turn: refused at once, no card and no notification, and the turn is stopped
     const turn = entry.keeping;
