@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { NOT_FOUND, countFrom, cutAt, cutIndex, isUserMessage } from "../backend/history-cut.mjs";
+import { NOT_FOUND, completeSnapshot, countFrom, cutAt, cutIndex, isUserMessage } from "../backend/history-cut.mjs";
 import { keepAliveText } from "../cache-keeper.mjs";
 import * as acpHistory from "../history.mjs";
 
@@ -149,46 +149,125 @@ describe("sub-agent events are skipped (a fix of history.mjs, section 7)", () =>
   });
 });
 
-describe("injected messages, keep-alives, bookkeeping (hand-written events)", () => {
+describe("slash commands, injected messages, keep-alives, bookkeeping (hand-written events: no fixture has a skill)", () => {
+  // a slash command's skill.invoked is stored right before its user.message (design section 4.3)
   const session = () => [
-    ev("session.start", { sessionId: "s" }),
-    ev("user.message", { content: "/probe-greet hello there" }), // 1
-    ev("skill.invoked", { name: "probe-greet" }),
-    ev("user.message", { content: "hidden skill text", source: "skill-probe-greet" }), // 3 injected
-    ev("assistant.turn_start"),
-    ev("assistant.message", { content: "Hello!" }),
-    ev("user.message", { content: "keep going", isAutopilotContinuation: true }), // 6 injected
-    ev("assistant.message", { content: "Done." }),
-    ev("session.tool_baseline", {}), // bookkeeping, stored
-    ev("user.message", { content: keepAliveText() }), // 9 keep-alive
-    ev("assistant.message", { content: "." }),
-    ev("session.usage_record", {}),
-    ev("user.message", { content: '[from tester]\n[folder "C:/a b"]\nPlease review' }), // 12
-    ev("assistant.message", { content: "Reviewed." }),
+    ev("session.start", { sessionId: "s" }), // 0
+    ev("user.message", { content: "first question" }), // 1
+    ev("assistant.message", { content: "Answer one." }), // 2
+    ev("skill.invoked", { name: "probe-greet", path: "skills/probe-greet/SKILL.md", content: "Greet.", trigger: "user-invoked" }), // 3
+    ev("user.message", { content: "/probe-greet hello there" }), // 4
+    ev("user.message", { content: "hidden skill text", source: "skill-probe-greet" }), // 5 injected
+    ev("assistant.turn_start"), // 6
+    ev("skill.invoked", { name: "other", path: "p", content: "c", trigger: "agent-invoked" }), // 7 inside the turn
+    ev("assistant.message", { content: "Hello!" }), // 8
+    ev("user.message", { content: "keep going", isAutopilotContinuation: true }), // 9 injected
+    ev("assistant.message", { content: "Done." }), // 10
+    ev("session.tool_baseline", {}), // 11 bookkeeping, stored
+    ev("user.message", { content: keepAliveText() }), // 12 keep-alive
+    ev("assistant.message", { content: "." }), // 13
+    ev("session.usage_record", {}), // 14
+    ev("user.message", { content: '[from tester]\n[folder "C:/a b"]\nPlease review' }), // 15
+    ev("assistant.message", { content: "Reviewed." }), // 16
   ];
 
   test("only the user's own messages count", () => {
     const events = session();
-    assert.deepEqual(events.flatMap((e, i) => (isUserMessage(e) ? [i] : [])), [1, 12]);
-    assert.equal(countFrom(events, 0), 2);
+    assert.deepEqual(events.flatMap((e, i) => (isUserMessage(e) ? [i] : [])), [1, 4, 15]);
+    assert.equal(countFrom(events, 0), 3);
+  });
+
+  test("a cut before a command's message removes its skill.invoked too; the prefill is the message", () => {
+    const events = session();
+    const cut = cutAt(events, { ordinal: 2, text: "probe-greet", where: "beforeUser" });
+    assert.equal(cut.eventId, events[3].id);
+    assert.equal(cut.prefill, "/probe-greet hello there");
+    assert.equal(cut.removedUserMessages, 2);
+    assert.equal(acpHistory.cutIndex(events, { ordinal: 2, text: "probe-greet", where: "beforeUser" }), 4, "history.mjs leaves the skill behind");
+    // the reply before it ends before the skill as well: the kept history does not end with an orphan skill.invoked
+    assert.equal(cutAt(events, { ordinal: 1, text: "first", where: "afterReply" }).eventId, events[3].id);
+  });
+
+  test("a skill the agent invoked is not a command's: it stays with its turn", () => {
+    const events = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c", trigger: "agent-invoked" }), ev("user.message", { content: "b" })];
+    assert.equal(cutIndex(events, { ordinal: 2, text: "b", where: "beforeUser" }), 3);
+    const loaded = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c", trigger: "context-load" }), ev("user.message", { content: "b" })];
+    assert.equal(cutIndex(loaded, { ordinal: 2, text: "b", where: "beforeUser" }), 3);
+    // two skills in front of one message both go
+    const two = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c", trigger: "user-invoked" }), ev("skill.invoked", { name: "y", path: "p", content: "c", trigger: "user-invoked" }), ev("user.message", { content: "/x" })];
+    assert.equal(cutIndex(two, { ordinal: 2, text: "/x", where: "beforeUser" }), 2);
+    // a skill without a trigger is taken for a command's
+    const bare = [ev("session.start"), ev("user.message", { content: "a" }), ev("skill.invoked", { name: "x", path: "p", content: "c" }), ev("user.message", { content: "/x" })];
+    assert.equal(cutIndex(bare, { ordinal: 2, text: "/x", where: "beforeUser" }), 2);
   });
 
   test("an injected message neither counts nor ends the reply; a keep-alive ends it, as in history.mjs", () => {
     const events = session();
-    assert.equal(cutIndex(events, { ordinal: 1, text: "probe-greet", where: "afterReply" }), 9);
-    const cut = cutAt(events, { ordinal: 1, text: "probe-greet", where: "afterReply" });
-    assert.equal(cut.eventId, events[9].id);
+    assert.equal(cutIndex(events, { ordinal: 2, text: "probe-greet", where: "afterReply" }), 12);
+    const cut = cutAt(events, { ordinal: 2, text: "probe-greet", where: "afterReply" });
+    assert.equal(cut.eventId, events[12].id);
     assert.equal(cut.removedUserMessages, 1);
     assert.equal(cut.removedEvents, 5, "bookkeeping events count as events");
     // history.mjs counts the injected messages as the user's, and stops at the first of them
-    assert.equal(acpHistory.cutIndex(events, { ordinal: 1, text: "probe-greet", where: "afterReply" }), 3);
-    assert.equal(cutIndex(events, { ordinal: 2, text: "", where: "beforeUser" }), 12);
-    assert.equal(acpHistory.cutIndex(events, { ordinal: 2, text: "", where: "beforeUser" }), 3);
+    assert.equal(acpHistory.cutIndex(events, { ordinal: 2, text: "probe-greet", where: "afterReply" }), 5);
+    assert.equal(cutIndex(events, { ordinal: 3, text: "", where: "beforeUser" }), 15);
+    assert.equal(acpHistory.cutIndex(events, { ordinal: 3, text: "", where: "beforeUser" }), 5);
   });
 
   test("the prefill drops the relay's folder line and keeps [from …]", () => {
-    assert.equal(cutAt(session(), { ordinal: 2, text: "Please review", where: "beforeUser" }).prefill, "[from tester]\nPlease review");
-    assert.equal(cutAt(session(), { ordinal: 1, text: "probe-greet", where: "beforeUser" }).prefill, "/probe-greet hello there");
+    assert.equal(cutAt(session(), { ordinal: 3, text: "Please review", where: "beforeUser" }).prefill, "[from tester]\nPlease review");
+  });
+
+  test("a sub-agent's prompt without a source is skipped by its agentId alone", () => {
+    const events = [ev("session.start"), ev("user.message", { content: "root ask" }), ev("user.message", { content: "sub ask" }, { agentId: "a1" }), ev("assistant.message", { content: "x" })];
+    assert.equal(countFrom(events, 0), 1);
+    assert.throws(() => cutIndex(events, { ordinal: 2, text: "", where: "beforeUser" }), new RegExp(NOT_FOUND));
+    assert.equal(cutAt(events, { ordinal: 1, text: "root", where: "afterReply" }).eventId, null);
+  });
+
+  test("a text target matches with its whitespace folded", () => {
+    const events = [ev("session.start"), ev("user.message", { content: "one  two\nthree" }), ev("user.message", { content: "other" })];
+    assert.equal(cutIndex(events, { ordinal: 2, text: "one two   three", where: "beforeUser" }), 1);
+    assert.equal(cutIndex(events, { ordinal: 1, text: "  two\n\tthree ", where: "beforeUser" }), 1);
+  });
+});
+
+describe("history.mjs's guards", () => {
+  test("a list that does not start with session.start is refused", () => {
+    const events = [ev("user.message", { content: "hi" }), ev("assistant.message", { content: "x" })];
+    assert.throws(() => cutAt(events, { ordinal: 1, text: "hi", where: "beforeUser" }), /^Error: Unrecognized session history format \(no session\.start\)$/);
+    assert.throws(() => cutAt([ev("session.resume"), ...events], { ordinal: 1, text: "hi", where: "afterReply" }), /no session\.start/);
+  });
+
+  test("a cut never names the session's start", () => {
+    // with session.start first, the first message (and a command's skill before it) is at index 1 or later; the
+    // start-of-session guard of truncateSession stays in cutAt as the last line, unreachable after the check above
+    const events = [ev("session.start"), ev("user.message", { content: "hi" })];
+    assert.equal(cutAt(events, { ordinal: 1, text: "hi", where: "beforeUser" }).eventId, events[1].id);
+    const skillFirst = [ev("session.start"), ev("skill.invoked", { name: "x", path: "p", content: "c", trigger: "user-invoked" }), ev("user.message", { content: "/x" })];
+    assert.equal(cutAt(skillFirst, { ordinal: 1, text: "/x", where: "beforeUser" }).eventId, skillFirst[1].id);
+  });
+});
+
+describe("completeSnapshot: the pages of readPersistedEvents (EventsReadResult, hand-written)", () => {
+  const page = (events, over = {}) => ({ events, cursor: "c", hasMore: false, cursorStatus: "ok", ...over });
+
+  test("joins the pages in order", () => {
+    const a = [ev("session.start"), ev("user.message", { content: "hi" })];
+    const b = [ev("assistant.message", { content: "x" })];
+    assert.deepEqual(completeSnapshot([page(a, { hasMore: true }), page(b)]), [...a, ...b]);
+    assert.deepEqual(completeSnapshot([page([])]), []);
+  });
+
+  test("a snapshot that is not complete cannot be cut", () => {
+    const a = [ev("session.start"), ev("user.message", { content: "hi" })];
+    assert.throws(() => completeSnapshot([page(a, { hasMore: true })]), /not read to its end/);
+    assert.throws(() => completeSnapshot([page(a, { hasMore: undefined })]), /not read to its end/);
+    assert.throws(() => completeSnapshot([page(a, { hasMore: true }), page([], { cursorStatus: "expired" })]), /cursor expired/);
+    assert.throws(() => completeSnapshot([page(a, { cursorStatus: undefined })]), /cursor missing/);
+    assert.throws(() => completeSnapshot([page(undefined)]), /a page without events/);
+    assert.throws(() => completeSnapshot([]), /no page/);
+    assert.throws(() => completeSnapshot(undefined), /no page/);
   });
 });
 
