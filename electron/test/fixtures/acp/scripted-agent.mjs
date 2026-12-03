@@ -44,6 +44,8 @@
 // The scenario's optional setDelay: ms holds the answer of session/set_config_option back (a slow switch).
 // $SCRIPTED_LOG_FILE: every message this process read from the client (requests, notifications, answers to its
 // permission requests), in order, one JSON line { pid, message } each (pid: this process's, e.g. to see it end).
+// $SCRIPTED_PID_DIR: at start the process writes <pid>.json there, { pid, cwd }: the UI-check driver on Windows finds
+// the agents of its launch that way (it cannot read another process's environment or working folder; Linux has /proc).
 // Unknown arguments (--acp --stdio, the context tier…) are ignored.
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -58,6 +60,10 @@ const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentToo
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(process.argv.slice(2)) + "\n");
 // $SCRIPTED_ENV_FILE: the relay variables this process was started with, one JSON line per start
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
+if (process.env.SCRIPTED_PID_DIR) {
+  mkdirSync(process.env.SCRIPTED_PID_DIR, { recursive: true });
+  writeFileSync(path.join(process.env.SCRIPTED_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+}
 
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
