@@ -5,64 +5,90 @@
 // connection: a request { id, method, params } is answered with { id, result } or { id, error: { code, message } };
 // a session's event goes out as { method: "session.event", params: { sessionId, event } }. Answers and events of a
 // connection leave in the order they happen. The method names are the wire names of the real SDK ("session.create",
-// "session.model.switchTo", "sessions.list", …); a method it does not have is answered with code -32601 and
-// "Unhandled method <name>", as the real runtime does. The first request must be `connect` with the token of
+// "session.model.switchTo", "sessions.list", …). A method it does not have is answered with code -32601 and
+// "Unhandled method <name>"; a call that fails says "Request <method> failed with message: <why>" (code -32603), as
+// the real runtime's JSON-RPC layer words both. The first request must be `connect` with the token of
 // $COPILOT_CONNECTION_TOKEN (any token when that is not set).
 //
-// It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header) unchanged:
-// SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or (text, n) => steps), and the
-// options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE,
-// SCRIPTED_SESSION_ID and COPILOT_HOME mean what they mean there. The n-th send() of a session plays prompts[n].
+// It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header; the scenarios
+// are in ../scenarios/) unchanged: SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or
+// (text, n) => steps), and the options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`, `early`,
+// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_SESSION_ID and COPILOT_HOME mean
+// what they mean there. The n-th send() of a session plays prompts[n]. Options of its own:
+//   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
+//   sendDelay: ms        holds every send() back that long; a queue.clear() or abort() meanwhile fails it with
+//                        "Plugin admission was canceled", as the runtime does (design 3.5, [run])
 // Steps, as SDK events (the conversion is from-update.mjs):
-//   { u: update }        the events of a session update (from-update.mjs)
+//   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
+//                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
 //   { e: event }         one SDK event as given ({ type, data, agentId?, ephemeral? }; id, timestamp, parentId added)
 //   { perm: toolCall }   permission.requested of the matching kind; the next step waits for the decision
 //                        (session.permissions.handlePendingPermissionRequest), which ends in permission.completed.
-//                        A session created without a permission handler gets no request: the tool fails at once
+//                        A session whose SDK said it answers no requests gets none: the tool fails at once
 //   { wait: ms }         a pause
 //   { end: reason }      the turn's end: assistant.turn_end, then the next queued prompt or assistant.idle. The steps
 //                        after it play as a turn nobody sent (their content opens a turn of its own). "cancelled"
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)
 //   { error: message }   the turn fails: session.error { originatingMessageId } and idle. As the first step the
 //                        prompt never starts (no user.message), as fixture `error` shows
-//   { checkpoint }, { relay } as in the scripted agent (relay: the MCP server named relay of the session options)
-// A prompt is user.message { messageId of send(), delivery }, assistant.turn_start, its steps, assistant.turn_end,
-// then assistant.idle and session.idle (fixture turn). A send() during a turn is queued (delivery "queued") and runs
-// when the turn ends, with no idle between (fixture queue). abort() and interruptMainTurn() as design section 3.5.
+//   { checkpoint }       a session.usage_checkpoint with the cache entry (stored, so it reaches events.jsonl)
+//   { relay: "prompt" }  the relay tool the prompt names, the real way (fixture mcp): an MCP tool of the server
+//                        "relay" of the session options, its permission request, the call after an approval, its
+//                        completion, then the tool's text as the agent's message
+// A prompt is user.message { messageId of send(), clientTurnId, delivery }, a root system.message, then
+// assistant.turn_start, its steps, assistant.turn_end, then assistant.idle and session.idle { mode } (fixture turn).
+// A send() during a turn is queued (delivery "queued") and runs when the turn ends, with no idle between (fixture
+// queue). abort() and interruptMainTurn() as design section 3.5.
 //
-// Sessions are kept in <working directory>/.scripted-runtime.json ({ sessions: { [id]: record } }: the stored
-// events, the prompt count, the config options, the options of every create, resume and options.update in
-// `starts`), and listed in $COPILOT_HOME/scripted-runtime-sessions.json ({ [id]: folder }; without COPILOT_HOME the
-// list is this process's only). So resume, getEvents, sessions.list, readPersistedEvents, fork, truncate and delete
-// work across a disconnect and a restart.
+// Copilot's history file: every stored (not ephemeral) event goes to $COPILOT_HOME/session-state/<id>/events.jsonl
+// with its id, as the runtime writes it, and getEvents(), readPersistedEvents and the file hold the same ids. The
+// file also gets the two bookkeeping types getEvents() leaves out (session.tool_baseline after session.start,
+// session.usage_record after each root turn's end; where the runtime writes them, and that it never sends them, is
+// a guess). The system.message
+// after a user message is stored only when the history holds none, and is live-only otherwise (design 7). A
+// disconnect adds session.shutdown. Fork copies the folder, truncate rewrites the file, delete removes the folder.
+// What the runtime knows besides the events is in scripted-runtime.json in the same folder (written atomically, only
+// when it changed): the prompt count, the config options, the options of every create, resume and options.update in
+// `starts` (as the fake SDK sends them: handlers as flags). Without $COPILOT_HOME the sessions live in this process.
+//
+// What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
+// is a UUID, or $SCRIPTED_SESSION_ID), chosen by the runtime, not by the SDK; ephemeral events are only the ones the
+// app's backend reads; each tool call that follows no text gets its own announcing message.
 //
 // Flags (after the command; the app's --headless --no-auto-update --port 0 are ignored):
 //   --ignore-sigterm         only SIGKILL ends it
 //   --leave-child            starts a child that ignores SIGTERM (in its process group) and exits 0 on SIGTERM
 //   --protocol-version <n>   the protocol version `connect` reports (default 4, the SDK 2.0.1's)
 //   --signed-out             auth.getStatus says it is not signed in
+//   --idle-exit-ms <ms>      exits after that long without a connection (default 300000): a runtime whose parent died
+//                            without a word does not listen for ever
+// It also exits when its stdin is a pipe and that pipe ends (the parent that holds it is gone).
 // status.get (client.getStatus()) also answers the process's pid and the left child's, for tests.
 // runtime.shutdown answers, writes a line to stderr and exits with code 0.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
-import { agentEvent, completedResult, configEvents, commandRows, createConverter, PERMISSION_MODES, todoRows } from "./from-update.mjs";
+import { agentEvent, approves, completedResult, configEvents, commandRows, createConverter, PERMISSION_MODES, relayToolFields, todoRows } from "./from-update.mjs";
 
 const argv = process.argv.slice(2);
 const flag = (name) => argv.includes(name);
 const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
 const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
+const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {} } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0 } = scenario;
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
+const logRead = (message) => {
+  if (process.env.SCRIPTED_LOG_FILE) appendFileSync(process.env.SCRIPTED_LOG_FILE, JSON.stringify({ pid: process.pid, message }) + "\n");
+};
 
 if (flag("--ignore-sigterm")) process.on("SIGTERM", () => {});
 let childPid = null;
@@ -74,59 +100,102 @@ if (flag("--leave-child")) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => new Date().toISOString();
-const sessionIdOf = (cwd) => process.env.SCRIPTED_SESSION_ID || (UUID.test(path.basename(cwd)) ? path.basename(cwd) : `scripted-${path.basename(cwd)}`);
-const fail = (message, code = -32603) => Object.assign(new Error(message), { code });
-const notFound = (id) => fail(`Session not found: ${id}`); // the message is a guess; the probe saw "Session not found"
+const baseIdOf = (cwd) => process.env.SCRIPTED_SESSION_ID || (UUID.test(path.basename(cwd)) ? path.basename(cwd) : `scripted-${path.basename(cwd)}`);
+/** An error of a call: the JSON-RPC layer words it "Request <method> failed with message: <message>" (see below). */
+const fail = (message) => new Error(message);
+/** An error that goes out as it is, with its code (method not found, the handshake). */
+const wireError = (message, code) => Object.assign(new Error(message), { code, wire: true });
+const notFound = (id) => fail(`Session not found: ${id}`); // the wording is a guess
+const BOOKKEEPING = new Set(["session.tool_baseline", "session.usage_record"]); // in the file, not in getEvents() (design 3.6)
 
 // ---- storage -------------------------------------------------------------------------------------------------
 
-const FOLDER_FILE = ".scripted-runtime.json";
-const folderFile = (cwd) => path.join(cwd, FOLDER_FILE);
-const readFolder = (cwd) => {
-  try {
-    return JSON.parse(readFileSync(folderFile(cwd), "utf8"));
-  } catch {
-    return { sessions: {} };
-  }
-};
-const indexFile = () => (process.env.COPILOT_HOME ? path.join(process.env.COPILOT_HOME, "scripted-runtime-sessions.json") : null);
-const memoryIndex = {};
-function readIndex() {
-  const file = indexFile();
-  if (!file) return memoryIndex;
-  try {
-    return JSON.parse(readFileSync(file, "utf8"));
-  } catch {
-    return {};
-  }
-}
-function writeIndex(change) {
-  const index = readIndex();
-  change(index);
-  const file = indexFile();
-  if (!file) return;
+const HOME = process.env.COPILOT_HOME || null;
+const sessionDir = (id) => path.join(HOME, "session-state", id);
+const memory = new Map(); // without $COPILOT_HOME: id -> { record, events } (the live session's own objects)
+
+/** Writes a file whole: a temp file, then a rename, so a reader never sees half of it. */
+function writeAtomic(file, text) {
   mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify(index, null, 2));
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(temp, text);
+  renameSync(temp, file);
 }
-function saveRecord(record) {
-  const folder = readFolder(record.cwd);
-  folder.sessions[record.sessionId] = record;
-  writeFileSync(folderFile(record.cwd), JSON.stringify(folder, null, 2));
-}
-function dropRecord(record) {
-  const folder = readFolder(record.cwd);
-  delete folder.sessions[record.sessionId];
-  writeFileSync(folderFile(record.cwd), JSON.stringify(folder, null, 2));
-  writeIndex((index) => delete index[record.sessionId]);
-}
-/** The stored record of a session: from the folder it was asked for, else from the index. */
-function findRecord(id, cwd) {
-  if (cwd) {
-    const record = readFolder(cwd).sessions[id];
-    if (record) return record;
-  }
-  const folder = readIndex()[id];
-  return folder ? (readFolder(folder).sessions[id] ?? null) : null;
+
+const store = {
+  /** { record, events } of a session, null when it does not exist; a file that cannot be read throws. */
+  load(id) {
+    if (!HOME) return memory.get(id) ?? null;
+    const recordFile = path.join(sessionDir(id), "scripted-runtime.json");
+    if (!existsSync(recordFile)) return null;
+    let record;
+    try {
+      record = JSON.parse(readFileSync(recordFile, "utf8"));
+    } catch (e) {
+      throw new Error(`the stored session ${id} cannot be read (${recordFile}): ${e.message}`);
+    }
+    const eventsFile = path.join(sessionDir(id), "events.jsonl");
+    const lines = existsSync(eventsFile) ? readFileSync(eventsFile, "utf8").split("\n").filter((l) => l.trim()) : [];
+    const events = lines.map((l, i) => {
+      try {
+        return JSON.parse(l);
+      } catch (e) {
+        throw new Error(`line ${i + 1} of ${eventsFile} cannot be read: ${e.message}`);
+      }
+    });
+    return { record, events };
+  },
+  /** A new or opened session: in memory without $COPILOT_HOME, the record written otherwise. */
+  put(record, events, cache) {
+    if (!HOME) memory.set(record.sessionId, { record, events });
+    this.saveRecord(record, cache);
+  },
+  saveRecord(record, cache) {
+    if (!HOME) return;
+    const text = JSON.stringify(record, null, 2);
+    if (cache.saved === text) return; // nothing stored changed
+    cache.saved = text;
+    writeAtomic(path.join(sessionDir(record.sessionId), "scripted-runtime.json"), text);
+  },
+  append(id, event) {
+    if (!HOME) return; // the events array is the memory's own
+    mkdirSync(sessionDir(id), { recursive: true });
+    appendFileSync(path.join(sessionDir(id), "events.jsonl"), JSON.stringify(event) + "\n");
+  },
+  rewrite(id, events) {
+    if (!HOME) {
+      if (memory.has(id)) memory.get(id).events = events;
+      return;
+    }
+    writeAtomic(path.join(sessionDir(id), "events.jsonl"), events.map((e) => JSON.stringify(e) + "\n").join(""));
+  },
+  /** A fork: the source's folder copied for the new id (Copilot's other files of the session go with it). */
+  copy(from, to) {
+    if (HOME && existsSync(sessionDir(from))) cpSync(sessionDir(from), sessionDir(to), { recursive: true });
+  },
+  remove(id) {
+    memory.delete(id);
+    if (HOME) rmSync(sessionDir(id), { recursive: true, force: true, maxRetries: 5 });
+  },
+  ids() {
+    if (!HOME) return [...memory.keys()];
+    try {
+      return readdirSync(path.join(HOME, "session-state")).filter((id) => existsSync(path.join(sessionDir(id), "scripted-runtime.json")));
+    } catch {
+      return [];
+    }
+  },
+};
+
+// uniqueIds: the n-th session of a folder gets scripted-<folder>-n, from a count that only grows, so a deleted
+// session's id is never given again while another one holds a later id
+const memoryCounts = {};
+function nextCount(cwd) {
+  const file = HOME ? path.join(HOME, "scripted-runtime-ids.json") : null;
+  const counts = file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : memoryCounts;
+  counts[cwd] = (counts[cwd] ?? 0) + 1;
+  if (file) writeAtomic(file, JSON.stringify(counts, null, 2));
+  return counts[cwd];
 }
 
 /** The custom instructions in the given folders, as the agent reads them: every *.instructions.md of
@@ -144,19 +213,6 @@ function instructionsIn(dirs) {
   return out;
 }
 
-// ---- Copilot's history file (only what the scripted agent writes there) ---------------------------------------
-
-function appendHistory(s, events, at = Date.now()) {
-  const dir = path.join(process.env.COPILOT_HOME, "session-state", s.id);
-  mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "events.jsonl");
-  const line = (type, data) => JSON.stringify({ type, id: randomUUID(), timestamp: new Date(at).toISOString(), data });
-  const lines = [];
-  if (!existsSync(file) || !readFileSync(file, "utf8").includes('"type":"session.start"')) lines.push(line("session.start", { sessionId: s.id, context: { cwd: s.record.cwd } }));
-  for (const [type, data] of events) lines.push(line(type, data));
-  appendFileSync(file, lines.join("\n") + "\n");
-}
-
 // ---- sessions --------------------------------------------------------------------------------------------------
 
 const live = new Map(); // session id -> the session this process holds
@@ -164,48 +220,84 @@ const live = new Map(); // session id -> the session this process holds
 const optionOf = (s, id) => s.record.configOptions.find((o) => o.id === id);
 const optionsFor = (cwd) => structuredClone((typeof configOptions === "function" ? configOptions(cwd) : configOptions) ?? []);
 const currentMode = (s) => optionOf(s, "mode")?.currentValue ?? s.record.mode ?? "interactive";
+const isPrompt = (e) => e.type === "user.message" && !e.agentId && !e.data?.source && !e.data?.isAutopilotContinuation;
 
 function newRecord(id, cwd, options) {
-  const t = now();
   return {
-    sessionId: id, cwd, name: options.name ?? null, summary: null, clientName: options.clientName ?? null, startTime: t, modifiedTime: t,
-    prompts: 0, events: [], configOptions: optionsFor(cwd), model: { contextTier: options.inference?.contextTier ?? null, reasoningEffort: options.inference?.reasoningEffort ?? null },
+    sessionId: id, cwd, name: options.name ?? null, summary: null, clientName: options.clientName ?? null, startTime: now(),
+    prompts: 0, configOptions: optionsFor(cwd), model: { contextTier: options.inference?.contextTier ?? null, reasoningEffort: options.inference?.reasoningEffort ?? null },
     mode: null, permissionMode: null, todos: [], commands: [], starts: [],
   };
 }
 
-function hold(record, conn, options) {
+function hold(record, events, conn, options) {
   const old = live.get(record.sessionId);
   if (old) stopPlayers(old);
   const s = {
-    id: record.sessionId, record, conn,
-    hasPermissionHandler: Boolean(options.permissions?.onRequest),
+    id: record.sessionId, record, events, conn, cache: old?.cache ?? { saved: null },
+    view: events.filter((e) => !BOOKKEEPING.has(e.type)), // getEvents(): the stored events without bookkeeping, and the live-only ones
+    // whether the SDK answers permission requests (create: a handler was given; resume: always, design 5)
+    requestPermission: Boolean(options.permissions?.request),
     mcpServers: options.mcp?.servers ?? {},
-    queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), idleOwed: false,
-    converter: createConverter(), lastEventId: record.events.at(-1)?.id ?? null, usage: null,
+    queue: [], switches: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
   };
   live.set(s.id, s);
-  writeIndex((index) => (index[s.id] = record.cwd));
+  store.put(record, events, s.cache);
   return s;
 }
 
-/** Records what reached the runtime at a create, resume or options.update: the options as sent (functions as true)
- *  and the instructions of their instructions.directories. */
+/** The parent of the next event: the last stored event that is not bookkeeping. */
+const lastInChain = (events) => events.findLast((e) => !BOOKKEEPING.has(e.type))?.id ?? null;
+
+const save = (s) => store.saveRecord(s.record, s.cache);
+
+/** Records what reached the runtime at a create, resume or options.update: the options as sent and the
+ *  instructions of their instructions.directories. */
 function recordStart(s, kind, options) {
   s.record.starts.push({ kind, instructions: instructionsIn(options.instructions?.directories), options });
-  saveRecord(s.record);
+  save(s);
 }
 
-function emit(s, ev) {
+/** The turn fields the runtime puts on a root event of a turn (fixtures turn, mcp): the message names the prompt that
+ *  began the chain of turns (design 3.5, fixture queue). */
+function decorate(s, ev) {
+  const t = s.turn;
+  const data = ev.data ?? {};
+  if (!t || ev.agentId) return data;
+  const turnId = String(t.turnId);
+  if (ev.type === "assistant.message") {
+    const { messageId, ...rest } = data;
+    return { messageId, ...(t.origin ? { originatingMessageId: t.origin } : {}), ...rest, interactionId: t.interactionId, turnId };
+  }
+  if (ev.type === "tool.execution_start") return { ...data, turnId };
+  if (ev.type === "tool.execution_complete") return { toolCallId: data.toolCallId, interactionId: t.interactionId, turnId, ...data };
+  return data;
+}
+
+/**
+ * Sends one event and stores it unless it is ephemeral or live-only. The parent of every event is the last event
+ * that is not ephemeral (fixture turn 24-52); a live-only event is in that chain but not in the file (design 7).
+ */
+function emit(s, ev, { liveOnly = false } = {}) {
+  if (BOOKKEEPING.has(ev.type)) {
+    // the runtime's own bookkeeping: in the file only, never sent, not a parent of what follows (a guess)
+    const event = { type: ev.type, data: ev.data ?? {}, id: randomUUID(), timestamp: now(), parentId: s.lastEventId };
+    s.events.push(event);
+    store.append(s.id, event);
+    return event;
+  }
   const event = {
-    type: ev.type, data: ev.data ?? {}, id: randomUUID(), timestamp: now(), parentId: s.lastEventId,
+    type: ev.type, data: decorate(s, ev), id: randomUUID(), timestamp: now(), parentId: s.lastEventId,
     ...(ev.agentId ? { agentId: ev.agentId } : {}), ...(ev.ephemeral ? { ephemeral: true } : {}),
   };
-  s.lastEventId = event.id;
   if (!ev.ephemeral) {
-    s.record.events.push(event);
-    s.record.modifiedTime = event.timestamp;
-    saveRecord(s.record);
+    s.lastEventId = event.id;
+    if (!liveOnly) {
+      s.events.push(event);
+      store.append(s.id, event);
+    }
+    s.view.push(event);
   }
   s.conn?.send({ method: "session.event", params: { sessionId: s.id, event } });
   return event;
@@ -214,16 +306,32 @@ const emitAll = (s, events) => events.forEach((e) => emit(s, e));
 
 // ---- turns -----------------------------------------------------------------------------------------------------
 
-function openTurn(s, owner, messageId = null) {
-  s.turn = { owner, turnId: "0", interactionId: randomUUID(), messageId };
+function openTurn(s, owner) {
+  s.turn = { owner, turnId: 0, interactionId: randomUUID(), messageId: null, origin: s.origin, toolRound: false };
   emit(s, { type: "assistant.turn_start", data: { turnId: "0", interactionId: s.turn.interactionId, agentMode: currentMode(s) } });
 }
+
+/** Root content after a root tool round: the model was called again, which is a new turn (fixture permission-shell
+ *  54-56, mcp 54-55). */
+function nextModelCall(s) {
+  if (!s.turn?.toolRound) return;
+  s.turn.toolRound = false;
+  emitAll(s, s.converter.flush());
+  emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
+  s.turn.turnId++;
+  emit(s, { type: "assistant.turn_start", data: { turnId: String(s.turn.turnId), interactionId: s.turn.interactionId, agentMode: currentMode(s) } });
+}
+const noteToolRound = (s, events) => {
+  if (s.turn && events.some((e) => e.type === "tool.execution_complete" && !e.agentId)) s.turn.toolRound = true;
+};
 
 /** After a turn, or a prompt that never started: the next queued prompt at once (no idle between: fixture queue),
  *  else assistant.idle, a turn some player waits for, and session.idle when nothing is left to play. */
 function afterTurn(s, { aborted = false } = {}) {
   s.turn = null;
   if (s.queue.length) return startPrompt(s, s.queue.shift());
+  s.origin = null;
+  drainSwitches(s);
   emit(s, { type: "assistant.idle", data: aborted ? { aborted: true } : {}, ephemeral: true });
   const waiter = s.waiters.shift();
   if (waiter) return waiter();
@@ -231,16 +339,55 @@ function afterTurn(s, { aborted = false } = {}) {
   s.idleAborted = aborted;
   settleIdle(s);
 }
+/** The switches made during the turn, in their order, each as it was resolved at its call (design 6, [run]
+ *  spec6b.log H): one session.model_change each, after the turn's last assistant.turn_end, before assistant.idle. */
+function drainSwitches(s) {
+  for (const target of s.switches.splice(0)) {
+    applySwitch(s, target);
+    emit(s, {
+      type: "session.model_change",
+      data: { source: "sdk", contextTier: target.contextTier, newModel: target.modelId, previousModel: target.before.modelId ?? null, reasoningEffort: target.reasoningEffort },
+    });
+  }
+}
+
+/** What a switchTo leads to, resolved against the state of the moment of the call ([run] spec2.log A, spec6.log H,
+ *  spec6b.log H): a model change carries the effort over; a model-only switch (and a model change without a tier:
+ *  a guess) drops the tier; an effort-only one keeps it. tierKey: the event's contextTier, undefined for no key: an
+ *  idle switch that leaves the tier as it was has none ([run] spec6b.log, the tier and effort switch). */
+function resolveSwitch(s, p) {
+  const before = modelState(s);
+  const modelChanged = (before.modelId ?? null) !== p.modelId;
+  const current = s.record.model.contextTier ?? null;
+  let contextTier = current;
+  let tierKey;
+  if (p.contextTier !== undefined) {
+    contextTier = p.contextTier ?? null;
+    if (modelChanged || contextTier !== current) tierKey = contextTier;
+  } else if (p.reasoningEffort === undefined || modelChanged) contextTier = tierKey = null;
+  const reasoningEffort = p.reasoningEffort !== undefined ? p.reasoningEffort : (before.reasoningEffort ?? null);
+  return { before, modelId: p.modelId, contextTier, reasoningEffort, tierKey };
+}
+function applySwitch(s, target) {
+  const option = optionOf(s, "model");
+  if (option) option.currentValue = target.modelId;
+  else s.record.model.modelId = target.modelId;
+  s.record.model.contextTier = target.contextTier;
+  s.record.model.reasoningEffort = target.reasoningEffort;
+  save(s);
+}
+
 /** session.idle only when nothing runs: the runtime sends it late when work goes on after a turn (design 3.5). */
 function settleIdle(s) {
   if (!s.idleOwed || s.turn || s.queue.length || s.players.size) return;
   s.idleOwed = false;
-  emit(s, { type: "session.idle", data: s.idleAborted ? { aborted: true, mode: "interactive" } : { mode: "interactive" }, ephemeral: true });
+  emit(s, { type: "session.idle", data: s.idleAborted ? { aborted: true, mode: currentMode(s) } : { mode: currentMode(s) }, ephemeral: true });
 }
 
 function closeTurn(s) {
   emitAll(s, s.converter.flush());
-  emit(s, { type: "assistant.turn_end", data: { turnId: s.turn.turnId } });
+  emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
+  emit(s, { type: "session.usage_record", data: { turnId: String(s.turn.turnId) } }); // bookkeeping, a guess
   afterTurn(s);
 }
 
@@ -249,18 +396,26 @@ function cancelPermissions(s) {
   for (const [requestId, p] of s.perms) {
     s.perms.delete(requestId);
     emit(s, { type: "permission.completed", data: { requestId, toolCallId: p.toolCallId, result: { kind: "cancelled", reason: "Session aborted" } }, ...(p.agentId ? { agentId: p.agentId } : {}) });
-    p.resolve();
+    p.resolve(null);
   }
 }
 
+/** send() calls still being admitted: a clear or an abort cuts them off (design 3.5, [run] spec4). */
+function cutAdmissions(s) {
+  for (const cut of s.admitting) cut();
+  s.admitting.clear();
+}
+
 /** Stop as the runtime does it (fixtures abort, permission-abort): permission.completed for open requests, abort,
- *  the cancellation info, the turn's end and an aborted idle. */
+ *  the cancellation info, the interrupted model call, the turn's end and an aborted idle. The message being
+ *  streamed is not stored. */
 function stopTurn(s) {
   cancelPermissions(s);
   emit(s, { type: "abort", data: { reason: "user_initiated" } });
   emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
-  emitAll(s, s.converter.flush());
-  emit(s, { type: "assistant.turn_end", data: { turnId: s.turn.turnId } });
+  s.converter.discard();
+  emit(s, { type: "agent.interrupted", data: { activity: "model_call", turn: s.turn.turnId, cancelPhase: "mid_stream" }, ephemeral: true });
+  emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
   afterTurn(s, { aborted: true });
 }
 
@@ -276,11 +431,18 @@ function startPrompt(s, job) {
     return afterTurn(s);
   }
   const player = createPlayer(s, job.steps, job.text);
-  s.turn = { owner: player, turnId: "0", interactionId: randomUUID(), messageId: job.messageId };
+  s.origin ??= job.messageId;
+  s.turn = { owner: player, turnId: 0, interactionId: randomUUID(), messageId: job.messageId, origin: s.origin, toolRound: false };
   emit(s, {
     type: "user.message",
-    data: { content: job.content, messageId: job.messageId, delivery: job.delivery, interactionId: s.turn.interactionId, turnId: "0", ...(job.source ? { source: job.source } : {}), ...(job.attachments ? { attachments: job.attachments } : {}) },
+    data: {
+      ...(job.clientTurnId ? { clientTurnId: job.clientTurnId } : {}), content: job.content, messageId: job.messageId, delivery: job.delivery,
+      interactionId: s.turn.interactionId, turnId: "0", ...(job.source ? { source: job.source } : {}), ...(job.attachments ? { attachments: job.attachments } : {}),
+    },
   });
+  // the system prompt: stored when the history has none, live-only after that (design 7, [run])
+  const stored = s.events.some((e) => e.type === "system.message" && !e.agentId);
+  emit(s, { type: "system.message", data: { content: "You are the scripted Copilot runtime.", role: "system", interactionId: s.turn.interactionId } }, { liveOnly: stored });
   emit(s, { type: "assistant.turn_start", data: { turnId: "0", interactionId: s.turn.interactionId, agentMode: job.agentMode ?? currentMode(s) } });
   player.run();
 }
@@ -302,8 +464,8 @@ function createPlayer(s, steps, text) {
       wake();
     },
     run: () => play().catch((e) => {
-      // a broken scenario (a checkpoint without $COPILOT_HOME, a steps function that throws): said on stderr, and
-      // the turn ends so that the session stays usable
+      // a broken scenario (a steps function that throws, an update with no SDK event): said on stderr, and the turn
+      // ends so that the session stays usable
       process.stderr.write(`scripted runtime: ${e?.stack ?? e}\n`);
       const owned = s.turn?.owner === player;
       player.stop();
@@ -336,8 +498,11 @@ function createPlayer(s, steps, text) {
         const u = step.u;
         if (["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(u.sessionUpdate)) await turn();
         if (stopped) return;
+        if (s.converter.isRootContent(u)) nextModelCall(s);
         sideEffects(s, u);
-        emitAll(s, s.converter.convert(u));
+        const events = s.converter.convert(u);
+        emitAll(s, events);
+        noteToolRound(s, events);
       } else if ("e" in step) {
         emitAll(s, s.converter.flush());
         emit(s, step.e);
@@ -346,19 +511,15 @@ function createPlayer(s, steps, text) {
         if (stopped) return;
         await ask(step.perm);
       } else if ("relay" in step) {
-        const reply = await Promise.race([relayTool(s, text), cancelled]);
-        if (stopped || !reply) continue;
-        await turn();
-        if (stopped) return;
-        emitAll(s, s.converter.convert({ sessionUpdate: "agent_message_chunk", messageId: `relay-${s.record.events.length}`, content: { type: "text", text: reply } }));
+        await relay();
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
-      else if ("checkpoint" in step) checkpoint(s, step.checkpoint, text);
+      else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("error" in step) {
         await turn();
         if (stopped) return;
         // an error inside a turn was never seen in a run: the error, then the turn's end and idle (a guess)
         emitAll(s, s.converter.flush());
-        emit(s, { type: "session.error", data: { errorType: "query", message: String(step.error), ...(s.turn.messageId ? { originatingMessageId: s.turn.messageId } : {}) } });
+        emit(s, { type: "session.error", data: { errorType: "query", message: String(step.error), ...(s.turn.origin ? { originatingMessageId: s.turn.origin } : {}) } });
         closeTurn(s);
         break;
       }
@@ -369,19 +530,55 @@ function createPlayer(s, steps, text) {
     settleIdle(s);
   }
 
+  /** A permission request for a tool call, and its decision (null: cancelled, or no request could be made). */
   async function ask(toolCall) {
     emitAll(s, s.converter.flush());
-    if (!s.hasPermissionHandler) {
-      // no handler, no request: the tool fails at once (API notes 6, V6). The error code is a guess.
+    if (!s.requestPermission) {
+      // no handler, no request: the tool fails at once (API notes 6, V6; the text of spec2.log F)
       const agentId = s.converter.ownerOf(toolCall.toolCallId);
-      emit(s, { type: "tool.execution_complete", data: { toolCallId: toolCall.toolCallId, success: false, error: { message: "Permission denied and could not request permission from user", code: "denied" } }, ...(agentId ? { agentId } : {}) });
-      return;
+      const events = [{ type: "tool.execution_complete", data: { toolCallId: toolCall.toolCallId, success: false, error: { message: "Permission denied and could not request permission from user. Copilot needed the user's approval and no one could answer.", code: "denied" } }, ...(agentId ? { agentId } : {}) }];
+      emitAll(s, events);
+      noteToolRound(s, events);
+      return null;
     }
     const requestId = randomUUID();
     const event = s.converter.permission(toolCall, requestId);
     const decided = new Promise((resolve) => s.perms.set(requestId, { toolCallId: toolCall.toolCallId, agentId: event.agentId ?? null, request: event.data.promptRequest, resolve }));
     emit(s, event);
-    await Promise.race([decided, cancelled]);
+    return Promise.race([decided, cancelled.then(() => null)]);
+  }
+
+  /** { relay }: the relay tool the prompt names, as an MCP tool of the server "relay" (fixture mcp 45-55). */
+  async function relay() {
+    const call = relayCall(text);
+    if (!call) return;
+    await turn();
+    if (stopped) return;
+    const server = s.mcpServers.relay;
+    if (!server?.url) return say("scripted runtime: no MCP server named relay was given");
+    nextModelCall(s);
+    const toolCallId = `call_relay_${randomUUID().slice(0, 8)}`;
+    const tool = { toolName: `relay-${call.tool}`, arguments: call.args, ...relayToolFields(call.tool) };
+    emitAll(s, s.converter.startTool(toolCallId, tool));
+    const decision = await ask({ toolCallId, title: tool.toolName, kind: "other", rawInput: call.args });
+    if (stopped) return;
+    if (!decision) return; // failed without a request (no handler): ask() completed it
+    if (!approves(decision)) {
+      // the words of a denied tool are a guess
+      emit(s, { type: "tool.execution_complete", data: { toolCallId, success: false, error: { message: "The user rejected this tool call.", code: "denied" } } });
+      s.turn.toolRound = true;
+      return;
+    }
+    const reply = await Promise.race([callRelay(server, call), cancelled.then(() => null)]);
+    if (stopped) return;
+    emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: reply, contents: [{ type: "text", text: reply }] } } });
+    s.turn.toolRound = true;
+    say(reply);
+  }
+  function say(reply) {
+    if (!reply) return;
+    nextModelCall(s);
+    emitAll(s, s.converter.convert({ sessionUpdate: "agent_message_chunk", messageId: `relay-${randomUUID().slice(0, 8)}`, content: { type: "text", text: reply } }));
   }
 
   return player;
@@ -398,20 +595,19 @@ function sideEffects(s, u) {
     s.record.configOptions = structuredClone(u.configOptions ?? []);
     emitAll(s, configEvents(before, s.record.configOptions));
   }
-  saveRecord(s.record);
+  save(s);
 }
 
-/** { checkpoint }: what the scripted agent writes to the history file, and the runtime's own usage checkpoint. */
-function checkpoint(s, { ttlMs, model }, text) {
-  if (!process.env.COPILOT_HOME) throw new Error("a checkpoint step needs $COPILOT_HOME");
-  const at = Date.now();
-  const cache = { modelId: model, cacheExpiresAt: new Date(at + ttlMs).toISOString(), cacheTtlSeconds: ttlMs / 1000 };
-  appendHistory(s, [["user.message", { content: text }], ["session.usage_checkpoint", { modelCacheState: [cache] }]], at);
-  emit(s, { type: "session.usage_checkpoint", data: { modelCacheState: [cache] } });
+/** { checkpoint }: the runtime's usage checkpoint with the cache entry the step names (stored: the keeper reads it from
+ *  events.jsonl). */
+function checkpoint(s, { ttlMs, model }) {
+  const cache = { modelId: model, cacheExpiresAt: new Date(Date.now() + ttlMs).toISOString(), cacheTtlSeconds: ttlMs / 1000 };
+  emitAll(s, s.converter.flush());
+  emit(s, { type: "session.usage_checkpoint", data: { totalNanoAiu: 0, totalPremiumRequests: 0, modelCacheState: [cache] } });
 }
 
-/** { relay: "prompt" }: as the scripted agent, with the server from the session options (mcp.servers.relay). */
-async function relayTool(s, text) {
+/** The relay tool a prompt names, as the scripted agent reads it: { tool, args }, or null. */
+function relayCall(text) {
   const m = /(?:^|\n\n)(adopt_session|release_session|send_message|report_result|create_session_json|create_session) ([^\n]*)$/.exec(text);
   if (!m) return null;
   let tool = m[1];
@@ -426,15 +622,17 @@ async function relayTool(s, text) {
     try {
       args = JSON.parse(m[2]);
     } catch (e) {
-      return `scripted runtime: create_session_json: ${e.message}`;
+      args = { error: `create_session_json: ${e.message}` };
     }
   }
   if (m[1] === "send_message") {
     const [to, ...rest] = m[2].split(" ");
     args = { to, text: rest.join(" ") };
   }
-  const server = s.mcpServers.relay;
-  if (!server?.url) return "scripted runtime: no MCP server named relay was given";
+  return { tool, args };
+}
+
+async function callRelay(server, { tool, args }) {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
   const mcp = new Client({ name: "scripted-runtime", version: "1" });
@@ -475,27 +673,66 @@ function compact(s) {
   return done;
 }
 
-function sessionEntry(record) {
+function sessionEntry(record, events) {
   return {
-    sessionId: record.sessionId, startTime: record.startTime, modifiedTime: record.modifiedTime,
+    sessionId: record.sessionId, startTime: record.startTime, modifiedTime: events.at(-1)?.timestamp ?? record.startTime,
     ...(record.summary ? { summary: record.summary } : {}), ...(record.name ? { name: record.name } : {}),
     ...(record.clientName ? { clientName: record.clientName } : {}), isRemote: false, context: { cwd: record.cwd },
   };
 }
 
+/** The model list: the scenario's `models`, else one entry per value of the model option, its fields read from the
+ *  option entry as ACP gave it (description "Versatile · Medium cost", _meta copilotUsage, copilotPriceCategory,
+ *  copilotEnablement) and the efforts of the reasoning_effort option. Shapes of rpc.d.ts `Model`. */
+function modelList() {
+  if (models) return structuredClone(models);
+  const list = optionsFor(process.cwd());
+  const option = list.find((o) => o.id === "model");
+  const efforts = list.find((o) => o.id === "reasoning_effort");
+  const CATEGORIES = ["lightweight", "versatile", "powerful"];
+  return (option?.options ?? []).filter((o) => o.value).map((o) => {
+    const [category, price] = String(o.description ?? "").split(" · ");
+    const picker = category?.toLowerCase();
+    const priceCategory = o._meta?.copilotPriceCategory ?? price?.replace(/ cost$/i, "").toLowerCase().replace(/\s+/g, "_");
+    const multiplier = Number.parseFloat(o._meta?.copilotUsage ?? "");
+    return {
+      id: o.value, name: o.name ?? o.value,
+      capabilities: { supports: { vision: true, reasoningEffort: Boolean(efforts) }, limits: { max_context_window_tokens: 200000 } },
+      policy: { state: o._meta?.copilotEnablement ?? "enabled", terms: "" },
+      ...(Number.isFinite(multiplier) ? { billing: { multiplier } } : {}),
+      ...(efforts ? { supportedReasoningEfforts: efforts.options.map((e) => e.value), defaultReasoningEffort: efforts.currentValue } : {}),
+      ...(CATEGORIES.includes(picker) ? { modelPickerCategory: picker } : {}),
+      ...(["low", "medium", "high", "very_high"].includes(priceCategory) ? { modelPickerPriceCategory: priceCategory } : {}),
+    };
+  });
+}
+
+const slowly = async () => {
+  if (setDelay) await sleep(setDelay); // the scenario's slow switch
+};
+
 /** The calls on one session, by the method name after "session.". */
 const sessionCalls = {
-  send(s, p) {
+  async send(s, p) {
+    if (sendDelay) {
+      // admission takes a while; a clear or an abort meanwhile cuts this send off (design 3.5, [run])
+      let cut;
+      const cutOff = new Promise((r) => (cut = r));
+      s.admitting.add(cut);
+      const wasCut = await Promise.race([sleep(sendDelay).then(() => false), cutOff.then(() => true)]);
+      s.admitting.delete(cut);
+      if (wasCut || live.get(s.id) !== s) throw fail("Plugin admission was canceled");
+    }
     const messageId = randomUUID();
     const n = s.record.prompts++;
-    saveRecord(s.record);
+    save(s);
     const text = p.prompt ?? "";
     const steps = (typeof prompts === "function" ? prompts(text, n) : prompts[n]) ?? [];
     // "immediate" in a turn without tool calls arrived as queued (fixture queue); steering is not played here
     const busy = Boolean(s.turn || s.queue.length);
     s.queue.push({
       messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
-      source: p.source, attachments: p.attachments, agentMode: p.agentMode,
+      clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode,
     });
     if (busy) emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     setImmediate(() => pump(s)); // after the answer: send() resolves before its user.message arrives
@@ -503,6 +740,8 @@ const sessionCalls = {
   },
   abort(s) {
     // Stop: the remaining steps are not played, including those after an end step
+    cutAdmissions(s);
+    s.switches.length = 0; // a Stop empties the queue the deferred switches wait in ([types] V24; a guess that it drops them)
     const turn = s.turn;
     stopPlayers(s);
     if (turn) stopTurn(s);
@@ -512,59 +751,77 @@ const sessionCalls = {
   interruptMainTurn(s, p) {
     if (!s.turn) return { interrupted: false };
     // the answer first, then the events (fixture interrupt-queued: agent.interrupted, the turn's end, abort
-    // { user_abort }, the cancellation info, then the queued prompt's turn)
+    // { user_abort }, the cancellation info, then the queued prompt's turn). Without flushQueued the queue is
+    // cleared as a plain abort clears it (rpc.d.ts InterruptMainTurnRequest)
     setImmediate(() => {
       if (!s.turn) return;
       stopPlayers(s, [s.turn.owner]);
       cancelPermissions(s);
-      emitAll(s, s.converter.flush());
-      emit(s, { type: "agent.interrupted", data: { activity: "model_call" }, ephemeral: true });
-      emit(s, { type: "assistant.turn_end", data: { turnId: s.turn.turnId } });
+      s.converter.discard();
+      emit(s, { type: "agent.interrupted", data: { activity: "model_call", turn: s.turn.turnId, cancelPhase: "mid_stream" }, ephemeral: true });
+      emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
       emit(s, { type: "abort", data: { reason: "user_abort" } });
       emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
-      if (p.flushQueued) afterTurn(s, { aborted: !s.queue.length });
-      else {
-        // without flushQueued the queue is kept for later: a guess, no run did this
-        const kept = s.queue.splice(0);
-        afterTurn(s, { aborted: true });
-        s.queue.push(...kept);
+      if (!p.flushQueued) s.switches.length = 0; // as a plain abort (a guess)
+      if (!p.flushQueued && s.queue.length) {
+        s.queue.length = 0;
+        emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
       }
+      afterTurn(s, { aborted: !s.queue.length });
     });
     return { interrupted: true };
   },
-  getMessages: (s) => ({ events: s.record.events }),
+  getMessages: (s) => ({ events: s.view }),
   detach(s, p, conn) {
+    // a disconnect only adds session.shutdown to the history (design 7, [run])
+    emit(s, { type: "session.shutdown", data: { shutdownType: "routine" } });
     if (s.conn === conn) s.conn = null;
     return { success: true };
   },
   "model.getCurrent": (s) => modelState(s),
-  "model.switchTo"(s, p) {
+  async "model.switchTo"(s, p) {
+    if (typeof p.modelId !== "string") throw fail("missing string parameter 'modelId'"); // [run] spec2.log E
     const option = optionOf(s, "model");
     const values = option?.options?.map((o) => o.value) ?? [];
     if (p.requireAvailable && !values.includes(p.modelId)) throw fail(`Model "${p.modelId}" is not available.`); // wording of fixture error
+    await slowly();
     if (refuse.model?.includes(p.modelId)) {
       // design section 6, "Set results": a switch the context does not fit is not applied; the figures are made up
       const targetModelDisplayName = option?.options?.find((o) => o.value === p.modelId)?.name ?? p.modelId;
       return { status: "confirmation_required", modelId: p.modelId, confirmation: { targetModelDisplayName, currentTokens: s.usage?.used ?? 150000, targetLimit: 128000 } };
     }
-    const previousModel = modelState(s).modelId ?? null;
-    if (option) option.currentValue = p.modelId;
-    else s.record.model.modelId = p.modelId;
-    if (p.contextTier !== undefined) s.record.model.contextTier = p.contextTier;
-    if (p.reasoningEffort !== undefined) s.record.model.reasoningEffort = p.reasoningEffort;
-    saveRecord(s.record);
-    emit(s, { type: "session.model_change", data: { source: "sdk", previousModel, newModel: p.modelId, contextTier: s.record.model.contextTier ?? null, reasoningEffort: s.record.model.reasoningEffort ?? null } });
-    return { status: "applied", modelId: p.modelId, modelState: modelState(s) };
+    const target = resolveSwitch(s, p);
+    const { before } = target;
+    const label = (m) => `${m.modelId}${m.reasoningEffort ? ` (${m.reasoningEffort})` : ""}`;
+    const message = `Model changed from ${label(before)} to ${label(target)}`;
+    if (s.turn) {
+      // during a turn the switch waits for the turn's end; the answer has the state before it (design 6, [run])
+      s.switches.push(target);
+      return { status: "applied", deferred: true, modelId: p.modelId, queueId: String((s.switchCount = (s.switchCount ?? 0) + 1)), message, deprecationWarnings: [], modelState: before };
+    }
+    applySwitch(s, target);
+    emit(s, {
+      type: "session.model_change",
+      data: {
+        source: "sdk", ...(target.tierKey !== undefined ? { contextTier: target.tierKey } : {}), previousModel: before.modelId ?? null, newModel: p.modelId,
+        ...(before.reasoningEffort ? { previousReasoningEffort: before.reasoningEffort } : {}), reasoningEffort: target.reasoningEffort,
+      },
+    });
+    return { status: "applied", deferred: false, modelId: p.modelId, message, deprecationWarnings: [], modelState: modelState(s) };
   },
   "mode.get": (s) => currentMode(s),
-  "mode.set"(s, p) {
-    if (refuse.mode?.includes(p.mode)) return { status: "confirmation_required", modelChanged: false, modeApplied: false }; // a guess (API notes F12)
+  async "mode.set"(s, p) {
+    await slowly();
+    if (refuse.mode?.includes(p.mode)) {
+      // the answer's shape is ModeSetResult's (rpc.d.ts); the figures are made up
+      return { status: "confirmation_required", modelChanged: false, modeApplied: false, confirmation: { targetModelDisplayName: modelState(s).modelId ?? "", currentTokens: s.usage?.used ?? 150000, targetLimit: 128000 } };
+    }
     const previousMode = currentMode(s);
     if (previousMode !== p.mode) {
       const option = optionOf(s, "mode");
       if (option) option.currentValue = p.mode;
       else s.record.mode = p.mode;
-      saveRecord(s.record);
+      save(s);
       emit(s, { type: "session.mode_changed", data: { previousMode, newMode: p.mode } });
     }
     // "unchanged" with modeApplied: what the probe saw for a mode change (API notes 6, V8)
@@ -578,27 +835,35 @@ const sessionCalls = {
     const option = optionOf(s, "agent");
     return { agent: agentInfo(option, option?.currentValue) };
   },
-  "agent.select"(s, p) {
+  async "agent.select"(s, p) {
     const option = optionOf(s, "agent");
     if (!option?.options?.some((o) => o.value === p.name && o.value)) throw fail(`Agent "${p.name}" not found`); // wording is a guess
+    await slowly();
     if (refuse.agent?.includes(p.name)) throw fail(`Agent "${p.name}" cannot be selected now`); // a guess: no run refused one
     setAgent(s, option, p.name);
     return { agent: agentInfo(option, p.name) };
   },
-  "agent.deselect"(s) {
+  async "agent.deselect"(s) {
     const option = optionOf(s, "agent");
+    await slowly();
     if (option) setAgent(s, option, "");
     return null;
   },
   "permissions.getMode": (s) => ({ mode: permissionMode(s) }),
-  "permissions.setMode"(s, p) {
+  // assisted approval as the Permissions select of the scenario offers it ("auto"); without the select it is there
+  "permissions.getCapabilities": (s) => {
+    const option = optionOf(s, "allow_all");
+    return { assistedApproval: option ? option.options.some((o) => o.value === "auto") : true, bypassPermissions: true };
+  },
+  async "permissions.setMode"(s, p) {
     const option = optionOf(s, "allow_all");
     const value = Object.keys(PERMISSION_MODES).find((k) => PERMISSION_MODES[k] === p.mode);
+    await slowly();
     if (option && refuse.allow_all?.includes(value)) return { success: false, mode: permissionMode(s) }; // a guess
     const previousMode = permissionMode(s);
     if (option && value) option.currentValue = value;
     else s.record.permissionMode = p.mode;
-    saveRecord(s.record);
+    save(s);
     if (previousMode !== p.mode) emit(s, { type: "session.permissions_changed", data: { previousMode, mode: p.mode } });
     return { success: true, mode: p.mode };
   },
@@ -607,7 +872,7 @@ const sessionCalls = {
     if (!open) return { success: false }; // already settled (design section 5, [run])
     s.perms.delete(p.requestId);
     emit(s, { type: "permission.completed", data: { requestId: p.requestId, toolCallId: open.toolCallId, result: completedResult(p.result) }, ...(open.agentId ? { agentId: open.agentId } : {}) });
-    open.resolve();
+    open.resolve(p.result ?? null);
     return { success: true };
   },
   "permissions.pendingRequests": (s) => ({ items: [...s.perms].map(([requestId, p]) => ({ requestId, request: p.request })) }),
@@ -627,7 +892,9 @@ const sessionCalls = {
     throw fail(`Unknown slash command: /${p.name}`); // design 4.3, [run]
   },
   "queue.clear"(s) {
+    cutAdmissions(s);
     s.queue.length = 0;
+    s.switches.length = 0; // a deferred switch waits in the queue ([types] V24)
     emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     settleIdle(s);
     return null;
@@ -641,17 +908,23 @@ const sessionCalls = {
     const name = String(p.name ?? "");
     if (name.trim().length < 1 || name.length > 100) throw fail("Session name must be between 1 and 100 characters"); // wording is a guess
     s.record.name = name;
-    saveRecord(s.record);
+    save(s);
     emit(s, { type: "session.title_changed", data: { title: name }, ephemeral: true }); // [run]
     return null;
   },
   "history.compact": (s) => compact(s),
   "history.truncate"(s, p) {
-    const i = s.record.events.findIndex((e) => e.id === p.eventId);
-    if (i < 0) throw fail(`Event ${p.eventId} not found in session`); // as fork words it (API notes 6, V12)
-    const eventsRemoved = s.record.events.length - i;
-    s.record.events = s.record.events.slice(0, i);
-    saveRecord(s.record);
+    const i = s.events.findIndex((e) => e.id === p.eventId);
+    if (i < 0) throw fail(`Event ${p.eventId} not found in session ${s.id}`); // as fork words it ([run] probe-raw.log)
+    const eventsRemoved = s.events.length - i;
+    s.events = s.events.slice(0, i);
+    store.rewrite(s.id, s.events);
+    // the live-only events go with the cut; the chain goes on from the last event kept (fixture history 92)
+    s.view = s.events.filter((e) => !BOOKKEEPING.has(e.type));
+    s.lastEventId = lastInChain(s.events);
+    s.record.prompts = s.events.filter(isPrompt).length; // the next prompt is the one after the messages kept, as in a fork
+    save(s);
+    emit(s, { type: "session.snapshot_rewind", data: { upToEventId: p.eventId, eventsRemoved }, ephemeral: true });
     return { eventsRemoved };
   },
   "plan.readSqlTodos": (s) => ({ rows: s.record.todos }),
@@ -680,13 +953,12 @@ function permissionMode(s) {
   return PERMISSION_MODES[value] ?? s.record.permissionMode ?? "manual";
 }
 
-/** Sets the agent option and writes what the scripted agent writes to the history file (see its header). */
+/** Sets the agent option; the runtime stores subagent.selected or subagent.deselected, so it reaches events.jsonl,
+ *  where the app's reply fallback reads the agent's tools. */
 function setAgent(s, option, value) {
   option.currentValue = value;
-  saveRecord(s.record);
-  const event = agentEvent(option, value, agentTools[value]);
-  if (process.env.COPILOT_HOME) appendHistory(s, [[event.type, event.data]]);
-  emit(s, event);
+  save(s);
+  emit(s, agentEvent(option, value, agentTools[value]));
 }
 
 const QUOTA = {
@@ -696,6 +968,14 @@ const QUOTA = {
   },
 };
 
+/** The stored session of an id: the one this process holds, else from the store. */
+function recordOf(id) {
+  const s = live.get(id);
+  if (s) return { record: s.record, events: s.events };
+  return store.load(id);
+}
+const exists = (id) => live.has(id) || Boolean(store.load(id));
+
 /** The calls of the server, by their full method name. */
 const serverCalls = {
   ping: (p) => ({ message: `pong: ${p?.message ?? ""}`, timestamp: now(), protocolVersion: PROTOCOL_VERSION }),
@@ -704,90 +984,108 @@ const serverCalls = {
   "auth.getStatus": () =>
     flag("--signed-out") ? { isAuthenticated: false, statusMessage: "Not signed in (scripted)" } : { isAuthenticated: true, authType: "user", login: "scripted" },
   "account.getQuota": () => ({ quotaSnapshots: QUOTA }),
-  "models.list": () => {
-    // the account's list is the model select of the scenario (for options per folder: this process's folder)
-    const option = optionsFor(process.cwd()).find((o) => o.id === "model");
-    return {
-      models: (option?.options ?? []).filter((o) => o.value).map((o) => ({
-        id: o.value, name: o.name ?? o.value, capabilities: { supports: { vision: true, reasoningEffort: false }, limits: { max_context_window_tokens: 200000 } },
-        policy: { state: "enabled", terms: "" },
-      })),
-    };
-  },
+  "models.list": () => ({ models: modelList() }),
   "session.create"(p, conn) {
     const options = p ?? {};
     const cwd = options.workingDirectory ?? process.cwd();
-    let id = options.sessionId ?? sessionIdOf(cwd);
+    let id = options.sessionId ?? baseIdOf(cwd);
+    let starts = [];
     if (uniqueIds && !process.env.SCRIPTED_SESSION_ID && !options.sessionId) {
-      const used = Object.keys(readFolder(cwd).sessions).length;
-      if (used > 0) id = `${id}-${used + 1}`;
+      // the n-th session of the folder (counted for ever, not from the sessions left) is scripted-<folder>-n
+      let n = nextCount(cwd);
+      id = n === 1 ? baseIdOf(cwd) : `${baseIdOf(cwd)}-${n}`;
+      while (exists(id)) id = `${baseIdOf(cwd)}-${(n = nextCount(cwd))}`;
+    } else if (exists(id)) {
+      // as the scripted agent's session/new: a new session in the folder's id, which keeps the starts of the old one
+      starts = recordOf(id).record.starts ?? [];
+      stopPlayers(live.get(id) ?? { players: new Set(), waiters: [] });
+      live.delete(id);
+      store.remove(id);
     }
-    const s = hold(newRecord(id, cwd, options), conn, options);
+    const record = { ...newRecord(id, cwd, options), starts };
+    const s = hold(record, [], conn, options);
     recordStart(s, "create", options);
+    const model = modelState(s);
     emit(s, {
       type: "session.start",
-      data: { sessionId: id, version: 1, producer: "scripted-runtime", startTime: s.record.startTime, ...(modelState(s).modelId ? { selectedModel: modelState(s).modelId } : {}), contextTier: s.record.model.contextTier ?? null, context: { cwd }, alreadyInUse: false },
+      data: { sessionId: id, version: 1, producer: "scripted-runtime", startTime: s.record.startTime, ...(model.modelId ? { selectedModel: model.modelId } : {}), contextTier: s.record.model.contextTier ?? null, context: { cwd }, alreadyInUse: false },
     });
+    emit(s, { type: "session.tool_baseline", data: {} }); // bookkeeping, a guess
+    for (const u of early) {
+      sideEffects(s, u);
+      emitAll(s, s.converter.convert(u));
+    }
     return { sessionId: id };
   },
   async "session.resume"(p, conn) {
     const { sessionId: id, ...options } = p ?? {};
-    const record = live.get(id)?.record ?? findRecord(id, options.workingDirectory);
-    if (!record) throw notFound(id);
+    const stored = recordOf(id);
+    if (!stored) throw notFound(id);
     if (load.delay) await sleep(load.delay);
     if (load.error) throw fail(String(load.error));
-    if (options.inference?.contextTier !== undefined) record.model.contextTier = options.inference.contextTier;
-    const s = hold(record, conn, options);
+    // [run] spec2.log D, spec6.log G: the tier of the options is set; a resume without one keeps the session's tier,
+    // where "default" is reported as no tier (getCurrent() then has no contextTier key)
+    if (options.inference?.contextTier !== undefined) stored.record.model.contextTier = options.inference.contextTier ?? null;
+    else if (stored.record.model.contextTier === "default") stored.record.model.contextTier = null;
+    const s = hold(stored.record, stored.events, conn, options);
     recordStart(s, "resume", options);
+    const model = modelState(s);
     emit(s, {
       type: "session.resume",
-      data: { eventCount: record.events.length, resumeTime: now(), ...(modelState(s).modelId ? { selectedModel: modelState(s).modelId } : {}), contextTier: record.model.contextTier ?? null, alreadyInUse: false, sessionWasActive: false, context: { cwd: record.cwd } },
+      data: { eventCount: s.events.length, resumeTime: now(), ...(model.modelId ? { selectedModel: model.modelId } : {}), ...(s.record.model.contextTier ? { contextTier: s.record.model.contextTier } : {}), ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}), alreadyInUse: false, sessionWasActive: false, context: { cwd: s.record.cwd } },
     });
     return { sessionId: id };
   },
   "session.delete"(p) {
+    if (!exists(p.sessionId)) return { success: false, error: `Session not found: ${p.sessionId}` };
     const s = live.get(p.sessionId);
-    const record = s?.record ?? findRecord(p.sessionId);
-    if (!record) return { success: false, error: `Session not found: ${p.sessionId}` };
     if (s) {
       stopPlayers(s);
+      cutAdmissions(s);
       live.delete(s.id);
     }
-    dropRecord(record);
+    store.remove(p.sessionId); // Copilot removes the session's folder (design 7, [run])
     return { success: true };
   },
   "sessions.list"(p) {
-    const ids = new Set([...Object.keys(readIndex()), ...live.keys()]);
-    const records = [...ids].map((id) => live.get(id)?.record ?? findRecord(id)).filter(Boolean);
+    const ids = new Set([...store.ids(), ...live.keys()]);
+    const entries = [...ids].map((id) => recordOf(id)).filter(Boolean).map(({ record, events }) => sessionEntry(record, events));
     const cwd = p?.filter?.cwd;
-    return {
-      sessions: records.filter((r) => !cwd || r.cwd === cwd).sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime)).map(sessionEntry),
-    };
+    return { sessions: entries.filter((e) => !cwd || e.context.cwd === cwd).sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime)) };
   },
+  // client.listSessions() (session.list) answers the same list; the SDK drops the name from it
+  "session.list": (p) => serverCalls["sessions.list"](p),
   "sessions.fork"(p) {
-    const source = live.get(p.sessionId)?.record ?? findRecord(p.sessionId);
+    const source = recordOf(p.sessionId);
     if (!source) throw notFound(p.sessionId);
     let events = source.events;
     if (p.toEventId) {
       const i = events.findIndex((e) => e.id === p.toEventId);
-      if (i < 0) throw fail(`Event ${p.toEventId} not found in session`); // API notes 6, V12
+      if (i < 0) throw fail(`Event ${p.toEventId} not found in session ${p.sessionId}`); // [run] probe-raw.log
       events = events.slice(0, i); // before the named event; ids are kept (V12)
     }
     const id = randomUUID();
-    const t = now();
-    const record = {
-      ...structuredClone(source), sessionId: id, name: p.name ?? null, startTime: t, modifiedTime: t, events: structuredClone(events), starts: [],
-      prompts: events.filter((e) => e.type === "user.message" && !e.agentId).length,
-    };
-    saveRecord(record);
-    writeIndex((index) => (index[id] = record.cwd));
+    const record = { ...structuredClone(source.record), sessionId: id, name: p.name ?? null, startTime: now(), starts: [], prompts: events.filter(isPrompt).length };
+    const copied = structuredClone(events);
+    store.copy(p.sessionId, id);
+    store.rewrite(id, copied);
+    store.put(record, copied, { saved: null });
+    // the source keeps a note of the fork (fixture history 91; the words when no name is given are a guess)
+    const note = { type: "session.info", data: { infoType: "fork", message: `Forked this session into "${p.name ?? id}" (${id})${p.toEventId ? ` before event ${p.toEventId}` : ""}.` } };
+    const s = live.get(p.sessionId);
+    if (s) emit(s, note);
+    else {
+      const event = { ...note, id: randomUUID(), timestamp: now(), parentId: lastInChain(source.events) };
+      source.events.push(event);
+      store.append(p.sessionId, event);
+    }
     return { sessionId: id, ...(p.name ? { name: p.name } : {}) };
   },
   "sessions.readPersistedEvents"(p) {
-    const record = live.get(p.sessionId)?.record ?? findRecord(p.sessionId);
-    if (!record) throw notFound(p.sessionId);
+    const stored = recordOf(p.sessionId);
+    if (!stored) throw notFound(p.sessionId);
     const max = Math.min(1000, Math.max(1, p.max ?? 200));
-    const all = record.events;
+    const all = stored.events;
     // the cursor is an index into the stored events (its format is the runtime's own; a guess); a backward read
     // goes from the end, each page in the file's order
     if (p.direction === "backward") {
@@ -816,12 +1114,12 @@ async function call(method, params, conn) {
   if (method === "connect") {
     const token = process.env.COPILOT_CONNECTION_TOKEN;
     // the real runtime's refusal of a wrong token was never seen; the code and wording are a guess
-    if (token && params?.token !== token) throw fail("Invalid connection token", -32001);
+    if (token && params?.token !== token) throw wireError("Invalid connection token", -32001);
     conn.connected = true;
     return { protocolVersion: PROTOCOL_VERSION };
   }
-  if (!conn.connected) throw fail("Not connected: send connect first", -32001); // a guess
-  if (serverCalls[method]) return serverCalls[method](params, conn);
+  if (!conn.connected) throw wireError("Not connected: send connect first", -32001); // a guess
+  if (serverCalls[method]) return serverCalls[method](params ?? {}, conn);
   if (method.startsWith("session.")) {
     const name = method.slice("session.".length);
     if (sessionCalls[name]) {
@@ -830,10 +1128,37 @@ async function call(method, params, conn) {
       return sessionCalls[name](s, params ?? {}, conn);
     }
   }
-  throw fail(`Unhandled method ${method}`, -32601);
+  throw wireError(`Unhandled method ${method}`, -32601);
+}
+
+// ---- the process -----------------------------------------------------------------------------------------------
+
+let connections = 0;
+let idleTimer = null;
+function idleWatch() {
+  clearTimeout(idleTimer);
+  idleTimer = null;
+  if (connections > 0 || !(IDLE_EXIT_MS > 0)) return;
+  idleTimer = setTimeout(() => {
+    process.stderr.write(`scripted runtime: no connection for ${IDLE_EXIT_MS} ms, exiting\n`);
+    process.exit(0);
+  }, IDLE_EXIT_MS);
+}
+
+// a parent that holds this process's stdin as a pipe (createCopilotRuntime's spawn does) is gone when the pipe ends
+// (Node makes a pipe's stdin a net.Socket; fstat's isFIFO() is false for a Windows pipe, and an ignored stdin is a
+// device that ends at once)
+if (process.stdin instanceof net.Socket && !process.stdin.isTTY) {
+  process.stdin.on("data", () => {});
+  process.stdin.on("end", () => {
+    process.stderr.write("scripted runtime: stdin ended, exiting\n");
+    process.exit(0);
+  });
 }
 
 const server = net.createServer((socket) => {
+  connections++;
+  idleWatch();
   const conn = {
     connected: false,
     send: (msg) => {
@@ -842,6 +1167,8 @@ const server = net.createServer((socket) => {
   };
   socket.on("error", () => {}); // a client that went away
   socket.on("close", () => {
+    connections--;
+    idleWatch();
     for (const s of live.values()) if (s.conn === conn) s.conn = null;
   });
   createInterface({ input: socket }).on("error", () => {}).on("line", (line) => {
@@ -851,15 +1178,21 @@ const server = net.createServer((socket) => {
     } catch {
       return;
     }
+    logRead(msg);
     if (msg.id == null || !msg.method) return;
     Promise.resolve()
       .then(() => call(msg.method, msg.params, conn))
       .then(
         (result) => conn.send({ id: msg.id, result: result ?? null }),
-        (e) => conn.send({ id: msg.id, error: { code: e?.code ?? -32603, message: String(e?.message ?? e) } }),
+        (e) => {
+          // worded as the JSON-RPC layer of the runtime words a failed call (vscode-jsonrpc; [run] spec2, spec4)
+          const error = e?.wire ? { code: e.code, message: e.message } : { code: -32603, message: `Request ${msg.method} failed with message: ${e?.message ?? e}` };
+          conn.send({ id: msg.id, error });
+        },
       );
   });
 });
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(`CLI server listening on port ${server.address().port}\n`);
+  idleWatch();
 });
