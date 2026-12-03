@@ -2,14 +2,17 @@
 // behind the backend interface of docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md (section 2). The rules
 // live in the pure modules this file calls: the translator (sdk-events.mjs), the turn rules (sdk-turns.mjs, whose
 // header is the rule book for the send chain and the cancel gate), the permission decisions (sdk-permissions.mjs)
-// and the call shapes (sdk-options.mjs). No Electron here: node --test drives it against the scripted runtime.
+// and the call shapes (sdk-options.mjs), the config options and model switches (sdk-config.mjs). No Electron here:
+// node --test drives it against the scripted runtime.
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
-// 3.11, 3.16, 3.17). The other members exist with honest placeholders that name their task.
+// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13). The other members exist with honest
+// placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
+import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall } from "./sdk-config.mjs";
 import { createTranslator } from "./sdk-events.mjs";
 import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
@@ -56,10 +59,49 @@ function bounded(promise, deadline, text, late = () => {}) {
 /** The words of a runtime end, for the prompts it cut off. */
 const endText = ({ code, signal } = {}) => `Copilot stopped${signal ? ` (${signal})` : code != null ? ` (exit code ${code})` : ""}.`;
 
+/** `fn` run one at a time: a call while it runs asks for one more run after it, and gets the end of that run (a
+ *  burst of calls costs two runs at most). Never rejects: `fn` keeps its own failures. */
+function coalesced(fn) {
+  let running = null;
+  let again = false;
+  return () => {
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        do {
+          again = false;
+          await fn();
+        } while (again);
+      } catch (e) {
+        console.warn(`[sdk] ${e?.stack ?? e}`);
+      } finally {
+        running = null;
+      }
+    })();
+    return running;
+  };
+}
+
+const CONFIRMATION = "Copilot asks for a confirmation that this window cannot show yet.";
+/** Why a switch was not applied, from its answer (a confirmation the window cannot show, Copilot's own words). */
+const notAppliedReason = (r) =>
+  (typeof r?.message === "string" && r.message) || (r?.status === "confirmation_required" || r?.confirmation ? CONFIRMATION : null) || (typeof r?.warning === "string" && r.warning) || String(r?.status ?? "Copilot kept the setting.");
+
+/** A switch's parameters in words, for a notice: "gpt-6 (high, long_context)". */
+const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.contextTier].some(Boolean) ? ` (${[p.reasoningEffort, p.contextTier].filter(Boolean).join(", ")})` : ""}`;
+
 /**
  * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `notice` ({ text }) and
  * `exit` ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start(). `tier` is
  * never emitted yet (task 3.20).
+ *
+ * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
+ * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
+ * again on the translator's `config` signal and after every set; the window gets a `config_option_update` only when
+ * the array (or the live tier, which main's Context select shows) changed since it last got one.
  */
 class SdkSession extends EventEmitter {
   #shared;
@@ -81,6 +123,26 @@ class SdkSession extends EventEmitter {
   #giveUp = null; // ends the link of the send() under way without its answer (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
+  // what the config options are built from (buildConfigOptions): the RPC answers, what the root events said
+  // (`tracked`, by observe) and the switches still queued (`pending`: { params, count }, by pendingAfter/pendingSeen)
+  #cfg = {
+    tracked: { modelId: null, liveTier: null, mode: null },
+    current: null,
+    models: null,
+    mode: null,
+    agents: [],
+    agent: null,
+    permissionMode: null,
+    permissionCapabilities: null,
+    pending: null,
+  };
+  #configReady = false; // start() built the first options (its answer carries them): later changes are told
+  #shown = null; // the options and the live tier the window was last given, as JSON
+  #resending = false; // the switch still pending at an idle is being sent again
+  #refresh = coalesced(async () => {
+    await this.#readConfig();
+    this.#build();
+  });
 
   constructor(shared, lease, { cwd, promptDir, relayOn, replay }) {
     super();
@@ -91,7 +153,7 @@ class SdkSession extends EventEmitter {
     this.#replay = replay;
     this.cwd = cwd;
     this.sessionId = null;
-    this.configOptions = []; // task 3.12
+    this.configOptions = []; // Copilot's own options, in ACP's shape (sdk-config.mjs); main adds the Context select
     this.#turns = createTurns({
       onNotice: (text) => this.#emit("notice", { text }),
       onBusy: (busy) => (this.#busy = busy),
@@ -119,7 +181,7 @@ class SdkSession extends EventEmitter {
 
   get capabilities() {
     return {
-      images: true, // every model of the Pro account declares vision; the model's own flag is task 3.12
+      images: this.#vision(),
       liveContextTier: false, // setContextTier answers { reopen: true } until task 3.20
       nativeHistory: false, // fork, truncate and delete are not built (tasks 3.23 to 3.25)
       modelConfirmation: false,
@@ -159,15 +221,29 @@ class SdkSession extends EventEmitter {
     if (this.#gone) return;
     const { updates, signals } = this.#translator.push(event);
     if (!shown) for (const u of updates) this.#emit("update", u);
+    this.#track(event);
     // Every live event goes to the turn rules: they read tool.execution_start for `busy` too (section 3.5), which
     // the translator gives no `turn` signal; the rules ignore what they do not read, and every sub-agent event
     this.#turns.event(event);
     for (const s of signals) {
       if (s.type === "permission") this.#permission(event);
-      else if (s.type === "session") this.#sessionEvent(event);
+      else if (s.type === "session") {
+        this.#sessionEvent(event);
+        this.#build(); // a start or resume names the model and the tier: what `observe` took from it, no RPC needed
+      } else if (s.type === "config") this.#refresh();
       else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
-      // config, todos and commands: tasks 3.12, 3.4 (the plan rows) and 3.9a
+      // todos and commands: tasks 3.4 (the plan rows) and 3.9a
     }
+    // a switch still queued when the turn is over: sent once more (design 6)
+    if (event?.type === "assistant.idle" && !event.agentId && this.#cfg.pending) this.#resendPending().catch((e) => console.warn(`[sdk] resend: ${e?.message ?? e}`));
+  }
+
+  /** What a live root event says of the model, the tier and the mode, and of the switches still queued (sdk-config.mjs
+   *  observe and pendingSeen skip what is not the session's own: a sub-agent's event, a checkpoint record). */
+  #track(event) {
+    const c = this.#cfg;
+    c.tracked = observe(c.tracked, event);
+    c.pending = pendingSeen(c.pending, event);
   }
 
   #sessionEvent(event) {
@@ -194,8 +270,8 @@ class SdkSession extends EventEmitter {
   }
 
   /** Plays what arrived before it, and for an opened session the stored history first. Resolves { configOptions }
-   *  once the history and the events held during creation have been emitted; the live events of an open come
-   *  after it resolves, so that main takes them for live work, not for the replay. */
+   *  once the history and the events held during creation have been emitted and the config options read; the live
+   *  events of an open come after it resolves, so that main takes them for live work, not for the replay. */
   start() {
     this.#started ??= this.#start();
     return this.#started;
@@ -208,17 +284,22 @@ class SdkSession extends EventEmitter {
     for (const { notice } of notices) this.#emit("notice", { text: notice });
     if (!this.#replay) {
       this.#drain();
+      await this.#refresh();
+      if (this.#gone) throw new Error(CLOSED_TEXT);
+      this.#configStarted();
       return { configOptions: this.configOptions };
     }
-    // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait
+    // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait. The
+    // options are read meanwhile (their reads are bounded and never fail)
     let stored;
     try {
-      stored = await this.#session.getEvents();
+      [stored] = await Promise.all([this.#session.getEvents(), this.#refresh()]);
     } catch (e) {
       this.#lostIf(e);
       throw e;
     }
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    this.#configStarted();
     // One synchronous loop between replaying(true) and replaying(false): a live event cannot come in between, and the
     // stored events never reach the turn rules or a signal (sdk-turns.mjs header)
     const replayed = new Set();
@@ -346,11 +427,191 @@ class SdkSession extends EventEmitter {
     if (!this.#gone && isLostConnection(error)) this.#lease.lost();
   }
 
+  // ---- config options (design section 6) ---------------------------------------------------------------------
+
+  /** Reads what the options are built from. Each answer is applied as it arrives: answers and events of the
+   *  connection keep their order, so an answer never overwrites what a later event said. A call that fails keeps what
+   *  was known (and a lost connection is told); the whole read is bounded, so a call that never answers holds neither
+   *  start() nor a set. */
+  async #readConfig() {
+    const session = this.#session;
+    const client = this.#lease.client;
+    const c = this.#cfg;
+    if (!session || this.#gone) return;
+    const read = (what, call, apply) =>
+      Promise.resolve()
+        .then(call)
+        .then(
+          (v) => {
+            if (!this.#gone) apply(v);
+          },
+          (e) => {
+            if (this.#gone) return;
+            this.#lostIf(e);
+            console.warn(`[sdk] ${what}: ${e?.message ?? e}`);
+          },
+        );
+    const reads = Promise.all([
+      read("listModels", () => client.listModels(), (v) => Array.isArray(v) && (c.models = v)),
+      read("model.getCurrent", () => session.rpc.model.getCurrent(), (v) => {
+        c.current = v && typeof v === "object" ? v : null;
+        c.tracked = observeCurrent(c.tracked, v);
+      }),
+      // mode.get answers the mode itself (SessionMode); an object with `mode` is read too
+      read("mode.get", () => session.rpc.mode.get(), (v) => {
+        const mode = typeof v === "string" ? v : v?.mode;
+        if (typeof mode === "string" && mode) c.mode = mode;
+      }),
+      read("agent.list", () => session.rpc.agent.list({ includeBuiltInAgents: false }), (v) => Array.isArray(v?.agents) && (c.agents = v.agents)),
+      read("agent.getCurrent", () => session.rpc.agent.getCurrent(), (v) => (c.agent = v?.agent ?? null)),
+      read("permissions.getMode", () => session.rpc.permissions.getMode(), (v) => typeof v?.mode === "string" && (c.permissionMode = v.mode)),
+      read("permissions.getCapabilities", () => session.rpc.permissions.getCapabilities(), (v) => (c.permissionCapabilities = v && typeof v === "object" ? v : null)),
+    ]);
+    await atMost(reads, this.#shared.configReadMs);
+  }
+
+  /** The options from what is known; the window gets them when they or the live tier changed since it last got
+   *  them. Before start() has built the first ones (its answer carries them) they are only stored. */
+  #build() {
+    if (this.#gone) return;
+    const c = this.#cfg;
+    this.configOptions = buildConfigOptions({
+      models: c.models ?? [],
+      current: c.current,
+      tracked: c.tracked,
+      mode: c.mode,
+      agents: c.agents,
+      agent: c.agent,
+      permissionMode: c.permissionMode,
+      permissionCapabilities: c.permissionCapabilities,
+      pending: c.pending,
+    });
+    const shown = JSON.stringify([this.configOptions, this.liveTier]);
+    if (shown === this.#shown) return;
+    this.#shown = shown;
+    if (this.#configReady) this.#emit("update", { sessionUpdate: "config_option_update", configOptions: this.configOptions });
+  }
+
+  /** start() built the first options: from now on a change is told. */
+  #configStarted() {
+    this.#build();
+    this.#configReady = true;
+  }
+
+  /** The model the next turn runs on (a switch still queued, else the live one) declares no vision: the only case in
+   *  which images are refused (design 4.2). */
+  #vision() {
+    const c = this.#cfg;
+    const id = c.pending?.params?.modelId || currentModelId(c.current, c.tracked);
+    const model = (c.models ?? []).find((m) => m?.id === id);
+    return model?.capabilities?.supports?.vision !== false;
+  }
+
+  /** The `state` of setCall / tierCall (sdk-config.mjs): the live model and effort, the session's tier, what is
+   *  queued, and the effort lists of the base model and of a model being switched to. */
+  #switchState(targetModel = null) {
+    const c = this.#cfg;
+    const effortsOf = (id) => (c.models ?? []).find((m) => m?.id === id)?.supportedReasoningEfforts;
+    const modelId = currentModelId(c.current, c.tracked);
+    return {
+      modelId,
+      effort: typeof c.current?.reasoningEffort === "string" ? c.current.reasoningEffort : null,
+      tier: this.#effectiveTier(),
+      liveTier: c.tracked.liveTier,
+      pending: c.pending,
+      efforts: effortsOf(c.pending?.params?.modelId || modelId),
+      ...(targetModel != null ? { targetEfforts: effortsOf(targetModel) } : {}),
+    };
+  }
+
+  /** The session's effective tier as the app sees it (task 3.20 reads main's store); null while not known. */
+  #effectiveTier() {
+    return null;
+  }
+
+  /** An SDK call as setCall / tierCall describe it: `method` is the path under session.rpc. */
+  #rpcCall({ method, params }) {
+    const [group, name] = method.split(".");
+    const api = this.#session.rpc[group];
+    return params === undefined ? api[name]() : api[name](params);
+  }
+
+  /** A model.switchTo and what its answer means for `pending` and the tracked state. A switch that throws ends
+   *  `pending` (it named everything the app wants), and its error goes on. */
+  async #switch(call) {
+    const c = this.#cfg;
+    let result;
+    try {
+      result = await this.#rpcCall(call);
+    } catch (e) {
+      c.pending = null;
+      this.#lostIf(e);
+      throw e;
+    }
+    c.pending = pendingAfter(c.pending, call, result);
+    c.tracked = observeResult(c.tracked, result);
+    // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
+    if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
+    return result;
+  }
+
+  /**
+   * A select of the header (design 6): the options as they are after it, as ACP's answer gave them. A switch during a
+   * turn is deferred and shown at once (O5); a model switch that is not applied comes back with the old model, so the
+   * window's own "not changed" line fires (configNotApplied); another option that is not applied gives a `notice`.
+   * A change that cannot be made (the model is not known yet, an unknown value) throws with the reason.
+   */
+  async setConfigOption(id, value) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const call = setCall(id, value, this.#switchState(id === "model" ? value : null));
+    if (call.unchanged) return this.configOptions;
+    if (call.refused) throw new Error(call.refused);
+    let result;
+    try {
+      result = call.method === "model.switchTo" ? await this.#switch(call) : await this.#rpcCall(call);
+    } catch (e) {
+      if (call.method !== "model.switchTo") this.#lostIf(e);
+      await this.#refresh(); // the header shows what runs (a failed switch ended what was queued)
+      throw e;
+    }
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const outcome = outcomeOf(id, result);
+    if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    await this.#refresh();
+    return this.configOptions;
+  }
+
+  /** At the root assistant.idle a switch is still queued (a Stop emptied the queue it waited in, or it did not apply
+   *  at the drain): it is sent once more, on an idle session it applies or fails. Then the options are read again;
+   *  a failure is said in a notice (the window's own "not changed" line has no select change to compare here). */
+  async #resendPending() {
+    const c = this.#cfg;
+    if (this.#resending || !c.pending || this.#gone) return;
+    this.#resending = true;
+    const call = { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } };
+    let why = null;
+    try {
+      const result = await this.#rpcCall(call);
+      // null when it applied or failed; tracked again when a new turn deferred it once more
+      c.pending = pendingAfter(null, call, result);
+      c.tracked = observeResult(c.tracked, result);
+      if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
+      const outcome = outcomeOf("model", result);
+      if (outcome.status === "not_applied") why = notAppliedReason(result);
+      else if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    } catch (e) {
+      c.pending = null;
+      this.#lostIf(e);
+      why = e?.message ?? String(e);
+    } finally {
+      this.#resending = false;
+    }
+    if (why) this.#emit("notice", { text: `The switch to ${switchText(call.params)} asked for during the turn was not applied: ${why}` });
+    await this.#refresh();
+  }
+
   command() {
     return notBuilt("Running Copilot's slash commands", "3.9a");
-  }
-  async setConfigOption() {
-    return null; // task 3.13
   }
   async setContextTier() {
     return { reopen: true }; // task 3.20
@@ -417,6 +678,7 @@ class SdkSession extends EventEmitter {
  * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s)
  * @param {number} [deps.closeWaitMs]     how long close() waits for the disconnect
  * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
+ * @param {number} [deps.configReadMs]    how long a read of the config options waits for its calls (start(), a set)
  * @param {() => string} [deps.newId]     a new clientTurnId
  */
 export function createSdkBackend({
@@ -428,6 +690,7 @@ export function createSdkBackend({
   cancelWaitMs = 5000,
   closeWaitMs = 2000,
   checkInUseMs = 5000,
+  configReadMs = 10_000,
   newId = randomUUID,
 }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
@@ -435,6 +698,7 @@ export function createSdkBackend({
     newId,
     cancelWaitMs,
     closeWaitMs,
+    configReadMs,
     handles: new Set(),
     removeDir(dir) {
       try {

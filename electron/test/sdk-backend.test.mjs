@@ -1,55 +1,17 @@
 // Tests for backend/sdk-backend.mjs: the SDK backend on the fake SDK (fixtures/sdk/scripted-sdk.mjs) and the scripted
 // runtime (fixtures/sdk/scripted-runtime.mjs), started through the real createCopilotRuntime as the app starts it.
 // Where a test needs the SDK to do what the double cannot be told to (a send() that never answers, a session in use
-// elsewhere), the lease's client is wrapped; the wrapping is named in the test.
+// elsewhere), the lease's client is wrapped; the wrapping is named in the test. The helpers are in
+// sdk-backend-helper.mjs; the config options, the context tier, the session's setup and its state after a replay are
+// tested in sdk-backend-config.test.mjs.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
-import { after, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { IN_USE_TEXT, LOGIN_HINT, createSdkBackend, needsLogin } from "../backend/sdk-backend.mjs";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { IN_USE_TEXT, LOGIN_HINT, needsLogin } from "../backend/sdk-backend.mjs";
 import { CANCELLED_TEXT, createTranslator } from "../backend/sdk-events.mjs";
-import { createCopilotRuntime } from "../copilot-runtime.mjs";
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const FIXTURES = path.join(HERE, "fixtures", "sdk");
-const RUNTIME = path.join(FIXTURES, "scripted-runtime.mjs");
-const SDK = path.join(FIXTURES, "scripted-sdk.mjs");
-const sdk = () => import(pathToFileURL(SDK).href);
-const command = (...flags) => [`"${process.execPath}"`, `"${RUNTIME}"`, ...flags].join(" ");
-
-const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-"));
-after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
-let dirs = 0;
-const fresh = (name = "work") => {
-  const dir = path.join(tmp, `${name}-${++dirs}`);
-  mkdirSync(dir, { recursive: true });
-  return dir;
-};
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-async function until(pred, ms = 5000, what = "a condition") {
-  const end = Date.now() + ms;
-  while (!pred()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
-    await sleep(10);
-  }
-}
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-/** A scenario module; its default export is source text. */
-function scenarioFile(source) {
-  const file = path.join(tmp, `scenario-${++dirs}.mjs`);
-  writeFileSync(file, `export default ${source};\n`);
-  return file;
-}
+import { alive, command, created, fresh, record, scenarioFile, settledState, setup as setupWith, sleep, textOf, tmp, until } from "./sdk-backend-helper.mjs";
 
 // The prompts by their text (the n-th send of a session plays prompts(text, n)):
 //   "wait"       a chunk, a long pause, a chunk (for Stop and close during a turn)
@@ -84,83 +46,8 @@ const SCENARIO_SOURCE = `{
 }`;
 const SCENARIO = scenarioFile(SCENARIO_SOURCE);
 
-/** A session's SDK object with some members replaced: hooks[name](target) gives the member. */
-function wrapSession(session, hooks = {}) {
-  return new Proxy(session, {
-    get(target, key) {
-      if (Object.hasOwn(hooks, key)) return hooks[key](target);
-      const v = target[key];
-      return typeof v === "function" ? v.bind(target) : v;
-    },
-  });
-}
-
-/** The client of a lease, wrapped: `raw` gets every event the SDK hands the session (before the backend sees it),
- *  `session` hooks wrap the sessions it gives, `rpc(rpc)` replaces client.rpc. */
-function wrapClient(client, w) {
-  const tap = (options) => ({ ...options, events: { ...options.events, onEvent: (e) => (w.raw.push(e), options.events.onEvent(e)) } });
-  return new Proxy(client, {
-    get(target, key) {
-      if (key === "createSession") return async (options) => wrapSession(await target.createSession(tap(options)), w.session);
-      if (key === "resumeSession") return async (id, options) => wrapSession(await target.resumeSession(id, tap(options)), w.session);
-      if (key === "rpc" && w.rpc) return w.rpc(target.rpc);
-      const v = target[key];
-      return typeof v === "function" ? v.bind(target) : v;
-    },
-  });
-}
-
-/**
- * A backend on a runtime of its own, with a fresh COPILOT_HOME and the scenario in the runtime's environment (the
- * runtime copies the environment when it spawns, so both are set until the test ends). Every lease is recorded
- * (released or not). The backend's stopAll runs when the test ends.
- */
-async function setup(t, { scenario = SCENARIO, cancelWaitMs = 5000, wrap = {}, ...deps } = {}) {
-  const env = { SCRIPTED_SCENARIO: scenario, COPILOT_HOME: fresh("home") };
-  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
-  Object.assign(process.env, env);
-  const rt = createCopilotRuntime({ loadSdk: sdk, killGraceMs: 500 });
-  const w = { raw: [], session: {}, ...wrap };
-  const leases = [];
-  const runtime = {
-    async acquire(c) {
-      const l = await rt.acquire(c);
-      const lease = { ...l, client: wrapClient(l.client, w), released: false, release: () => ((lease.released = true), l.release()) };
-      leases.push(lease);
-      return lease;
-    },
-    stopAll: () => rt.stopAll(),
-  };
-  const settings = { command: command(), source: "settings" };
-  const promptRoot = fresh("prompts");
-  const backend = createSdkBackend({ runtime, settingsCommand: () => settings, promptRoot, cancelWaitMs, ...deps });
-  t.after(async () => {
-    await backend.stopAll();
-    for (const [k, v] of Object.entries(before)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
-    }
-  });
-  const params = (extra = {}) => ({ cwd: fresh(), command: settings, tier: "default", promptText: "", relay: null, ...extra });
-  return { backend, rt, leases, w, settings, promptRoot, params };
-}
-
-/** What a handle emits, in order: [kind, payload]. */
-function record(handle) {
-  const seen = [];
-  for (const kind of ["update", "permission", "notice", "exit", "tier"]) handle.on(kind, (p) => seen.push([kind, p]));
-  const of = (kind) => seen.filter(([k]) => k === kind).map(([, p]) => p);
-  return { seen, of, updates: () => of("update"), wait: (pred, ms, what) => until(() => seen.some(([k, p]) => pred(k, p)), ms, what) };
-}
-const textOf = (updates) => updates.filter((u) => u.sessionUpdate === "agent_message_chunk").map((u) => u.content.text).join("");
-const settledState = (promise) => Promise.race([promise.then((v) => ({ value: v }), (e) => ({ error: e.message })), sleep(0).then(() => "pending")]);
-
-async function created(t, s, extra) {
-  const handle = await s.backend.createSession(s.params(extra));
-  const rec = record(handle);
-  await handle.start();
-  return { handle, rec };
-}
+/** A backend on the double with this file's scenario (sdk-backend-helper.mjs, setup). */
+const setup = (t, o = {}) => setupWith(t, { scenario: SCENARIO, ...o });
 
 // ---- create and prompt -----------------------------------------------------------------------------------------
 
@@ -173,7 +60,9 @@ test("create: the options reach the runtime, early events wait for start(), a st
   await sleep(50);
   assert.deepEqual(rec.seen, [], "nothing before start()");
   const started = await handle.start();
-  assert.deepEqual(started, { configOptions: [] });
+  // the options as read at start (sdk-backend-config.test.mjs tests them); the answer carries them, no update does
+  assert.deepEqual(started, { configOptions: handle.configOptions });
+  assert.deepEqual(started.configOptions.map((o) => o.id), ["mode", "model", "allow_all"]);
   assert.deepEqual(rec.updates()[0], { sessionUpdate: "session_info_update", title: "Early title" });
 
   // what the runtime got: the scripted runtime records the options of every create as the fake SDK sends them
@@ -516,7 +405,8 @@ test("open: the history replayed in order, no signals and no turn rules from it;
   await sleep(50);
   assert.deepEqual(rec.seen, [], "nothing before start()");
   const res = await handle.start();
-  assert.deepEqual(res, { configOptions: [] });
+  assert.deepEqual(res, { configOptions: handle.configOptions });
+  assert.deepEqual(res.configOptions.map((o) => o.id), ["mode", "model", "allow_all"]);
   const kinds = rec.updates().map((u) => (u.sessionUpdate === "user_message_chunk" ? `user:${u.content.text}` : u.sessionUpdate === "agent_message_chunk" ? `agent:${u.content.text}` : u.sessionUpdate));
   assert.deepEqual(kinds, ["user:first", "agent:Answer to first.", "user:second", "agent:Answer to second."]);
   // the stored turns have no idle events: fed to the turn rules they would leave busy on
@@ -710,9 +600,7 @@ test("the members not built yet answer honestly", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
   assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: false });
-  assert.deepEqual(handle.configOptions, []);
   assert.equal(handle.liveTier, null);
-  assert.equal(await handle.setConfigOption("model", "x"), null);
   assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
   assert.deepEqual(await handle.setPrompt("p"), { reopen: true });
   await assert.rejects(handle.command("compact", ""), /task 3\.9a/);
