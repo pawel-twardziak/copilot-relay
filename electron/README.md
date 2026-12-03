@@ -492,7 +492,7 @@ fails. It copies the relay client into `electron/` first, as `npm start` does. O
 window is off the screen, is never activated and has no taskbar button, and its notifications only go to its log (the
 checks set `COPILOT_RELAY_UI_CHECK=1`; a packaged app ignores it). Two checks still write to the clipboard
 (`header-more-menu`, `header-session-id`), and three POSIX-only checks pass there without checking anything
-(`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`). All checks take about 8 minutes
+(`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`). All checks take about 9 minutes
 on Windows.
 
 The first `npm start` downloads the Electron binary (about 100 MB, from GitHub). Behind a corporate proxy, set
