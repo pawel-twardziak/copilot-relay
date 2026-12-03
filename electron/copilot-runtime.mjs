@@ -87,7 +87,12 @@ export function createCopilotRuntime({
   }
 
   // Stops an entry: drops it, then client.stop() (raced against the grace unless `quick`) and the process tree.
-  async function stop(entry, { quick = false } = {}) {
+  // One stop per entry: a second caller (a lease's lost(), a failed check, stopAll) gets the first one's promise.
+  function stop(entry, options) {
+    return (entry.stopPromise ??= stopOnce(entry, options));
+  }
+
+  async function stopOnce(entry, { quick = false } = {}) {
     clearTimer(entry.idleTimer);
     entry.idleTimer = null;
     if (entries.get(entry.command) === entry) entries.delete(entry.command);
@@ -109,7 +114,7 @@ export function createCopilotRuntime({
     const entry = {
       command, proc: null, client: null, started: false, inFlight: 0, idleTimer: null, failedAt: null, error: null,
       exited: false, exitedPromise: null, terminating: null, stderrTail: "", starting: null,
-      leases: new Set(), acquiring: 0, end: null,
+      leases: new Set(), acquiring: 0, end: null, checking: false, stopPromise: null,
     };
     entries.set(command, entry);
 
@@ -226,21 +231,29 @@ export function createCopilotRuntime({
   // sessions use the entry, or are about to
   const held = (entry) => entry.leases.size > 0 || entry.acquiring > 0;
 
-  // A leased process whose account call ran out of time: is the client stuck for everybody? One cheap call says. If
-  // that stalls too, the sessions on it are stuck as well: the process is stopped, which tells them and lets the
-  // next call start a new one.
-  async function checkAlive(entry) {
-    if (entry.checking || entry.end) return;
-    entry.checking = true;
+  // Whether the started client answers at all: one cheap call, with its own bound.
+  async function answers(entry) {
     let pingTimer;
     try {
-      const alive = await Promise.race([
+      return await Promise.race([
         Promise.resolve().then(() => entry.client.ping()).then(() => true, () => false),
         new Promise((r) => { pingTimer = timer(() => r(false), pingMs); }),
       ]);
-      if (!alive && !entry.end) stop(entry).catch(() => {});
     } finally {
       clearTimer(pingTimer);
+    }
+  }
+
+  // A held process whose account call ran out of time: is the client stuck for everybody? If the ping stalls too,
+  // the sessions on it are stuck as well: the process is stopped, which tells them and lets the next call start a
+  // new one. A process that is still starting is left alone: the start has its own deadlines, and a session waits
+  // for it.
+  async function checkAlive(entry) {
+    if (entry.checking || entry.end || !entry.started) return;
+    entry.checking = true;
+    try {
+      if (!(await answers(entry)) && !entry.end) stop(entry).catch(() => {});
+    } finally {
       entry.checking = false;
     }
   }
@@ -305,8 +318,8 @@ export function createCopilotRuntime({
   }
 
   // Whether the CLI is signed in. null: it could not say (a runtime without the call, no answer in time); the caller
-  // goes on and a real problem shows at the first session call. Any other failure is thrown: the client is unusable
-  // (a lost connection), which is not "cannot say".
+  // goes on and a real problem shows at the first session call. Any other failure is thrown, for the caller to find
+  // out whether the client is unusable (a lost connection) or only this call failed.
   async function signedIn(client) {
     let authTimer;
     try {
@@ -330,8 +343,9 @@ export function createCopilotRuntime({
    * lives); the process is stopped, every lease hears the end, and the next acquire starts a new one.
    * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
    * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
-   * acquire and is not held as a failed start: after `copilot login` the next try works. A client that fails the
-   * check in any other way is unusable: its process is stopped and the acquire rejects.
+   * acquire and is not held as a failed start: after `copilot login` the next try works. When the question itself
+   * fails, a ping decides: a client that answers it gives the lease (the CLI could not say, as above); one that does
+   * not is unusable, its process is stopped and the acquire rejects.
    */
   async function acquire(command) {
     const entry = claim(command);
@@ -342,15 +356,19 @@ export function createCopilotRuntime({
       try {
         auth = await signedIn(client);
       } catch (e) {
-        if (!entry.end) stop(entry).catch(() => {});
-        throw new Error(`Copilot ("${command}") does not answer: ${e?.message ?? e}`);
+        // An error answer is still an answer: stopping the process for it would end every session on it.
+        if (!(await answers(entry))) {
+          if (!entry.end) stop(entry).catch(() => {});
+          throw new Error(`Copilot ("${command}") does not answer: ${e?.message ?? e}`);
+        }
+        auth = null;
       }
       if (auth && auth.isAuthenticated === false) {
         const said = typeof auth.statusMessage === "string" && auth.statusMessage.trim() ? `: ${auth.statusMessage.trim()}` : "";
         throw Object.assign(new Error(`Copilot ("${command}") is not signed in${said}`), { needsLogin: true });
       }
-      // ended, being stopped (no longer the command's entry), or the app is stopping everything
-      if (entry.end || entry.exited || entries.get(command) !== entry || stopping > 0) throw new Error(`Copilot ("${command}") stopped while it was starting`);
+      // ended, or being stopped (no longer the command's entry: by a lease's lost(), a failed check, or stopAll)
+      if (entry.end || entry.exited || entries.get(command) !== entry) throw new Error(`Copilot ("${command}") stopped while it was starting`);
       const lease = { listeners: new Set(), released: false };
       entry.leases.add(lease);
       return {
@@ -373,7 +391,8 @@ export function createCopilotRuntime({
           return () => lease.listeners.delete(fn);
         },
         lost() {
-          return entry.end ? Promise.resolve() : stop(entry).catch(() => {});
+          // not from a lease that was given back: its session is closed, and others may still work
+          return lease.released || entry.end ? Promise.resolve() : stop(entry).catch(() => {});
         },
       };
     } finally {

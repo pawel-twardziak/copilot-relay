@@ -1,17 +1,21 @@
 # Runtime leases and start checks (tasks 2.1 and 2.2): deferred findings
 
-Branch `feat/runtime-leases`, reviewed 2026-12-03 (Opus 5.5, high). The review found nothing blocking (the app
-does not call `acquire` yet, and the quota path is the same line by line) and four defects of the leases, fixed on
-the branch:
+Branch `feat/runtime-leases`, reviewed 2026-12-03 (Opus 5.5, high) and once more after the fix round. The review
+found nothing blocking (the app does not call `acquire` yet, and the quota path is the same line by line) and
+these defects of the leases, fixed on the branch:
 
 - an `acquire` from inside an exit listener got the dead entry and failed; the listeners are told last now;
 - a client whose connection was lost while its process lived kept handing out leases (every failure of the
-  sign-in question counted as "cannot say"). Only a runtime without the call, or no answer in 10 s, counts as that
-  now; any other failure stops the process. A lease has `lost()` for a holder that finds the client unusable;
+  sign-in question counted as "cannot say"). A runtime without the call, or no answer in 10 s, still counts as
+  that. For any other failure a ping decides: a client that answers it gives the lease (an error answer is an
+  answer, and must not end the other sessions), one that does not is stopped. A lease has `lost()` for a holder
+  that finds the client unusable; it does nothing once the lease is given back;
 - a lease could be handed out on a process that was already being stopped (during `stopAll`, or by another call's
   deadline); refused now, and a deadline spares a process an `acquire` is about to take;
 - a stuck client that sessions hold was never replaced: at an account call's deadline it is now asked once
-  (`ping`, 5 s) and stopped when that stalls too;
+  (`ping`, 5 s) and stopped when that stalls too. A process that is still starting is left to the start's own
+  deadlines;
+- a process is stopped once: later callers join the first stop;
 - the error of a failed start carries `detail` (the reason alone) and, for a protocol mismatch, which side is
   behind; `startFailureText` names the remedy for that side;
 - smaller: a listener that releases its own lease, the remover of a late listener, three tests that could pass
@@ -57,7 +61,11 @@ What is open:
    lives, the leases are told and nothing sweeps the tree (POSIX sweeps the group). Today's quota path has the
    same gap.
 3. `copilot-runtime.mjs`, `checkAlive`: one check at a time per process, with its own 5 s bound; a client that
-   answers `ping` and nothing else is not replaced.
+   answers `ping` and nothing else is not replaced. A client object without a `ping` method counts as dead (SDK
+   2.0.1 has one).
+6. `copilot-runtime.mjs`, `acquire`: when the sign-in question fails with an error answer and the ping passes, the
+   lease is given and the error is dropped (not logged, not shown). Whether CLI 1.0.119 can answer
+   `auth.getStatus` with an error is not known.
 4. `copilot-runtime.mjs`, `withClient`: a call that ran out of time stays pending in the SDK (it has no way to
    cancel a request); on a leased process such calls add up until the process ends.
 5. `copilot-runtime.mjs`, `acquire`: the sign-in question is asked on every acquire (one RPC per session open).
