@@ -100,8 +100,9 @@ const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.conte
 
 /**
  * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `notice` ({ text }), `tier`
- * ({ tier }: Copilot changed the context tier by itself, design 4.5) and `exit` ({ code, signal, stderr }: only for
- * an end the app did not ask for), nothing before start().
+ * ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn the
+ * app did not start began or ended, design 3.5) and `exit` ({ code, signal, stderr }: only for an end the app did
+ * not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
  * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
@@ -180,7 +181,10 @@ class SdkSession extends EventEmitter {
     this.configOptions = []; // Copilot's own options, in ACP's shape (sdk-config.mjs); main adds the Context select
     this.#turns = createTurns({
       onNotice: (text) => this.#emit("notice", { text }),
-      onBusy: (busy) => (this.#busy = busy),
+      onBusy: (busy) => {
+        this.#busy = busy;
+        this.#emit("busy", { busy }); // main's keeper and context meter follow a turn the app did not start
+      },
     });
     this.#offExit = lease.onExit((end) => this.#ended(end));
   }

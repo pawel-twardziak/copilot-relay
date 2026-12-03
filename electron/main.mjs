@@ -415,7 +415,7 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || e.handle.pendingPermissions > 0 || card,
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card,
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -517,6 +517,19 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
+  // a turn the app did not start (the SDK handle's `busy`; an ACP handle never emits it): as for a prompt of the
+  // window, the keeper's pause ends and the turn's end starts a new one with the checkpoint it wrote, and the meter
+  // reads the session's figures again
+  handle.on("busy", ({ busy }) => {
+    if (open.get(sessionId) !== entry) return;
+    if (busy) {
+      keeper.activity(sessionId);
+      if (keeperOn(sessionId)) keeper.turnStarted(sessionId);
+    } else {
+      usage.refresh(sessionId);
+      keeper.turnEnded(sessionId);
+    }
+  });
   // a line for the session's log from the backend (the ACP backend sends none)
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
   handle.on("permission", (card) => {

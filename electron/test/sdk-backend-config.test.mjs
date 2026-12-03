@@ -4,10 +4,12 @@
 // scripted runtime, and where the double cannot answer as a test needs, a session RPC is answered in its place
 // (spyRpc's impl, named in the test).
 import assert from "node:assert/strict";
-import { readdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
+import { readCacheExpiry } from "../usage.mjs";
+import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, textOf, until } from "./sdk-backend-helper.mjs";
 
 const select = (id, currentValue, values, describe = (v) => ({ name: v ? v.toUpperCase() : "Default" })) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, ...describe(v) })) });
 /** Copilot's options as the scripted runtime keeps them: the model list and the agents are made from them. */
@@ -27,6 +29,8 @@ const OPTIONS = (model) => [
  *   "auto tier"   Copilot sets the long context window by itself, on the same model
  *   "auto model"  Copilot switches to m-b by itself (a sub-agent's model change too, which is not the session's)
  *   "todo"        a plan of two rows, then a chunk
+ *   "usage"       the context figures, a chunk and a usage checkpoint for m-a (5 minutes)
+ *   "theirs"      a chunk and the end; then a turn nobody sent (another client's, for `busy`)
  *   anything else "Answer to <text>."
  */
 function scenario({ model = "m-a", more = "" } = {}) {
@@ -43,6 +47,11 @@ function scenario({ model = "m-a", more = "" } = {}) {
       if (text === "auto model") {
         const sub = { type: "session.model_change", agentId: "sub-1", data: { source: "agent", previousModel: "m-a", newModel: "small" } };
         return [{ e: sub }, { switch: { modelId: "m-b", source: "agent" } }, chunk("Done."), { end: "end_turn" }];
+      }
+      if (text === "usage") return [{ u: { sessionUpdate: "usage_update", used: 120000, size: 200000 } }, chunk("Counted."), { checkpoint: { ttlMs: 300000, model: "m-a" } }, { end: "end_turn" }];
+      if (text === "theirs") {
+        const other = { u: { sessionUpdate: "agent_message_chunk", messageId: "b" + n, content: { type: "text", text: "Theirs." } } };
+        return [chunk("Mine."), { end: "end_turn" }, { wait: 50 }, other, { wait: 50 }, { end: "end_turn" }];
       }
       if (text === "todo") return [{ u: { sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "completed" }, { content: "Sum up", status: "in_progress" }] } }, chunk("Planned."), { end: "end_turn" }];
       return [chunk("Answer to " + text + "."), { end: "end_turn" }];
@@ -418,4 +427,38 @@ test("the todos signal reads the rows and shows them as a plan; a summary titles
   const rec2 = record(opened);
   await opened.start();
   assert.deepEqual(rec2.updates().filter((u) => u.sessionUpdate === "session_info_update").map((u) => u.title), ["Summed up"]);
+});
+
+// ---- the keeper's inputs (3.29) ---------------------------------------------------------------------------------
+
+test("the keeper's inputs: the meter's figures live, the checkpoint in the history file for the model of the header, \"\" read as any model", async (t) => {
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }) });
+  // a folder named by a UUID: the double takes it as the session id, which usage.mjs requires
+  const cwd = path.join(fresh(), randomUUID());
+  mkdirSync(cwd);
+  const { handle, rec } = await created(t, s, { cwd });
+  assert.equal(handle.sessionId, path.basename(cwd));
+  const modelOf = () => cur(handle.configOptions).model;
+  assert.equal(modelOf(), "", "not known before the first turn");
+  assert.equal(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: modelOf() }), null, "no checkpoint yet");
+  const t0 = Date.now();
+  assert.equal(await handle.prompt(text("usage")), "end_turn");
+  assert.deepEqual(rec.updates().filter((u) => u.sessionUpdate === "usage_update"), [{ sessionUpdate: "usage_update", used: 120000, size: 200000 }]);
+  // "" reads the entry of any model, as "auto" does
+  const any = await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: "" });
+  assert.equal(any.modelId, "m-a");
+  assert.ok(any.expiresAt >= t0 + 290000 && any.expiresAt <= Date.now() + 300000);
+  await until(() => modelOf() === "m-a", 5000, "the model named");
+  assert.deepEqual(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: modelOf() }), any);
+  assert.equal(await readCacheExpiry(handle.sessionId, { copilotHome: s.home, modelId: "m-b" }), null, "another model's cache is not this one");
+});
+
+test("busy: a turn the app did not start is told as busy, then not busy", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  assert.equal(await handle.prompt(text("theirs")), "end_turn");
+  await until(() => rec.of("busy").length === 2, 5000, "the other turn's start and end");
+  assert.deepEqual(rec.of("busy"), [{ busy: true }, { busy: false }]);
+  assert.equal(handle.busy, false);
+  assert.match(textOf(rec.updates()), /Mine\.Theirs\./);
 });
