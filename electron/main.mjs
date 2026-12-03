@@ -1660,7 +1660,17 @@ handle("sessions:getPrompt", async (sessionId) => {
 handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
-  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands });
+  // a new prompt alone goes to the open session live when its handle can (the SDK one: design 4.5); an ACP handle
+  // answers { reopen: true } and the session restarts as before
+  const entry = open.get(sessionId);
+  const live = entry
+    ? async () => {
+        const res = await entry.handle.setPrompt(promptFor(sessionId));
+        if (res?.applied) keeper.activity(sessionId); // another prompt has no fresh cache entry: the keeper waits for a turn
+        return res;
+      }
+    : null;
+  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live });
 });
 
 handle("permission:answer", async (sessionId, reqId, optionId) => {

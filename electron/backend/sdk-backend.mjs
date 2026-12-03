@@ -6,8 +6,8 @@
 // node --test drives it against the scripted runtime.
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
-// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20). The other members
-// exist with honest placeholders that name their task.
+// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
+// (3.18). The other members exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -686,11 +686,43 @@ class SdkSession extends EventEmitter {
     await this.#refresh();
   }
 
+  // ---- the session's setup (design 4.5) ----------------------------------------------------------------------
+
+  /**
+   * A new session prompt, live: a new folder (whether the runtime reads a folder again is not known), the session's
+   * instructions pointed at it, the old folder removed. { applied: true }; a failure leaves the session on the old
+   * prompt and throws. An empty prompt points the instructions at no folder.
+   */
+  async setPrompt(promptText) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    let dir = null;
+    if (promptText) {
+      try {
+        dir = writePromptDir(this.#shared.promptRoot, promptText);
+      } catch (e) {
+        throw new Error(`Could not write this session's prompt to ${this.#shared.promptRoot}: ${e.message}`);
+      }
+    }
+    try {
+      await this.#session.rpc.options.update({ instructions: { directories: dir ? [dir.dir] : [] } });
+    } catch (e) {
+      this.#shared.removeDir(dir);
+      this.#lostIf(e);
+      throw e;
+    }
+    if (this.#gone) {
+      // closed meanwhile: close() removed the old folder, this one is nobody's
+      this.#shared.removeDir(dir);
+      throw new Error(CLOSED_TEXT);
+    }
+    const old = this.#promptDir;
+    this.#promptDir = dir;
+    this.#shared.removeDir(old);
+    return { applied: true };
+  }
+
   command() {
     return notBuilt("Running Copilot's slash commands", "3.9a");
-  }
-  async setPrompt() {
-    return { reopen: true }; // task 3.21
   }
   rename() {
     return notBuilt("Renaming a session", "3.14");
@@ -772,6 +804,7 @@ export function createSdkBackend({
     cancelWaitMs,
     closeWaitMs,
     configReadMs,
+    promptRoot,
     handles: new Set(),
     removeDir(dir) {
       try {

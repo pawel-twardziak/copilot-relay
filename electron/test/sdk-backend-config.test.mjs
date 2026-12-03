@@ -4,6 +4,8 @@
 // scripted runtime, and where the double cannot answer as a test needs, a session RPC is answered in its place
 // (spyRpc's impl, named in the test).
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
 
@@ -323,4 +325,33 @@ test("Copilot's own tier change is told once as `tier`; a start-up change is not
   await sleep(100);
   assert.deepEqual(other.rec.of("tier"), []);
   assert.equal(other.handle.liveTier, "long_context");
+});
+
+// ---- the session's setup (3.18, 3.21) ---------------------------------------------------------------------------
+
+test("setPrompt: a new folder, the instructions pointed at it, the old one removed; no restart", async (t) => {
+  let fail = false;
+  const s = await setup(t, { impl: { "options.update": (p, original) => (fail ? Promise.reject(new Error("Request session.options.update failed with message: no")) : original(p)) } });
+  const runDir = () => readdirSync(path.join(s.promptRoot, "run"));
+  const { handle } = await created(t, s, { promptText: "Old." });
+  const [first] = runDir();
+  assert.deepEqual(await handle.setPrompt("New."), { applied: true });
+  const [second, ...more] = runDir();
+  assert.deepEqual(more, []);
+  assert.notEqual(second, first, "a new folder, not the old one rewritten");
+  const update = s.stored(handle.sessionId).starts.at(-1);
+  assert.deepEqual([update.kind, update.instructions, update.options.instructions.directories], ["update", ["New."], [path.join(s.promptRoot, "run", second)]]);
+  // a failed update keeps the session on its prompt and folder
+  fail = true;
+  await assert.rejects(handle.setPrompt("Newer."), /options\.update failed/);
+  assert.deepEqual(runDir(), [second]);
+  fail = false;
+  // an empty prompt: no folder
+  assert.deepEqual(await handle.setPrompt(""), { applied: true });
+  assert.deepEqual(runDir(), []);
+  assert.deepEqual(s.stored(handle.sessionId).starts.at(-1).options.instructions, { directories: [] });
+  assert.deepEqual(await handle.setPrompt("Again."), { applied: true });
+  await handle.close();
+  assert.deepEqual(runDir(), [], "close removes the folder of the prompt set last");
+  await assert.rejects(handle.setPrompt("x"), /The session was closed/);
 });

@@ -2737,7 +2737,8 @@ class SessionView {
       try {
         const res = await api.setPrompt(this.sessionId, own, command);
         if (res?.reopen || (res?.unchanged && dead)) return void (restart = true); // a dead view reopens even unchanged
-        if (!dead) this.setBusy(false); // refused or unchanged: nothing was closed
+        if (!dead) this.setBusy(false); // refused, unchanged or applied live: nothing was closed
+        if (res?.applied) this.statusEl.textContent = "Session prompt changed (no restart needed).";
         return res?.refused || undefined;
       } catch (e) {
         failure = e; // main may have closed it: the reopen below shows the failure

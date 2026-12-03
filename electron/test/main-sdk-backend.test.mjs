@@ -45,3 +45,11 @@ test("the context tier: the handle reads main's stored tier, the Context select 
   const live = body("function liveTierSwitch(");
   assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(res\.reopen \|\| !Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
 });
+
+test("a new prompt alone goes to the open session live; the restart stays for the rest", () => {
+  const set = body('handle("sessions:setPrompt"');
+  assert.match(set, /const entry = open\.get\(sessionId\);/);
+  assert.match(set, /await entry\.handle\.setPrompt\(promptFor\(sessionId\)\)/, "the prompt as saved, as a reopen builds it");
+  assert.match(set, /if \(res\?\.applied\) keeper\.activity\(sessionId\);/);
+  assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live \}\)/);
+});
