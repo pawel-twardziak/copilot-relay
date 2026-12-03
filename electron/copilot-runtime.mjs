@@ -12,7 +12,7 @@ import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
-import { copilotEnv, shellLine } from "./copilot-command.mjs";
+import { copilotEnv, RUNTIME_ARGS, shellLine } from "./copilot-command.mjs";
 import { killTree as nodeKillTree } from "./job-runner.mjs";
 
 /** The SDK module: @microsoft/copilot-sdk, or the file $COPILOT_RELAY_SDK_MODULE names (an absolute path; the fake
@@ -150,7 +150,7 @@ export function createCopilotRuntime({
 
       let proc;
       try {
-        const line = shellLine(command, ["--headless", "--no-auto-update", "--port", "0"], { platform });
+        const line = shellLine(command, RUNTIME_ARGS, { platform });
         proc = spawn(line, {
           shell: true, detached: !isWin, windowsHide: true, cwd: homedir(),
           env: { ...copilotEnv(process.env), COPILOT_CONNECTION_TOKEN: token },

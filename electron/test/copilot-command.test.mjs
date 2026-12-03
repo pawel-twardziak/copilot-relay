@@ -1,7 +1,7 @@
 // Tests for electron/copilot-command.mjs: the Copilot command of a session as a line for the system shell.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { copilotEnv, isNotFoundExit, normalizeCommand, resolveCommand, shellLine, startFailureText } from "../copilot-command.mjs";
+import { copilotEnv, isNotFoundExit, normalizeCommand, resolveCommand, RUNTIME_ARGS, shellLine, startFailureText } from "../copilot-command.mjs";
 
 test("normalizeCommand trims and takes an empty command", () => {
   assert.deepEqual(normalizeCommand("  copilot --x  "), { command: "copilot --x" });
@@ -95,4 +95,11 @@ test("a Copilot the app starts gets COPILOT_RELAY_MANAGED, so the copilot-relay 
   assert.equal(env.PATH, "/bin");
   assert.equal(env.COPILOT_HOME, "/h");
   assert.equal(base.COPILOT_RELAY_MANAGED, undefined); // the app's own environment is left alone
+});
+
+test("the runtime's arguments: headless on a port of the system's choosing, no --acp --stdio", () => {
+  assert.deepEqual(RUNTIME_ARGS, ["--headless", "--no-auto-update", "--port", "0"]);
+  assert.ok(Object.isFrozen(RUNTIME_ARGS));
+  assert.equal(shellLine("FOO=1 copilot --x", RUNTIME_ARGS, posix), "FOO=1 copilot --x --headless --no-auto-update --port 0");
+  assert.equal(shellLine("C:\\Program Files\\GH\\copilot", RUNTIME_ARGS, win), '"C:\\Program Files\\GH\\copilot" --headless --no-auto-update --port 0');
 });

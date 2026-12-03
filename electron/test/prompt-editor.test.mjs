@@ -81,9 +81,9 @@ test("the command field shows the stored command and the Settings one as placeho
 test("the command field's hint names the Windows quoting rule only on Windows", () => {
   // the fake element keeps text children as strings
   const hintOf = (platform) => createPromptEditor({ ...base, command: { value: "", settings: "copilot", platform } }).el.querySelector(".pe-command-row").querySelector(".hint").children.join("");
-  assert.equal(hintOf("linux"), "Empty: the command from Settings. May carry arguments; the app adds --acp --stdio at the end.");
+  assert.equal(hintOf("linux"), "Empty: the command from Settings. May carry arguments; the app adds --headless --no-auto-update --port 0 at the end.");
   assert.equal(hintOf(undefined), hintOf("linux"));
-  assert.equal(hintOf("win32"), 'Empty: the command from Settings. May carry arguments; the app adds --acp --stdio at the end. On Windows only double quotes ("…") group an argument.');
+  assert.equal(hintOf("win32"), 'Empty: the command from Settings. May carry arguments; the app adds --headless --no-auto-update --port 0 at the end. On Windows only double quotes ("…") group an argument.');
   assert.equal(commandHint("win32"), hintOf("win32"));
   assert.equal(WINDOWS_QUOTES, 'On Windows only double quotes ("…") group an argument.');
 });

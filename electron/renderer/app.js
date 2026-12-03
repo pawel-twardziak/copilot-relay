@@ -4403,7 +4403,7 @@ async function openSettings() {
   const example = s.platform === "win32" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\copilot.cmd" : "/opt/homebrew/bin/copilot";
   $("#set-hint").textContent =
     `Leave empty to use "copilot" from PATH (or $COPILOT_PATH). Currently used: ${s.effective}\n` +
-    `May carry arguments; the system shell runs it and the app adds --acp --stdio at the end.\n` +
+    `May carry arguments; the system shell runs it and the app adds --headless --no-auto-update --port 0 at the end.\n` +
     `Quote a path with spaces, or give the path alone, e.g. ${example}\n` +
     (s.platform === "win32" ? `${PromptEditor.WINDOWS_QUOTES}\n` : "") +
     `A session can have its own command in its Setup. Find Copilot with: ${s.platform === "win32" ? "where copilot" : "which copilot"}`;
