@@ -1,10 +1,11 @@
 // Runs one scheduled script: spawn, capped output, timeout/abort with tree kill, result file.
 // Output and the result file come back as raw bytes (Buffers): finishRun drops a cut secret before decoding.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { RESULT_CAP, TAIL_SLACK } from "./jobs.mjs";
+import { killTree } from "./kill-tree.mjs";
 
 const KEEP = RESULT_CAP + TAIL_SLACK;
 const KILL_GRACE_MS = 3000;
@@ -50,22 +51,6 @@ function readResult(file) {
 }
 
 const isWin = process.platform === "win32";
-
-// POSIX signals the process group. Windows has no groups: taskkill walks the tree from the leader, and only while the
-// leader is alive (its PID could be reused afterwards). `sync` waits for taskkill, for when the app is quitting.
-export function killTree(child, signal, sync = false) {
-  if (child.pid == null) return;
-  try {
-    if (isWin) {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      const args = ["/pid", String(child.pid), "/T", "/F"];
-      if (sync) spawnSync("taskkill", args, { stdio: "ignore", windowsHide: true, timeout: 5000 });
-      else spawn("taskkill", args, { stdio: "ignore", windowsHide: true }).on("error", () => {});
-    } else {
-      process.kill(-child.pid, signal);
-    }
-  } catch { /* already gone */ }
-}
 
 export function startRun({ command, cwd, env, timeoutMs, jobName, runId }) {
   const empty = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), stdoutTruncated: false, stderrTruncated: false,

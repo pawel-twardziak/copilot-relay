@@ -73,6 +73,7 @@
       "session-setup.mjs",
       "jobs.mjs",
       "job-runner.mjs",
+      "kill-tree.mjs",
       "scheduler.mjs",
       "run-program.mjs",
       "broker-git.mjs",

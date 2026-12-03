@@ -19,7 +19,9 @@
 // - cancel() is a gate the chain awaits before each sending(), not a link of it: cancelling(), a bounded wait for
 //   the send() under way, queue.clear(), queueCleared(), abort(), then the gate opens. The backend keeps the
 //   promise of the send() under way itself. A send() cut off by the cancel settles its prompt "cancelled" whenever
-//   it fails, also after the wait gave up; a late answer is handled like any answer.
+//   it fails. When the wait gives up on a send() that has not answered, the backend ends the link with sendFailed():
+//   the prompt settles "cancelled" then, and the late answer is never handed to sent() (the runtime's late
+//   user.message is then another client's turn: busy).
 // - A runtime that does not repeat clientTurnId is repaired by message id (see otherClient and claim). A steering
 //   message without the echo that arrives before send() answers is neither matched nor remembered: the parity
 //   backend never steers.

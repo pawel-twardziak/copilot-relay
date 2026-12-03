@@ -21,11 +21,15 @@ test("a failed create or open takes the session out of `open` itself: an SDK clo
   const drop = body("function dropFailedStart(");
   assert.match(drop, /open\.get\(sessionId\)/);
   assert.match(drop, /entry\?\.handle === handle/, "only the entry of this handle");
-  for (const call of ["open.delete(sessionId)", "keeper.closed(sessionId)", "dropReopenCards(sessionId)", "dropLinkCards(sessionId)", "usage.forget(sessionId)", "tracker.closed(sessionId)", "stopHandle(handle)", "relay?.stop()"]) {
+  for (const call of ["open.delete(sessionId)", "keeper.closed(sessionId)", "dropReopenCards(sessionId)", "dropLinkCards(sessionId)", "heldCache.drop(sessionId)", "pendingRequests.dropForParent(sessionId)", "usage.forget(sessionId)", "tracker.closed(sessionId)", "entry.relay?.stop()"]) {
     assert.ok(drop.includes(call), call);
   }
-  assert.match(body("async function createSession("), /catch \(e\) \{\n\s+dropFailedStart\(handle\.sessionId, handle, relay\);/);
-  assert.match(body("async function openSession("), /catch \(e\) \{\n\s+dropFailedStart\(sessionId, handle, relay\);/);
+  // before attach() there is no relay client: what relayPrepare() gives has no stop(), and a throw here would hide the
+  // start's own error and skip stopHandle()
+  assert.doesNotMatch(drop, /\belse\b/);
+  assert.match(drop, /\n  stopHandle\(handle\);$/, "the handle is stopped in every case");
+  assert.match(body("async function createSession("), /catch \(e\) \{\n\s+dropFailedStart\(handle\.sessionId, handle\);/);
+  assert.match(body("async function openSession("), /catch \(e\) \{\n\s+dropFailedStart\(sessionId, handle\);/);
 });
 
 test("a delete the backend has not built is refused before anything is cancelled or closed", () => {

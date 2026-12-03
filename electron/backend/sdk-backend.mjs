@@ -960,7 +960,7 @@ export function createSdkBackend({
     } catch (e) {
       if (isLostConnection(e)) held.lost();
       shared.removeDir(promptDir);
-      held.release();
+      if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
       throw e;
     }
   }
@@ -1013,8 +1013,11 @@ export function createSdkBackend({
         console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
       }
       const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e) });
-      // the resume is not bounded, as ACP's session/load was not: a long history takes its time (Close ends it)
-      return open(prepared, () => held.client.resumeSession(params.sessionId, options));
+      // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
+      // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
+      // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
+      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
+      return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
     },
 
     fork: () => notBuilt("Forking a session", "3.23"),

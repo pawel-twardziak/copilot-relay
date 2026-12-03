@@ -129,7 +129,7 @@ The broker imports the app's modules from `electron/`; nothing is copied.
   affected is corrected.
 - The installs of this task need the network, so the owner runs them.
 
-## 4. The runtime (task 6.2)
+## 4. The runtime (task 6.3)
 
 - One `createCopilotRuntime` in the broker process, made in `server.mjs` and handed to every agent. The command
   is `config.copilotCommand ?? "copilot"` (new, optional key of `relay.config.json`; today the command cannot be
@@ -396,7 +396,7 @@ a checkout, and whoever sets its environment can already make Node load any code
 |---|---|---|
 | W1 | On a clean checkout, `npm ci --omit=optional --ignore-scripts`: it succeeds; `node_modules` holds no `copilot-sdk-<os>-<cpu>` folder; a script that imports the real SDK from the root `node_modules`, starts a client on the installed `copilot` through the runtime module and reads the sign-in state works (no prompt is spent). Windows and Linux. | 6.2, by the owner |
 | W5 | The model given as a session option behaves as `--model` did (an unknown id fails the start with a readable message). | the manual run of 6.3 |
-| W6 | The broker's exit leaves no runtime process behind, also when `stopAll()` does not finish within the bound, also on Windows. | 6.2 |
+| W6 | The broker's exit leaves no runtime process behind, also when `stopAll()` does not finish within the bound, also on Windows. | 6.3 |
 | W7 | A prompt sent at a turn's `assistant.idle` while background work holds that turn's `session.idle` back. | not planned; the notice "Copilot did not run this message." would be its sign |
 
 Closed by the review: the SDK loads and connects without its platform package (read from its code; the packaged
@@ -423,8 +423,12 @@ Each has the default this document assumes; work goes on with the default until 
 ## 10. Changes to the master plan
 
 - 6.2 gains: `electron/kill-tree.mjs` (out of `job-runner.mjs`, in `build.files`), the import-graph guard test,
-  the two flags in `broker-restart.mjs` and its tests and in the README, the version test, `copilotCommand`, the
-  asynchronous `shutdown`, the rewording of the protocol-mismatch text, W1 and W6.
+  the two flags in `broker-restart.mjs`, its tests, the README and the CI's root install, the version test, a test
+  that the root lock has no install script and no optional package but the SDK's and koffi's, and W1. Done when
+  the SDK is a dependency of the broker installed without its bundled runtime; the broker starts no runtime yet.
+- 6.3 gains what section 4 describes: the runtime made in `server.mjs`, `copilotCommand`, the asynchronous
+  `shutdown`, the rewording of the protocol-mismatch text, W6, and the README's Node version (the SDK needs Node
+  20.19 or 22.12 and later; the README says 18).
 - 6.3 to 6.5 depend on the pure modules of Phase 3 (they are built after task 3.34, or on a branch of
   `feat/sdk-backend`); the plan's "Phase 6 does not depend on Phase 3" holds for 6.1 and 6.2 only.
 - 6.4 gains: `brokerSessions` in the app; the removal reason `"exited"`; the warning for `autoApproveTools`; the

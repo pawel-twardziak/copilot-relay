@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { shellLine } from "./copilot-command.mjs";
-import { killTree } from "./job-runner.mjs";
+import { killTree } from "./kill-tree.mjs";
 
 const isWin = process.platform === "win32";
 const KILL_GRACE_MS = 3000; // POSIX: SIGTERM to the group, then SIGKILL
