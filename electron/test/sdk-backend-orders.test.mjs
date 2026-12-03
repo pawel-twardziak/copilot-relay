@@ -1,0 +1,414 @@
+// Tests for backend/sdk-backend.mjs in orders the scripted runtime cannot be told to produce (a send() that fails
+// inside the cancel wait, an exit while a create is under way, a close during getEvents()...). A hand-made fake
+// runtime stands in for createCopilotRuntime: every call is logged, every answer can be held back.
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { createSdkBackend } from "../backend/sdk-backend.mjs";
+
+const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-orders-"));
+after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+let dirs = 0;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const tick = () => new Promise((r) => setImmediate(r));
+const state = (p) => Promise.race([p.then((v) => ({ value: v }), (e) => ({ error: e.message })), tick().then(() => "pending")]);
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((a, b) => ((resolve = a), (reject = b)));
+  promise.catch(() => {});
+  return { promise, resolve, reject };
+}
+
+/** A fake SDK session: `impl.send(o)`, `impl.getEvents()`, `impl.disconnect()` ... replace the defaults. */
+function fakeSession(id, options, log) {
+  const s = {
+    sessionId: id,
+    options,
+    impl: {},
+    emit: (e) => options.events.onEvent(e),
+    async send(o) {
+      log.push(`send ${o.prompt}`);
+      return s.impl.send ? s.impl.send(o) : `m-${o.prompt}`;
+    },
+    async getEvents() {
+      log.push("getEvents");
+      return s.impl.getEvents ? s.impl.getEvents() : [];
+    },
+    async abort() {
+      log.push("abort");
+      if (s.impl.abort) return s.impl.abort();
+    },
+    async disconnect() {
+      log.push(`disconnect ${id}`);
+      if (s.impl.disconnect) return s.impl.disconnect();
+    },
+    rpc: {
+      queue: {
+        clear: async () => {
+          log.push("clear");
+          if (s.impl.clear) return s.impl.clear();
+        },
+      },
+      permissions: { handlePendingPermissionRequest: async () => ({ success: true }) },
+    },
+  };
+  return s;
+}
+
+/** A fake runtime: `acquire` gives leases whose `exit(end)` plays the runtime's end; `impl.*` replaces calls. */
+function fakeRuntime() {
+  const rt = { log: [], leases: [], sessions: [], impl: {}, stopped: 0 };
+  let n = 0;
+  rt.acquire = async (command) => {
+    if (rt.impl.acquire) await rt.impl.acquire(command);
+    const listeners = new Set();
+    const lease = {
+      released: 0,
+      lost: () => (lease.lostCalls++, Promise.resolve()),
+      lostCalls: 0,
+      release: () => (lease.released++, listeners.clear()),
+      onExit: (fn) => (listeners.add(fn), () => listeners.delete(fn)),
+      exit: (end = { code: 1, signal: null, stderr: "" }) => [...listeners].forEach((fn) => fn(end)),
+      client: {
+        createSession: async (options) => {
+          rt.log.push("createSession");
+          const s = fakeSession(`s${++n}`, options, rt.log);
+          rt.sessions.push(s);
+          return rt.impl.create ? rt.impl.create(s, lease) : s;
+        },
+        resumeSession: async (id, options) => {
+          rt.log.push(`resumeSession ${id}`);
+          const s = fakeSession(id, options, rt.log);
+          rt.sessions.push(s);
+          return rt.impl.resume ? rt.impl.resume(s, lease) : s;
+        },
+        rpc: {
+          sessions: {
+            checkInUse: async (p) => (rt.impl.checkInUse ? rt.impl.checkInUse(p) : { inUse: [] }),
+            list: async (p) => (rt.impl.list ? rt.impl.list(p) : { sessions: [] }),
+          },
+        },
+      },
+    };
+    rt.leases.push(lease);
+    return lease;
+  };
+  rt.stopAll = async () => void rt.stopped++;
+  return rt;
+}
+
+function setup(t, deps = {}) {
+  const rt = fakeRuntime();
+  const promptRoot = path.join(tmp, `prompts-${++dirs}`);
+  const backend = createSdkBackend({ runtime: rt, settingsCommand: () => ({ command: "copilot", source: "settings" }), promptRoot, cancelWaitMs: 100, closeWaitMs: 100, ...deps });
+  t.after(() => backend.stopAll());
+  const params = (x = {}) => ({ cwd: tmp, command: { command: "copilot", source: "settings" }, tier: null, promptText: "", relay: null, ...x });
+  const runDir = () => {
+    try {
+      return readdirSync(path.join(promptRoot, "run"));
+    } catch {
+      return [];
+    }
+  };
+  return { rt, backend, params, runDir };
+}
+
+function record(handle) {
+  const seen = [];
+  for (const k of ["update", "permission", "notice", "exit"]) handle.on(k, (p) => seen.push([k, p]));
+  return seen;
+}
+
+// SDK events as the runtime sends them
+let ids = 0;
+const userMessage = (clientTurnId, text = "x") => ({ id: `e${++ids}`, type: "user.message", data: { content: text, clientTurnId, messageId: `u${ids}` } });
+const sessionIdle = () => ({ id: `e${++ids}`, type: "session.idle", data: {} });
+const toolStart = (toolCallId) => ({ id: `e${++ids}`, type: "tool.execution_start", data: { toolCallId, toolName: "bash", arguments: { command: "ls" } } });
+
+async function created(t, s, extra) {
+  const handle = await s.backend.createSession(s.params(extra));
+  const seen = record(handle);
+  await handle.start();
+  return { handle, seen, session: s.rt.sessions.at(-1), lease: s.rt.leases.at(-1) };
+}
+
+// ---- Stop -------------------------------------------------------------------------------------------------------
+
+test("the send under way fails inside the cancel wait: Stop does not reject, and still clears and aborts", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const { handle, session } = await created(t, s);
+  const send = deferred();
+  session.impl.send = () => send.promise;
+  const p = handle.prompt([{ type: "text", text: "one" }]);
+  await tick();
+  const stopping = handle.cancel();
+  send.reject(new Error("Request session.send failed with message: refused"));
+  await stopping;
+  assert.equal(await p, "cancelled");
+  assert.deepEqual(s.rt.log.slice(-2), ["clear", "abort"]);
+});
+
+test("a second Stop while one runs also cancels a prompt queued since the first", async (t) => {
+  const s = setup(t, { cancelWaitMs: 300 });
+  const { handle, session } = await created(t, s);
+  session.impl.send = () => new Promise(() => {});
+  const first = handle.prompt([{ type: "text", text: "one" }]);
+  await tick();
+  const stopping = handle.cancel();
+  const queued = handle.prompt([{ type: "text", text: "two" }]);
+  const again = handle.cancel();
+  assert.equal(again, stopping, "the second Stop joins the gate");
+  assert.equal(await queued, "cancelled");
+  await stopping;
+  assert.equal(await first, "cancelled");
+  assert.equal(s.rt.log.filter((l) => l.startsWith("send")).length, 1);
+});
+
+test("the runtime ends during the cancel wait: no clear, no abort, the prompt rejects", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const { handle, session, lease } = await created(t, s);
+  session.impl.send = () => new Promise(() => {});
+  const p = handle.prompt([{ type: "text", text: "one" }]);
+  await tick();
+  const stopping = handle.cancel();
+  lease.exit({ code: 3, signal: null, stderr: "" });
+  await stopping;
+  await assert.rejects(p, /Copilot stopped \(exit code 3\)/);
+  assert.equal(s.rt.log.includes("clear"), false);
+  assert.equal(s.rt.log.includes("abort"), false);
+});
+
+test("Stop after close does nothing", async (t) => {
+  const s = setup(t);
+  const { handle } = await created(t, s);
+  await handle.close();
+  await handle.cancel();
+  assert.equal(s.rt.log.includes("clear"), false);
+  assert.equal(s.rt.log.includes("abort"), false);
+});
+
+test("a prompt sent while the cancel gate is shut waits for the whole gate (clear and abort), then goes out", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const clear = deferred();
+  const abort = deferred();
+  session.impl.clear = () => clear.promise;
+  session.impl.abort = () => abort.promise;
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  await sleep(20);
+  clear.resolve();
+  await sleep(20);
+  assert.equal(s.rt.log.includes("send after"), false, "nothing sent while the gate is shut");
+  abort.resolve();
+  await stopping;
+  assert.equal(await state(p), "pending");
+  await tick();
+  assert.ok(s.rt.log.includes("send after"));
+});
+
+// ---- the turn rules see every live event ------------------------------------------------------------------------
+
+test("busy from a tool start of a turn the app did not start (every live event reaches the turn rules)", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  assert.equal(handle.busy, false);
+  session.emit(toolStart("other-1"));
+  assert.equal(handle.busy, true);
+  session.emit(sessionIdle());
+  assert.equal(handle.busy, false);
+  session.emit(userMessage("someone-else"));
+  assert.equal(handle.busy, true);
+});
+
+// ---- create, open, start ----------------------------------------------------------------------------------------
+
+test("create: a lost connection is told to the lease, and the lease and prompt folder are given back", async (t) => {
+  const s = setup(t);
+  s.rt.impl.create = () => Promise.reject(new Error("Connection is disposed."));
+  await assert.rejects(s.backend.createSession(s.params({ promptText: "p" })), /disposed/);
+  assert.equal(s.rt.leases[0].lostCalls, 1);
+  assert.equal(s.rt.leases[0].released, 1);
+  assert.deepEqual(s.runDir(), []);
+  s.rt.impl.create = () => Promise.reject(new Error("bad options"));
+  await assert.rejects(s.backend.createSession(s.params()), /bad options/);
+  assert.equal(s.rt.leases[1].lostCalls, 0, "an answer of the runtime is no lost connection");
+});
+
+test("the lease is given back when relay() or the prompt folder fails", async (t) => {
+  const s = setup(t);
+  await assert.rejects(
+    s.backend.createSession(
+      s.params({
+        relay: () => {
+          throw new Error("no relay");
+        },
+      }),
+    ),
+    /no relay/,
+  );
+  assert.equal(s.rt.leases[0].released, 1);
+  const bad = setup(t, {});
+  const file = path.join(tmp, `a-file-${++dirs}`);
+  (await import("node:fs")).writeFileSync(file, "");
+  const b = createSdkBackend({ runtime: bad.rt, settingsCommand: () => ({ command: "copilot", source: "settings" }), promptRoot: path.join(file, "sub") });
+  const e = await b.createSession(bad.params({ promptText: "p" })).catch((x) => x);
+  assert.match(e.message, /Could not write this session's prompt/);
+  assert.equal(e.startFailure, true);
+  assert.equal(bad.rt.leases[0].released, 1);
+});
+
+test("the runtime ends while the create is under way and the create answers all the same", async (t) => {
+  const s = setup(t);
+  s.rt.impl.create = async (session, lease) => {
+    lease.exit({ code: 1, signal: null, stderr: "" });
+    return session;
+  };
+  await assert.rejects(s.backend.createSession(s.params({ promptText: "p" })), /Copilot stopped \(exit code 1\)/);
+  assert.ok(s.rt.log.includes("disconnect s1"), "the session nobody holds is disconnected");
+  assert.equal(s.rt.leases[0].released, 1, "given back once, by the end");
+  assert.deepEqual(s.runDir(), []);
+  await s.backend.stopAll();
+  assert.equal(s.rt.log.filter((l) => l === "disconnect s1").length, 1, "it is not in the backend's handles");
+});
+
+test("the default create bound: a create that never answers fails after startTimeoutMs, and is disconnected when it comes", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  const late = deferred();
+  s.rt.impl.create = () => late.promise;
+  await assert.rejects(s.backend.createSession(s.params()), /did not answer within 0\.15 seconds/);
+  assert.equal(s.rt.leases[0].released, 1);
+  late.resolve(s.rt.sessions[0]);
+  await sleep(10);
+  assert.ok(s.rt.log.includes("disconnect s1"));
+});
+
+test("a checkInUse that fails or does not answer: the open goes on without the notice", async (t) => {
+  const s = setup(t, { checkInUseMs: 100 });
+  const warn = t.mock.method(console, "warn", () => {});
+  s.rt.impl.checkInUse = () => Promise.reject(new Error("unknown method"));
+  const a = await s.backend.openSession(s.params({ sessionId: "old-1" }));
+  const seenA = record(a);
+  await a.start();
+  assert.deepEqual(seenA.filter(([k]) => k === "notice"), []);
+  s.rt.impl.checkInUse = () => new Promise(() => {});
+  const t0 = Date.now();
+  const b = await s.backend.openSession(s.params({ sessionId: "old-2" }));
+  assert.ok(Date.now() - t0 < 2000);
+  await b.start();
+  assert.equal(warn.mock.calls.length, 2);
+});
+
+test("close during getEvents(): start() rejects closed, nothing is replayed", async (t) => {
+  const s = setup(t);
+  const events = deferred();
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = () => events.promise), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  await handle.close();
+  events.resolve([userMessage("x", "stored")]);
+  await assert.rejects(starting, /The session was closed/);
+  assert.deepEqual(seen, []);
+});
+
+test("start() after close rejects closed", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  await handle.close();
+  await assert.rejects(handle.start(), /The session was closed/);
+});
+
+// ---- close, exit, quit -------------------------------------------------------------------------------------------
+
+test("close: the disconnect is bounded, the lease given back, the handle leaves the backend", async (t) => {
+  const s = setup(t, { closeWaitMs: 100 });
+  const { handle, session, lease } = await created(t, s);
+  session.impl.disconnect = () => new Promise(() => {});
+  const t0 = Date.now();
+  await handle.close();
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(lease.released, 1);
+  await s.backend.stopAll();
+  assert.equal(lease.released, 1, "stopAll does not drop it again");
+});
+
+test("a shutdown of type error disconnects the session", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  session.emit({ id: "x", type: "session.shutdown", data: { shutdownType: "error", errorReason: "disk full" } });
+  await tick();
+  assert.ok(s.rt.log.includes("disconnect s1"));
+  assert.deepEqual(seen.filter(([k]) => k === "exit"), [["exit", { code: null, signal: null, stderr: "disk full" }]]);
+  assert.equal(handle.exited, true);
+});
+
+test("stopAll releases every handle's lease, without a disconnect", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const b = await created(t, s);
+  await s.backend.stopAll();
+  assert.equal(a.lease.released, 1);
+  assert.equal(b.lease.released, 1);
+  assert.equal(s.rt.log.some((l) => l.startsWith("disconnect")), false);
+  assert.equal(s.rt.stopped, 1);
+});
+
+// ---- the list ----------------------------------------------------------------------------------------------------
+
+test("the list: an ordinary failure is no lost connection, a lost one is told; a list that hangs is bounded", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  s.rt.impl.list = () => Promise.reject(new Error("Request session.list failed"));
+  await assert.rejects(s.backend.listSessions(), /failed/);
+  assert.equal(s.rt.leases[0].lostCalls, 0);
+  assert.equal(s.rt.leases[0].released, 1);
+  s.rt.impl.list = () => Promise.reject(new Error("Connection is disposed."));
+  await assert.rejects(s.backend.listSessions(), /disposed/);
+  assert.equal(s.rt.leases[1].lostCalls, 1);
+  s.rt.impl.list = () => new Promise(() => {});
+  await assert.rejects(s.backend.listSessions(), /did not answer within/);
+  assert.equal(s.rt.leases[2].released, 1);
+});
+
+// ---- review round 2 ----------------------------------------------------------------------------------------------
+
+test("a request a hook of Copilot answered shows no card, and the next event is handled", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  session.emit({ id: "h1", type: "permission.requested", data: { requestId: "r1", resolvedByHook: true, permissionRequest: { kind: "shell", toolCallId: "c1", fullCommandText: "ls" } } });
+  session.emit({ id: "h2", type: "session.title_changed", data: { title: "after the hook" } });
+  await tick();
+  assert.deepEqual(seen.filter(([k]) => k === "permission"), []);
+  assert.equal(handle.pendingPermissions, 0);
+  assert.equal(handle.answerPermission("r1", "allow_once"), false);
+});
+
+test("a closed and an ended handle leave the backend", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const b = await created(t, s);
+  assert.equal(s.backend._openCount(), 2);
+  await a.handle.close();
+  assert.equal(s.backend._openCount(), 1);
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  await tick();
+  assert.equal(b.handle.exited, true);
+  assert.equal(s.backend._openCount(), 0);
+});
+
+test("the resume bound: a resume that never answers fails after startTimeoutMs, and is disconnected when it comes", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  const late = deferred();
+  s.rt.impl.resume = () => late.promise;
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "old-1", promptText: "p" })), /did not answer within 0\.15 seconds/);
+  assert.equal(s.rt.leases[0].released, 1);
+  assert.deepEqual(s.runDir(), []);
+  late.resolve(s.rt.sessions[0]);
+  await sleep(10);
+  assert.ok(s.rt.log.includes("disconnect old-1"));
+  assert.equal(s.backend._openCount(), 0);
+});

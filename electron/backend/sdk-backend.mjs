@@ -1,0 +1,587 @@
+// The SDK backend: sessions of @microsoft/copilot-sdk on one Copilot runtime per command (copilot-runtime.mjs),
+// behind the backend interface of docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md (section 2). The rules
+// live in the pure modules this file calls: the translator (sdk-events.mjs), the turn rules (sdk-turns.mjs, whose
+// header is the rule book for the send chain and the cancel gate), the permission decisions (sdk-permissions.mjs)
+// and the call shapes (sdk-options.mjs). No Electron here: node --test drives it against the scripted runtime.
+//
+// Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
+// 3.11, 3.16, 3.17). The other members exist with honest placeholders that name their task.
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
+import { writePromptDir } from "../session-prompts.mjs";
+import { createTranslator } from "./sdk-events.mjs";
+import { isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
+import { decide, resultFor } from "./sdk-permissions.mjs";
+import { createTurns } from "./sdk-turns.mjs";
+
+export const LOGIN_HINT = "Run `copilot login` in a terminal, then try again.";
+
+/** The runtime said it is not signed in (copilot-runtime.mjs acquire), or Copilot's own instruction to run
+ *  `copilot login` (an exact phrase, not a guess from words). */
+export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\b/i.test(String(err?.message ?? err));
+
+export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
+const CLOSED_TEXT = "The session was closed.";
+const notBuilt = (what, task) => Promise.reject(new Error(`${what} is not built yet (task ${task}).`));
+
+/** At most `ms`, then go on: the timer does not keep the process alive. */
+function atMost(promise, ms) {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).then(() => {}, () => {}),
+    new Promise((r) => {
+      timer = setTimeout(r, ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** `promise`, or `text` as an error at `deadline` (ms since the epoch; none: no bound). A value that comes after the
+ *  deadline goes to `late` (a lease to give back, a session to disconnect). */
+function bounded(promise, deadline, text, late = () => {}) {
+  if (deadline == null) return promise;
+  let timer;
+  let expired = false;
+  const out = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error(text));
+    }, Math.max(0, deadline - Date.now()));
+  });
+  promise.then((v) => expired && late(v), () => {});
+  return Promise.race([promise, out]).finally(() => clearTimeout(timer));
+}
+
+/** The words of a runtime end, for the prompts it cut off. */
+const endText = ({ code, signal } = {}) => `Copilot stopped${signal ? ` (${signal})` : code != null ? ` (exit code ${code})` : ""}.`;
+
+/**
+ * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `notice` ({ text }) and
+ * `exit` ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start(). `tier` is
+ * never emitted yet (task 3.20).
+ */
+class SdkSession extends EventEmitter {
+  #shared;
+  #lease;
+  #session = null;
+  #offExit;
+  #promptDir;
+  #relayOn;
+  #translator = createTranslator();
+  #turns;
+  #busy = false;
+  #held = []; // before start(), and while an open replays: { event } or { notice }, in order
+  #holding = true;
+  #started = null;
+  #replay = false; // start() replays the stored history (an opened session)
+  #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
+  #chain = Promise.resolve(); // the send chain: one send() at a time
+  #underWay = null; // the promise of the send() under way
+  #giveUp = null; // ends the link of the send() under way without its answer (Stop's bounded wait passed, or close)
+  #gate = null; // a cancel under way: the chain waits for it before each send
+  #gone = false;
+
+  constructor(shared, lease, { cwd, promptDir, relayOn, replay }) {
+    super();
+    this.#shared = shared;
+    this.#lease = lease;
+    this.#promptDir = promptDir;
+    this.#relayOn = relayOn;
+    this.#replay = replay;
+    this.cwd = cwd;
+    this.sessionId = null;
+    this.configOptions = []; // task 3.12
+    this.#turns = createTurns({
+      onNotice: (text) => this.#emit("notice", { text }),
+      onBusy: (busy) => (this.#busy = busy),
+    });
+    this.#offExit = lease.onExit((end) => this.#ended(end));
+  }
+
+  /** Internal to the backend: the SDK session, once create or resume answered. */
+  _attach(session) {
+    this.#session = session;
+    this.sessionId = session.sessionId;
+  }
+
+  /** Internal to the backend: the SDK's onEvent of this session. */
+  _event(event) {
+    if (this.#gone) return;
+    if (this.#holding) this.#held.push({ event });
+    else this.#live(event);
+  }
+
+  /** Internal to the backend: a line held for start() (the in-use notice). */
+  _notice(text) {
+    this.#held.push({ notice: text });
+  }
+
+  get capabilities() {
+    return {
+      images: true, // every model of the Pro account declares vision; the model's own flag is task 3.12
+      liveContextTier: false, // setContextTier answers { reopen: true } until task 3.20
+      nativeHistory: false, // fork, truncate and delete are not built (tasks 3.23 to 3.25)
+      modelConfirmation: false,
+      commands: false, // task 3.9a
+    };
+  }
+
+  get pendingPermissions() {
+    return this.#perms.size;
+  }
+
+  get busy() {
+    return this.#busy;
+  }
+
+  get liveTier() {
+    return null; // task 3.20
+  }
+
+  get exited() {
+    return this.#gone;
+  }
+
+  /** A listener that throws (main's) must not cut the event short: the SDK's onEvent would swallow the throw, and the
+   *  turn rules and signals of that event would never run. */
+  #emit(name, payload, { always = false } = {}) {
+    if (this.#gone && !always) return;
+    try {
+      this.emit(name, payload);
+    } catch (e) {
+      console.warn(`[sdk] a listener of "${name}" threw: ${e?.stack ?? e}`);
+    }
+  }
+
+  /** A live event: its updates, then what the backend does on it. */
+  #live(event, { shown = false } = {}) {
+    if (this.#gone) return;
+    const { updates, signals } = this.#translator.push(event);
+    if (!shown) for (const u of updates) this.#emit("update", u);
+    // Every live event goes to the turn rules: they read tool.execution_start for `busy` too (section 3.5), which
+    // the translator gives no `turn` signal; the rules ignore what they do not read, and every sub-agent event
+    this.#turns.event(event);
+    for (const s of signals) {
+      if (s.type === "permission") this.#permission(event);
+      else if (s.type === "session") this.#sessionEvent(event);
+      else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
+      // config, todos and commands: tasks 3.12, 3.4 (the plan rows) and 3.9a
+    }
+  }
+
+  #sessionEvent(event) {
+    const data = event.data ?? {};
+    if (event.type === "session.shutdown" && data.shutdownType === "error") {
+      const stderr = typeof data.errorReason === "string" ? data.errorReason : "";
+      this.#ended({ code: null, signal: null, stderr }, { error: new Error(stderr || "Copilot ended the session with an error."), disconnect: true });
+    }
+  }
+
+  #permission(event) {
+    const data = event.data ?? {};
+    if (event.type === "permission.completed") {
+      this.#perms.delete(data.requestId);
+      return;
+    }
+    const toolCallId = data.permissionRequest?.toolCallId;
+    const decided = decide(event, { relay: this.#relayOn, start: this.#translator.start(toolCallId) });
+    if (decided.answer === null) return; // a hook of Copilot answered it
+    const reqId = decided.card.reqId;
+    if (typeof reqId !== "string" || !reqId) return console.warn("[sdk] a permission request without a requestId");
+    this.#perms.set(reqId, decided);
+    this.#emit("permission", { ...decided.card, relay: decided.relay });
+  }
+
+  /** Plays what arrived before it, and for an opened session the stored history first. Resolves { configOptions }
+   *  once the history and the events held during creation have been emitted; the live events of an open come
+   *  after it resolves, so that main takes them for live work, not for the replay. */
+  start() {
+    this.#started ??= this.#start();
+    return this.#started;
+  }
+
+  async #start() {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const notices = this.#held.filter((h) => h.notice);
+    this.#held = this.#held.filter((h) => !h.notice);
+    for (const { notice } of notices) this.#emit("notice", { text: notice });
+    if (!this.#replay) {
+      this.#drain();
+      return { configOptions: this.configOptions };
+    }
+    // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait
+    let stored;
+    try {
+      stored = await this.#session.getEvents();
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    // One synchronous loop between replaying(true) and replaying(false): a live event cannot come in between, and the
+    // stored events never reach the turn rules or a signal (sdk-turns.mjs header)
+    const replayed = new Set();
+    this.#translator.replaying(true);
+    try {
+      for (const event of Array.isArray(stored) ? stored : []) {
+        if (event?.id) replayed.add(event.id);
+        for (const u of this.#translator.push(event).updates) this.#emit("update", u);
+      }
+    } finally {
+      this.#translator.replaying(false);
+    }
+    setImmediate(() => this.#drain(replayed));
+    return { configOptions: this.configOptions };
+  }
+
+  /** The held live events, in order. One the replay showed already (it was stored by the time getEvents()
+   *  answered) is not shown twice, but the backend still acts on it. */
+  #drain(replayed = null) {
+    // first: whatever happens in the loop, the handle does not hold events for ever (nothing can arrive during this
+    // synchronous loop, so the order is kept)
+    this.#holding = false;
+    while (this.#held.length && !this.#gone) {
+      const h = this.#held.shift();
+      if (h.notice) this.#emit("notice", { text: h.notice });
+      else this.#live(h.event, { shown: Boolean(replayed && h.event?.id && replayed.has(h.event.id)) });
+    }
+  }
+
+  /** A turn: "end_turn", "cancelled", or it throws; settles exactly once (sdk-turns.mjs). */
+  prompt(blocks) {
+    let options;
+    try {
+      options = sendOptions(blocks);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    const token = this.#turns.queued(this.#shared.newId());
+    if (this.#gone) return token.result; // settled already: the session is closed
+    this.#chain = this.#chain.then(() => this.#link(token, options)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
+    return token.result;
+  }
+
+  /** One link of the send chain (sdk-turns.mjs header). */
+  async #link(token, options) {
+    while (this.#gate) await this.#gate;
+    if (this.#gone || !this.#turns.sending(token)) return;
+    const sending = Promise.resolve().then(() => this.#session.send({ ...options, clientTurnId: token.clientTurnId }));
+    // Stop gives up on a send() that has not answered after its bounded wait (and close on any): the link ends, so
+    // the chain goes on. The prompt then settles cancelled (cancelling() set cancelOnFail); a late answer is ignored
+    // by sent(), and the runtime's late user.message is another client's turn (busy).
+    const GAVE_UP = Symbol("gave up");
+    const givenUp = new Promise((r) => (this.#giveUp = () => r(GAVE_UP)));
+    this.#underWay = sending;
+    try {
+      const answer = await Promise.race([sending, givenUp]);
+      if (answer === GAVE_UP) {
+        this.#turns.sendFailed(token, new Error("cancelled"));
+        sending.catch(() => {});
+        return;
+      }
+      this.#turns.sent(token, answer);
+    } catch (e) {
+      this.#turns.sendFailed(token, e);
+      this.#lostIf(e);
+      return;
+    } finally {
+      if (this.#underWay === sending) this.#underWay = null;
+      this.#giveUp = null;
+    }
+    // Task 3.30, the mid-turn send: here, inside this link, when turns.canInterrupt(token), call
+    // session.rpc.interruptMainTurn({ flushQueued: true }) (and send with mode "enqueue" when token.midTurn)
+  }
+
+  /** Stop: the gate of the turn rules' header, not a link of the chain. Open permission requests are cancelled by
+   *  the runtime itself (V6); their entries go when permission.completed arrives. Never rejects. */
+  cancel() {
+    if (this.#gone) return Promise.resolve();
+    this.#turns.cancelling(); // also for a second Stop while one runs: what was queued since then is cancelled too
+    if (this.#gate) return this.#gate;
+    const underWay = this.#underWay;
+    const giveUp = this.#giveUp;
+    this.#gate = (async () => {
+      if (underWay) {
+        await atMost(underWay, this.#shared.cancelWaitMs);
+        giveUp?.(); // too late for a send() that answered meanwhile: its link has taken the answer already
+      }
+      if (this.#gone) return;
+      try {
+        await this.#session.rpc.queue.clear();
+        this.#turns.queueCleared();
+      } catch (e) {
+        console.warn(`[sdk] queue.clear: ${e?.message ?? e}`);
+        this.#lostIf(e);
+      }
+      if (this.#gone) return;
+      try {
+        await this.#session.abort();
+      } catch (e) {
+        console.warn(`[sdk] abort: ${e?.message ?? e}`);
+        this.#lostIf(e);
+      }
+    })().finally(() => (this.#gate = null));
+    return this.#gate;
+  }
+
+  /** false when the request is not (or no longer) open, or the option was not offered; null dismisses: reject. */
+  answerPermission(reqId, optionId) {
+    const decided = this.#perms.get(reqId);
+    if (!decided || this.#gone) return false;
+    const result = resultFor(decided, optionId);
+    if (!result) return false;
+    this.#perms.delete(reqId);
+    Promise.resolve()
+      .then(() => this.#session.rpc.permissions.handlePendingPermissionRequest({ requestId: reqId, result }))
+      .catch((e) => {
+        console.warn(`[sdk] permission answer: ${e?.message ?? e}`);
+        this.#lostIf(e);
+      });
+    return true;
+  }
+
+  /** The session's connection is gone while the process may live: the runtime stops it, every lease hears it. */
+  #lostIf(error) {
+    if (!this.#gone && isLostConnection(error)) this.#lease.lost();
+  }
+
+  command() {
+    return notBuilt("Running Copilot's slash commands", "3.9a");
+  }
+  async setConfigOption() {
+    return null; // task 3.13
+  }
+  async setContextTier() {
+    return { reopen: true }; // task 3.20
+  }
+  async setPrompt() {
+    return { reopen: true }; // task 3.21
+  }
+  rename() {
+    return notBuilt("Renaming a session", "3.14");
+  }
+  compact() {
+    return notBuilt("Compacting a session", "3.15");
+  }
+  truncate() {
+    return notBuilt("Deleting messages", "3.24");
+  }
+
+  /** Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. */
+  async close() {
+    if (this.#gone) return;
+    const session = this.#end(new Error(CLOSED_TEXT));
+    if (session) await atMost(Promise.resolve().then(() => session.disconnect()), this.#shared.closeWaitMs);
+    this.#lease.release();
+  }
+
+  /** The end of the handle: nothing is emitted after it. Returns the SDK session for a disconnect. */
+  #end(error) {
+    this.#gone = true;
+    this._endError = error;
+    this.#giveUp?.(); // a send() that never answers: its link ends (the prompt is settled below)
+    this.#offExit();
+    this.#turns.closed(error);
+    this.#perms.clear();
+    this.#held = [];
+    this.#shared.handles.delete(this);
+    this.#shared.removeDir(this.#promptDir);
+    return this.#session;
+  }
+
+  /** An end the app did not ask for: the runtime's exit, or a shutdown of type error. */
+  #ended(end, { error = new Error(endText(end)), disconnect = false } = {}) {
+    if (this.#gone) return;
+    const session = this.#end(error);
+    if (disconnect && session) Promise.resolve().then(() => session.disconnect()).catch(() => {});
+    this.#lease.release();
+    this.#emit("exit", { code: end?.code ?? null, signal: end?.signal ?? null, stderr: end?.stderr ?? "" }, { always: true });
+  }
+
+  /** Internal to the backend: quitting, the runtimes are stopped next. No disconnect, no `exit`. */
+  _drop() {
+    if (this.#gone) return;
+    this.#end(new Error(CLOSED_TEXT));
+    this.#lease.release();
+  }
+}
+
+/**
+ * @param {object} deps
+ * @param {object} deps.runtime           createCopilotRuntime(): acquire(command), stopAll()
+ * @param {() => { command: string, source: string }} deps.settingsCommand  the command of the session list
+ * @param {string} deps.promptRoot        the folder of the per-session prompt folders (see session-prompts.mjs)
+ * @param {number} [deps.startTimeoutMs]  how long a runtime's start and a create may take
+ * @param {string} [deps.setupTimeoutText] the error of a caller's deadline (a delegated child's setup)
+ * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s)
+ * @param {number} [deps.closeWaitMs]     how long close() waits for the disconnect
+ * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
+ * @param {() => string} [deps.newId]     a new clientTurnId
+ */
+export function createSdkBackend({
+  runtime,
+  settingsCommand,
+  promptRoot,
+  startTimeoutMs = 60_000,
+  setupTimeoutText = "Copilot did not answer in time.",
+  cancelWaitMs = 5000,
+  closeWaitMs = 2000,
+  checkInUseMs = 5000,
+  newId = randomUUID,
+}) {
+  const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
+  const shared = {
+    newId,
+    cancelWaitMs,
+    closeWaitMs,
+    handles: new Set(),
+    removeDir(dir) {
+      try {
+        dir?.remove();
+      } catch (e) {
+        console.warn(`[session-prompts] could not remove ${dir.dir}: ${e.message}`); // it goes at the next start
+      }
+    },
+  };
+
+  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). */
+  async function lease({ command, source }) {
+    try {
+      return await runtime.acquire(command);
+    } catch (e) {
+      const message = String(e?.message ?? e);
+      const exitCode = Number(/exit code (\d+)/.exec(message)?.[1]);
+      const detail = e?.detail ? message.replace(/^Could not start "[\s\S]*?": /, "") : message;
+      throw Object.assign(
+        new Error(
+          startFailureText({
+            command,
+            source,
+            detail,
+            notFound: isNotFoundExit({ exitCode }),
+            stopped: Number.isFinite(exitCode),
+            protocol: e?.protocolMismatch ? (e.protocolSide ?? true) : false,
+            login: needsLogin(e),
+            loginHint: LOGIN_HINT,
+            generalHint: "If GitHub Copilot CLI is installed, check that you are signed in (`copilot login` in a terminal). Otherwise install it.",
+          }),
+        ),
+        { startFailure: true, needsLogin: needsLogin(e) },
+      );
+    }
+  }
+
+  /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
+   *  folder and the handle. */
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay }, { deadline, replay }) {
+    const held = await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release());
+    let promptDir = null;
+    try {
+      const server = typeof relay === "function" ? relay() : (relay ?? null);
+      if (promptText) {
+        try {
+          promptDir = writePromptDir(promptRoot, promptText);
+        } catch (e) {
+          throw Object.assign(new Error(`Could not write this session's prompt to ${promptRoot}: ${e.message}`), { startFailure: true });
+        }
+      }
+      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay });
+      return { lease: held, handle, server, promptDir };
+    } catch (e) {
+      shared.removeDir(promptDir);
+      held.release();
+      throw e;
+    }
+  }
+
+  /** The create or resume call; a failure gives everything back, a lost connection is told. */
+  async function open(prepared, call) {
+    const { lease: held, handle, promptDir } = prepared;
+    try {
+      const session = await call();
+      if (handle.exited) {
+        // the runtime ended while the call was under way and it answered all the same: nobody will hold that session
+        Promise.resolve().then(() => session?.disconnect()).catch(() => {});
+        throw handle._endError ?? new Error(CLOSED_TEXT);
+      }
+      handle._attach(session);
+      shared.handles.add(handle);
+      return handle;
+    } catch (e) {
+      if (isLostConnection(e)) held.lost();
+      shared.removeDir(promptDir);
+      if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
+      throw e;
+    }
+  }
+
+  return {
+    needsLogin,
+
+    /** Copilot's session list, by `rpc.sessions.list` with the lease of the Settings command (design 4.1). */
+    async listSessions() {
+      const held = await lease(settingsCommand());
+      try {
+        // bounded: a list that hangs would hold the lease (and the runtime) for ever
+        const listing = Promise.resolve().then(() => held.client.rpc.sessions.list({ source: "local" }));
+        const { sessions } = await bounded(listing, Date.now() + startTimeoutMs, START_TIMEOUT_TEXT);
+        return { sessions: sessionEntries(sessions), complete: true };
+      } catch (e) {
+        if (isLostConnection(e)) held.lost();
+        throw e;
+      } finally {
+        held.release();
+      }
+    },
+
+    /** A new session. `params`: { cwd, command ({ command, source }), tier, promptText, name?, relay ({ url,
+     *  headers } | null, or a function that gives it once the runtime runs), deadline? }. Events that arrive before
+     *  the create answers are held until start(). */
+    async createSession(params) {
+      const deadline = params.deadline ?? Date.now() + startTimeoutMs;
+      const text = params.deadline != null ? setupTimeoutText : START_TIMEOUT_TEXT;
+      const prepared = await prepare(params, { deadline, replay: false });
+      const { handle, lease: held } = prepared;
+      const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, name: params.name, onEvent: (e) => handle._event(e), create: true });
+      // a create that answers after the deadline: nobody holds that session, it is disconnected
+      return open(prepared, () => bounded(held.client.createSession(options), deadline, text, (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {})));
+    },
+
+    /** An existing session: checkInUse (a notice, and the open goes on: O2), then the resume. Its start() replays
+     *  the stored history. `params` as createSession's, with `sessionId` and without `deadline`. */
+    async openSession(params) {
+      const prepared = await prepare(params, { replay: true });
+      const { handle, lease: held } = prepared;
+      try {
+        // bounded: ACP had no such call, and all it can add is a notice
+        const ask = Promise.resolve().then(() => held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] }));
+        const { inUse } = await bounded(ask, Date.now() + checkInUseMs, `no answer within ${checkInUseMs} ms`);
+        if (Array.isArray(inUse) && inUse.includes(params.sessionId)) handle._notice(IN_USE_TEXT);
+      } catch (e) {
+        console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
+      }
+      const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e) });
+      // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
+      // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
+      // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
+      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
+      return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
+    },
+
+    fork: () => notBuilt("Forking a session", "3.23"),
+    countFrom: () => notBuilt("Counting the messages of a cut", "3.22"),
+    delete: () => notBuilt("Deleting a session", "3.25"),
+    // what is not built, for a caller that must refuse before it closes anything (main's sessions:delete)
+    unbuilt: { delete: "Deleting a session is not built yet (task 3.25)." },
+
+    /** For tests: the handles the backend still holds (a closed or ended one is not among them). */
+    _openCount: () => shared.handles.size,
+
+    /** Quitting: every handle is dropped (prompts in flight reject, prompt folders go), then the runtimes stop. */
+    async stopAll() {
+      for (const handle of [...shared.handles]) handle._drop();
+      await runtime.stopAll();
+    },
+  };
+}
