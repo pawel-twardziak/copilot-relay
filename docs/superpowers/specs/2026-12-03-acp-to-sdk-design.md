@@ -674,7 +674,8 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       moment it was **called**. Of two deferred switches, a tier change and then an effort change, the second put
       the old tier back **[run]**.
     - A model change passes `{ modelId, contextTier }`; the runtime carries the effort over to the new model
-      **[run]**. A model that has no such tier answers by refusing or by a `model_change` without it; `liveTier`
+      **[run]**. When an effort change is still pending and the new model lists that effort, the model change
+      names it too: a deferred switch takes the effort of the moment of its call, which is the old one. A model that has no such tier answers by refusing or by a `model_change` without it; `liveTier`
       then shows the truth.
     - An effort change passes `{ modelId, reasoningEffort, contextTier }`, a tier change `{ modelId, contextTier }`
       and the effort when one is known. All three in one call are accepted **[run]**.
@@ -783,7 +784,9 @@ today.
 toolName: <the tool's bare name> }` **[types]**: these three are checked by the live smoke test or a probe run
 before task 3.11 is done. A request with `managedApprovalRequired` offers no session option. Nor does a
 request whose prompt is a `path` or `url` prompt: the types give a session approval no `approval` for those, and
-a `{ kind: "read" }` sent for one path outside the workspace could allow every read (V25).
+a `{ kind: "read" }` sent for one path outside the workspace could allow every read (V25). The prompt's own
+`canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
+not offered.
 
 `answerPermission(reqId, null)` (the card was dismissed: a mid-turn switch, a dead session) answers `{ kind:
 "reject" }` unless the request is already settled **[owner]**. Today's answer is ACP's "cancelled". The SDK has a
@@ -859,7 +862,13 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   `assistant.idle`.
   - The handle keeps the call's parameters as `pending` and shows the requested value as current **[owner]**: the
     alternative, reporting "not changed" for a switch that will happen, is worse. The next switch builds on
-    `pending` (section 4.5), and the change that matches it clears it.
+    `pending` (section 4.5), and a rebuild of the options while it is set shows its values, with the effort list
+    of the pending model.
+  - Each deferred switch drains as one root `session.model_change { source: "sdk" }` **[run]**. `pending` is
+    cleared when as many of them have arrived as switches were queued; the events are counted, not compared (a
+    change that leaves the tier alone has no tier key, so a comparison cannot tell the first drain from the
+    last). A switch that is answered without `deferred`, or that throws, ends `pending` as well: it named
+    everything the app wants, and a `pending` left behind would send the next change back to an old model.
   - If the root `assistant.idle` comes and `pending` is still there (a Stop empties the queue the switch waits in
     **[types]**, V24; the model was not available at the drain), the backend sends the switch once more: the
     session is idle, so it applies at once or fails. Then the options are rebuilt from `getCurrent()`, and a
