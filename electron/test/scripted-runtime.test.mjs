@@ -376,23 +376,25 @@ test("Stop during a message stores no partial message (fixture abort 45-61)", as
 const SLOW = [{ u: text("s1", "slow") }, { wait: 400 }, { end: "end_turn" }];
 const QUICK = (id) => [{ u: text(id, id) }, { end: "end_turn" }];
 
-test("a send during a turn is queued and runs when the turn ends, with no idle between; its messages name the first prompt", async (t) => {
-  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1")] }) });
+test("a send during a turn is queued and runs when the turn ends, with no idle between; its messages name it, or the first prompt when sent immediate", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1"), QUICK("q2")] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
   const from = rec.events.length;
   const first = await session.send({ prompt: "first", clientTurnId: "c1" });
   await rec.waitFor(isType("assistant.message_delta"), from);
-  const second = await session.send({ prompt: "second", clientTurnId: "c2" });
-  assert.equal((await session.rpc.queue.pendingItems()).items[0].messageId, second);
+  const second = await session.send({ prompt: "second", clientTurnId: "c2", mode: "immediate" });
+  const third = await session.send({ prompt: "third", clientTurnId: "c3", mode: "enqueue" });
+  assert.deepEqual((await session.rpc.queue.pendingItems()).items.map((i) => i.messageId), [second, third]);
   await rec.waitFor(isType("session.idle"), from);
   assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
   ]);
   const users = rec.events.slice(from).filter(isType("user.message"));
-  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "queued"]]);
-  // the messages of the queued prompt's turn name the first prompt (design 3.5, fixture queue)
-  assert.deepEqual(rec.events.slice(from).filter(isType("assistant.message")).map((e) => e.data.originatingMessageId), [first, first]);
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "queued"], [third, "c3", "queued"]]);
+  // fixture queue: the prompt sent immediate (221) names the first prompt, the one sent enqueue (252) itself
+  assert.deepEqual(rec.events.slice(from).filter(isType("assistant.message")).map((e) => e.data.originatingMessageId), [first, first, third]);
 });
 
 test("queue.clear drops the queued prompts", async (t) => {
@@ -445,6 +447,8 @@ test("interruptMainTurn with flushQueued: interrupted call, turn end, abort user
   ]);
   assert.deepEqual(rec.events.slice(from).find(isType("abort")).data, { reason: "user_abort" });
   assert.equal(rec.events.slice(from).find(isType("user.message")).data.messageId, second);
+  // the queued prompt's messages name it (fixture interrupt-queued 87)
+  assert.equal(rec.events.slice(from).find(isType("assistant.message")).data.originatingMessageId, second);
 });
 
 test("interruptMainTurn without flushQueued clears the queue as a plain abort does; the session goes on", async (t) => {

@@ -431,7 +431,9 @@ function startPrompt(s, job) {
     return afterTurn(s);
   }
   const player = createPlayer(s, job.steps, job.text);
-  s.origin ??= job.messageId;
+  // the messages of a turn name the prompt that began it; a prompt sent "immediate" joins the chain of the prompt
+  // before it (fixtures queue 221 and 252, interrupt-queued 87)
+  s.origin = job.mode === "immediate" ? (s.origin ?? job.messageId) : job.messageId;
   s.turn = { owner: player, turnId: 0, interactionId: randomUUID(), messageId: job.messageId, origin: s.origin, toolRound: false };
   emit(s, {
     type: "user.message",
@@ -732,7 +734,7 @@ const sessionCalls = {
     const busy = Boolean(s.turn || s.queue.length);
     s.queue.push({
       messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
-      clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode,
+      clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode, mode: p.mode,
     });
     if (busy) emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     setImmediate(() => pump(s)); // after the answer: send() resolves before its user.message arrives
