@@ -4,7 +4,7 @@
 // Background subagents stream their answers into the parent session at the same time, each under its own
 // messageId: their chunks alternate. A run with a messageId therefore stays findable for the whole view, so every
 // chunk lands in its own message's block (one block per message and type, thinking apart from the answer). A chunk
-// without a messageId (replayed prompts) continues the current block of its type until something else is appended.
+// without a messageId (prompts replayed by ACP) continues the current block of its type until something else is appended.
 "use strict";
 
 function create() {

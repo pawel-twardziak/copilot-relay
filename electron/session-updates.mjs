@@ -14,7 +14,9 @@
  *
  * @typedef {{ "github.com/copilot"?: { agentId?: string } }} UpdateMeta  the sub-agent that owns an update
  *
- * @typedef {{ sessionUpdate: "user_message_chunk", content: TextContent }} UserMessageChunk
+ * @typedef {{ sessionUpdate: "user_message_chunk", content: TextContent, messageId?: string }} UserMessageChunk
+ *   never owned; with a messageId (the SDK backend) each message is a block of its own in the window, without one
+ *   (ACP) chunks continue the current user block
  * @typedef {{ sessionUpdate: "agent_message_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentMessageChunk
  * @typedef {{ sessionUpdate: "agent_thought_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentThoughtChunk
  * @typedef {{ sessionUpdate: "tool_call", toolCallId: string, title: string, kind?: ToolKind, status?: ToolStatus,
