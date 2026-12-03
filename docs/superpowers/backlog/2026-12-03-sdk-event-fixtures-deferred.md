@@ -29,19 +29,29 @@ another machine, and were fixed in a second round:
 - the lists moved to `scripts/sdk-probe/fixture-rules.mjs`, which the script and the test both read; the test
   checks every `context` field, every `reasoningId`, the `requestId` of a compaction and the secret shapes.
 
-The second round was not reviewed again. Its open points are in the lists below, marked (round 2).
+Its open points are in the lists below, marked (round 2).
+
+**Round 3, the same day:** the account moved to Copilot Pro, so the fixtures that were waiting for the company PC
+could be made here. Added: the probe scenarios `turn-error` and `subagent-background` (item A1 below, now done),
+the fixtures `subagents` (a sub-agent that works; the old one is `subagents-failed`), `subagents-background`,
+`error`, `tools-edit-claude`, `agent-discovered`, a `models` with tier and effort changes, and a test for each.
+The first try refused `tools-edit-claude`: a home folder path was cut between two pieces of a streamed thought,
+where no pattern saw it. The script now replaces the home folder in the joined text of a stream
+(`make-fixtures.mjs`, `cleanStreams`). Open points of this round are marked (round 3).
 
 ## A. Worth doing first
 
-1. **No probe scenario produces the two fixtures the translator still needs.**
-   - `error`, a failed turn of the main agent (task 3.5, rule for `session.error` in section 3.5 of the design):
-     no run has shown a root `session.error`, so whether `session.idle` follows it is unknown.
-   - A background sub-agent and `read_agent` (task 3.3): the `subagents` scenario asks for sync tasks only.
-   - Proposal: two small scenarios in `scripts/sdk-probe/scenarios-migration.mjs`. `turn-error`: a turn after
-     `model.switchTo` to a model id that does not exist (without `requireAvailable`), which the earlier runs showed
-     is accepted; record the events to the end. `subagent-background`: a prompt that asks for a background task and
-     then for its result. Both need an account where sub-agents and several models work, so they are written here
-     and run on the company PC together with the command in the fixture folder's README.
+1. **(round 3) Three turn shapes still have no fixture** (the two this item named before, `error` and a
+   background sub-agent with `read_agent`, exist since round 3).
+   - A background sub-agent that **fails** after its task call completed (task 3.3: the only case where
+     `subagent.failed` becomes the "Error:" chunk). `subagents-failed` has sync tasks only.
+   - A background sub-agent that ends while the main agent is idle: the `system.notification` and the turn it
+     starts (task 3.5). `steering-immediate` shows that shape for a background shell, not for a sub-agent.
+   - A failed turn that the runtime continues (a rate limit and a request to switch models): `error` is a turn
+     that fails before any model request, so it has no `user.message` and nothing after the error.
+   - Proposal: for the second, a variant of `subagent-background` whose prompt forbids `read_agent` with `wait`
+     and waits for `session.idle`. The first and third cannot be provoked on purpose; the translator's rules for
+     them are tested with hand-written events until a real run shows one.
 
 2. **The deny list is only as good as the names this machine knows** (`make-fixtures.mjs`, `denyWords`).
    On the company PC the organisation, the repository and internal host names are not in it unless `--deny` names
@@ -89,6 +99,14 @@ Nothing: the task has no user interface.
    also when a model writes those words in its own answer. Harmless in a fixture, but the text then differs from
    what the model said.
 
+10. (round 3) `make-fixtures.mjs`, `cleanStreams`: only the home folder is looked for in the joined text of a
+    stream, and only in `assistant.message_delta`, `assistant.reasoning_delta` and `assistant.tool_call_delta`.
+    A denied word or a service id cut between two pieces, or a path cut between two `tool.shell_output` events,
+    is not cleaned. The deny check then refuses the file (a word cut in two would pass it: nothing looks at the
+    joined text of a stream for the deny list).
+11. (round 3) `scenarios-migration.mjs`, `turn-error`: the failure is "model not available", which the runtime
+    reports before it records the prompt. A turn that fails in the middle (network, a refusal by the service)
+    may look different: a `user.message` first, perhaps no `originatingMessageId`.
 ## D. Tests and housekeeping
 
 1. `electron/test/sdk-fixtures.test.mjs`, test "tools-edit": it requires exactly the edit kinds `create`, `delete`,
@@ -108,3 +126,9 @@ Nothing: the task has no user interface.
    are clean and that a re-run gives the same bytes when someone runs it.
 7. (round 2) The test's blob check (`"[A-Za-z0-9+/]{65,}"`) would also refuse a legitimate value of 65 or more
    letters and digits without any other character. None exists today.
+8. (round 3) The new scenarios ran once each, on one model (`claude-haiku-5.5`), on Windows. `selftest.mjs` runs
+   them against its fake SDK without a crash, but the fake has no failing turn and no background mode, so three
+   checks of `turn-error` fail there by design.
+9. (round 3) The fixtures now come from four probe runs and two account plans (the fixture folder's README lists
+   the commands). Making all of them again needs all four results folders, which are not in git; a fresh run on
+   one plan gives other ids and texts, and the tests are written to survive that, not the files' bytes.

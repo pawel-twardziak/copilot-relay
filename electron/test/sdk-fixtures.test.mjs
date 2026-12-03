@@ -25,7 +25,7 @@ const indexOf = (events, pred, from = 0) => {
 
 describe("every fixture", () => {
   test("the fixtures the translator tasks name exist", () => {
-    for (const name of ["turn", "permission-shell", "permission-pending", "permission-abort", "mcp", "abort", "queue", "history", "subagents", "tools-edit", "steering-immediate", "interrupt-queued", "compact", "compaction-history", "plan-mode", "models"])
+    for (const name of ["turn", "permission-shell", "permission-pending", "permission-abort", "mcp", "abort", "queue", "history", "subagents", "tools-edit", "steering-immediate", "interrupt-queued", "compact", "compaction-history", "plan-mode", "models", "subagents-failed", "subagents-background", "error", "tools-edit-claude", "agent-discovered"])
       assert.ok(names.includes(name), `missing fixture ${name}`);
   });
 
@@ -165,24 +165,129 @@ describe("facts of the design", () => {
     assert.equal(events[indexOf(events, (e) => e.type === "session.idle", a)].data.aborted, true);
   });
 
-  test("subagents: a task's arguments, the owner id on the sub-agent's events, its error not on the main agent", () => {
-    const events = load("subagents");
+  /** The task tool call of a fixture, its sub-agent's start event and the events that sub-agent owns. */
+  const taskOf = (events) => {
     const task = of(root(events), "tool.execution_start").find((e) => e.data.toolName === "task");
-    assert.ok(task.data.arguments.agent_type && task.data.arguments.prompt);
+    assert.ok(task, "no task tool call");
+    assert.ok(task.data.arguments.agent_type && task.data.arguments.prompt, "a task has agent_type and prompt");
     const started = of(events, "subagent.started").find((e) => e.data.toolCallId === task.data.toolCallId);
+    assert.ok(started, "no subagent.started for the task");
     assert.match(started.agentId, /^[0-9a-f-]{36}$/);
-    const owned = events.filter((e) => e.agentId === started.agentId);
+    const done = events.find((e) => e.type === "tool.execution_complete" && e.data.toolCallId === task.data.toolCallId);
+    assert.ok(done && !done.agentId, "the task's completion is an event of the main agent");
+    return { task, started, done, owned: events.filter((e) => e.agentId === started.agentId) };
+  };
+
+  test("subagents: a sync task; the sub-agent's events carry its id, also its prompt, its tools and their requests", () => {
+    const events = load("subagents");
+    const { task, started, done, owned } = taskOf(events);
+    assert.equal(task.data.arguments.mode, undefined, "a sync task has no mode argument");
+    assert.equal(started.data.executionMode, "sync");
     assert.ok(owned.some((e) => e.type === "assistant.turn_start" && e.data.parentToolCallId === task.data.toolCallId));
+    // the prompt of the task is a stored user.message of the sub-agent: it must not be shown as a message of the user
+    const prompt = owned.find((e) => e.type === "user.message");
+    assert.ok(prompt && !prompt.ephemeral);
+    const tool = owned.find((e) => e.type === "tool.execution_start");
+    assert.ok(tool, "the sub-agent used a tool");
+    const request = owned.find((e) => e.type === "permission.requested" && e.data.permissionRequest.toolCallId === tool.data.toolCallId);
+    assert.ok(request, "the request for a sub-agent's tool carries the sub-agent's id");
+    // session state of the sub-agent is not the session's
+    assert.ok(owned.some((e) => e.type === "session.model_change"));
+    assert.equal(owned.filter((e) => e.type === "assistant.idle" || e.type === "session.idle").length, 0);
+    const completed = owned.find((e) => e.type === "subagent.completed");
+    assert.ok(completed && events.indexOf(completed) < events.indexOf(done), "the sub-agent ends before its task's tool call");
+    assert.equal(done.data.success, true);
+    assert.equal(typeof done.data.result.content, "string");
     assert.equal(of(root(events), "session.error").length, 0);
-    // on the account the fixture comes from every sub-agent fails: the error is the sub-agent's, the main turn goes on
-    for (const failed of of(events, "subagent.failed")) {
+  });
+
+  test("subagents-failed: the error is the sub-agent's; the task's tool call fails after it and the main turn goes on", () => {
+    const events = load("subagents-failed");
+    taskOf(events);
+    const failures = of(events, "subagent.failed");
+    assert.ok(failures.length > 0, "no failed sub-agent in the fixture");
+    for (const failed of failures) {
       assert.ok(failed.agentId);
       assert.equal(typeof failed.data.error, "string");
       const done = events.find((e) => e.type === "tool.execution_complete" && e.data.toolCallId === failed.data.toolCallId);
+      assert.ok(events.indexOf(done) > events.indexOf(failed), "a sync task completes after its sub-agent failed");
       assert.equal(done.data.success, false);
       assert.equal(typeof done.data.error.message, "string");
     }
+    assert.ok(of(events, "session.error").every((e) => e.agentId), "a sub-agent's session.error is not the session's");
     assert.equal(of(root(events), "session.idle").at(-1).data.aborted, undefined);
+  });
+
+  test("subagents-background: the task completes at once and names the sub-agent; read_agent answers with the line the app parses", () => {
+    const events = load("subagents-background");
+    const { task, started, done, owned } = taskOf(events);
+    assert.equal(task.data.arguments.mode, "background");
+    assert.equal(started.data.executionMode, "background");
+    const ended = owned.find((e) => e.type === "subagent.completed");
+    assert.ok(ended && events.indexOf(done) < events.indexOf(ended), "the task's tool call completes before the sub-agent ends");
+    assert.ok(done.data.result.content.includes(`agent_id: ${started.agentId}`));
+    const read = of(root(events), "tool.execution_start").find((e) => e.data.toolName === "read_agent");
+    assert.equal(read.data.arguments.agent_id, started.agentId);
+    assert.equal(read.data.toolTitle, undefined, "read_agent has no title of its own: the tool name is the title");
+    const answer = events.find((e) => e.type === "tool.execution_complete" && e.data.toolCallId === read.data.toolCallId);
+    // electron/renderer/activity.js, AGENT_ID
+    assert.match(answer.data.result.content, new RegExp(`agent_id: ${started.agentId}\\b.*\\bstatus: \\w+`));
+  });
+
+  test("error: a failed turn is session.error naming the prompt, then a plain assistant.idle; the prompt never becomes a user.message", () => {
+    const events = root(load("error"));
+    const error = of(events, "session.error")[0];
+    assert.ok(error && !error.ephemeral);
+    assert.equal(typeof error.data.message, "string");
+    assert.match(error.data.originatingMessageId, /^[0-9a-f-]{36}$/);
+    assert.equal(of(events, "user.message").length, 0);
+    assert.equal(of(events, "assistant.message").length, 0);
+    const at = events.indexOf(error);
+    const idle = indexOf(events, (e) => e.type === "assistant.idle", at);
+    assert.equal(events[idle].data.aborted, undefined);
+    indexOf(events, (e) => e.type === "session.idle", idle);
+  });
+
+  test("tools-edit-claude: create and edit name their file in the arguments, natively, and again at completion", () => {
+    const events = root(load("tools-edit-claude"));
+    const starts = of(events, "tool.execution_start");
+    assert.equal(starts.filter((e) => e.data.toolName === "apply_patch").length, 0);
+    for (const [toolName, keys, kind] of [["create", ["path", "file_text"], "create"], ["edit", ["path", "old_str", "new_str"], "edit"]]) {
+      const start = starts.find((e) => e.data.toolName === toolName);
+      assert.ok(start, `no ${toolName} call`);
+      for (const key of keys) assert.equal(typeof start.data.arguments[key], "string", `${toolName}.${key}`);
+      const done = events.find((e) => e.type === "tool.execution_complete" && e.data.toolCallId === start.data.toolCallId);
+      assert.deepEqual(done.data.fileEdits, [{ path: start.data.arguments.path, kind }]);
+      assert.match(done.data.result.detailedContent, /^\s*diff --git a\//);
+      const request = events.find((e) => e.type === "permission.requested" && e.data.permissionRequest.toolCallId === start.data.toolCallId);
+      assert.equal(request.data.permissionRequest.kind, "write");
+      assert.equal(request.data.permissionRequest.fileName, start.data.arguments.path);
+      assert.ok(events.indexOf(start) < events.indexOf(request) && events.indexOf(request) < events.indexOf(done));
+    }
+    // a title is a generic label, not the command or the file
+    assert.equal(starts.find((e) => e.data.toolName === "edit").data.toolTitle, "Editing file");
+  });
+
+  test("agent-discovered: selecting an agent is a subagent.selected of the main agent, deselecting a subagent.deselected", () => {
+    const events = load("agent-discovered");
+    const selected = of(events, "subagent.selected")[0];
+    assert.ok(selected && !selected.agentId);
+    assert.equal(typeof selected.data.agentName, "string");
+    const deselected = indexOf(events, (e) => e.type === "subagent.deselected", events.indexOf(selected));
+    assert.equal(events[deselected].agentId, undefined);
+    // a session that was given no model learns it at its first turn
+    const change = of(root(events), "session.model_change")[0];
+    assert.equal(change.data.source, "startup");
+    assert.equal(change.data.previousModel, null);
+    assert.equal(typeof change.data.newModel, "string");
+    assert.ok(events.indexOf(change) < indexOf(events, (e) => e.type === "user.message"));
+  });
+
+  test("models: a tier change and an effort change are session.model_change events of the same model", () => {
+    const changes = of(root(load("models")), "session.model_change");
+    assert.deepEqual(changes.map((e) => e.data.contextTier).filter(Boolean), ["long_context", "default"]);
+    assert.ok(changes.every((e) => e.data.newModel === e.data.previousModel));
+    assert.ok(changes.some((e) => typeof e.data.reasoningEffort === "string"));
   });
 
   test("plan-mode: the mode event, the to-do signal without data, the exit request", () => {

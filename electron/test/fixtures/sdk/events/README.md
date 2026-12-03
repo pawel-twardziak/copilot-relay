@@ -6,8 +6,14 @@ translator (tasks 3.1 to 3.6 of `docs/superpowers/plans/2026-12-02-acp-to-sdk-mi
 behind `docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`. `electron/test/sdk-fixtures.test.mjs` pins the
 facts the design relies on.
 
-**Source:** probe run `20261202-234341` on the development machine: Windows 11 on ARM64, SDK 2.0.1, Copilot CLI
-1.0.119, a personal account on the free plan, model `auto` (it resolved to two different models during the run).
+**Source:** probe runs on the development machine: Windows 11 on ARM64, SDK 2.0.1, Copilot CLI 1.0.119, a
+personal account. The column "Run" of the table says which:
+
+- **free**: run `20261202-234341`, the account on the free plan, model `auto` (it resolved to two different GPT
+  and MAI models during the run, which edit files with `apply_patch`);
+- **pro**: runs `20261203-002114`, `20261203-002553` and `20261203-003846`, the same account on Copilot Pro, with
+  `--model claude-haiku-5.5` (the main agent; its `explore` sub-agent ran on a GPT model), and for
+  `agent-discovered` no model option, in a throw-away repository with one custom agent.
 
 **Made by** `scripts/sdk-probe/make-fixtures.mjs` from a probe run with `--raw-events`. Do not edit a fixture by
 hand; run the probe and the script again. Against the raw events a fixture differs in this:
@@ -23,7 +29,7 @@ hand; run the probe and the script again. Against the raw events a fixture diffe
 - The service's ids of one request are removed. `providerCallId` and the `requestId` of a compaction are
   `service-request-id`, and so is such an id where another text of the same event quotes it (the "Request ID: …"
   of an error message). A `reasoningId` that is an opaque blob is `opaque-<hash>` (equal blobs stay equal).
-- The home folder is `~`. Where the session ran (`context` of `session.start`): every text field is a
+- The home folder is `~`, also where a streamed text cut it between two pieces. Where the session ran (`context` of `session.start`): every text field is a
   placeholder (`~/repo`, `owner/repo`, `branch`, a commit of zeros), except `hostType`.
 - Random ids of sessions, interactions, messages and tool calls stay as they were.
 - Of `assistant.streaming_delta` and `assistant.tool_call_delta` (progress events nobody reads) only the first three
@@ -35,47 +41,64 @@ in), a token, a request id of the service or an e-mail address, and when two raw
 fixture. It stops when it cannot read a Copilot login and none was given with `--login`. The lists of what is
 dropped and replaced are in `scripts/sdk-probe/fixture-rules.mjs`; the test reads the same file.
 
-| Fixture | Scenario of the probe | What happens in it |
-|---|---|---|
-| `turn` | `turn` | one prompt, a streamed text answer, no tools |
-| `tools-edit` | `tool-shapes` | `view`, `apply_patch` (create, edit, delete), `rg`, a shell command, each with a permission request |
-| `permission-shell` | `permissions` | a shell command approved once |
-| `permission-pending` | `permissions` | the handler answers `no-result`, the approval goes through the RPC |
-| `permission-abort` | `permission-abort` | Stop while a permission request is open |
-| `mcp` | `mcp` | a tool of an MCP server named `relay` (the probe's stub), with its permission request |
-| `abort` | `abort` | Stop during a streamed answer, then a normal turn |
-| `queue` | `queue` | prompts queued during a turn (`enqueue`), one taken back, one sent with `immediate` in a turn without tools (it arrived as `queued`) |
-| `steering-immediate` | `steering-tools` | `send({ mode: "immediate" })` during tool calls: delivered as steering |
-| `interrupt-queued` | `steering-tools` | `interruptMainTurn({ flushQueued: true })` with one queued prompt |
-| `history` | `history` | three turns, then a fork and a truncate |
-| `compaction-history` | `cut-positions` | turns with a tool call, a compaction, cuts before and after it |
-| `compact` | `compact` | `history.compact` on an idle session and during a turn |
-| `plan-mode` | `plan-mode` | plan mode: the plan file, a to-do row, a refused exit request |
-| `subagents` | `subagents` | two `task` calls; **both sub-agents fail** on this account ("model not supported"), then a shell command |
-| `models` | `models` | model switches on an account with one model: little to see |
+| Fixture | Run | Scenario of the probe | What happens in it |
+|---|---|---|---|
+| `turn` | free | `turn` | one prompt, a streamed text answer, no tools |
+| `tools-edit` | free | `tool-shapes` | `view`, `apply_patch` (create, edit, delete), `rg`, a shell command, each with a permission request |
+| `tools-edit-claude` | pro | `tool-shapes` | the same script by a Claude model: `view`, `create`, `edit`, `grep`, shell commands (the delete is one of them) |
+| `permission-shell` | free | `permissions` | a shell command approved once |
+| `permission-pending` | free | `permissions` | the handler answers `no-result`, the approval goes through the RPC |
+| `permission-abort` | free | `permission-abort` | Stop while a permission request is open |
+| `mcp` | free | `mcp` | a tool of an MCP server named `relay` (the probe's stub), with its permission request |
+| `abort` | free | `abort` | Stop during a streamed answer, then a normal turn |
+| `queue` | free | `queue` | prompts queued during a turn (`enqueue`), one taken back, one sent with `immediate` in a turn without tools (it arrived as `queued`) |
+| `steering-immediate` | free | `steering-tools` | `send({ mode: "immediate" })` during tool calls: delivered as steering; a background shell ends later and starts a turn nobody sent |
+| `interrupt-queued` | free | `steering-tools` | `interruptMainTurn({ flushQueued: true })` with one queued prompt |
+| `history` | free | `history` | three turns, then a fork and a truncate |
+| `compaction-history` | free | `cut-positions` | turns with a tool call, a compaction, cuts before and after it |
+| `compact` | free | `compact` | `history.compact` on an idle session and during a turn |
+| `plan-mode` | free | `plan-mode` | plan mode: the plan file, a to-do row, a refused exit request |
+| `subagents` | pro | `subagents` | one sync `task` call; the sub-agent runs a shell command (with its own permission request) and answers |
+| `subagents-failed` | free | `subagents` | two `task` calls whose sub-agents fail ("model not supported"), then a shell command |
+| `subagents-background` | pro | `subagent-background` | a `task` call in background mode, then `read_agent` waits for the sub-agent |
+| `error` | pro | `turn-error` | a prompt to a model that does not exist: `session.error`, then idle |
+| `agent-discovered` | pro | `agents` | a custom agent of the repository is selected, answers, is deselected; the session was given no model |
+| `models` | pro | `models` | on one model: context tier to long and back, then a reasoning effort |
 
 ## Missing
 
-These need an account this machine does not have. Until they exist the tasks that name them cannot be closed.
+| Fixture | Needs | For |
+|---|---|---|
+| a background sub-agent that fails | a way to make one fail after its task call completed | task 3.3 (`subagent.failed` as the "Error:" chunk) |
+| a background sub-agent that ends while nobody waits (`system.notification`) | a scenario that does not call `read_agent` with `wait` | task 3.5 (a turn the app did not send, after a sub-agent) |
+| a failed turn after a rate limit (a request to switch models) | cannot be provoked on purpose | task 3.5 |
+| `model-overflow` | `--overflow`, and the cost of filling a context | task 4.1 |
+| a company agent with its own tools, company skills | the company account | tasks 3.3, 3.12 |
+| `tools-edit-<model>` for other model families (Gemini, Grok, MAI) | a run with `--model` (cheap) | task 3.2, only if they use tools not seen yet |
 
-| Fixture | Needs | For | Made by the command below |
-|---|---|---|---|
-| `subagents` with a sub-agent that works | a plan where sub-agents run | task 3.3 | yes (replaces today's `subagents`) |
-| a background sub-agent, `read_agent` | the same, and a probe scenario that asks for one | task 3.3 | no: no scenario yet |
-| `error`: a failed turn of the main agent | a probe scenario that provokes one | task 3.5 | no: no scenario yet |
-| `agent-discovered` | custom agents (company account) | tasks 3.3, 3.12 | yes |
-| `models` with several models, prices and a long context tier | the company account | tasks 3.12, 3.20 | yes (replaces today's `models`) |
-| `model-overflow` | the company account, and the cost of filling a context | task 4.1 | only with `--overflow` added |
-| `tools-edit-<model>`: an edit by a model that does not use `apply_patch` | another model | task 3.2 | yes, through `--name` |
+The fixtures of this folder were made with these commands (run in `scripts/sdk-probe`, results folders as above):
+
+```
+node make-fixtures.mjs results/20261202-234341
+node make-fixtures.mjs results/20261202-234341 --only subagents-failed --name subagents-subagents=subagents-failed
+node make-fixtures.mjs results/20261203-002114 --only subagents,tools-edit-claude,models \
+  --name tool-shapes-tool-shapes=tools-edit-claude
+node make-fixtures.mjs results/20261203-002553 --only agent-discovered
+node make-fixtures.mjs results/20261203-003846 --only error,subagents-background
+```
+
+The first command also writes `subagents` and `models` of the free run; the third replaces them.
 
 On the company PC:
 
 ```
-node probe.mjs --raw-events --only agents,models,subagents,tool-shapes --cwd <repo>
-node make-fixtures.mjs results/<time> --only agent-discovered,models,subagents,tools-edit-<model> \
+node probe.mjs --raw-events --only agents,subagents,tool-shapes --cwd <repo>
+node make-fixtures.mjs results/<time> --only tools-edit-<model> \
   --name tool-shapes-tool-shapes=tools-edit-<model> --deny <organisation>,<repository name>
 ```
 
 Then read the diff of this folder before committing it: the script knows the names of this machine and account,
-not every name that matters to the company. `tools-edit` itself must stay the `apply_patch` run (the test pins it),
-which is why the second run gets its own name.
+not every name that matters to the company. A fixture made there replaces one of this folder only when the test
+still passes: `tools-edit` must stay the `apply_patch` run, `subagents` a sync task that works, and so on, which is
+why a second run of a scenario gets its own name. When the script cannot read the Copilot login there, name it
+with `--login`.

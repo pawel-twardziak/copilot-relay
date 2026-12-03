@@ -14,7 +14,8 @@
 //     opaque-<hash>; figures of one request's usage and cost stay (the usage code reads them)
 //   - the service's ids of one request are removed, and where such an id stands in another text of the same event
 //     (an error message) it is replaced by "service-request-id"
-//   - the home folder is written as ~; the folder, repository, branch and commit a session ran in are placeholders
+//   - the home folder is written as ~, also where it is cut between two pieces of a streamed text; the folder,
+//     repository, branch and commit a session ran in are placeholders
 //   - of the two progress events nobody reads (assistant.streaming_delta, assistant.tool_call_delta) only the first
 //     three of a file are kept, so a parentId may name an event that is not in the file
 // It writes all fixtures of a call or none. It refuses when one file still holds the user name, the machine or
@@ -88,6 +89,48 @@ const homePattern = () => {
   return new RegExp(`${parts.map(esc).join(sep)}(?![A-Za-z0-9_.-])`, "gi");
 };
 const HOME = homePattern();
+
+/** Texts that arrive in pieces: event type -> [the key that names the stream, the key of the piece]. */
+const STREAMS = {
+  "assistant.message_delta": ["messageId", "deltaContent"],
+  "assistant.reasoning_delta": ["reasoningId", "deltaContent"],
+  "assistant.tool_call_delta": ["toolCallId", "inputDelta"],
+};
+/** A path may be cut between two pieces of a stream, where no pattern sees it in either piece. So the home folder
+ *  is found in the joined text of a stream and replaced there: the piece where it starts gets the ~, and the
+ *  characters of it are taken out of every piece they are in. The pieces joined are then the cleaned whole text. */
+function cleanStreams(events) {
+  const groups = new Map();
+  for (const e of events) {
+    const keys = STREAMS[e?.type];
+    if (!keys || typeof e.data?.[keys[1]] !== "string") continue;
+    const id = `${e.type} ${e.agentId ?? ""} ${e.data[keys[0]] ?? ""}`;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(e);
+  }
+  for (const list of groups.values()) {
+    const key = STREAMS[list[0].type][1];
+    const pieces = list.map((e) => e.data[key]);
+    const joined = pieces.join("");
+    const ranges = [...joined.matchAll(HOME)].map((m) => [m.index, m.index + m[0].length]);
+    if (!ranges.length) continue;
+    let offset = 0;
+    list.forEach((e, i) => {
+      const start = offset;
+      const end = start + pieces[i].length;
+      offset = end;
+      let out = "";
+      let pos = start;
+      for (const [a, b] of ranges) {
+        if (b <= start || a >= end) continue;
+        if (a >= pos) out += joined.slice(pos, a);
+        if (a >= start) out += "~";
+        pos = Math.min(b, end);
+      }
+      e.data = { ...e.data, [key]: out + joined.slice(pos, end) };
+    });
+  }
+}
 
 /** The service's ids an event carries, as values: where one of them stands in another text of the event (an error
  *  message quotes the request id) it is replaced too, whatever its shape. */
@@ -248,8 +291,7 @@ for (const dir of resultDirs) {
     seen.add(name);
     if (only && !only.has(name)) continue;
     if (made.has(name)) stop(`Nothing was written: two raw files give the fixture "${name}" (${made.get(name).source} and ${source}).\nName one results folder, or choose with --only.`, 1);
-    const lines = [];
-    const types = {};
+    const events = [];
     fs.readFileSync(path.join(rawDir, file), "utf8").split(/\r?\n/).forEach((line, index) => {
       if (!line.trim()) return;
       let e;
@@ -258,12 +300,17 @@ for (const dir of resultDirs) {
       } catch (err) {
         stop(`${path.join(rawDir, file)}:${index + 1}: not JSON (${err.message}). Nothing was written.`, 1);
       }
-      if (!e || typeof e !== "object") return;
+      if (e && typeof e === "object") events.push(e);
+    });
+    cleanStreams(events);
+    const lines = [];
+    const types = {};
+    for (const e of events) {
       const type = String(e.type ?? "");
       types[type] = (types[type] ?? 0) + 1;
-      if (THINNED.has(type) && types[type] > KEEP_THINNED) return;
+      if (THINNED.has(type) && types[type] > KEEP_THINNED) continue;
       lines.push(JSON.stringify(dropsData(type) ? { ...e, data: { _dropped: true } } : cleaner(e)));
-    });
+    }
     const text = `${lines.join("\n")}\n`;
     const found = [...new Set(problems(text))];
     if (found.length) refused.push(`${name}: ${found.join("; ")}`);

@@ -74,8 +74,8 @@ test fixtures and **must not leave the machine as they are**. Keep them under `r
 [--deny word,word]` turns them into `electron/test/fixtures/sdk/events/<name>.jsonl`:
 
 - It drops what the app never reads and what is Copilot's own text, removes quota snapshots and the service's
-  request ids, writes the home folder as `~`, and replaces the folder, repository, branch and commit of the session
-  by placeholders.
+  request ids, writes the home folder as `~` (also where a streamed answer, thought or tool argument cut the path
+  between two pieces), and replaces the folder, repository, branch and commit of the session by placeholders.
 - It writes all fixtures or none. It refuses when a file still holds the user name, the machine or domain name,
   the Copilot login, the git user name or e-mail, the owner of `origin`, a token, a request id of the service or
   an e-mail address. `--deny` adds words: on a company PC add the organisation and the repository name. It stops
@@ -135,6 +135,8 @@ They answer the questions the SDK's type definitions left open for the migration
 | `cut-positions` | cuts `events.jsonl` before a message, before its reply, after its reply | the same three positions through `sessions.fork` and `history.truncate`, also after a compaction |
 | `compact` | sends a `/compact` prompt and waits for the word "Compacted" | `history.compact`: result, events, context kept, during a running turn |
 | `slash-commands` | sends the command as prompt text | `commands.list` for the popup, `commands.invoke`, `commands.enqueue`, and what a prompt `/compact` does |
+| `turn-error` | a failed prompt ends the turn with an error | what a failed turn of the main agent sends (the model is switched to an id that does not exist) |
+| `subagent-background` | background sub-agents, linked to their task by the `agent_id` line of `read_agent` | |
 | `plan-mode` | shows the plan from ACP `plan` updates | where the plan and the to-do list are; the request to leave plan mode with a handler, answered through RPC, and left unanswered |
 | `attachments-limits` | | an image for a model without vision; images of 2.3 MB and 8.3 MB, next to the limits the models declare |
 | `runtime-death` | one process per session | the shared runtime (headless, TCP, token, as the app will start it) dies with two sessions connected |

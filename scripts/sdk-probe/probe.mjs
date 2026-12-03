@@ -57,7 +57,7 @@ const HELP = `SDK probe for copilot-relay
   --list                list the scenarios and exit
 
 Scenarios:
-${ALL.map((x) => `  ${x.id.padEnd(19)}${x.llm ? "[llm] " : "      "}${x.migration ? "[mig] " : ""}${x.optIn ? "(only with --overflow) " : ""}${x.title}`).join("\n")}
+${ALL.map((x) => `  ${x.id.padEnd(20)}${x.llm ? "[llm] " : "      "}${x.migration ? "[mig] " : ""}${x.optIn ? "(only with --overflow) " : ""}${x.title}`).join("\n")}
 `;
 
 const { values: opt } = parseArgs({
