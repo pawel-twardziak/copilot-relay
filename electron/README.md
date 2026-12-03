@@ -474,7 +474,8 @@ In a session, `Ctrl+F` (`Cmd+F` on macOS) opens a find bar over its messages. `E
 
 ## Run
 
-Requires Node.js 18+ and an installed, signed-in Copilot CLI (`copilot --version`, `copilot login`).
+Requires Node.js `^20.19.0 || >=22.12.0` (what the Copilot SDK needs) and an installed, signed-in Copilot CLI
+(`copilot --version`, `copilot login`).
 
 ```bash
 cd electron

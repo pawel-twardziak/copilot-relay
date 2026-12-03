@@ -1721,12 +1721,14 @@ const defaultBrokerRepo = () => {
 
 handle("broker:status", async () => {
   const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions).length;
-  let acpSessions = 0;
+  let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();
-    acpSessions = Number.isInteger(health?.acpSessions) ? health.acpSessions : 0;
+    // acpSessions: the name a broker of the previous release answers with
+    const n = health?.brokerSessions ?? health?.acpSessions;
+    brokerSessions = Number.isInteger(n) ? n : 0;
   } catch {}
-  return { ...restarter.snapshot(), working, acpSessions };
+  return { ...restarter.snapshot(), working, brokerSessions };
 });
 // The folder in the field, as shown: no fallback to the default here (the window fills the field with it), so an empty
 // field is refused by Check instead of running in a folder the field does not show.

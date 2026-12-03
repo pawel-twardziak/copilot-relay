@@ -1,7 +1,8 @@
 // Peer registry + message routing for the relay broker.
 //
 // A peer is any Copilot session known to the broker:
-//   kind "acp" – spawned by the broker (`copilot --acp`), delivery = new prompt via ACP
+//   kind "broker" – a session the broker started itself (src/sdk-agent.mjs, on the Copilot SDK), delivery = a new
+//                prompt in the agent's queue
 //   kind "cli" – a terminal/app session running the copilot-relay extension, delivery = push over SSE
 //                (the extension injects it with session.send)
 //   kind "mcp" – any MCP client (VS Code, other tools); delivery = mailbox (read_inbox / wait_for_message)

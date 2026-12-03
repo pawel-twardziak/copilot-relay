@@ -11,16 +11,16 @@ sessions, sessions started from the web GUI, and any MCP client.
                     ┌──────────── broker (server.mjs, 127.0.0.1:7777) ────────────┐
                     │  registry · routing · inboxes · GUI · /mcp · /api/peer/*    │
                     └───────▲──────────────────▲──────────────────────▲───────────┘
-          SSE push +        │                  │ ACP (stdio)           │ MCP (HTTP)
-          HTTP (extension)  │                  │                       │
-   copilot (terminal) ──────┘      copilot --acp (spawned from GUI)    VS Code / other MCP clients
+          SSE push +        │                  │ Copilot SDK           │ MCP (HTTP)
+          HTTP (extension)  │                  │ one runtime           │
+   copilot (terminal) ──────┘      copilot --headless (GUI sessions)   VS Code / other MCP clients
    copilot (terminal) ──────┘
 ```
 
 | peer kind | how it joins | how it receives messages |
 |---|---|---|
 | `cli`: terminal / Copilot app session | **copilot-relay extension** (auto-loaded in every session) | **push**: the extension injects the message with `session.send()`, so it works even when the terminal is idle |
-| `acp`: session started from the GUI | broker spawns `copilot --acp` | push: new ACP prompt; output is streamed into the GUI |
+| `broker`: session started from the GUI | the broker starts it through the Copilot SDK, on one headless `copilot` process for all of them (`copilotCommand`) | push: a new prompt in the session; output is streamed into the GUI |
 | `mcp`: any MCP client | connects to `http://127.0.0.1:7777/mcp` | inbox: `read_inbox` / `wait_for_message` (MCP can't push into a chat) |
 
 ## Setup
@@ -108,7 +108,8 @@ npm run app
 
 - **Copilot CLI** installed and signed in (`copilot --version`, `copilot login`). On Business/Enterprise plans
   an admin must have Copilot CLI enabled in the organization's policies.
-- **Node.js 18+** (22 LTS recommended) and **Git**. Check with `node -v`.
+- **Node.js 20.19+ or 22.12+** (`^20.19.0 || >=22.12.0`, what the Copilot SDK needs; 22 LTS recommended) and
+  **Git**. Check with `node -v`.
 - Access to the npm registry. Behind a corporate proxy, run
   `npm config set proxy http://proxy:port` and `npm config set https-proxy http://proxy:port`, or point npm at the
   company registry with `npm config set registry <url>`.
@@ -242,13 +243,13 @@ broker to this version with **Update and restart broker** in the app. See
 
 | call | purpose |
 |---|---|
-| `GET /health` | `{ ok, app, peers, pid, startedAt (epoch ms), root (the broker's folder), acpSessions }` |
+| `GET /health` | `{ ok, app, peers, pid, startedAt (epoch ms), root (the broker's folder), brokerSessions, acpSessions }`; `acpSessions` is the old name of `brokerSessions` (the same number), kept for one release |
 | `POST /api/shutdown` | stops the broker (answers `{ ok, pid }` first); local processes only, like every route |
 | `GET /api/sessions` | all peers |
-| `POST /api/sessions` `{ name, role?, cwd?, model? }` | spawn an ACP session |
-| `DELETE /api/sessions?name=x` | close an ACP session or forget a peer |
+| `POST /api/sessions` `{ name, role?, cwd?, model? }` | start a GUI session (a Copilot session of the broker's own) |
+| `DELETE /api/sessions?name=x` | close a GUI session or forget a peer |
 | `POST /api/send` `{ to: "x" \| "*", text }` | human message to a peer |
-| `POST /api/permission`, `POST /api/cancel` | ACP permission answers / cancel |
+| `POST /api/permission` `{ agent, reqId, optionId }`, `POST /api/cancel` `{ agent }` | a GUI session: the answer to a permission card (404 when the request is not open or the card has no such option) / stop the turn |
 | `GET /events` | GUI SSE stream (with history replay) |
 | `GET /api/peer/stream?key=&name=&cwd=&alias=&parent=&caps=` | extension / desktop app: register + receive pushes (SSE); `caps=links` means the app can show link cards; `alias` maps an MCP `?peer=` token to `key`; `parent` links a delegated session to the key of the session that created it |
 | `POST /api/peer/send` / `rename` / `human`, `GET /api/peer/list` | extension calls |
@@ -262,19 +263,28 @@ broker to this version with **Update and restart broker** in the app. See
 | `POST /api/peer/died` `{ key }` | the session's process died while open: notifies an unreported child's parent |
 | `POST /api/peer/link-answer` `{ key, requestId, approved }` | desktop app: the user's answer to a link or unlink card (404 when it is not pending) |
 | `POST /api/peer/reopen-answer` `{ key, requestId, approved, reason? }` | desktop app: the user's answer to a reopen card (404 when it is not pending) |
-| `/mcp` | MCP endpoint (stateful; `?peer=<key>` is used internally for ACP sessions) |
+| `/mcp` | MCP endpoint (stateful; `?peer=<key>` is used internally for GUI sessions) |
 
 ## Config (`relay.config.json`, all optional)
 
 `port` (env `COPILOT_RELAY_PORT` wins), `cwd` (default dir for GUI sessions), `maxAgentMessagesPerUserTurn`,
-`maxAgentMessagesPerPair`, `autoApproveTools`, `startupSessions: [{ name, role?, cwd?, model? }]`.
+`maxAgentMessagesPerPair`, `autoApproveTools`, `startupSessions: [{ name, role?, cwd?, model? }]`, `copilotCommand`.
+
+- `copilotCommand`: the command that starts Copilot for the GUI sessions (default `copilot`). The system shell runs
+  it with `--headless --no-auto-update --port 0` added at its end, as the desktop app runs its Settings value; all
+  GUI sessions share that one process.
+- `autoApproveTools`: the relay tools a GUI session may call without a permission card, by name (default
+  `["send_message", "list_sessions"]`; `relay-send_message` is the same name). Only the session's own relay server
+  counts: a repository's MCP server that is also called "relay" is always asked. A name that is not a relay tool
+  approves nothing; the broker warns about it when it starts.
 
 ## Limitations (prototype)
 
 - No persistence, apart from names and delegated-session links and reports. Restarting the broker forgets peers. Extensions reconnect automatically under the same name, but ordinary messages sent while the broker is down are lost.
 - A terminal peer that disconnects is kept for 30 s, with messages queued, and then removed.
 - `/clear` in a terminal reloads the extension, which then registers as a new peer.
-- Copilot CLI extensions and ACP are preview features (tested against CLI 1.0.95-3).
+- Copilot CLI extensions are a preview feature (tested against CLI 1.0.95-3). The GUI sessions run on
+  `@microsoft/copilot-sdk` 2.0.1 and a headless Copilot CLI.
 - Every delivered message is a new agent turn and consumes premium requests.
 - No authentication on the local port. Any local process can read and send messages. Web pages can't: the broker
   rejects requests with a foreign `Origin` or `Host`, cross-site requests (`Sec-Fetch-Site`, which also covers

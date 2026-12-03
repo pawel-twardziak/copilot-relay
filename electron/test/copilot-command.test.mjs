@@ -53,8 +53,8 @@ test("startFailureText names the command and where it is set", () => {
   assert.equal(startFailureText({ ...base, source: "settings", notFound: false, login: true }), 'Could not start "cop --x": copilot exited (127)\n\nLOGIN');
 });
 test("startFailureText for a Copilot that speaks another protocol version says to update, and where the command is set", () => {
-  const text = startFailureText({ command: "copilot", source: "settings", detail: "this Copilot speaks protocol version 3; the app needs version 4", notFound: false, login: false, loginHint: "LOGIN", generalHint: "GENERAL", protocol: true });
-  assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4\n\n' +
+  const text = startFailureText({ command: "copilot", source: "settings", detail: "this Copilot speaks protocol version 3; version 4 is needed", notFound: false, login: false, loginHint: "LOGIN", generalHint: "GENERAL", protocol: true });
+  assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; version 4 is needed\n\n' +
     "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app. " +
     "This is the command from Settings. Change it there, or give the session its own Copilot command.");
   // the side that is behind names the remedy
