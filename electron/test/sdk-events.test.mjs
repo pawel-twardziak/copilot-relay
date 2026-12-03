@@ -376,3 +376,152 @@ describe("3.2 tools", () => {
     assert.equal(tracker.size(), 0);
   });
 });
+
+/** Turn content with the chunks of one message joined ([kind, text, messageId, owner]) and tool updates without
+ *  rawInput: the chunk boundaries of a stream are left out of the comparison. */
+function joined(updates) {
+  const out = [];
+  for (const u of turnContent(updates)) {
+    if (isTool(u)) {
+      out.push(withoutInput(u));
+      continue;
+    }
+    const b = brief(u);
+    const last = out.at(-1);
+    if (Array.isArray(last) && b[2] != null && last[0] === b[0] && last[2] === b[2] && last[3] === b[3]) last[1] += b[1];
+    else out.push(b);
+  }
+  return out;
+}
+const meta = (agentId) => ({ _meta: { "github.com/copilot": { agentId } } });
+/** Routes every update through activity.js as the window does; returns the groups by id. */
+function routeAll(updates, opts) {
+  const activity = Activity.create();
+  const routes = updates.map((u) => activity.route(u, opts));
+  const groups = [];
+  for (let i = 1; activity.group(`g${i}`); i++) groups.push(activity.group(`g${i}`));
+  return { activity, routes, groups };
+}
+
+describe("3.3 sub-agents", () => {
+  test("subagents: a sync task without a mode argument gets mode sync; the sub-agent's tool and text carry its owner", () => {
+    const A = "03984f13-54bd-4eab-8005-2a166ebef086";
+    const task = "toolu_01WvwjXsq91aLhqerpEiV431";
+    const shell = "call_810b5a0395c1413b8f66f03417ae882a";
+    const events = load("subagents");
+    const { updates } = run(events);
+    assert.deepEqual(joined(updates), [
+      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", null, null],
+      [THOUGHT, "I'm going to hand this off to the explore agent via the task tool. The sandbox reminder came in a user turn, so I'll treat it as coming from the harness and follow it, though it doesn't change much here. Next I'm calling the task tool with the explore agent.\n\n", "9e761dad-2cdb-405b-94ee-95837619d4c0", null],
+      started(task, "Count txt files in cwd", "other"),
+      { ...started(shell, "(Get-ChildItem -LiteralPath '~\\AppData\\Local\\Temp\\copilot-sdk-probe-JjdKOB\\sub-cz3Nvp' -File -Filter '*.txt' | Measure-Object).Count", "execute"), ...meta(A) },
+      { ...inProgress(shell), ...meta(A) },
+      { ...done(shell, "3\n<shellId: 2 completed with exit code 0>"), ...meta(A) },
+      [AGENT, "3", "9c2f5dd2-b707-441e-82b7-2e1594340045", A],
+      done(task, "3"),
+      [AGENT, "3", "d2117f0f-a1e4-4816-9f6a-d469b9763f69", null],
+    ]);
+    const args = events.find((e) => e.type === "tool.execution_start" && e.data.toolCallId === task).data.arguments;
+    assert.equal(args.mode, undefined);
+    assert.deepEqual(updates.find((u) => u.toolCallId === task).rawInput, { ...args, mode: "sync" });
+  });
+
+  test("subagents: groups in activity as a sync task does: the task's group takes the sub-agent and completes with its result", () => {
+    const A = "03984f13-54bd-4eab-8005-2a166ebef086";
+    const { updates } = run(load("subagents"));
+    const { routes, groups } = routeAll(updates);
+    assert.equal(groups.length, 1, "no standalone group: the sub-agent joined its task");
+    const [g] = groups;
+    assert.deepEqual([g.title, g.mode, g.anchored, g.agentId, g.status, g.lastText], ["Count txt files in cwd", "sync", true, A, "completed", "3"]);
+    updates.forEach((u, i) => {
+      if (owner(u) === A || u.toolCallId === "toolu_01WvwjXsq91aLhqerpEiV431") assert.equal(routes[i].groupId, "g1");
+    });
+    assert.deepEqual(routes.filter((r) => r.to === "main").length, updates.filter((u) => !owner(u) && [USER, AGENT].includes(u.sessionUpdate)).length);
+  });
+
+  test("subagents-failed: two sync tasks fail by their completions, the error shown once; the sub-agents' own errors add nothing", () => {
+    const first = "call_5c4d6864c7b6451d985820d534636598";
+    const second = "call_c4d2cc155fa945d581635f1316265dc9";
+    const shell = "call_589d6ab6ed17411a946c3239f9fe38e9";
+    const failed = (id) => ({ sessionUpdate: "tool_call_update", toolCallId: id, status: "failed", rawOutput: { message: "400 The requested model is not supported.", code: "failure" } });
+    const events = load("subagents-failed");
+    const { updates } = run(events);
+    assert.deepEqual(joined(updates), [
+      [USER, "Delegate this to a sub-agent with the task tool (use the explore agent): count the .txt files in the current directory. Then reply with the number only.", null, null],
+      started(first, "Count current-directory text files", "other"),
+      failed(first),
+      [THOUGHT, events.find((e) => e.type === "assistant.reasoning" && e.data.reasoningId === "e0087f5f-fa7a-421f-8000-aed9f10dc63d").data.content, "e0087f5f-fa7a-421f-8000-aed9f10dc63d", null],
+      started(second, "Count .txt files", "other"),
+      failed(second),
+      [THOUGHT, events.find((e) => e.type === "assistant.reasoning" && e.data.reasoningId === "425becd8-6117-4a98-8543-fafef8fdb559").data.content, "425becd8-6117-4a98-8543-fafef8fdb559", null],
+      started(shell, "(Get-ChildItem -File -Filter *.txt | Measure-Object).Count", "execute"),
+      inProgress(shell),
+      done(shell, "3\n<shellId: 15 completed with exit code 0>"),
+      [AGENT, "3", "0e26da92-14ed-4894-9f8f-02c40fceda7a", null],
+    ]);
+    // one with the mode argument, one without it: both are sync for the window
+    assert.deepEqual(updates.filter((u) => u.sessionUpdate === "tool_call" && u.rawInput?.agent_type).map((u) => u.rawInput.mode), ["sync", "sync"]);
+    assert.ok(!updates.some((u) => /^Error:/.test(u.content?.text ?? "")), "no Error: chunk for a sync task");
+    const { groups } = routeAll(updates);
+    assert.deepEqual(groups.map((g) => [g.title, g.mode, g.status]), [["Count current-directory text files", "sync", "failed"], ["Count .txt files", "sync", "failed"]]);
+  });
+
+  test("subagents-background: the task completes at once with the agent's id; read_agent's answer ends the group", () => {
+    const B = "2265b289-c9cc-4654-afe8-a6e76e558ea5";
+    const task = "toolu_01CgcYXtAnpvSfvA7NzP51NM";
+    const read = "toolu_01VjRVfWKkyNzd38sAJnb9Ek";
+    const events = load("subagents-background");
+    const resultOf = (id) => events.find((e) => e.type === "tool.execution_complete" && e.data.toolCallId === id).data.result.content;
+    assert.match(resultOf(task), new RegExp(`^Agent started in background with agent_id: ${B}\\. `));
+    assert.match(resultOf(read), new RegExp(`^Agent is idle \\(waiting for messages\\)\\. agent_id: ${B}, agent_type: explore, status: idle, .*\\n\\n\\[Turn 0\\]\\n3$`));
+    const { updates } = run(events);
+    assert.deepEqual(joined(updates), [
+      [USER, "Start a sub-agent with the task tool in background mode (agent_type explore, mode background): it must count the .txt files in the current directory. After starting it, fetch its result with read_agent (wait for it). Then reply with the number only.", null, null],
+      [THOUGHT, "I'm checking the system reminder about the sandbox; it sits after the user message, so it comes from the harness and needs no change in approach. Next I'm starting an explore task agent in the background.\n\n", "3f687891-b834-4f30-8dee-6946cc23ae9c", null],
+      started(task, "Count txt files in cwd", "other"),
+      done(task, resultOf(task)),
+      [AGENT, "I'm waiting for the sub-agent to finish.", "6c693d58-a01b-43cc-9872-9256efa76f4c", null],
+      started(read, "read_agent", "other"),
+      [AGENT, "3", "c32a6085-5891-43c8-a50b-465372bb7885", B],
+      done(read, resultOf(read)),
+      [AGENT, "3", "2b531bf9-3860-430f-a3e6-145d2cf4a90b", null],
+    ]);
+    assert.equal(updates.find((u) => u.toolCallId === task).rawInput.mode, "background");
+    const { groups } = routeAll(updates);
+    assert.deepEqual(groups.map((g) => [g.mode, g.agentId, g.status, g.lastText]), [["background", B, "completed", "3"]]);
+  });
+
+  // no fixture: a background sub-agent that fails cannot be provoked on purpose (spec, section 8, missing fixtures)
+  test("a background sub-agent that fails after its task completed: an owned Error: chunk without a message id; activity marks its group failed", () => {
+    const B = "5b1f0a6e-0000-4000-8000-000000000001";
+    const events = [
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "explore", prompt: "p", mode: "background", description: "Look" } } },
+      { type: "subagent.started", agentId: B, data: { toolCallId: "t1", executionMode: "background" } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: true, result: { content: `Agent started in background with agent_id: ${B}. You'll be notified.` } } },
+      { type: "assistant.message_delta", agentId: B, data: { messageId: "s1", deltaContent: "working" } },
+      { type: "session.error", agentId: B, data: { errorType: "query", message: "Execution failed: 500" } },
+      { type: "subagent.failed", agentId: B, data: { toolCallId: "t1", error: "500 Internal error" } },
+    ];
+    const { updates } = run(events);
+    assert.deepEqual(updates.at(-1), { sessionUpdate: AGENT, content: { type: "text", text: "Error: 500 Internal error" }, ...meta(B) });
+    assert.equal(updates.filter((u) => /^Error:/.test(u.content?.text ?? "")).length, 1);
+    const { groups } = routeAll(updates);
+    assert.deepEqual(groups.map((g) => [g.agentId, g.status]), [[B, "failed"]]);
+  });
+
+  test("subagent.failed while its task is open, or for a task never seen, adds nothing; lifecycle events add nothing", () => {
+    const { updates } = run([
+      { type: "tool.execution_start", data: { toolCallId: "t1", toolName: "task", arguments: { agent_type: "explore", prompt: "p" } } },
+      { type: "subagent.started", agentId: "A", data: { toolCallId: "t1", executionMode: "sync" } },
+      { type: "subagent.configured", agentId: "A", data: { model: "m" } },
+      { type: "subagent.selected", agentId: "A", data: { tools: [] } },
+      { type: "session.model_change", agentId: "A", data: { newModel: "m" } },
+      { type: "session.usage_info", agentId: "A", data: { currentTokens: 1, tokenLimit: 2 } },
+      { type: "subagent.failed", agentId: "A", data: { toolCallId: "t1", error: "boom" } },
+      { type: "subagent.failed", agentId: "C", data: { toolCallId: "never-seen", error: "boom" } },
+      { type: "subagent.completed", agentId: "A", data: { toolCallId: "t1" } },
+      { type: "tool.execution_complete", data: { toolCallId: "t1", success: false, error: { message: "boom", code: "failure" } } },
+    ]);
+    assert.deepEqual(updates.map((u) => [u.sessionUpdate, u.status]), [["tool_call", "pending"], ["tool_call_update", "failed"]]);
+  });
+});

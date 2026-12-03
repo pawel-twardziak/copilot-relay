@@ -15,6 +15,13 @@ const chunk = (kind, t, messageId, owner) => ({ sessionUpdate: kind, content: te
 /** A user message the runtime injected (a skill's hidden text, an autopilot continuation): not the user's. */
 const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
 
+/** A task's arguments as rawInput. The window links a sub-agent to its sync task by `mode === "sync"`, and the model
+ *  leaves the mode of a sync task out in some calls: the translator writes it then. Anything else stays unchanged. */
+function taskInput(args) {
+  const isTask = args && typeof args === "object" && !Array.isArray(args) && args.agent_type && args.prompt;
+  return isTask && args.mode == null ? { ...args, mode: "sync" } : args;
+}
+
 /**
  * `replay`: the events are a stored history (`session.getEvents()` after a resume), not a live stream.
  * `push(event)` returns `{ updates, signals }`; an event the translator does not know gives neither.
@@ -72,7 +79,14 @@ export function createTranslator({ replay = false } = {}) {
           running: false,
           completed: false,
         });
-        out.updates.push({ sessionUpdate: "tool_call", toolCallId: d.toolCallId, title, kind, status: "pending", rawInput: d.arguments, locations, ...meta(owner) });
+        out.updates.push({ sessionUpdate: "tool_call", toolCallId: d.toolCallId, title, kind, status: "pending", rawInput: taskInput(d.arguments), locations, ...meta(owner) });
+        return;
+      }
+      case "subagent.failed": {
+        // a background task completed long ago: the window learns of the failure from this line. A sync task's own
+        // failed completion follows, and the error is shown once, there.
+        const task = tools.get(d.toolCallId);
+        if (owner && task?.completed) out.updates.push(chunk("agent_message_chunk", `Error: ${d.error ?? "the sub-agent failed"}`, null, owner));
         return;
       }
       case "permission.completed":
