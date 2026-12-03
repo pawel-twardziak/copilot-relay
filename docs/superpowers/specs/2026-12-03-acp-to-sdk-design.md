@@ -432,6 +432,10 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
   the runtime took that message. One run agrees (`queue.clear`'s answer, then the cut-off `send()`'s error, then
   the `abort` event, in the order the runtime handled them **[run]**); answers of *overlapping* requests are not
   in request order, which is why sends are chained.
+- **A prompt sent at the end of the turn before it.** The window's queue sends its next message when a prompt
+  settles, which is at the root `assistant.idle`. One run did exactly that: `assistant.idle`, the turn's
+  `session.idle`, then the answer of the new `send()`, then its `user.message` **[run]**. At that
+  `session.idle` the new prompt is still unanswered, not waiting, so the safety net leaves it alone.
 - **`busy`.** The handle's `busy` is true while the runtime works on a turn that is not a running prompt of the
   backend: from a root `assistant.turn_start`, `assistant.message` or `tool.execution_start` that arrives while
   no prompt of the backend is running, to the next root `assistant.idle` (or `session.idle`, or the close). That
@@ -712,6 +716,10 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 ### 4.6 Close, exit, quit (task 3.16)
 
 - `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released.
+- A disconnect during a turn ends the turn at once, although the runtime stays up: `assistant.turn_end` and
+  `session.shutdown` are stored within milliseconds, the text streamed so far is not stored (as after a Stop) and
+  no `abort` is **[run]**. So `close()` needs no `abort()` first, and a session closed during a turn reopens
+  without that turn's answer.
 - A killed runtime produces no event on its sessions and no lifecycle event **[run]**. The lease reports the
   process exit; the backend then rejects the prompts in flight and emits `exit { code, signal, stderr }` on every
   handle of that runtime. A call that fails with a lost connection while the process still lives is treated the
@@ -1028,7 +1036,7 @@ Found while writing this spec, not in the plan's list:
 | V19 | A root `session.error`: answered for a prompt that cannot start (section 3.5). Open: an error in the middle of a turn, and a turn the runtime continues after a rate limit. | nothing: the rule covers both, untested against a real run |
 | V20 | `getEvents()` on a resume: answered (section 3.6). Open: what `session/load` showed that the replay does not, and the other way round (thoughts of old turns). | 3.6's UI check |
 | V21 | Which model a session without a model option will run on, before its first turn; and the source of ACP's usage label (`1x`, `0.33x`). | 3.12 (section 6 shows "Default" and no label until then) |
-| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
+| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. A prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` (section 3.5). Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
 | V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |
