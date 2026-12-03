@@ -36,16 +36,16 @@ What is open:
 3. **What the placeholders cost someone running the branch** (`SdkSession`, `createSdkBackend`):
    - `command` (3.9a), `compact` (3.15), `truncate` (3.24), `fork` (3.23), `countFrom` (3.22) and `delete` (3.25)
      reject with an error naming the task. Main's sessions:countFrom, fork and truncate refuse; sessions:delete
-     refuses up front with `backend.unbuilt.delete`. **Done in `feat/sdk-config`:** `rename` (3.14).
-   - The keeper's compaction step fails ("Compacting a session is not built yet (task 3.15).").
+     refuses up front with `backend.unbuilt.delete`. **Done in `feat/sdk-config`:** `rename` (3.14). **Done in
+     `feat/sdk-commands`:** `command` (3.9a) and `compact` (3.15).
+   - **Done in `feat/sdk-commands`:** the keeper's compaction step (`history.compact`, task 3.15).
    - **Done in `feat/sdk-config`:** a delegated child's `resolveConfig` reads real config options, and its rename
      works.
-   - The state after a replay in the design's section 3.6: `available_commands_update` is not emitted (task 3.9a).
-     **Done in `feat/sdk-config`:** `session_info_update` and `plan` after the replay, the `tier` event,
+   - The state after a replay in the design's section 3.6: **done in `feat/sdk-commands`:**
+     `available_commands_update` (task 3.9a). **Done in `feat/sdk-config`:** `session_info_update` and `plan` after the replay, the `tier` event,
      `setConfigOption`, `setContextTier`, `setPrompt` and `liveTier` (see `2026-12-03-sdk-config-deferred.md`).
-4. **Not carried from the translator to the window yet**: the `commands` signal (the slash command list, task
-   3.9a). **Done in `feat/sdk-config`:** the `todos` signal (the plan) and the `config` signal (model and mode
-   options).
+4. **Done in `feat/sdk-commands`:** the `commands` signal (the slash command list, task 3.9a). **Done in
+   `feat/sdk-config`:** the `todos` signal (the plan) and the `config` signal (model and mode options).
 
 ## B. Window and wording
 

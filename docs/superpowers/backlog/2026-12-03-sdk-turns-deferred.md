@@ -31,6 +31,8 @@ What is open:
    - Stored events of a replay never go to `event()`: a history has no idle events, so `busy` would stay on.
    - Proposal: the backend's tests replay the fixtures through the real chain on the fake SDK, with a `send()`
      that answers late and one that never answers.
+   - **Done in `feat/sdk-commands`** (task 3.30): the interrupt of a mid-turn send runs inside the same link
+     (`SdkSession.#interrupt`, tests in `sdk-backend-midturn.test.mjs`).
 
 2. **The repair for a runtime that does not repeat `clientTurnId` was never run** (`otherClient`, `claim`): it is
    tested with hand-written events. CLI 1.0.119 repeats it; the SDK accepts protocol version 4 only, and the

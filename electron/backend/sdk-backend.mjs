@@ -7,7 +7,8 @@
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
-// (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6). The
+// (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
+// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30). The
 // other members exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -15,7 +16,8 @@ import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
-import { createTranslator, planUpdate } from "./sdk-events.mjs";
+import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
+import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
@@ -124,8 +126,8 @@ class SdkSession extends EventEmitter {
   #replay = false; // start() replays the stored history (an opened session)
   #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
   #chain = Promise.resolve(); // the send chain: one send() at a time
-  #underWay = null; // the promise of the send() under way
-  #giveUp = null; // ends the link of the send() under way without its answer (Stop's bounded wait passed, or close)
+  #underWay = null; // the promise of the send() under way, or of a mid-turn send's interrupt (#interrupt)
+  #giveUp = null; // ends the link of the send() (or interrupt) under way unanswered (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
   // what the config options are built from (buildConfigOptions): the RPC answers, what the root events said
@@ -165,6 +167,11 @@ class SdkSession extends EventEmitter {
     }
     this.#showPlan(read?.rows);
   });
+  #commandsShown = "[]"; // the list of the last available_commands_update, as JSON: an unchanged list is not sent again
+  // the slash commands on the `commands` signal (design 3.4): read, and sent when they changed
+  #readCommands = coalesced(async () => this.#showCommands(await this.#listCommands()));
+  #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
+  #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
 
   constructor(shared, lease, { cwd, promptDir, relayOn, replay, tier = null, tierOf = null }) {
     super();
@@ -213,7 +220,7 @@ class SdkSession extends EventEmitter {
       liveContextTier: this.#baseModel() !== DEFAULT_MODEL,
       nativeHistory: false, // fork, truncate and delete are not built (tasks 3.23 to 3.25)
       modelConfirmation: false,
-      commands: false, // task 3.9a
+      commands: true, // command(): commands.invoke (design 4.3)
     };
   }
 
@@ -263,7 +270,7 @@ class SdkSession extends EventEmitter {
       } else if (s.type === "config") this.#refresh();
       else if (s.type === "todos") this.#readTodos();
       else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
-      // commands: task 3.9a (commands.list, available_commands_update)
+      else if (s.type === "commands") this.#readCommands();
     }
     // a switch still queued when the turn is over: sent once more (design 6)
     if (event?.type === "assistant.idle" && !event.agentId && this.#cfg.pending) this.#resendPending().catch((e) => console.warn(`[sdk] resend: ${e?.message ?? e}`));
@@ -328,17 +335,20 @@ class SdkSession extends EventEmitter {
     for (const { notice } of notices) this.#emit("notice", { text: notice });
     if (!this.#replay) {
       this.#drain();
-      await this.#refresh();
+      // the slash commands once after the create (design 3.4), read beside the first read of the options
+      const [, commands] = await Promise.all([this.#refresh(), this.#listCommands()]);
       if (this.#gone) throw new Error(CLOSED_TEXT);
       this.#configStarted();
+      this.#showCommands(commands);
       return { configOptions: this.configOptions };
     }
     // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait. The
     // options and the state shown after the replay are read meanwhile (their reads are bounded and never fail)
     let stored;
     let state;
+    let commands;
     try {
-      [stored, , state] = await Promise.all([this.#session.getEvents(), this.#refresh(), this.#readState()]);
+      [stored, , state, commands] = await Promise.all([this.#session.getEvents(), this.#refresh(), this.#readState(), this.#listCommands()]);
     } catch (e) {
       this.#lostIf(e);
       throw e;
@@ -361,6 +371,7 @@ class SdkSession extends EventEmitter {
     // to-do rows are not events at all
     if (state.title) this.#emit("update", { sessionUpdate: "session_info_update", title: state.title });
     this.#showPlan(state.rows);
+    this.#showCommands(commands);
     setImmediate(() => this.#drain(replayed));
     return { configOptions: this.configOptions };
   }
@@ -406,6 +417,40 @@ class SdkSession extends EventEmitter {
     this.#emit("update", update);
   }
 
+  /** The session's slash commands (design 3.4, 4.3): commands.list with the built-ins and the skills (the
+   *  `commands.changed` event carried an empty list in every run). null when the call fails or does not answer within
+   *  configReadMs: the window keeps the list it has. */
+  async #listCommands() {
+    const session = this.#session;
+    if (!session || this.#gone) return null;
+    let list = null;
+    const read = Promise.resolve()
+      .then(() => session.rpc.commands.list({ includeBuiltins: true, includeSkills: true }))
+      .then(
+        (v) => {
+          if (Array.isArray(v?.commands)) list = v.commands;
+        },
+        (e) => {
+          if (this.#gone) return;
+          this.#lostIf(e);
+          console.warn(`[sdk] commands.list: ${e?.message ?? e}`);
+        },
+      );
+    await atMost(read, this.#shared.configReadMs);
+    return list;
+  }
+
+  /** The commands as an available_commands_update, when they differ from the last one sent; an empty list only clears
+   *  one that was sent (as the plan). Main keeps its names and aliases for sessions:prompt. */
+  #showCommands(commands) {
+    if (!Array.isArray(commands) || this.#gone) return;
+    const update = commandsUpdate(commands);
+    const key = JSON.stringify(update.availableCommands);
+    if (key === this.#commandsShown) return;
+    this.#commandsShown = key;
+    this.#emit("update", update);
+  }
+
   /** The held live events, in order. One the replay showed already (it was stored by the time getEvents()
    *  answered) is not shown twice, but the backend still acts on it. */
   #drain(replayed = null) {
@@ -437,7 +482,10 @@ class SdkSession extends EventEmitter {
   async #link(token, options) {
     while (this.#gate) await this.#gate;
     if (this.#gone || !this.#turns.sending(token)) return;
-    const sending = Promise.resolve().then(() => this.#session.send({ ...options, clientTurnId: token.clientTurnId }));
+    // a prompt sent while one of the backend's runs (token.midTurn, set by sending()) waits in the runtime's queue
+    // behind that turn: "enqueue", never "immediate" (design 4.2); #interrupt below makes it the next turn
+    const mode = token.midTurn ? { mode: "enqueue" } : {};
+    const sending = Promise.resolve().then(() => this.#session.send({ ...options, ...mode, clientTurnId: token.clientTurnId }));
     // Stop gives up on a send() that has not answered after its bounded wait (and close on any): the link ends, so
     // the chain goes on. The prompt then settles cancelled (cancelling() set cancelOnFail); a late answer is ignored
     // by sent(), and the runtime's late user.message is another client's turn (busy).
@@ -460,14 +508,41 @@ class SdkSession extends EventEmitter {
       if (this.#underWay === sending) this.#underWay = null;
       this.#giveUp = null;
     }
-    // Task 3.30, the mid-turn send: here, inside this link, when turns.canInterrupt(token), call
-    // session.rpc.interruptMainTurn({ flushQueued: true }) (and send with mode "enqueue" when token.midTurn)
+    await this.#interrupt(token);
+  }
+
+  /**
+   * The mid-turn send (design 4.2, task 3.30), the end of its link: only while the prompt that ran when `token` was
+   * sent still runs and `token` still waits (turns.canInterrupt), and no Stop is under way (it stops both), the
+   * runtime is asked to end the running turn and go on with its queue. `interrupted: true` brings abort
+   * { user_abort }, the cancellation line (the window's switch point) and this prompt's user.message: the first prompt
+   * settles "cancelled" (sdk-turns.mjs). `interrupted: false` (the turn ended in between) brings no line: the first
+   * prompt settles by its own idle. A failed interrupt only warns: the prompt runs when the turn ends, as a queued
+   * one. Inside the link, so the next send() waits for it. A Stop waits for it as for a send() under way (bounded,
+   * then given up); a close gives it up at once.
+   */
+  async #interrupt(token) {
+    if (!token.midTurn || this.#gone || this.#gate || !this.#turns.canInterrupt(token)) return;
+    const asking = Promise.resolve().then(() => this.#session.rpc.interruptMainTurn({ flushQueued: true }));
+    const GAVE_UP = Symbol("gave up");
+    const givenUp = new Promise((r) => (this.#giveUp = () => r(GAVE_UP)));
+    this.#underWay = asking;
+    try {
+      if ((await Promise.race([asking, givenUp])) === GAVE_UP) asking.catch(() => {});
+    } catch (e) {
+      console.warn(`[sdk] interruptMainTurn: ${e?.message ?? e}`);
+      this.#lostIf(e);
+    } finally {
+      if (this.#underWay === asking) this.#underWay = null;
+      this.#giveUp = null;
+    }
   }
 
   /** Stop: the gate of the turn rules' header, not a link of the chain. Open permission requests are cancelled by
    *  the runtime itself (V6); their entries go when permission.completed arrives. Never rejects. */
   cancel() {
     if (this.#gone) return Promise.resolve();
+    this.#stops++; // a command invoked before this Stop sends no prompt after it (command())
     this.#turns.cancelling(); // also for a second Stop while one runs: what was queued since then is cancelled too
     if (this.#gate) return this.#gate;
     const underWay = this.#underWay;
@@ -795,8 +870,47 @@ class SdkSession extends EventEmitter {
     return { applied: true };
   }
 
-  command() {
-    return notBuilt("Running Copilot's slash commands", "3.9a");
+  /** `call()`, or the handle's end error when the handle ends first (close, the runtime's end): for the calls that wait
+   *  outside the send chain, whose answer a close would otherwise leave pending for ever (a compaction, a command). */
+  #untilEnd(call) {
+    return new Promise((resolve, reject) => {
+      this.#waits.add(reject);
+      Promise.resolve()
+        .then(call)
+        .then(resolve, reject)
+        .finally(() => this.#waits.delete(reject));
+    });
+  }
+
+  /**
+   * One of Copilot's slash commands (design 4.3): commands.invoke, and its result shown or sent (sdk-commands.mjs,
+   * invokeOutcome). An agent-prompt (a skill) is sent as a prompt through the send chain, with the text the user typed
+   * as its displayPrompt, and settles like a prompt; any other result is shown (a chunk, a notice) and resolves
+   * "end_turn". A Stop while the command is invoked sends no prompt after it: "cancelled". Rejects with the runtime's
+   * error (an unknown command), or when the handle ends.
+   */
+  async command(name, input = "") {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const typed = typeof input === "string" ? input : "";
+    const stops = this.#stops;
+    let result;
+    try {
+      result = await this.#untilEnd(() => this.#session.rpc.commands.invoke({ name, ...(typed ? { input: typed } : {}) }));
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    const out = invokeOutcome(name, result, typed);
+    if (out.refresh) this.#refresh(); // the header shows what the command changed (never rejects)
+    if (out.notice) this.#emit("notice", { text: out.notice });
+    // no messageId: the line is no stored message (a command other than a skill records nothing)
+    if (out.text) this.#emit("update", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: out.text } });
+    if (!out.send) return "end_turn";
+    if (this.#stops !== stops) return "cancelled";
+    const token = this.#turns.queued(this.#shared.newId());
+    if (this.#gone) return token.result; // settled already: the session is closed
+    this.#chain = this.#chain.then(() => this.#link(token, out.send)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
+    return token.result;
   }
   /** The session's name (design 4.4): cut to what the SDK takes, so a long name is shortened, not refused; the
    *  title arrives as session.title_changed. Resolves the name as set. */
@@ -812,8 +926,24 @@ class SdkSession extends EventEmitter {
     }
     return cut;
   }
-  compact() {
-    return notBuilt("Compacting a session", "3.15");
+  /**
+   * The keeper's compaction (design 4.4): history.compact with the keeper's instructions as its customInstructions
+   * (no `/compact ` in front: no command is typed). Resolves { success, text }: `success` as the runtime answers it
+   * (tokensRemoved 0 is a success too, [run]); `text`, on success, the line the keeper's notice reads (compactedText).
+   * Rejects with the runtime's error, or when the handle ends.
+   */
+  async compact(instructions) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const params = typeof instructions === "string" && instructions.trim() ? { customInstructions: instructions } : {};
+    let result;
+    try {
+      result = await this.#untilEnd(() => this.#session.rpc.history.compact(params));
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    const success = result?.success === true;
+    return { success, text: success ? compactedText(result) : "" };
   }
   truncate() {
     return notBuilt("Deleting messages", "3.24");
@@ -832,6 +962,8 @@ class SdkSession extends EventEmitter {
     this.#gone = true;
     this._endError = error;
     this.#giveUp?.(); // a send() that never answers: its link ends (the prompt is settled below)
+    for (const reject of this.#waits) reject(error); // a command or a compaction still waiting rejects with the end
+    this.#waits.clear();
     this.#offExit();
     this.#turns.closed(error);
     this.#perms.clear();

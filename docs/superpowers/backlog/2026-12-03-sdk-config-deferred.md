@@ -149,8 +149,8 @@ What is open:
    change came: a root model change replaces the model of the last `getCurrent()` answer at once (`#track`), and
    the refresh the `config` signal starts reads again. A `getCurrent()` sent before the change and answered after
    it still puts the old model back until that next read.
-4. **Commands are left to task 3.9a.** That covers `available_commands_update` after create, after a replay and on
-   the `commands` signal, and `capabilities.commands` stays `false`.
+4. **Done in `feat/sdk-commands`** (task 3.9a): `available_commands_update` after create, after a replay and on
+   the `commands` signal; `capabilities.commands` is `true` (see `2026-12-03-sdk-commands-deferred.md`).
 5. **`assistant.usage.cacheExpiresAt` (F8) is not used.** The keeper reads the expiry from
    `session.usage_checkpoint` in `events.jsonl`, as before. The fixtures have that checkpoint before
    `assistant.idle`, so it is in the file when a prompt settles.
@@ -166,7 +166,8 @@ What is open:
    every extra run, so under a steady stream of `config` signals a set can wait past 2 × `configReadMs`.
 10. **The live events of a new session reach main before `sessions:new` answers.** `#start` hands out the held
     events before the first config read (up to `configReadMs`, 10 s). It matters once task 3.9a sends
-    `available_commands_update` after a create.
+    `available_commands_update` after a create. **For the command list, checked in `feat/sdk-commands`:** main's
+    entry exists by then, and the renderer keeps the last list for a view made later (`lastCommands`).
 11. A `#readConfig` answer that arrives after close is applied to the handle's state (harmless: `#build` checks
     `#gone` and emits nothing).
 12. Comments: `sdk-config.mjs` (around lines 108 and 322) says the backend shows a queued switch with

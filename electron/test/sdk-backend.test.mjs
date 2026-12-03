@@ -81,7 +81,9 @@ test("create: the options reach the runtime, early events wait for start(), a st
   assert.equal(await handle.prompt([{ type: "text", text: "hi" }]), "end_turn");
   assert.equal(textOf(rec.updates()), "Answer to hi.");
   const translator = createTranslator();
-  assert.deepEqual(rec.updates(), s.w.raw.flatMap((e) => translator.push(e).updates));
+  // the command list is read after the create (commands.list), not translated from an event
+  const fromEvents = rec.updates().filter((u) => u.sessionUpdate !== "available_commands_update");
+  assert.deepEqual(fromEvents, s.w.raw.flatMap((e) => translator.push(e).updates));
   assert.equal(handle.busy, false);
   await handle.close();
   assert.deepEqual(readdirSync(path.join(s.promptRoot, "run")), [], "close removes the prompt folder");
@@ -109,6 +111,9 @@ test("two prompts in a row, and two sent without waiting go out one send() at a 
     log.push(`answer ${o.prompt}`);
     return id;
   };
+  // "four" may go out while "three" still runs: its interrupt (a mid-turn send, sdk-backend-midturn.test.mjs) is not
+  // this test's, so it answers as if the turn had ended in between
+  s.w.session.rpc = (target) => ({ ...target.rpc, interruptMainTurn: async () => ({ interrupted: false }) });
   const { handle, rec } = await created(t, s);
   assert.equal(await handle.prompt([{ type: "text", text: "one" }]), "end_turn");
   assert.equal(await handle.prompt([{ type: "text", text: "two" }]), "end_turn");
@@ -166,7 +171,10 @@ test("the cancel gate: queue.clear before abort, prompts queued in the chain set
   const s = await setup(t);
   const calls = [];
   s.w.session.abort = (target) => () => (calls.push("abort"), target.abort());
-  s.w.session.rpc = (target) => ({ ...target.rpc, queue: { ...target.rpc.queue, clear: () => (calls.push("clear"), target.rpc.queue.clear()) } });
+  // the second prompt stays in the runtime's queue: the interrupt of a mid-turn send (sdk-backend-midturn.test.mjs)
+  // answers as if the turn had ended in between
+  const interruptMainTurn = async () => ({ interrupted: false });
+  s.w.session.rpc = (target) => ({ ...target.rpc, interruptMainTurn, queue: { ...target.rpc.queue, clear: () => (calls.push("clear"), target.rpc.queue.clear()) } });
   const { handle, rec } = await created(t, s);
   const running = handle.prompt([{ type: "text", text: "wait" }]);
   await rec.wait((k, u) => k === "update" && u.content?.text === "Working");
@@ -408,9 +416,9 @@ test("open: the history replayed in order, no signals and no turn rules from it;
   assert.deepEqual(res, { configOptions: handle.configOptions });
   assert.deepEqual(res.configOptions.map((o) => o.id), ["mode", "model", "allow_all"]);
   const kinds = rec.updates().map((u) => (u.sessionUpdate === "user_message_chunk" ? `user:${u.content.text}` : u.sessionUpdate === "agent_message_chunk" ? `agent:${u.content.text}` : u.sessionUpdate));
-  // the title once after the replay (Copilot's summary: the session has no name); no to-do rows, no plan
-  assert.deepEqual(kinds, ["user:first", "agent:Answer to first.", "user:second", "agent:Answer to second.", "session_info_update"]);
-  assert.equal(rec.updates().at(-1).title, "Early title");
+  // the title once after the replay (Copilot's summary: the session has no name); no to-do rows, no plan; the commands
+  assert.deepEqual(kinds, ["user:first", "agent:Answer to first.", "user:second", "agent:Answer to second.", "session_info_update", "available_commands_update"]);
+  assert.equal(rec.updates().at(-2).title, "Early title");
   // the stored turns have no idle events: fed to the turn rules they would leave busy on
   assert.equal(handle.busy, false);
   assert.equal(await handle.prompt([{ type: "text", text: "third" }]), "end_turn");
@@ -604,10 +612,8 @@ test("the members not built yet answer honestly", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
   // the model is not known before the first turn here (no model option): the tier changes by a reopen
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: false });
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: true });
   assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
-  await assert.rejects(handle.command("compact", ""), /task 3\.9a/);
-  await assert.rejects(handle.compact("i"), /task 3\.15/);
   await assert.rejects(handle.truncate({}), /task 3\.24/);
   await assert.rejects(s.backend.fork("x", {}, {}), /task 3\.23/);
   await assert.rejects(s.backend.countFrom("x", {}), /task 3\.22/);

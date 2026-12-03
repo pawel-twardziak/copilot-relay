@@ -1659,8 +1659,12 @@ class SessionView {
     // set by the broker for messages typed by a person in the relay GUI; a broker older than this app doesn't send it,
     // then the reserved-for-people name decides. It only re-opens the relay budget: relay text never attaches files.
     const human = m.human ?? m.from === "user";
+    // a slash command a person typed in the relay page waits for the end of the turn, as a typed one does: main runs
+    // it through commands.invoke (source human), which interrupts nothing, so a mid-turn delivery would leave the
+    // running task marked interrupted and its "continue" sent for nothing
+    const command = human && SlashCommands.isCommandPrompt(String(m.prompt ?? ""));
     // fromKey: the sender's peer key, where the reply fallback forwards the answer (none for the broker's own notices)
-    this.enqueue({ kind: "relay", text: m.text, prompt: m.prompt, from: m.from, fromKey: m.fromKey ?? null, human, fromCwd: m.fromCwd ?? null, deliveryId: m.deliveryId, command: false });
+    this.enqueue({ kind: "relay", text: m.text, prompt: m.prompt, from: m.from, fromKey: m.fromKey ?? null, human, fromCwd: m.fromCwd ?? null, deliveryId: m.deliveryId, command });
   }
 
   /** End of a turn: the head item starts a new one; while an interrupted task waits it goes as an answer prompt
