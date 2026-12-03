@@ -63,6 +63,8 @@ const NAMES = {
   "compact-compact": "compact",
   "plan-mode-plan-mode": "plan-mode",
   "cut-positions-cut-positions": "compaction-history",
+  "turn-error-turn-error": "error",
+  "subagent-background-subagent-background": "subagents-background",
 };
 for (const pair of opt.name ?? []) {
   const [raw, fixture] = pair.split("=").map((x) => x.trim());

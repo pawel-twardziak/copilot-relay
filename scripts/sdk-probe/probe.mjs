@@ -24,7 +24,7 @@ const ORDER = [
   "env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "list-metadata", "rename", "models", "modes", "tier-persist",
   "turn", "tool-shapes", "agents", "prompts", "prompt-resume", "permissions", "permission-wait", "permission-abort", "mcp", "abort", "queue",
   "steering-tools", "resume", "history", "cut-positions", "compact", "slash-commands", "attachments", "attachments-limits", "subagents",
-  "ask-user", "plan-mode", "crash", "runtime-death", "two-runtimes", "delete", "model-overflow", "cleanup",
+  "subagent-background", "ask-user", "plan-mode", "turn-error", "crash", "runtime-death", "two-runtimes", "delete", "model-overflow", "cleanup",
 ];
 const ALL = [...freeScenarios, ...llmScenarios, ...migrationScenarios].sort((a, b) => ORDER.indexOf(a.id) - ORDER.indexOf(b.id));
 
