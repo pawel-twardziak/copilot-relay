@@ -1,9 +1,9 @@
 # The broker's own sessions on the Copilot SDK: design (task 6.1)
 
-Status: draft after its first review (Opus 5.5, high), 2026-12-03. Part of the ACP to SDK migration
+Status: draft after two reviews (Opus 5.5, high), 2026-12-03. Part of the ACP to SDK migration
 (`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`, Phase 6). It builds on the app's design
 (`2026-12-03-acp-to-sdk-design.md`, "the app's design" below) and on its measurements; nothing was measured for
-this document alone. Marks: **[run]** measured on CLI 1.0.119 for the app's design, **[types]** read from the
+this document alone, except the two runs of section 8. Marks: **[run]** measured on CLI 1.0.119 for the app's design, **[types]** read from the
 types or the code of SDK 2.0.1, **[code]** read from this repository, **[owner]** a decision the owner can change
 (section 9), **[open]** not known (section 8).
 
@@ -74,8 +74,10 @@ The broker imports the app's modules from `electron/`; nothing is copied.
   tests run the shared modules, in the same suite, so such a change shows there.
 - **The rule that makes it safe:** a module of `electron/` that `server.mjs` or a file of `src/` imports
   (statically or dynamically; today that is `./electron/main-log.mjs`), and everything it imports, may import
-  only Node's built-ins and other such modules. A guard test walks the import graph from every such import and
-  fails on any other specifier. The SDK is never imported by those modules for the broker: see `loadSdk` below.
+  only Node's built-ins and other such modules. A guard test walks the static imports from every such import
+  and fails on any other specifier. Dynamic imports inside those modules are not walked, with one known case:
+  `copilot-runtime.mjs` names `@microsoft/copilot-sdk` in its default loader, which the broker does not use (see
+  `loadSdk` below); the test fails on any other dynamic import of a package there.
 - What breaks the rule today: `copilot-runtime.mjs` imports `killTree` from `job-runner.mjs`, which imports
   `jobs.mjs`, which imports `croner` (a package of `electron/package.json` only). Task 6.2 moves `killTree` into
   a file of its own (`electron/kill-tree.mjs`, added to `build.files` of `electron/package.json`);
@@ -96,28 +98,31 @@ The broker imports the app's modules from `electron/`; nothing is copied.
   test compares the two.
 - What the SDK brings **[types]**:
   - eight platform packages as `optionalDependencies` (`@microsoft/copilot-sdk-<os>-<cpu>`, the bundled runtime,
-    191 MB here). The broker never uses a bundled runtime: it connects to the installed CLI (D4). The SDK's
-    entry point imports only its own files and Node's built-ins; the platform package is resolved only on the
-    paths that start a bundled runtime, never for a client connected over TCP.
+    191 MB here). The broker never uses a bundled runtime: it connects to the installed CLI (D4). At load the
+    SDK imports its own files, `vscode-jsonrpc` and Node's built-ins (`lossless-json` lazily); the platform
+    package is resolved only on the paths that start a bundled runtime, never for a client connected over TCP.
   - `koffi` (a native FFI library, 1.9 MB) as a regular dependency, with an install script and 20 optional
-    native packages (`@koromix/koffi-<os>-<cpu>`). It is loaded only on the SDK's in-process FFI path, never
-    over TCP.
+    native packages (`@koromix/koffi-<os>-<cpu>`). It is imported only by the SDK's in-process FFI host, which
+    is loaded dynamically on that path alone; nothing touches it at import time or over TCP.
 - **Keeping the bundled runtime out [owner].** `omit=optional` alone breaks the install: npm leaves koffi's
   native package out too, koffi's install script then tries to build from source and fails where no CMake is
-  installed (reproduced by the review on a copy of koffi). So the design is two settings together:
-  - a root `.npmrc` with `omit=optional` and `ignore-scripts=true`;
-  - `electron/broker-restart.mjs` `npmCommand` adds `--omit=optional --ignore-scripts` to its `npm ci` (both
-    return sites; `broker-restart.test.mjs` pins the arguments), so the app's "Update and restart broker" does
-    not depend on the file.
-  - The costs: koffi is installed but cannot be loaded (nothing loads it); a later dependency of the broker that
-    needs an install script or an optional package would silently not work. The root lock file has neither
-    today (no `optional: true` entry, no `hasInstallScript`) **[code]**.
-  - **This is proven by an install run before it is merged** (W1): on a clean checkout, `npm ci` with the two
-    settings, the broker starts, creates a session on the scripted runtime, and `node_modules` holds no
-    `copilot-sdk-<os>-<cpu>` folder. If the run fails, or the owner prefers a plain install, the fallback is to
-    install everything and accept the 191 MB.
-- The README's install lines (`npm install`) need no change with the `.npmrc`; the README gains one sentence
-  on why the file is there.
+  installed (reproduced by the review on a copy of koffi). So two flags go together, `--omit=optional
+  --ignore-scripts`, and only on the command line:
+  - `electron/broker-restart.mjs` `npmCommand` adds them to its `npm ci` (both return sites;
+    `broker-restart.test.mjs` pins the arguments);
+  - the README's install line for the broker becomes `npm install --omit=optional --ignore-scripts`, with one
+    sentence on why.
+  - **No root `.npmrc`.** npm hands every setting of a project `.npmrc` on to the scripts it runs, so the file
+    would also change `npm run app:install` and `npm run app` (they run npm in `electron/`): the app's install
+    would lose its optional packages and install scripts, and `npm run app` would skip the `prestart` that
+    copies `relay-client.mjs`, leaving the relay silently off (reproduced by the review).
+  - The costs: someone who runs a plain `npm install` gets the 191 MB (nothing breaks); koffi is installed but
+    cannot be loaded (nothing loads it); a later dependency of the broker that needs an install script or an
+    optional package would silently not work after an update from the app. The root lock file has neither today
+    (no optional package: its three `optional` marks are peer dependencies; no `hasInstallScript`) **[code]**.
+  - **This is proven by an install run before it is merged** (W1). If the run fails, or the owner prefers a
+    plain install, the fallback is to install everything: no flags in `broker-restart.mjs` and none in the
+    README.
 - `npm ci` runs while the old broker still runs and empties `node_modules` first. The SDK imports some of its
   files lazily, so a broker that is creating a session at that moment can fail; the update stops the broker
   right after the install anyway. The comment in `broker-restart.mjs` that says the running broker is not
@@ -205,34 +210,35 @@ Today the role text ("You are session … in copilot-relay …") is put in front
 The agent keeps its own queue, as today (the page shows "queued: n"): one prompt is with the runtime at a time.
 
 ```
-pump():  if (closed || cancelling || active || waitingIdle || !session || queue.length === 0) return
+enqueue(text):  if (closed) return false
+                queue.push(text); emit queue; pump(); return true
+pump():  if (closed || cancelling || active || !session || queue.length === 0) return
          text = queue.shift(); emit queue
-         t = turns.queued(id)                     // id: a fresh clientTurnId
+         t = turns.send(id)                       // id: a fresh clientTurnId
          active = t; show()
-         if (!turns.sending(t)) return            // settled already (closed): onSettle has run
-         sendUnderWay = session.send({ prompt: text, clientTurnId: id })
-         sendUnderWay.then(m => turns.sent(t, m), e => turns.sendFailed(t, e))
-onSettle(t, outcome):  outcome.result ? emit turn_end(outcome.result) : emit error(outcome.error)
-                       active = null; show(); waitingIdle = true   // until the next root session.idle, 2 s at most; then pump()
+         sendUnderWay = session.send({ prompt: text, clientTurnId: id }).then(m => turns.sent(t, m), e => turns.sendFailed(t, e))
+onSettle(t, outcome):  if (closed || t !== active) return
+                       outcome.result ? emit turn_end(outcome.result) : emit error(outcome.error)
+                       active = null; show(); pump()
+onBusy():  show()
 show():  state = active || turns.busy ? "working" : "idle"; emit status when it changed
 ```
 
-- `turns` is `createTurns` of `sdk-turns.mjs` (the app's design, section 3.5); every live event's `turn` signal
-  goes to `turns.event()`. The stop reasons are `end_turn` and `cancelled`, as ACP's. A send is never made for
-  a prompt `sending()` refused.
+- `turns` is `createTurns` of `sdk-turns.mjs` (the app's design, section 3.5); every live event goes to
+  `turns.event()`. The stop reasons are `end_turn` and `cancelled`, as ACP's.
+- `sendUnderWay` never rejects (both outcomes are handled where it is made), so whoever waits for it cannot be
+  thrown at.
 - **The shown state is `active || turns.busy`**, never one of the two alone: a turn the runtime starts by
   itself (a background shell that ends starts one, fixture `steering-immediate`) sets `turns.busy`, and its end
   must not show "idle" while a prompt of the agent runs or waits.
-- **When the next prompt goes out (`waitingIdle`).** The turn rules settle a prompt at the root `assistant.idle`;
-  the runtime's `session.idle` follows 1 to 2 ms later in the recordings **[run]**, and the rules take a prompt
-  that is still waiting at a `session.idle` for one the runtime did not run. A prompt sent in between could be
-  rejected while it runs. The app does not send at that moment by rule; the agent would, every time. So after a
-  settle the agent waits for the next root `session.idle`, at most 2 s (background work can hold that event
-  back; the bound keeps the queue moving), and pumps then. A test on the fake SDK plays the order
-  `assistant.idle`, an answered send, `session.idle` (W7).
+- **The next prompt goes out at the settle**, which is the root `assistant.idle` of the turn before it. The
+  turn rules take a prompt that is still waiting at a `session.idle` for one the runtime did not run, and that
+  turn's `session.idle` follows within 1 to 5 ms in the recordings. One run did exactly this send: the
+  `session.idle` arrived first, then the answer of the new `send()`, then its `user.message` **[run]**; at the
+  idle the prompt is unanswered, not waiting, and the rules leave it alone. So no wait is built in. Not seen:
+  the same send while background work holds the `session.idle` back (W7).
 - `onNotice(text)` → `notice`. Today such failures (a session-wide error, the error of a turn that went on
   after a model switch) reject the prompt and show as a red line; as a `log` line they would be invisible.
-- A turn of the runtime's own is ended by Stop and its queued messages are cleared like the agent's (5.6).
 
 ### 5.4 Updates
 
@@ -245,8 +251,9 @@ One translator per agent (`createTranslator()`); `onEvent` pushes every event an
 - `user_message_chunk`, `plan`, `session_info_update`, `usage_update` and the rest are emitted and ignored by
   `server.mjs`, as today.
 - The "Operation cancelled" chunk a Stop produces is shown as text, as in the app.
-- Signals other than `turn`, `permission` and `session` are not acted on (no config options, no command list,
-  no todos). A `session` signal with `session.shutdown { shutdownType: "error" }` is an exit (5.8).
+- Of the translator's signals the agent acts on `permission`, on `session` (a `session.shutdown` with
+  `shutdownType: "error"` is an exit, 5.8) and on `error` (a throw inside the translator: a `log` line). The
+  others are not acted on (no config options, no command list, no todos).
 
 ### 5.5 Permissions
 
@@ -263,8 +270,8 @@ tool ends). `relay: true` because every broker session has the relay.
   offer (`resultFor` gives `null`); the request then stays open and its card stays. Otherwise it sends
   `session.rpc.permissions.handlePendingPermissionRequest({ requestId, result })`, removes the entry and answers
   `true`. A `null` option (the page's Cancel) is `{ kind: "reject" }`, as in the app's design. The call is
-  asynchronous: when it rejects (the request was completed meanwhile, the connection is gone) the agent emits
-  `error`; nothing is left pending in either case.
+  asynchronous. An answer that comes too late (the request was completed meanwhile) resolves with `success:
+  false` **[run]** and needs nothing. Only a lost connection rejects: that is the exit path of 5.8.
 - `permission.completed` for a request that still has an entry removes it and emits `permission_done`.
 - The route `POST /api/permission` broadcasts `permission_done` only when the agent answered `true`.
 - The options are the card's: "Allow once", "Allow for this session" where the request offers it, "Deny". ACP's
@@ -285,43 +292,66 @@ managed approval, one of the relay's tools) **and** its `tool` is in `autoApprov
 
 ### 5.6 cancel()
 
-Before the session exists it does nothing. Otherwise it is the sequence of the app's design, section 4.2, as a
-gate: `cancelling = true`; `turns.cancelling()`; a wait of at most 5 s for `sendUnderWay`;
-`session.rpc.queue.clear()`; `turns.queueCleared()`; `session.abort()`; `cancelling = false`; `pump()`.
+Before the session exists, after a close, and while another `cancel()` runs, it does nothing. Otherwise it is
+the sequence of the app's design, section 4.2, as a gate:
 
+```
+cancelling = true
+try {
+  turns.cancelling()
+  await either(sendUnderWay, 5 s)                 // either outcome of the send; sendUnderWay never rejects
+  cleared = await session.rpc.queue.clear().then(() => true, fail)
+  if (cleared) turns.queueCleared()
+  await session.abort().catch(fail)
+  if (active still unsettled) await either(its settle, 5 s)
+  if (active still unsettled) { emit turn_end("cancelled"); active = null; show() }   // see below
+} finally { cancelling = false; pump() }
+```
+
+- `cancel()` never rejects: the route calls it without waiting. `fail(e)` emits `error`, or calls `lease.lost()`
+  when the connection is gone (5.8).
 - The gate matters: the sequence settles the active prompt before `abort()` has run (a send cut off by the
   clear, a waiting prompt settled by `queueCleared()`), and a pump at that moment would send the next prompt
   into the abort.
-- The agent's own queue is kept, as today: the next queued prompt starts when the cancel is through.
-- A second `cancel()` while one runs does nothing.
+- **A prompt the cancel does not settle.** A `send()` that never answers leaves its prompt unsettled, and so
+  does an answer that arrives after the clear, the abort and the idles (answers of overlapping requests are not
+  in request order **[run]**). With one prompt at a time that would block the agent for good. So after the
+  abort the agent waits 5 s for the settle and then reports the prompt cancelled itself and lets go of it; a
+  late settle of that prompt is ignored (`t !== active`). The message may still run in the runtime later; its
+  text then shows up as a turn nobody of the agent sent, which `turns.busy` covers.
+- The agent's own queue is kept, as today: the next queued prompt starts when the cancel is through. The
+  runtime's queue (which can hold messages the runtime queued by itself) is cleared.
 
 ### 5.7 stop()
 
-Synchronous for its caller, as today; the calls run behind it. In this order: `stopped = closed = true`; the
-agent's queue is emptied (`queue` goes to 0; the messages are lost, as today when the process is killed); then
-`turns.closed(error)`, which settles the active prompt (its `error` is emitted; `pump()` does nothing once
-closed); then `session.abort()` when a turn of the agent ran, `session.disconnect()`, `lease.release()`;
-failures go to `log`.
+Synchronous for its caller, as today; the calls run behind it. On an agent that already exited it does nothing.
+Otherwise, in this order: `stopped = closed = true`; the agent's queue is emptied (`queue` goes to 0; the
+messages are lost, as today when the process is killed); `turns.closed(error)`; `session.disconnect()`;
+`lease.release()`; failures go to `log`.
 
+- Once `closed` is set the agent emits no `turn_end`, `error` or `status` for the prompt that was running
+  (`onSettle` returns at once): the session is being removed. `enqueue()` answers `false`.
 - The order is the point: `turns.closed()` settles prompts synchronously, and a queue that is still full at
   that moment would be pushed into the closed session one by one.
-- The abort is there because the process is no longer killed: whether a turn goes on in the runtime after its
-  only client disconnected was not measured **[open]** (W3). The same question is open for the app's `close()`.
+- No `abort()` is needed: a disconnect during a turn ends that turn at once, also a turn the runtime started by
+  itself, although the runtime stays up (`assistant.turn_end` and `session.shutdown` are stored within
+  milliseconds, the text streamed so far is not) **[run]**.
 - After the last agent's release the runtime stops by itself when idle (after 300 s **[code]**).
 
 ### 5.8 Exit
 
 The session ends without a `stop()` when the lease reports the runtime's end (`lease.onExit`), or the session
-reports `session.shutdown` with `shutdownType: "error"`. The agent then does what `stop()` does without the
-calls to the session (queue emptied, `turns.closed(error)` with an error built from the exit code and the end of
-the runtime's stderr, the lease released) and emits `status { state: "exited", code }`.
+reports `session.shutdown` with `shutdownType: "error"`. The agent then: sets `closed`; empties its queue;
+calls `turns.closed(error)`; emits `error` once, with an error built from the exit code and the end of the
+runtime's stderr (or the shutdown's reason), whether or not a prompt was running; disconnects the session when
+the runtime still lives (failures ignored); releases the lease; emits `status { state: "exited", code }`.
 
 - A call to the session that fails with a lost connection while no exit was reported: the agent calls
   `lease.lost()`, which stops the runtime and so reaches the same path for every broker session. It is not
   called for an error the runtime answered (the runtime module's rule).
 - `server.mjs` removes such a session with reason `"exited"`, not `"user"`: the page greys the column out and
-  keeps its lines. With one shared runtime a crash would otherwise wipe every broker column and the reason with
-  them. A session the user closes is removed with `"user"`, as today.
+  keeps its lines, the reason among them. With one shared runtime a crash would otherwise wipe every broker
+  column. A session the user closes is removed with `"user"`, as today.
 
 ## 6. `server.mjs`, the registry and the page (tasks 6.4, 6.5)
 
@@ -350,11 +380,11 @@ the runtime's stderr, the lease released) and emits `status { state: "exited", c
 
 | What | How |
 |---|---|
-| `SdkAgent` | unit tests on the fake SDK of task 2.6 (`electron/test/fixtures/sdk`): start; a streamed turn; the queue; a message during the start; a permission shown and answered each way, an option the card lacks, an answer the runtime refuses, a request the runtime completes; auto-approval on the events of fixture `mcp`; Stop during a turn, while a `send()` has not answered, with prompts queued (the next one starts after the abort and is not cancelled); a stop during the start (no session and no lease left); close with a full queue (nothing is sent to the closed session); the runtime dying; a start that fails; a turn of the runtime's own while a prompt waits (the state stays "working"); the order of W7 |
+| `SdkAgent` | unit tests on the fake SDK of task 2.6 (`electron/test/fixtures/sdk`): start; a streamed turn; the queue; a message during the start; a permission shown and answered each way, an option the card lacks, an answer the runtime refuses, a request the runtime completes; auto-approval on the events of fixture `mcp`; Stop during a turn, while a `send()` has not answered (it answers late; it never answers: the prompt is reported cancelled and the queue moves on), with prompts queued (the next one starts after the abort and is not cancelled), a Stop whose `abort()` fails (the gate opens again), a second Stop; a stop during the start (no session and no lease left); close with a full queue (nothing is sent to the closed session, nothing is emitted); the runtime dying, with and without a prompt running (the reason is emitted once); a start that fails; a turn of the runtime's own while a prompt waits (the state stays "working"); a send at `assistant.idle` followed by `session.idle` |
 | import graph | the guard test of section 2 |
 | versions | root and `electron` name the same SDK version |
 | `server.mjs` | the broker tests that exist (`broker-*`, `comms-broker*`, `delegation-broker`) plus one that creates a session over HTTP on the scripted runtime (`copilotCommand` is `node <scripted-runtime.mjs>` with its scenario variable; the broker loads the module named by `COPILOT_RELAY_SDK_MODULE` when that is set), sends a prompt and reads the `chunk` and `turn_end` events from `/events` |
-| the install | W1's run, by the owner |
+| the install | W1's run, by the owner (with the real SDK: the scripted runtime speaks only to the fake one) |
 | a real Copilot | one manual run: a session from the page, a prompt, a relay message to a terminal session, a permission, Stop, close. Costs prompts of the owner's quota |
 
 `COPILOT_RELAY_SDK_MODULE` needs no guard in the broker, unlike in the packaged app: the broker always runs from
@@ -364,14 +394,16 @@ a checkout, and whoever sets its environment can already make Node load any code
 
 | # | Question | Decided in |
 |---|---|---|
-| W1 | `npm ci` with `omit=optional` and `ignore-scripts` on a clean checkout: it succeeds, the broker starts and creates a session, no bundled runtime is installed (Windows and Linux). | 6.2, an install run by the owner |
-| W3 | Does a turn go on after `disconnect()` when the runtime stays up? | 6.3 (the fake cannot tell; a probe run, one prompt) |
-| W5 | The model given as a session option behaves as `--model` did (an unknown id fails the start with a readable message). | manual run |
+| W1 | On a clean checkout, `npm ci --omit=optional --ignore-scripts`: it succeeds; `node_modules` holds no `copilot-sdk-<os>-<cpu>` folder; a script that imports the real SDK from the root `node_modules`, starts a client on the installed `copilot` through the runtime module and reads the sign-in state works (no prompt is spent). Windows and Linux. | 6.2, by the owner |
+| W5 | The model given as a session option behaves as `--model` did (an unknown id fails the start with a readable message). | the manual run of 6.3 |
 | W6 | The broker's exit leaves no runtime process behind, also when `stopAll()` does not finish within the bound, also on Windows. | 6.2 |
-| W7 | A prompt sent between a turn's `assistant.idle` and its `session.idle`: what the runtime does with it (V22 of the app's design). The agent avoids the moment; the answer says whether the wait can go. | a probe run |
+| W7 | A prompt sent at a turn's `assistant.idle` while background work holds that turn's `session.idle` back. | not planned; the notice "Copilot did not run this message." would be its sign |
 
 Closed by the review: the SDK loads and connects without its platform package (read from its code; the packaged
 app and the probe rely on it); no stored delegation link can name a broker key.
+
+Closed by a run on 2026-12-03 (three prompts, Claude Haiku 5.5): a `disconnect()` during a turn ends the turn
+(5.7); a prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` and runs (5.3).
 
 ## 9. Decisions for the owner
 
@@ -386,12 +418,12 @@ Each has the default this document assumes; work goes on with the default until 
 | B5 | New names: kind `broker`, key prefix `broker:`, `/health.brokerSessions` | as written | start-up sessions are renamed once; old log entries do not join |
 | B6 | `autoApproveTools` approves relay tools only | as written, with a warning at start | a config that names another tool waits on a card |
 | B7 | New config key `copilotCommand` | added | one more place to configure, apart from the app's Settings |
-| B8 | The bundled runtime kept out of the install by `omit=optional` with `ignore-scripts` | kept out, if W1's run passes | a later dependency with an install script or optional package would not work |
+| B8 | The bundled runtime kept out of the install by `--omit=optional --ignore-scripts` on the two install commands | kept out, if W1's run passes | a later dependency with an install script or optional package would not work; a plain `npm install` still brings the 191 MB |
 
 ## 10. Changes to the master plan
 
 - 6.2 gains: `electron/kill-tree.mjs` (out of `job-runner.mjs`, in `build.files`), the import-graph guard test,
-  `.npmrc`, the two flags in `broker-restart.mjs` and its tests, the version test, `copilotCommand`, the
+  the two flags in `broker-restart.mjs` and its tests and in the README, the version test, `copilotCommand`, the
   asynchronous `shutdown`, the rewording of the protocol-mismatch text, W1 and W6.
 - 6.3 to 6.5 depend on the pure modules of Phase 3 (they are built after task 3.34, or on a branch of
   `feat/sdk-backend`); the plan's "Phase 6 does not depend on Phase 3" holds for 6.1 and 6.2 only.
