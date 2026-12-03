@@ -322,3 +322,46 @@ test("setting the agent option writes subagent.selected with the scenario's tool
     ["subagent.selected", { agentName: "open", agentDisplayName: "open" }],
   ]);
 });
+
+test("$SCRIPTED_LOG_FILE records every message the agent read, in order, with its pid", async (t) => {
+  const cwd = freshCwd();
+  const log = path.join(tmp, "received.jsonl");
+  const a = start(t, cwd, scenario, { SCRIPTED_LOG_FILE: log });
+  await a.request("initialize", { protocolVersion: 1 });
+  const sessionId = a.seen[await a.request("session/new", { cwd, mcpServers: [{ type: "http", name: "relay", url: "http://127.0.0.1:1/mcp", headers: [] }] })].result.sessionId;
+  await a.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "first" }] });
+  const answered = a.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "second" }] });
+  const ask = a.seen[await a.waitFor((m) => m.method === "session/request_permission")];
+  a.write({ id: ask.id, result: { outcome: { outcome: "cancelled" } } });
+  a.write({ method: "session/cancel", params: { sessionId } });
+  await answered;
+  const read = () => readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  // the turn may end on the permission's answer, before the cancel is read
+  for (const end = Date.now() + 3000; read().length < 6 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  a.stop();
+  const lines = read();
+  assert.deepEqual([...new Set(lines.map((l) => l.pid))], [a.proc.pid]);
+  assert.deepEqual(lines.map(({ message: m }) => m.method ?? m.result), [
+    "initialize",
+    "session/new",
+    "session/prompt",
+    "session/prompt",
+    { outcome: { outcome: "cancelled" } },
+    "session/cancel",
+  ]);
+  assert.equal(lines[1].message.params.mcpServers[0].url, "http://127.0.0.1:1/mcp");
+});
+
+test("a scenario's setDelay holds the answer of session/set_config_option back", async (t) => {
+  const cwd = freshCwd();
+  const slow = path.join(tmp, "slow-set.mjs");
+  writeFileSync(slow, `export default { setDelay: 300, configOptions: [{ id: "model", name: "Model", type: "select", currentValue: "a", options: [{ value: "a", name: "A" }, { value: "b", name: "B" }] }] };\n`);
+  const a = start(t, cwd, slow);
+  await a.request("initialize", { protocolVersion: 1 });
+  const sessionId = a.seen[await a.request("session/new", { cwd, mcpServers: [] })].result.sessionId;
+  const started = Date.now();
+  const answer = a.seen[await a.request("session/set_config_option", { sessionId, configId: "model", value: "b" })];
+  a.stop();
+  assert.ok(Date.now() - started >= 250, "the answer was not held back");
+  assert.equal(answer.result.configOptions[0].currentValue, "b");
+});

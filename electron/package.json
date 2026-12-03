@@ -37,6 +37,7 @@
     "files": [
       "main.mjs",
       "acp.mjs",
+      "backend/**",
       "history.mjs",
       "content-search.mjs",
       "search-worker.mjs",

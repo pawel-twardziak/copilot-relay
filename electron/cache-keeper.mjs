@@ -16,9 +16,10 @@ export const MAX_PINGS = 20;
 export const KEEPALIVE_MARKER = "[keep-alive]";
 
 const DEFAULTS = { enabled: false, pings: 6, minContext: 50_000 };
-// pings are real messages in the model's context: the last exchange to keep is the last one that is not a ping
+// pings are real messages in the model's context: the last exchange to keep is the last one that is not a ping. The
+// instructions of a compaction: the backend sends them with Copilot's /compact (see backend/acp-backend.mjs).
 const COMPACT_BASE =
-  `/compact Ignore the messages that start with ${KEEPALIVE_MARKER} and their one-dot replies. Quote verbatim the last other user message and your answer to it.`;
+  `Ignore the messages that start with ${KEEPALIVE_MARKER} and their one-dot replies. Quote verbatim the last other user message and your answer to it.`;
 const COMPACT_PARENT =
   " For each delegated child session, keep verbatim what you asked it to do and how you planned to check its result.";
 
