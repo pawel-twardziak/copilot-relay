@@ -73,12 +73,20 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
        `restartGuards`).
      - A new session closed before its first prompt does not come back in the sidebar after a refresh. Its folder
        stays in Copilot's home, and nothing in the app removes it.
-     - Whether ACP behaved the same on this CLI was not measured.
+     - **ACP behaved the same on this CLI** (measured 2026-12-03 by the coordinator, two free runs of
+       `copilot --acp --stdio` 1.0.119 with no prompt: `session/new`, `session/list` while open, kill, a new
+       process, `session/list`, `session/load`): the session was listed neither while open nor after the restart,
+       `session/load` failed with -32002 "Resource not found: Session <id> not found", and the folder
+       (`workspace.yaml`, `checkpoints`, `files`, `research`) stayed after the kill. A new ACP session's options
+       are `mode`, `model`, `reasoning_effort`, `allow_all`: no context option, so `canSetContextTier` was false
+       and the Context select restarted and reloaded the session, which failed the same way. So none of the three
+       effects is a regression of the SDK path: the app on `main` has them today.
    - Measured for the proposal: on a session without a turn, `session.rpc.options.update({ inference:
      { contextTier: "long_context" } })` answers `{ success: true }`. `model.getCurrent()` then answers
      `{ contextTier: "long_context" }`, with no event. `model.switchTo` without `modelId` is refused ("missing string
      parameter 'modelId'").
-   - Proposal:
+   - Proposal (proposal 1 belongs to task 4.2, "the Context select without the restart wording and code path";
+     2 and 3 are the owner's choice and change behaviour the app has on ACP today):
      1. While the model is not known, `setContextTier` sends `options.update({ inference: { contextTier } })` and
         answers `{ configOptions }`. `liveTier` follows from a `getCurrent()` after it, and
         `capabilities.liveContextTier` is true. To measure with one paid turn: that the first turn runs on that tier
