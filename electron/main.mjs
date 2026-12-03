@@ -1002,12 +1002,15 @@ async function slashRename(sessionId, entry, name) {
   }
 }
 
-/** Stop the session's turn: pending permission questions are answered as cancelled, then the turn is cancelled. */
+/** Stop the session's turn: pending permission questions are answered as cancelled, then the turn is cancelled. The
+ *  SDK handle's cancel() is a promise that never rejects (its queue.clear and abort); ACP's returns nothing. */
 function cancelTurn(sessionId, e) {
-  e.handle.cancel();
+  return e.handle.cancel();
 }
 
-handle("sessions:cancel", async (sessionId) => cancelTurn(sessionId, getOpen(sessionId)));
+handle("sessions:cancel", async (sessionId) => {
+  cancelTurn(sessionId, getOpen(sessionId)); // answered at once, as before: the window does not wait for the cancel
+});
 
 /** Close an open session and stop its agent; returns its handle (undefined if it wasn't open). With `wait`, until its
  *  process is gone (see closeAndWait). */
@@ -1559,6 +1562,20 @@ async function truncateOpen(sessionId, entry, target) {
   }
 }
 
+/** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than
+ *  the handle's own wait for a send under way (5 s, design 4.2), so that its queue.clear and abort still go out. */
+const DELETE_CANCEL_WAIT_MS = 10_000;
+
+/** `promise` settled or `ms` passed, whichever is first; never rejects, and the timer keeps nothing alive. */
+function settledOrAfter(promise, ms) {
+  let timer;
+  const after = new Promise((r) => {
+    timer = setTimeout(r, ms);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), after]).finally(() => clearTimeout(timer));
+}
+
 // the whole session, for good: its process is closed first (the agent may write to its files until it is gone)
 handle("sessions:delete", async (sessionId) => {
   // refusals leave the session untouched (still open if it was): the window must not reopen it
@@ -1577,7 +1594,12 @@ handle("sessions:delete", async (sessionId) => {
   try {
     const e = open.get(sessionId);
     // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
-    if (turnRunning(e) || e?.handle.pendingPermissions) cancelTurn(sessionId, e);
+    if (turnRunning(e) || e?.handle.pendingPermissions) {
+      const cancelling = cancelTurn(sessionId, e);
+      // the SDK's close is a detach that leaves the turn running in the runtime, and a closed handle sends no
+      // queue.clear or abort: the cancel goes out first (design 7), bounded
+      if (e.handle.capabilities?.nativeHistory) await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
+    }
     try {
       // an SDK handle has no process to wait for (nativeHistory): its close is a plain close, and never stuck
       await closeAndWait(sessionId);

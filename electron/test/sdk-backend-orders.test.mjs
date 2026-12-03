@@ -702,3 +702,37 @@ test("a cancel under way refuses a truncate as a turn does", async (t) => {
   await stop;
   assert.equal(handle.exited, false);
 });
+
+// ---- review round of the history wave ---------------------------------------------------------------------------
+
+test("a delete during a turn, in main's order: the cancel's clear and abort go out before the disconnect and the delete", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  // main's sessions:delete on a handle with nativeHistory: cancelTurn, a wait for the cancel bounded longer than the
+  // handle's own wait for a send under way, closeAndWait (a plain close), then backend.delete
+  const deleteAsMain = async (handle) => {
+    assert.equal(handle.capabilities.nativeHistory, true);
+    const cancelling = handle.cancel();
+    await Promise.race([cancelling, sleep(1000)]);
+    await handle.close();
+    return s.backend.delete(handle.sessionId, { command: { command: "copilot", source: "settings" } });
+  };
+
+  // a turn under way: its send() has answered
+  const one = await created(t, s);
+  const first = one.handle.prompt([{ type: "text", text: "one" }]);
+  await until(() => s.rt.log.includes("send one"));
+  const id = one.handle.sessionId;
+  assert.deepEqual(await deleteAsMain(one.handle), { leftover: null, store: {} });
+  assert.deepEqual(s.rt.log.slice(s.rt.log.indexOf("send one")), ["send one", "clear", "abort", `disconnect ${id}`, `deleteSession ${id}`]);
+  assert.equal(await first, "cancelled", "its message had not started: the clear took it");
+  // a send() that never answers: the handle gives up on it after cancelWaitMs, then still clears and aborts
+  const two = await created(t, s);
+  two.session.impl.send = () => new Promise(() => {});
+  const second = two.handle.prompt([{ type: "text", text: "two" }]);
+  await until(() => s.rt.log.includes("send two"));
+  const from = s.rt.log.length;
+  await deleteAsMain(two.handle);
+  const id2 = two.handle.sessionId;
+  assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`]);
+  assert.equal(await second, "cancelled");
+});

@@ -35,10 +35,21 @@ test("a failed create or open takes the session out of `open` itself: an SDK clo
 test("a delete cancels a running turn, also one the app did not start, closes the session, then asks the backend", () => {
   const del = body('handle("sessions:delete"');
   assert.doesNotMatch(del, /unbuilt/, "the SDK backend's delete is built (3.25)");
-  const cancel = del.indexOf("if (turnRunning(e) || e?.handle.pendingPermissions) cancelTurn(sessionId, e);");
-  assert.notEqual(cancel, -1);
-  const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await closeAndWait(sessionId)", "await backend.delete(sessionId)", "records.forget(sessionId)"].map((s) => del.indexOf(s));
+  // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
+  assert.match(
+    del,
+    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+  );
+  assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
+  const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  // longer than the handle's own wait for a send under way (5 s, design 4.2), so its clear and abort still go out
+  const wait = Number(/\nconst DELETE_CANCEL_WAIT_MS = ([\d_]+);/.exec(main)?.[1].replaceAll("_", ""));
+  assert.ok(wait > 5000, `DELETE_CANCEL_WAIT_MS ${wait}`);
+  const settled = body("function settledOrAfter(");
+  assert.match(settled, /Promise\.race\(\[Promise\.resolve\(promise\)\.catch\(\(\) => \{\}\), after\]\)\.finally\(\(\) => clearTimeout\(timer\)\)/);
+  // the Stop button's answer does not wait for the cancel, as before
+  assert.match(body('handle("sessions:cancel"'), /\{\n\s+cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
 });
 
 test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
