@@ -240,7 +240,7 @@ component shows a folder with **Change…** on the card and in the new-session d
 - Modify: `electron/renderer/app.js` (`delegationCard` ~2159, the `onDelegationRequest` listener that calls it),
   `electron/renderer/style.css`, `electron/test/fixtures/acp/scripted-agent.mjs` (scenario `configOptions`,
   `session/set_config_option`, prompt `create_session_json`), new fixture
-  `electron/test/fixtures/acp/child-params-scenario.mjs`
+  `electron/test/fixtures/scenarios/child-params-scenario.mjs`
 - Test: `scripts/ui-check/checks.mjs` (new checks `child-card-params`, `child-config-retry`; adjust existing
   delegation checks to the new payload)
 

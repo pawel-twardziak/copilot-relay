@@ -580,7 +580,7 @@ reasons).
 - Modify: `electron/test/fixtures/acp/scripted-agent.mjs`, adding a step
   `{ checkpoint: { ttlMs: number, model: string } }`.
 - Modify: `electron/test/scripted-agent.test.mjs`
-- Create: `electron/test/fixtures/acp/keeper-scenario.mjs`
+- Create: `electron/test/fixtures/scenarios/keeper-scenario.mjs`
 - Modify: `scripts/ui-check/checks.mjs`
 
 **Interfaces:**

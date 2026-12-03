@@ -198,8 +198,10 @@ behind the `permission` event; section 5 says where each lives on the SDK path.
 ## 3. SDK events to session updates
 
 `backend/sdk-events.mjs` exports a translator: `createTranslator()` with `push(event)` returning
-`{ updates: [], signals: [] }`, `replaying(on)` and `tool(toolCallId)` (what a tool call's start event said: its
-name, owner and MCP source, for section 5). It is pure and holds only the small state named below, so it runs on
+`{ updates: [], signals: [] }`, `replaying(on)`, `tool(toolCallId)` (what a tool call's start event said: its
+name, owner and MCP source) and `start(toolCallId)` (the same in the shape of the start event, `{ agentId, data: {
+toolCallId, toolName, mcpServerName, mcpConfigSource, mcpToolName } }`, which is what `decide` of section 5
+reads; no arguments are kept). It is pure and holds only the small state named below, so it runs on
 the fixture files of task 0.2.
 
 - **One translator per handle**, for its whole life: the replay and the live events share its state, so an event
@@ -239,7 +241,9 @@ call its tool name, owner and what its completion needs of the start (a completi
 its arguments; a completed task for as long as its sub-agent runs (section 3.3 needs to know whether a task had
 completed when its sub-agent failed); and the last 256 ids that ended, so a late or repeated event of one of them
 is dropped. A root `session.idle` drops what the root still holds open: a message cut by a Stop gets no final
-event and a cancelled tool no completion **[run]**.
+event and a cancelled tool no completion **[run]**. A sub-agent's end (`subagent.completed`, `subagent.failed`)
+drops what that sub-agent holds open. An end that arrives after that is taken for a repeat and its card stays
+open; no run showed such an order (backlog).
 
 - A final `assistant.reasoning` either repeats the id of its deltas or has no text (its id is then an opaque blob)
   **[run]**; it is ephemeral, so a stored history has none.
@@ -430,6 +434,10 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
   the runtime took that message. One run agrees (`queue.clear`'s answer, then the cut-off `send()`'s error, then
   the `abort` event, in the order the runtime handled them **[run]**); answers of *overlapping* requests are not
   in request order, which is why sends are chained.
+- **A prompt sent at the end of the turn before it.** The window's queue sends its next message when a prompt
+  settles, which is at the root `assistant.idle`. One run did exactly that: `assistant.idle`, the turn's
+  `session.idle`, then the answer of the new `send()`, then its `user.message` **[run]**. At that
+  `session.idle` the new prompt is still unanswered, not waiting, so the safety net leaves it alone.
 - **`busy`.** The handle's `busy` is true while the runtime works on a turn that is not a running prompt of the
   backend: from a root `assistant.turn_start`, `assistant.message` or `tool.execution_start` that arrives while
   no prompt of the backend is running, to the next root `assistant.idle` (or `session.idle`, or the close). That
@@ -446,8 +454,9 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
   `user.message`, and `originatingMessageId` is the id `send()` returned **[run]** (fixture `error`).
   - The error is kept for the prompt in flight that `originatingMessageId` names. An error that arrives while a
     `send()` is unanswered and names no known prompt is held until that answer: it may be that prompt's.
-  - That id is the *first* message of a chain of turns (in the fixture `queue` the messages of a queued prompt's
-    turn name the first prompt **[run]**), so when it names a prompt of the backend that has settled, the error
+  - That id can be an earlier message of a chain of turns (in the fixture `queue` the turn of a message sent
+    with `immediate` names the first prompt, and the turn of a message sent with `enqueue` names that message
+    itself **[run]**), so when it names a prompt of the backend that has settled, the error
     is kept for the running prompt.
   - An error without `originatingMessageId` is session-wide **[types]**; an error whose id is no prompt the
     backend ever sent is another client's; and an error that finds no prompt to keep it has nobody to fail: all
@@ -494,7 +503,9 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
 - A stored `session.error` (a failed prompt has no other trace) is not shown in a replay.
 - A stored root `abort` becomes the chunk `Info: Operation cancelled by user`, where the live turn showed it
   **[run]** (the `session.info` that made the live line is ephemeral). Not for `abort { user_abort }`: that is
-  the app's own mid-turn switch, whose line the live window uses as a marker and never shows (section 4.2). The
+  the reason of `interruptMainTurn`, the app's own mid-turn switch, whose line the live window uses as a marker
+  and never shows (section 4.2). Another client's interrupt has the same reason and loses its line in a replay
+  (backlog). The
   text a Stop cut off is not stored (no `assistant.message` follows its deltas **[run]**), so a replay shows less
   of that turn than the live window did.
 - Every `user_message_chunk` carries its `messageId` and the renderer starts a new bubble per id: two messages
@@ -708,6 +719,10 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 ### 4.6 Close, exit, quit (task 3.16)
 
 - `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released.
+- A disconnect during a turn ends the turn at once, although the runtime stays up: `assistant.turn_end` and
+  `session.shutdown` are stored within milliseconds, the text streamed so far is not stored (as after a Stop) and
+  no `abort` is **[run]**. So `close()` needs no `abort()` first, and a session closed during a turn reopens
+  without that turn's answer.
 - A killed runtime produces no event on its sessions and no lifecycle event **[run]**. The lease reports the
   process exit; the backend then rejects the prompts in flight and emits `exit { code, signal, stderr }` on every
   handle of that runtime. A call that fails with a lost connection while the process still lives is treated the
@@ -727,9 +742,10 @@ result })`. One path for every request, an answer may come minutes later **[run]
 rebuild the cards if that is ever needed.
 
 `backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
-`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` holds what the
-backend knows about the tool call from its `tool.execution_start` (owner, MCP source), found by `toolCallId`; the
-start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
+`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` is `{ relay, start }`: `relay`
+says that the session has the app's relay server (without it no card is marked), `start` is what the backend
+knows about the tool call from its `tool.execution_start` (owner, MCP source), the translator's
+`start(toolCallId)`; the start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
 
 **Decided without showing a card**, in this order:
 
@@ -1024,7 +1040,7 @@ Found while writing this spec, not in the plan's list:
 | V19 | A root `session.error`: answered for a prompt that cannot start (section 3.5). Open: an error in the middle of a turn, and a turn the runtime continues after a rate limit. | nothing: the rule covers both, untested against a real run |
 | V20 | `getEvents()` on a resume: answered (section 3.6). Open: what `session/load` showed that the replay does not, and the other way round (thoughts of old turns). | 3.6's UI check |
 | V21 | Which model a session without a model option will run on, before its first turn; and the source of ACP's usage label (`1x`, `0.33x`). | 3.12 (section 6 shows "Default" and no label until then) |
-| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
+| V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. A prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` (section 3.5). Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
 | V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |

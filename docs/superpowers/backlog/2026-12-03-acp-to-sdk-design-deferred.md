@@ -66,6 +66,9 @@ here blocks Phase 1 or 2.
    `queue.clear`'s answer, that error and the `abort` event arrived in the order the runtime handled them. Not
    seen: a `send()` answer that arrives after its prompt's `user.message`, and which of clear and abort cut the
    send off. The rules no longer depend on the first; the second only decides an error text nobody shows.
+   A later run (three prompts, Claude Haiku 5.5) added: a prompt sent at a turn's `assistant.idle` is answered
+   after that turn's `session.idle` and runs; and a `disconnect()` during a turn ends the turn at once (section
+   4.6). Not seen: the same send while background work holds the `session.idle` back.
    - Proposal: nothing before the cut-over; keep the measuring script's cases as a probe scenario when the probe
      is next extended.
 
