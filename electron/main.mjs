@@ -170,7 +170,8 @@ function relayPrepare() {
 // one forwarder for the whole app: every open session's client gets the same pushed event, the window once
 const forwardComms = createCommsForward({ send: (channel, payload) => send(channel, payload) }); // `send` is defined further down
 
-function relayStart(sessionId, cwd, { cfg, alias }, { name, parentKey } = {}) {
+function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
+  const { cfg, alias } = relay ?? {}; // none when the backend never asked for the relay
   if (!alias) return null;
   const status = (extra = {}) => send("relay:status", { sessionId, name: client.name, connected: client.connected, parentSessionId: open.get(sessionId)?.parentSessionId ?? null, ...extra });
   const client = new RelayClient({
@@ -1625,7 +1626,7 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
 });
 
 handle("permission:answer", async (sessionId, reqId, optionId) => {
-  return getOpen(sessionId).handle.answerPermission(reqId, optionId);
+  return getOpen(sessionId).handle.answerPermission(reqId, optionId || null); // the window's falsy answer: cancelled
 });
 
 handle("relay:rename", async (sessionId, name) => {

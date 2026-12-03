@@ -1,11 +1,11 @@
 // Tests for electron/backend/acp-backend.mjs: the ACP backend against the scripted agent (fixtures/acp), started as the
 // Copilot command the way the app starts Copilot (through the system shell, SCRIPTED_SCENARIO in the environment).
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend } from "../backend/index.mjs";
 
 const FIXTURES = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "acp");
@@ -25,9 +25,26 @@ const freshCwd = () => {
 };
 
 const command = (line = AGENT) => ({ command: line, source: "settings" });
-const backendWith = (env = {}) =>
-  createBackend({ settingsCommand: () => command(), promptRoot, startTimeoutMs: 20_000, setupTimeoutText: SETUP_TEXT, env: { ...process.env, SCRIPTED_SCENARIO: SCENARIO, ...env } });
+const baseEnv = { ...process.env };
+delete baseEnv.COPILOT_RELAY_MANAGED; // the backend adds it (copilotEnv)
+const backendWith = (env = {}, deps = {}) =>
+  createBackend({ settingsCommand: () => command(), promptRoot, startTimeoutMs: 20_000, setupTimeoutText: SETUP_TEXT, env: { ...baseEnv, SCRIPTED_SCENARIO: SCENARIO, ...env }, ...deps });
 const backend = backendWith();
+
+let files = 0;
+const freshFile = (name) => path.join(tmp, `${name}-${++files}.jsonl`);
+/** The JSON lines of a file the scripted agent appends to ($SCRIPTED_LOG_FILE, $SCRIPTED_ARGV_FILE…); none yet: []. */
+const linesOf = (file) => (existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+/** A backend whose agents record every message they read ($SCRIPTED_LOG_FILE); `received()` lists them in order. */
+function logged(env = {}, deps = {}) {
+  const log = freshFile("received");
+  const b = backendWith({ SCRIPTED_LOG_FILE: log, ...env }, deps);
+  b.received = () => linesOf(log).map((l) => l.message);
+  b.log = () => linesOf(log);
+  return b;
+}
+/** The answers the agent got to its permission requests, in order (the messages it read without a method). */
+const permissionAnswers = (b) => b.received().filter((m) => !m.method).map((m) => m.result);
 
 const exitOf = (handle) => (handle.exited ? Promise.resolve() : new Promise((r) => handle.once("exit", r)));
 /** Kills the handle's agent when the test ends and waits until it is gone (a child left running keeps node --test). */
@@ -54,8 +71,8 @@ const waitFor = async (check, ms = 5000) => {
   throw new Error("timed out");
 };
 
-async function created(t, extra) {
-  const handle = cleanup(t, await backend.createSession(params(freshCwd(), extra)));
+async function created(t, extra, b = backend) {
+  const handle = cleanup(t, await b.createSession(params(freshCwd(), extra)));
   const seen = record(handle);
   await handle.start();
   return { handle, seen };
@@ -73,6 +90,44 @@ test("createSession: the session's id and options; updates sent before session/n
   assert.deepEqual(seen, []);
   await handle.start();
   assert.deepEqual(seen.map((u) => u.sessionUpdate), ["available_commands_update"]);
+});
+
+test("the start: the tier's flag on the command line, COPILOT_RELAY_MANAGED in the environment", async (t) => {
+  const argvFile = freshFile("argv");
+  const envFile = freshFile("env");
+  const b = backendWith({ SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile });
+  cleanup(t, await b.createSession(params(freshCwd(), { tier: "long_context" })));
+  cleanup(t, await b.openSession(params(freshCwd(), { sessionId: "x", tier: "default" })));
+  assert.deepEqual(linesOf(argvFile), [["--acp", "--stdio", "--context", "long_context"], ["--acp", "--stdio"]]);
+  assert.equal(baseEnv.COPILOT_RELAY_MANAGED, undefined, "the backend was given an environment without it");
+  assert.deepEqual(linesOf(envFile), [{ COPILOT_RELAY_MANAGED: "1" }, { COPILOT_RELAY_MANAGED: "1" }]);
+});
+
+test("the relay MCP server reaches session/new and session/load in ACP's shape; none without one", async (t) => {
+  const relay = { name: "relay", url: "http://127.0.0.1:9/mcp?peer=app%3Ax", headers: { Authorization: "Bearer k", "X-Peer": "p" } };
+  const expected = [{ type: "http", name: "relay", url: relay.url, headers: [{ name: "Authorization", value: "Bearer k" }, { name: "X-Peer", value: "p" }] }];
+  const b = logged();
+  const cwd = freshCwd();
+  const first = cleanup(t, await b.createSession(params(cwd, { relay: () => relay })));
+  await first.start();
+  await first.close({ wait: true });
+  const handle = cleanup(t, await b.openSession(params(cwd, { sessionId: first.sessionId, relay: () => relay })));
+  await handle.start();
+  cleanup(t, await b.createSession(params(freshCwd())));
+  const opened = b.received().filter((m) => m.method === "session/new" || m.method === "session/load");
+  assert.deepEqual(opened.map((m) => [m.method, m.params.mcpServers]), [["session/new", expected], ["session/load", expected], ["session/new", []]]);
+});
+
+test("a permission request that arrives before start() is held until start(), after the updates before it", async (t) => {
+  const handle = cleanup(t, await backend.createSession(params(freshCwd())));
+  const seen = record(handle);
+  const turn = handle.prompt([{ type: "text", text: "perm" }]); // a turn before start(): the agent asks at once
+  await sleep(300);
+  assert.deepEqual(seen, [], "nothing before start()");
+  await handle.start();
+  assert.deepEqual(seen.map(([n, p]) => (n === "update" ? p.sessionUpdate : n)), ["available_commands_update", "tool_call", "permission"]);
+  handle.answerPermission(seen[2][1].reqId, "allow");
+  assert.equal(await turn, "end_turn");
 });
 
 test("createSession: a caller's deadline that passed ends the start with the caller's text", async () => {
@@ -122,17 +177,32 @@ test("a permission request is an event with a reqId; the answer goes back throug
   assert.ok(updatesOf(seen).some((u) => u.sessionUpdate === "tool_call_update" && u.status === "completed"));
 });
 
-test("cancel settles an open permission request and ends the turn", async (t) => {
-  const { handle } = await created(t);
+test("answerPermission: null answers cancelled, any other id is selected as it is (also an empty one)", async (t) => {
+  const b = logged();
+  const { handle } = await created(t, {}, b);
+  for (const optionId of ["", null]) {
+    const asked = new Promise((r) => handle.once("permission", r));
+    const turn = handle.prompt([{ type: "text", text: "perm" }]);
+    assert.equal(handle.answerPermission((await asked).reqId, optionId), true);
+    assert.equal(await turn, "end_turn");
+  }
+  assert.deepEqual(permissionAnswers(b), [{ outcome: { outcome: "selected", optionId: "" } }, { outcome: { outcome: "cancelled" } }]);
+});
+
+test("cancel answers an open permission request as cancelled, then sends session/cancel; the turn ends cancelled", async (t) => {
+  const b = logged();
+  const { handle } = await created(t, {}, b);
   const asked = new Promise((r) => handle.once("permission", r));
-  const turn = handle.prompt([{ type: "text", text: "perm" }]);
+  const turn = handle.prompt([{ type: "text", text: "perm wait" }]); // after the answer the turn waits: only the cancel ends it
   const { reqId } = await asked;
   handle.cancel();
   assert.equal(handle.pendingPermissions, 0);
   assert.equal(handle.answerPermission(reqId, "allow"), false, "the request was settled by the cancel");
-  // the request's "cancelled" answer goes out before session/cancel (as main did it): the scripted agent may play the
-  // rest of the turn on that answer before it reads the cancel, so the turn ends either way
-  assert.ok(["cancelled", "end_turn"].includes(await turn));
+  assert.equal(await turn, "cancelled");
+  // as the agent read them: the request's answer before the cancel (as main did it)
+  const tail = () => b.received().filter((m) => !m.method || m.method === "session/cancel");
+  await waitFor(() => tail().length >= 2);
+  assert.deepEqual(tail().map((m) => m.method ?? m.result), [{ outcome: { outcome: "cancelled" } }, "session/cancel"]);
 });
 
 test("cancel during a running turn ends it at once", async (t) => {
@@ -165,6 +235,25 @@ test("openSession: start() replays the history and resolves after it with the lo
   assert.equal(handle.configOptions, res.configOptions);
   await sleep(100);
   assert.equal(updatesOf(seen).length, replay.length, "no update after start() resolved");
+});
+
+test("openSession: a context option the replay changes is no tier event (a load's steps are not Copilot's change)", async (t) => {
+  const cwd = freshCwd();
+  const first = cleanup(t, await backend.createSession(params(cwd)));
+  await first.start();
+  await first.prompt([{ type: "text", text: "tier" }]);
+  await first.prompt([{ type: "text", text: "tier back" }]);
+  await first.close({ wait: true });
+
+  const handle = cleanup(t, await backend.openSession(params(cwd, { sessionId: first.sessionId })));
+  const seen = record(handle);
+  await handle.start();
+  const replayed = updatesOf(seen).filter((u) => u.sessionUpdate === "config_option_update");
+  assert.deepEqual(replayed.map((u) => u.configOptions.find((o) => o.id === "context_size").currentValue), ["long_context", "default"]);
+  assert.deepEqual(seen.filter(([n]) => n === "tier"), []);
+  // after the load a change by Copilot is one again
+  await handle.prompt([{ type: "text", text: "tier" }]);
+  assert.deepEqual(seen.filter(([n]) => n === "tier").map(([, p]) => p), [{ tier: "long_context" }]);
 });
 
 test("openSession: a load that fails rejects start() after the replay", async (t) => {
@@ -200,6 +289,17 @@ test("setConfigOption answers the options and keeps them on the handle", async (
   assert.ok(!seen.some(([n]) => n === "tier"));
 });
 
+test("setConfigOption: an answer that moves Copilot's own context option is a tier event", async (t) => {
+  const { handle, seen } = await created(t);
+  // Copilot's update moves the handle's options to long_context; the agent's own stay at default, so the set's answer
+  // brings the context option back to default, as Copilot does when a model switch resets it
+  await handle.prompt([{ type: "text", text: "tier" }]);
+  seen.length = 0;
+  const options = await handle.setConfigOption("model", "claude-sonnet-5.5");
+  assert.equal(options.find((o) => o.id === "context_size").currentValue, "default");
+  assert.deepEqual(seen, [["tier", { tier: "default" }]]);
+});
+
 test("Copilot's own context option: a change by Copilot is a tier event before the update; setContextTier switches live", async (t) => {
   const { handle, seen } = await created(t);
   assert.equal(handle.liveTier, "default");
@@ -214,6 +314,22 @@ test("Copilot's own context option: a change by Copilot is a tier event before t
   assert.equal(res.configOptions.find((o) => o.id === "context_size").currentValue, "default");
   assert.equal(handle.liveTier, "default");
   assert.deepEqual(await handle.setPrompt("other"), { reopen: true });
+});
+
+test("setContextTier: an answer after the deadline is refused, and followed when it comes", async (t) => {
+  const slow = path.join(tmp, "slow-set-scenario.mjs");
+  writeFileSync(slow, `import s from ${JSON.stringify(pathToFileURL(SCENARIO).href)};\nexport default { ...s, setDelay: 500 };\n`);
+  const b = backendWith({ SCRIPTED_SCENARIO: slow }, { liveTierTimeoutMs: 50 });
+  const { handle, seen } = await created(t, {}, b);
+  const res = await handle.setContextTier("long_context");
+  assert.match(res.refused, /did not answer in time/);
+  assert.deepEqual(seen.filter(([n]) => n === "tier" || n === "update").map(([n]) => n), ["update"], "only start()'s early update so far");
+  await waitFor(() => seen.some(([n, p]) => n === "update" && p.sessionUpdate === "config_option_update"));
+  const late = seen.filter(([n, p]) => n === "tier" || p?.sessionUpdate === "config_option_update");
+  assert.deepEqual(late.map(([n]) => n), ["tier", "update"]);
+  assert.deepEqual(late[0][1], { tier: "long_context" });
+  assert.equal(late[1][1].configOptions.find((o) => o.id === "context_size").currentValue, "long_context");
+  assert.equal(handle.liveTier, "long_context");
 });
 
 test("setContextTier without Copilot's own context option answers reopen", async (t) => {
@@ -242,24 +358,43 @@ test("compact sends /compact with the instructions and reads Copilot's confirmat
   assert.equal(res.success, true);
   assert.match(res.text, /^Compacted/);
   assert.match(textOf(seen), /^Compacted/, "the reply is still an update (main keeps a keeper turn out of the window)");
+  // a reply without "Compacted": Copilot did not compact
+  assert.deepEqual(await handle.compact("nothing"), { success: false, text: "Nothing to compact yet." });
 });
 
-test("listSessions lists through a lister process of its own", async () => {
+test("listSessions lists through a lister process of its own; settingsChanged stops it", { timeout: 20_000 }, async () => {
+  const b = logged();
   const pages = [];
-  const res = await backend.listSessions({ onPage: (list) => pages.push(list) });
+  const res = await b.listSessions({ onPage: (list) => pages.push(list) });
   assert.deepEqual(res, { sessions: [], complete: true });
   assert.deepEqual(pages, [[]]);
-  backend.settingsChanged(); // stops the lister
-  await backend.stopAll();
+  const { pid } = b.log().find((l) => l.message.method === "session/list");
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  b.settingsChanged();
+  try {
+    await waitFor(() => !alive()); // fails (rather than hangs) when it was not stopped
+  } finally {
+    if (alive()) process.kill(pid); // a lister left running would keep node --test from exiting
+    await b.stopAll();
+  }
 });
 
-test("close ends the process; close({ wait }) waits until it is gone", async (t) => {
-  const { handle } = await created(t);
+test("close sends session/close and ends the process; close({ wait }) waits until it is gone", async (t) => {
+  const b = logged();
+  const { handle } = await created(t, {}, b);
   const gone = exitOf(handle);
   await handle.close();
   await gone;
   assert.equal(handle.exited, true);
-  assert.equal(backend.lingering(handle.sessionId), false);
+  assert.equal(b.lingering(handle.sessionId), false);
+  assert.deepEqual(b.received().filter((m) => m.method === "session/close").map((m) => m.params), [{ sessionId: handle.sessionId }]);
   const second = (await created(t)).handle;
   await second.close({ wait: true });
   assert.equal(second.exited, true);
