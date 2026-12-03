@@ -206,13 +206,12 @@ export function createCopilotRuntime({
           entry.client = client;
           startTimer = timer(() => fail(`the client did not connect within ${startDeadlineMs / 1000} s`), startDeadlineMs);
           await client.start();
-          if (entry.stopPromise) {
-            // stopped while it connected: that stop found no started client to close
+          if (entry.stopPromise || settled) {
+            // stopped while it connected, or failed by its deadline meanwhile: nobody else closes this client
             Promise.resolve().then(() => client.stop()).catch(() => {});
-            fail("it was stopped while it was starting");
+            if (!settled) fail("it was stopped while it was starting");
             return;
           }
-          if (settled) return;
           clearTimer(startTimer);
           entry.started = true;
           settled = true;

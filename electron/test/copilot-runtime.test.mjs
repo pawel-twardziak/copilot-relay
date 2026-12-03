@@ -892,6 +892,21 @@ test("a client that finishes connecting after its process was given up on is clo
   assert.equal(h.clients[0].stopped, 1);
 });
 
+test("a client whose start already failed by its own deadline is closed when it connects after all", async () => {
+  let connected;
+  const h = harness({ killExits: false, startWait: () => new Promise((r) => { connected = r; }) });
+  const err = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  await h.port(h.children[0]);
+  await h.advance(10_000); // the start deadline: the start fails, no stop is under way
+  assert.match((await err).message, /did not connect within 10 s/);
+  assert.equal(h.clients[0].stopped, 0);
+  connected();
+  await tick();
+  assert.equal(h.clients[0].stopped, 1);
+  assert.equal(h.clients[0].started, true);
+});
+
 test("the default loadSdk is the real SDK: COPILOT_RELAY_SDK_MODULE does not swap it", async (t) => {
   // the first bytes on the wire tell the SDKs apart: the real one frames JSON-RPC with Content-Length headers, the
   // fake one (scripted-sdk.mjs) writes one JSON object per line
