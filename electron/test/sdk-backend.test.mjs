@@ -111,6 +111,9 @@ test("two prompts in a row, and two sent without waiting go out one send() at a 
     log.push(`answer ${o.prompt}`);
     return id;
   };
+  // "four" may go out while "three" still runs: its interrupt (a mid-turn send, sdk-backend-midturn.test.mjs) is not
+  // this test's, so it answers as if the turn had ended in between
+  s.w.session.rpc = (target) => ({ ...target.rpc, interruptMainTurn: async () => ({ interrupted: false }) });
   const { handle, rec } = await created(t, s);
   assert.equal(await handle.prompt([{ type: "text", text: "one" }]), "end_turn");
   assert.equal(await handle.prompt([{ type: "text", text: "two" }]), "end_turn");
@@ -168,7 +171,10 @@ test("the cancel gate: queue.clear before abort, prompts queued in the chain set
   const s = await setup(t);
   const calls = [];
   s.w.session.abort = (target) => () => (calls.push("abort"), target.abort());
-  s.w.session.rpc = (target) => ({ ...target.rpc, queue: { ...target.rpc.queue, clear: () => (calls.push("clear"), target.rpc.queue.clear()) } });
+  // the second prompt stays in the runtime's queue: the interrupt of a mid-turn send (sdk-backend-midturn.test.mjs)
+  // answers as if the turn had ended in between
+  const interruptMainTurn = async () => ({ interrupted: false });
+  s.w.session.rpc = (target) => ({ ...target.rpc, interruptMainTurn, queue: { ...target.rpc.queue, clear: () => (calls.push("clear"), target.rpc.queue.clear()) } });
   const { handle, rec } = await created(t, s);
   const running = handle.prompt([{ type: "text", text: "wait" }]);
   await rec.wait((k, u) => k === "update" && u.content?.text === "Working");

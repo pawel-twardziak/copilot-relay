@@ -80,12 +80,17 @@ export function wrapClient(client, w) {
 }
 
 /** A session hook (wrap.session.rpc) that records every session RPC as [path, params] in `calls`; `impl[path]`
- *  (params, original) answers one in its place. */
+ *  (params, original) answers one in its place. A call of the rpc's own (interruptMainTurn) has its name as path. */
 export function spyRpc(calls, impl = {}) {
+  const spied = (owner, f, at) => (...args) => {
+    calls.push([at, args[0]]);
+    return impl[at] ? impl[at](args[0], (...a) => f.apply(owner, a)) : f.apply(owner, args);
+  };
   return (target) =>
     new Proxy(target.rpc, {
       get(rpc, group) {
         const api = rpc[group];
+        if (typeof api === "function") return spied(rpc, api, String(group));
         if (!api || typeof api !== "object") return api;
         return new Proxy(api, {
           get(g, name) {

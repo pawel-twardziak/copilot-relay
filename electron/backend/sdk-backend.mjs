@@ -8,8 +8,8 @@
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
-// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15). The other members exist with
-// honest placeholders that name their task.
+// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30). The
+// other members exist with honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -126,8 +126,8 @@ class SdkSession extends EventEmitter {
   #replay = false; // start() replays the stored history (an opened session)
   #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
   #chain = Promise.resolve(); // the send chain: one send() at a time
-  #underWay = null; // the promise of the send() under way
-  #giveUp = null; // ends the link of the send() under way without its answer (Stop's bounded wait passed, or close)
+  #underWay = null; // the promise of the send() under way, or of a mid-turn send's interrupt (#interrupt)
+  #giveUp = null; // ends the link of the send() (or interrupt) under way unanswered (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
   // what the config options are built from (buildConfigOptions): the RPC answers, what the root events said
@@ -482,7 +482,10 @@ class SdkSession extends EventEmitter {
   async #link(token, options) {
     while (this.#gate) await this.#gate;
     if (this.#gone || !this.#turns.sending(token)) return;
-    const sending = Promise.resolve().then(() => this.#session.send({ ...options, clientTurnId: token.clientTurnId }));
+    // a prompt sent while one of the backend's runs (token.midTurn, set by sending()) waits in the runtime's queue
+    // behind that turn: "enqueue", never "immediate" (design 4.2); #interrupt below makes it the next turn
+    const mode = token.midTurn ? { mode: "enqueue" } : {};
+    const sending = Promise.resolve().then(() => this.#session.send({ ...options, ...mode, clientTurnId: token.clientTurnId }));
     // Stop gives up on a send() that has not answered after its bounded wait (and close on any): the link ends, so
     // the chain goes on. The prompt then settles cancelled (cancelling() set cancelOnFail); a late answer is ignored
     // by sent(), and the runtime's late user.message is another client's turn (busy).
@@ -505,8 +508,34 @@ class SdkSession extends EventEmitter {
       if (this.#underWay === sending) this.#underWay = null;
       this.#giveUp = null;
     }
-    // Task 3.30, the mid-turn send: here, inside this link, when turns.canInterrupt(token), call
-    // session.rpc.interruptMainTurn({ flushQueued: true }) (and send with mode "enqueue" when token.midTurn)
+    await this.#interrupt(token);
+  }
+
+  /**
+   * The mid-turn send (design 4.2, task 3.30), the end of its link: only while the prompt that ran when `token` was
+   * sent still runs and `token` still waits (turns.canInterrupt), and no Stop is under way (it stops both), the
+   * runtime is asked to end the running turn and go on with its queue. `interrupted: true` brings abort
+   * { user_abort }, the cancellation line (the window's switch point) and this prompt's user.message: the first prompt
+   * settles "cancelled" (sdk-turns.mjs). `interrupted: false` (the turn ended in between) brings no line: the first
+   * prompt settles by its own idle. A failed interrupt only warns: the prompt runs when the turn ends, as a queued
+   * one. Inside the link, so the next send() waits for it. A Stop waits for it as for a send() under way (bounded,
+   * then given up); a close gives it up at once.
+   */
+  async #interrupt(token) {
+    if (!token.midTurn || this.#gone || this.#gate || !this.#turns.canInterrupt(token)) return;
+    const asking = Promise.resolve().then(() => this.#session.rpc.interruptMainTurn({ flushQueued: true }));
+    const GAVE_UP = Symbol("gave up");
+    const givenUp = new Promise((r) => (this.#giveUp = () => r(GAVE_UP)));
+    this.#underWay = asking;
+    try {
+      if ((await Promise.race([asking, givenUp])) === GAVE_UP) asking.catch(() => {});
+    } catch (e) {
+      console.warn(`[sdk] interruptMainTurn: ${e?.message ?? e}`);
+      this.#lostIf(e);
+    } finally {
+      if (this.#underWay === asking) this.#underWay = null;
+      this.#giveUp = null;
+    }
   }
 
   /** Stop: the gate of the turn rules' header, not a link of the chain. Open permission requests are cancelled by
