@@ -891,3 +891,53 @@ test("a client that finishes connecting after its process was given up on is clo
   await tick();
   assert.equal(h.clients[0].stopped, 1);
 });
+
+test("a client whose start already failed by its own deadline is closed when it connects after all", async () => {
+  let connected;
+  const h = harness({ killExits: false, startWait: () => new Promise((r) => { connected = r; }) });
+  const err = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  await h.port(h.children[0]);
+  await h.advance(10_000); // the start deadline: the start fails, no stop is under way
+  assert.match((await err).message, /did not connect within 10 s/);
+  assert.equal(h.clients[0].stopped, 0);
+  connected();
+  await tick();
+  assert.equal(h.clients[0].stopped, 1);
+  assert.equal(h.clients[0].started, true);
+});
+
+test("the default loadSdk is the real SDK: COPILOT_RELAY_SDK_MODULE does not swap it", async (t) => {
+  // the first bytes on the wire tell the SDKs apart: the real one frames JSON-RPC with Content-Length headers, the
+  // fake one (scripted-sdk.mjs) writes one JSON object per line
+  const { createServer } = await import("node:net");
+  const { fileURLToPath } = await import("node:url");
+  const before = process.env.COPILOT_RELAY_SDK_MODULE;
+  process.env.COPILOT_RELAY_SDK_MODULE = fileURLToPath(new URL("./fixtures/sdk/scripted-sdk.mjs", import.meta.url));
+  t.after(() => {
+    if (before === undefined) delete process.env.COPILOT_RELAY_SDK_MODULE;
+    else process.env.COPILOT_RELAY_SDK_MODULE = before;
+  });
+  let first;
+  const got = new Promise((resolve) => (first = resolve));
+  const sockets = [];
+  const server = createServer((socket) => {
+    sockets.push(socket);
+    socket.once("data", (b) => first(b.toString()));
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => { for (const s of sockets) s.destroy(); server.close(); });
+  const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), pid: 4242 });
+  let exited = false;
+  const killTree = () => {
+    if (exited) return;
+    exited = true;
+    queueMicrotask(() => child.emit("exit", 0, null));
+  };
+  const rt = createCopilotRuntime({ spawn: () => child, killTree, platform: "linux", homedir: () => "/home/x", startDeadlineMs: 2_000 });
+  const acquired = rt.acquire("copilot").catch(() => {});
+  child.stdout.write(`CLI server listening on port ${server.address().port}\n`);
+  assert.match(await got, /^Content-Length: \d+/);
+  await rt.stopAll();
+  await acquired;
+});
