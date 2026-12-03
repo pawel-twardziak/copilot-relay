@@ -413,9 +413,55 @@ test("a send() that finds the connection lost stops the runtime; the exit, not t
   assert.deepEqual(rec.of("error"), []);
   assert.deepEqual(rec.states(), ["idle", "working"], "no idle in between");
   assert.equal(s.sent.length, 1, "nothing more is sent into a lost connection");
+  assert.equal(agent.enqueue("r"), false, "no message is taken that the exit would drop");
   lease.exit({ code: 1, signal: null, stderr: "" });
   assert.equal(rec.count("error"), 1);
   assert.deepEqual(rec.of("turn_end"), []);
+});
+
+test("a session.error whose text reads like a lost connection is the turn's error: the runtime is not stopped", async () => {
+  const { agent, rec, s, lease } = await started();
+  agent.enqueue("p");
+  await until(() => s.sent.length === 1, "the send");
+  await tick();
+  const o = s.sent[0];
+  s.emit(userMessage(o));
+  s.emit(turnStart);
+  s.emit({ type: "session.error", data: { errorType: "query", message: "Execution failed: read ECONNRESET", originatingMessageId: `m-${o.prompt}` } });
+  for (const e of [turnEnd, assistantIdle(), sessionIdle()]) s.emit(e);
+  await until(() => rec.count("error") === 1, "the turn's error");
+  assert.match(rec.of("error")[0].message, /ECONNRESET/);
+  assert.equal(lease.lostCalls, 0);
+  assert.equal(rec.states().at(-1), "idle");
+});
+
+test("a send() given up by a Stop: its late message is a turn nobody of the agent sent, and a second Stop does not wait for it", async () => {
+  const { agent, rec, s } = await started({ cancelWaitMs: 300 });
+  const late = deferred();
+  s.impl.send = (o) => (o.prompt === "first" ? late.promise : `m-${o.prompt}`);
+  agent.enqueue("first");
+  await tick();
+  await agent.cancel();
+  assert.deepEqual(rec.of("turn_end"), ["cancelled"]);
+  assert.equal(rec.states().at(-1), "idle");
+  // another client's turn while that send() still has not answered: a Stop of it does not wait for the given-up send
+  s.emit(userMessage({ prompt: "other", clientTurnId: "other-client" }));
+  s.emit(turnStart);
+  assert.equal(rec.states().at(-1), "working");
+  const t0 = Date.now();
+  await agent.cancel();
+  assert.ok(Date.now() - t0 < 250, "the second Stop did not wait for the given-up send");
+  for (const e of [turnEnd, assistantIdle(), sessionIdle()]) s.emit(e);
+  assert.equal(rec.states().at(-1), "idle");
+  // the runtime answers and runs the given-up message after all: busy, as another client's turn
+  late.resolve("m-first");
+  await tick();
+  s.emit(userMessage(s.sent[0]));
+  s.emit(turnStart);
+  assert.equal(rec.states().at(-1), "working");
+  for (const e of [turnEnd, assistantIdle(), sessionIdle()]) s.emit(e);
+  assert.equal(rec.states().at(-1), "idle");
+  assert.deepEqual(rec.of("turn_end"), ["cancelled"]);
 });
 
 test("a send() the runtime refuses: the error is shown and the queue goes on", async () => {

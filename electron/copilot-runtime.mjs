@@ -65,6 +65,7 @@ export function createCopilotRuntime({
   let sdkPromise = null;
   let stopping = 0; // stopAll() calls in progress: no start while any runs
   const beingStopped = new Set(); // entries a stop is working on: they have left `entries`, stopAll still owes them a kill
+  const unexited = new Set(); // entries whose stop gave up on the process (terminate's cap): killAllSync still kills them
 
   const timer = (fn, ms) => {
     const t = setTimer(fn, ms);
@@ -101,7 +102,13 @@ export function createCopilotRuntime({
   // One stop per entry: a second caller (a lease's lost(), a failed check, a deadline) gets the first one's promise.
   // stopAll never comes here twice (the entry has left `entries`); it cuts a stop in progress short itself.
   function stop(entry, options) {
-    return (entry.stopPromise ??= stopOnce(entry, options).finally(() => beingStopped.delete(entry)));
+    return (entry.stopPromise ??= stopOnce(entry, options).finally(() => {
+      beingStopped.delete(entry);
+      if (entry.proc && !entry.exited) {
+        unexited.add(entry);
+        entry.exitedPromise?.then(() => unexited.delete(entry));
+      }
+    }));
   }
 
   async function stopOnce(entry, { quick = false } = {}) {
@@ -443,7 +450,7 @@ export function createCopilotRuntime({
    * after a bounded wait for stopAll(); nothing is told to the leases.
    */
   function killAllSync() {
-    for (const entry of new Set([...entries.values(), ...beingStopped])) {
+    for (const entry of new Set([...entries.values(), ...beingStopped, ...unexited])) {
       if (!entry.proc || entry.exited) continue;
       try { killTree(entry.proc, "SIGKILL", true); } catch { /* already gone */ }
     }

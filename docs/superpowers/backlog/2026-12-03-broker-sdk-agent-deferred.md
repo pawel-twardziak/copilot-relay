@@ -6,7 +6,12 @@ Branch `feat/broker-sdk-agent`, from `feat/sdk-backend` at `f94d14c`: `src/sdk-a
 restart question on `brokerSessions ?? acpSessions`, the import guard's one-pass scanner, the page's names, the
 READMEs. `src/acp-agent.mjs` is deleted; no test used it.
 
-Not reviewed yet when this was written. Everything ran on Windows only, on the fake SDK and the scripted runtime:
+Reviewed 2026-12-03 (Opus 5.5, high). Fixed after the review: a `session.error` of a turn whose text reads like a
+network failure ("ECONNRESET", "socket hang up") stopped the shared runtime and so every broker session (only a
+failed `send()` is a lost connection now); `killAllSync()` found nothing once `stopAll()` had given up on a process
+at its 3.5 s cap (such trees stay tracked until they exit); a second Stop waited again for a `send()` already given
+up; `enqueue()` took messages between a lost connection and the exit that the exit then dropped. Each has a test
+that fails without its fix. When this file was first written, everything ran on Windows only, on the fake SDK and the scripted runtime:
 `sdk-agent.test.mjs` (16), `sdk-agent-orders.test.mjs` (25), `broker-sessions.test.mjs` (7, with W6),
 `broker-imports.test.mjs` (4), and the whole suite (1913 tests: 1887 pass, 19 skipped, 7 fail, the symlink EPERM
 tests of `file-access` and `history`, known failures on this machine).
@@ -127,3 +132,11 @@ The design does not say these; the agent takes the reading closest to the ACP ag
    failure leaves no process behind.
 7. The message log keeps the `acp:` keys of earlier runs; a start-up session's old messages no longer join its
    `broker:` key (design backlog C7).
+8. Decisions and paths no test pins (the review removed each in a copy and every test still passed): the next
+   prompt sent in a microtask after the settle (C9); the `#closed` checks in `#cancelSteps` after the clear; the
+   once-guard of `#exit`; main's `brokerSessions ?? acpSessions` fallback; the warning when `copilotCommand` is
+   refused; the 503 during the shutdown (D2).
+9. `autoApproveTools` that is not an array (a string, say) approves nothing and gives no warning
+   (`autoApproveNames`).
+10. The import guard scans only `.mjs` files under `src/`, and a non-literal `import()` written in `server.mjs` or
+    `src/` itself is not followed (it is refused, as everywhere, but what it would load is not walked).

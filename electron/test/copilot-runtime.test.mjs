@@ -330,6 +330,24 @@ test("killAllSync kills, and waits for, the trees a stopAll has not finished wit
   assert.deepEqual(h.kills.map((k) => [k.child === h.children[0], k.signal, k.sync === true]), [[true, "SIGTERM", false], [true, "SIGKILL", true]]);
 });
 
+test("killAllSync still kills a tree whose stopAll gave up on it (the 3.5 s cap came first)", async () => {
+  const h = harness({ killExits: false });
+  const p = h.rt.withClient({ command: "copilot" }, async () => {});
+  await tick();
+  await h.port(h.children[0]);
+  await p;
+  let done = false;
+  h.rt.stopAll().then(() => (done = true));
+  await h.advance(3_500);
+  assert.equal(done, true, "stopAll gave up on the process");
+  h.rt.killAllSync();
+  assert.equal(h.kills.filter((k) => k.child === h.children[0] && k.sync).length, 1);
+  h.exit(h.children[0], null);
+  await tick();
+  h.rt.killAllSync();
+  assert.equal(h.kills.filter((k) => k.sync).length, 1, "not after it exited");
+});
+
 test("killAllSync kills a process nobody stops, and leaves one that exited alone", async () => {
   const h = harness();
   const p = h.rt.withClient({ command: "copilot" }, async () => {});

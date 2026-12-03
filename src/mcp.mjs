@@ -1,6 +1,6 @@
 // MCP endpoint of the broker (Streamable HTTP).
 //
-//  /mcp?peer=<key>  – stateless, identity given by the URL (broker-spawned ACP sessions; the desktop app
+//  /mcp?peer=<key>  – stateless, identity given by the URL (the broker's own Copilot sessions; the desktop app
 //                     passes an alias that /api/peer/stream?alias= maps to the session's key)
 //  /mcp             – stateful: every MCP session becomes its own "mcp" peer with a mailbox.
 //                     Use this from any MCP client (VS Code, other agents…).

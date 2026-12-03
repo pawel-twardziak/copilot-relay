@@ -183,7 +183,7 @@ export class SdkAgent extends EventEmitter {
 
   /** Queues a prompt; false once the session is closed (the registry then keeps the message in the inbox). */
   enqueue(text) {
-    if (this.#closed) return false;
+    if (this.#closed || this.#lost) return false; // lost: the exit follows, the message would be dropped there
     this.#queue.push(String(text ?? ""));
     this.#emit("queue", this.#queue.length);
     this.#pump();
@@ -247,7 +247,10 @@ export class SdkAgent extends EventEmitter {
     // The Stop did not settle the prompt: a send() that never answered (given up: it settles "cancelled", a late answer
     // is ignored), or an answer that came after the clear and the abort. Either way the agent lets go of it; a late
     // settle is ignored, and if the runtime still runs the message its turn is one nobody of the agent sent.
-    if (token.state === "sending") this.#turns.sendFailed(token, new Error(NO_ANSWER_TEXT));
+    if (token.state === "sending") {
+      this.#turns.sendFailed(token, new Error(NO_ANSWER_TEXT));
+      if (this.#sendUnderWay) this.#sendUnderWay = null; // given up: a later Stop does not wait for it again
+    }
     if (this.#active === token) {
       this.#active = null;
       this.#emit("turn_end", "cancelled");
@@ -344,7 +347,11 @@ export class SdkAgent extends EventEmitter {
       .then(() => session.send({ prompt: text, clientTurnId: token.clientTurnId }))
       .then(
         (messageId) => this.#turns.sent(token, messageId),
-        (e) => this.#turns.sendFailed(token, e),
+        (e) => {
+          // only a failed call says the connection is gone; a session.error of the turn (whatever its text) does not
+          if (isLostConnection(e)) this.#connectionLost();
+          this.#turns.sendFailed(token, e);
+        },
       );
     this.#sendUnderWay = underWay;
     underWay.then(() => {
@@ -356,7 +363,7 @@ export class SdkAgent extends EventEmitter {
   #settled(token, outcome) {
     if (this.#closed || token !== this.#active) return;
     this.#active = null;
-    if (outcome.error && isLostConnection(outcome.error)) return this.#connectionLost(); // the exit reports it
+    if (this.#lost) return; // a send() found the connection gone: the runtime is being stopped, the exit reports it
     if (outcome.error) this.#emit("error", outcome.error);
     else this.#emit("turn_end", outcome.result);
     this.#show();
