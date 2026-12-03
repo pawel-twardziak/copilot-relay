@@ -45,8 +45,8 @@ function harness({ platform = "linux", killExits = true, startFails = false, aut
     return child;
   };
   h.exit = (child, code = 0) => { child.exitCode = code; child.emit("exit", code, null); };
-  const killTree = (child, signal) => {
-    h.kills.push({ child, signal });
+  const killTree = (child, signal, sync) => {
+    h.kills.push({ child, signal, ...(sync ? { sync } : {}) });
     if (killExits && (signal === "SIGTERM" || signal === undefined)) queueMicrotask(() => h.exit(child, null));
   };
   const sdk = {
@@ -316,6 +316,31 @@ test("stopAll resolves even if a process never exits", async () => {
   assert.equal(done, false);
   await h.advance(1);
   assert.equal(done, true);
+});
+
+// The broker exits after a bounded wait for stopAll(); what is still alive then is killed synchronously (W6)
+test("killAllSync kills, and waits for, the trees a stopAll has not finished with", async () => {
+  const h = harness({ killExits: false });
+  const p = h.rt.withClient({ command: "copilot" }, async () => {});
+  await tick();
+  await h.port(h.children[0]);
+  await p;
+  h.rt.stopAll();
+  h.rt.killAllSync();
+  assert.deepEqual(h.kills.map((k) => [k.child === h.children[0], k.signal, k.sync === true]), [[true, "SIGTERM", false], [true, "SIGKILL", true]]);
+});
+
+test("killAllSync kills a process nobody stops, and leaves one that exited alone", async () => {
+  const h = harness();
+  const p = h.rt.withClient({ command: "copilot" }, async () => {});
+  await tick();
+  await h.port(h.children[0]);
+  await p;
+  h.rt.killAllSync();
+  assert.deepEqual(h.kills.map((k) => [k.signal, k.sync === true]), [["SIGKILL", true]]);
+  h.exit(h.children[0], 0); // POSIX: the exit sweeps the group itself (not synchronously)
+  h.rt.killAllSync();
+  assert.equal(h.kills.filter((k) => k.sync).length, 1);
 });
 // --- leases (sessions hold the process)
 
@@ -600,7 +625,7 @@ test("a CLI that speaks another protocol version fails the start in the app's wo
   const h = harness({ startError: "SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 3. Please update your SDK or server to ensure compatibility." });
   const e = await leased(h).catch((x) => x);
   assert.equal(e.protocolMismatch, true);
-  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4');
+  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks protocol version 3; version 4 is needed');
   assert.ok(h.kills.some((k) => k.child === h.children[0]), "the process is stopped");
   // held like any failed start, for calls and for leases
   await assert.rejects(h.rt.withClient({ command: "copilot" }, async () => 1), (again) => again === e);
@@ -611,7 +636,7 @@ test("a protocol mismatch without a version, and a range of versions", async () 
   let h = harness({ startError: "SDK protocol version mismatch: SDK supports versions 4-6, but server does not report a protocol version. Please update your server to ensure compatibility." });
   let e = await leased(h).catch((x) => x);
   assert.equal(e.protocolMismatch, true);
-  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks no protocol version the app knows; the app needs versions 4 to 6');
+  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks no known protocol version; versions 4 to 6 are needed');
   h = harness({ startError: "connect ECONNREFUSED 127.0.0.1:41529" });
   e = await leased(h).catch((x) => x);
   assert.equal(e.protocolMismatch, undefined);
@@ -764,7 +789,7 @@ test("a failed start carries its reason alone, for a caller that words the failu
 test("a protocol mismatch says which side is behind", async () => {
   const side = async (startError) => (await leased(harness({ startError })).catch((x) => x));
   let e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 3. Please update.");
-  assert.deepEqual([e.protocolMismatch, e.protocolSide, e.detail], [true, "cli-older", "this Copilot speaks protocol version 3; the app needs version 4"]);
+  assert.deepEqual([e.protocolMismatch, e.protocolSide, e.detail], [true, "cli-older", "this Copilot speaks protocol version 3; version 4 is needed"]);
   e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 5. Please update.");
   assert.equal(e.protocolSide, "cli-newer");
   e = await side("SDK protocol version mismatch: SDK supports versions 4-4, but server does not report a protocol version.");

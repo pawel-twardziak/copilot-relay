@@ -108,7 +108,8 @@ npm run app
 
 - **Copilot CLI** installed and signed in (`copilot --version`, `copilot login`). On Business/Enterprise plans
   an admin must have Copilot CLI enabled in the organization's policies.
-- **Node.js 18+** (22 LTS recommended) and **Git**. Check with `node -v`.
+- **Node.js 20.19+ or 22.12+** (`^20.19.0 || >=22.12.0`, what the Copilot SDK needs; 22 LTS recommended) and
+  **Git**. Check with `node -v`.
 - Access to the npm registry. Behind a corporate proxy, run
   `npm config set proxy http://proxy:port` and `npm config set https-proxy http://proxy:port`, or point npm at the
   company registry with `npm config set registry <url>`.
