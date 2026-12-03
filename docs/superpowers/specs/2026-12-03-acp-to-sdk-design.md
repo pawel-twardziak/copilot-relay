@@ -198,8 +198,10 @@ behind the `permission` event; section 5 says where each lives on the SDK path.
 ## 3. SDK events to session updates
 
 `backend/sdk-events.mjs` exports a translator: `createTranslator()` with `push(event)` returning
-`{ updates: [], signals: [] }`, `replaying(on)` and `tool(toolCallId)` (what a tool call's start event said: its
-name, owner and MCP source, for section 5). It is pure and holds only the small state named below, so it runs on
+`{ updates: [], signals: [] }`, `replaying(on)`, `tool(toolCallId)` (what a tool call's start event said: its
+name, owner and MCP source) and `start(toolCallId)` (the same in the shape of the start event, `{ agentId, data: {
+toolCallId, toolName, mcpServerName, mcpConfigSource, mcpToolName } }`, which is what `decide` of section 5
+reads; no arguments are kept). It is pure and holds only the small state named below, so it runs on
 the fixture files of task 0.2.
 
 - **One translator per handle**, for its whole life: the replay and the live events share its state, so an event
@@ -452,8 +454,9 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
   `user.message`, and `originatingMessageId` is the id `send()` returned **[run]** (fixture `error`).
   - The error is kept for the prompt in flight that `originatingMessageId` names. An error that arrives while a
     `send()` is unanswered and names no known prompt is held until that answer: it may be that prompt's.
-  - That id is the *first* message of a chain of turns (in the fixture `queue` the messages of a queued prompt's
-    turn name the first prompt **[run]**), so when it names a prompt of the backend that has settled, the error
+  - That id can be an earlier message of a chain of turns (in the fixture `queue` the turn of a message sent
+    with `immediate` names the first prompt, and the turn of a message sent with `enqueue` names that message
+    itself **[run]**), so when it names a prompt of the backend that has settled, the error
     is kept for the running prompt.
   - An error without `originatingMessageId` is session-wide **[types]**; an error whose id is no prompt the
     backend ever sent is another client's; and an error that finds no prompt to keep it has nobody to fail: all
@@ -739,9 +742,10 @@ result })`. One path for every request, an answer may come minutes later **[run]
 rebuild the cards if that is ever needed.
 
 `backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
-`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` holds what the
-backend knows about the tool call from its `tool.execution_start` (owner, MCP source), found by `toolCallId`; the
-start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
+`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` is `{ relay, start }`: `relay`
+says that the session has the app's relay server (without it no card is marked), `start` is what the backend
+knows about the tool call from its `tool.execution_start` (owner, MCP source), the translator's
+`start(toolCallId)`; the start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
 
 **Decided without showing a card**, in this order:
 
