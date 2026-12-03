@@ -316,7 +316,8 @@ export function quotaLine(pick, { at = null, timeZone } = {}) {
 
 /** Live quota from the Copilot SDK (account.getQuota), picked with pickPool; throws on a start/query error or after `deadlineMs`. */
 export async function readLiveQuota({ runtime, command, deadlineMs = 10_000 }) {
-  // The runtime owns the deadline: past it the call rejects and the stuck CLI is replaced.
+  // The runtime owns the deadline: past it the call rejects and the stuck CLI is replaced (a CLI that sessions hold
+  // is first asked whether it answers at all, and replaced only if it does not).
   return runtime.withClient({ command, deadlineMs }, async (client) => {
     const answer = await client.rpc.account.getQuota({});
     return pickPool(answer?.quotaSnapshots);
