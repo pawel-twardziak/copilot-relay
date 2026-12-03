@@ -4,7 +4,10 @@
 owner told the work to go on through all phases without stopping at the gates; the decisions this spec makes for
 the owner (section 11) stand as written until the owner changes one. Reviewed twice (2026-12-03); the second
 review's findings (the tier of a new session, lost errors, prompts that could hang, steering) are worked in, with
-three more measurements made for them. What the reviews left open is in
+three more measurements made for them. The reviews of the first modules built from it (translator, turn rules,
+permissions, config options, history cut) changed sections 1, 3, 4.5, 5, 6 and 7 once more, with two more
+measurements (a switch during a turn, the tier of a session created without a model). What the reviews left open
+is in
 `docs/superpowers/backlog/2026-12-03-acp-to-sdk-design-deferred.md`.
 
 **Sources:** the master plan (decisions D1 to D7, inventory A1 to A27, B1 to B16); the API notes
@@ -65,7 +68,7 @@ turn; the others are session state. The fields below are all the fields any cons
 
 | Kind | Fields read | Read by |
 |---|---|---|
-| `user_message_chunk` | `content: { type: "text", text }` | renderer (shown when no prompt of its own runs), replay filter |
+| `user_message_chunk` | `content: { type: "text", text }`, `messageId?` | renderer (shown when no prompt of its own runs), replay filter |
 | `agent_message_chunk` | `content.text`, `messageId?`, owner | renderer, activity, keeper turn, reply fallback, mid-turn queue |
 | `agent_thought_chunk` | `content.text`, `messageId?`, owner | renderer, activity |
 | `tool_call` | `toolCallId`, `title`, `kind`, `status`, `locations[] { path, line? }`, `content[]`, `rawInput`, `rawOutput`, owner | renderer, activity, tool tracker of the queue, reply fallback, changes tracker |
@@ -84,7 +87,9 @@ Rules that are part of the contract:
   main's replay filter treats it as the start of a turn; neither looks at an owner.
 - **`messageId`** groups chunks into one bubble and is the key of `messageTimes` (`assistant.message.data.messageId`
   in `events.jsonl`). The SDK's deltas carry the same id as the stored message **[run]**, so message times keep
-  working unchanged.
+  working unchanged. A `user_message_chunk` of the SDK backend carries its message's id as well (new, optional;
+  ACP's chunks have none): the renderer starts a new bubble for a new id, so two messages of the user with
+  nothing shown between them stay two bubbles in a replay (section 3.6).
 - **Tool status** is `pending`, `in_progress`, `completed` or `failed`. A finished status never goes back. The
   renderer adds `interrupted` itself.
 - **Tool `kind`** is `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch` or `other`. The changes
@@ -192,11 +197,21 @@ behind the `permission` event; section 5 says where each lives on the SDK path.
 
 ## 3. SDK events to session updates
 
-`backend/sdk-events.mjs` exports a translator: `createTranslator({ replay })` with `push(event)` returning
-`{ updates: [], signals: [] }`. It is pure and holds only the small state named below, so it runs on the fixture
-files of task 0.2. `signals` are for the backend (turn end, refresh a list, permission), never for the window.
-Events with a type not listed are ignored; that is most of them (`model.*`, `system.message`,
-`system.notification`, `instruction.update`, `assistant.streaming_delta`, `session.skills_loaded`, …).
+`backend/sdk-events.mjs` exports a translator: `createTranslator()` with `push(event)` returning
+`{ updates: [], signals: [] }`, `replaying(on)` and `tool(toolCallId)` (what a tool call's start event said: its
+name, owner and MCP source, for section 5). It is pure and holds only the small state named below, so it runs on
+the fixture files of task 0.2.
+
+- **One translator per handle**, for its whole life: the replay and the live events share its state, so an event
+  the replay showed is not shown again. `replaying(true)` may only wrap the synchronous loop over the stored
+  events (section 3.6): while it is on no signal is made and no tool is `in_progress`, and a live event pushed
+  meanwhile would lose its signals.
+- **Signals** are `{ type, event }`, for the backend and never for the window: `turn` (the events of section
+  3.5), `config`, `todos`, `commands` (section 3.4), `permission` (section 5), `session` (a root `session.start`,
+  `session.resume` or `session.shutdown`: sections 4.5, 4.6 and 6 read them) and `error` (translating this event
+  threw; the event's other signals are still given, so a turn cannot hang on a broken tool card).
+- Events with a type not listed are ignored; that is most of them (`model.*`, `system.message`,
+  `system.notification`, `instruction.update`, `assistant.streaming_delta`, …).
 
 Sessions are created with `events: { streaming: true, includeSubAgentStreamingEvents: true }`. Two rules hold for
 every table below:
@@ -215,13 +230,18 @@ every table below:
 | `assistant.message { messageId, content }` | nothing if a delta with this `messageId` was translated; otherwise one `agent_message_chunk` with the whole `content` (history replay, and a message that arrived without deltas). Empty `content` (a message that only requests tools) gives nothing. |
 | `assistant.reasoning_delta { reasoningId, deltaContent }` | `agent_thought_chunk`, `messageId` = `reasoningId` |
 | `assistant.reasoning { reasoningId, content }` | nothing if a delta with this `reasoningId` was translated or `content` is empty; otherwise one `agent_thought_chunk` |
-| root `user.message { content }` | `user_message_chunk` with `content` |
+| root `user.message { content, messageId }` | `user_message_chunk` with `content` and `messageId` |
 | `user.message` with an `agentId` (the prompt of a task **[run]**) | nothing |
 | root `user.message` with a `source`, or with `isAutopilotContinuation` (a message the runtime injected: a skill's hidden text, an autopilot continuation **[types]**; every message of the user in the fixtures has neither **[run]**) | nothing |
 
-State: the sets of message and reasoning ids already streamed; and for every tool call id its tool name, owner,
-arguments and whether it completed (a completion carries no tool name, and section 3.3 needs to know whether a
-task had completed when its sub-agent failed).
+State, bounded: the message and reasoning ids that were streamed, each until its final event; for every open tool
+call its tool name, owner and what its completion needs of the start (a completion carries no tool name), never
+its arguments; a completed task for as long as its sub-agent runs (section 3.3 needs to know whether a task had
+completed when its sub-agent failed); and the last 256 ids that ended, so a late or repeated event of one of them
+is dropped. A root `session.idle` drops what the root still holds open: a message cut by a Stop gets no final
+event and a cancelled tool no completion **[run]**. A sub-agent's end (`subagent.completed`, `subagent.failed`)
+drops what that sub-agent holds open. An end that arrives after that is taken for a repeat and its card stays
+open; no run showed such an order (backlog).
 
 - A final `assistant.reasoning` either repeats the id of its deltas or has no text (its id is then an opaque blob)
   **[run]**; it is ephemeral, so a stored history has none.
@@ -246,6 +266,11 @@ returning `{ title, kind, locations }`, and `diffContent(unifiedDiff, paths)` re
 
 A tool whose permission request was cancelled gets no completion event **[run]**; the renderer settles it when the
 turn ends, as it does for a killed tool today.
+
+Every update of a tool carries the owner of its start event, whatever envelope the later event has. `in_progress`
+is a live status only: in a replay a tool goes from `pending` to its final update. A failed completion that has
+`fileEdits` still carries `locations` and the edit `kind`: the changes tracker must see a file a failed patch may
+have touched.
 
 The tool table. Tool names are those seen in runs; a name not in the table gets the last row.
 
@@ -294,7 +319,7 @@ The tool table. Tool names are those seen in runs; a name not in the table gets 
 | SDK event | Update |
 |---|---|
 | a text, thought or tool event with envelope `agentId` | the same update with the owner set |
-| `subagent.failed { error }`, when the task's tool call (`data.toolCallId`) has **already completed** (a background task) | owned `agent_message_chunk` without `messageId`, text `Error: <error>` |
+| `subagent.failed { error }`, when the task's tool call (`data.toolCallId`) has **already completed** (a background task) | owned `agent_message_chunk` without `messageId`, text `Error: <error>`, once per sub-agent; the owner is the event's envelope `agentId`, and an event without one gives nothing |
 | `subagent.failed` while the task's tool call is still open (a sync task) | nothing: the `tool.execution_complete { success: false }` that follows **[run]** fails the task, and the error text is shown once |
 | `subagent.started`, `subagent.completed`, `subagent.configured`, `subagent.selected` with an `agentId`, a sub-agent's `session.error` | nothing |
 
@@ -332,6 +357,7 @@ All rows are root only.
 | `session.model_change`, `session.mode_changed`, `session.permissions_changed`, `session.custom_agents_updated`, `subagent.selected` / `subagent.deselected` | signal `config`: the backend rebuilds the config options (section 6) and emits `config_option_update` when they changed |
 | `session.todos_changed` | signal `todos`: the backend calls `plan.readSqlTodos()` and emits `plan { entries }`, one entry per row: `content` = the row's `title` (its `id` when the title is empty), `status` mapped to `pending`, `in_progress`, `completed` |
 | `commands.changed`, `session.skills_loaded` | signal `commands`: the backend calls `commands.list` and emits `available_commands_update` |
+| `session.start`, `session.resume`, `session.shutdown` | signal `session`: the backend reads the model and the tier from the first two (sections 4.5, 6) and ends the handle on a shutdown of type `error` (section 4.6) |
 | `session.compaction_complete` | nothing for the window (the context meter follows from the `session.usage_info` after it **[run]**). It may arrive after the turn's idle, so nothing waits for it inside a prompt. |
 
 - A new session's first title is set by Copilot from the first prompt **[run]**; it arrives the same way.
@@ -362,12 +388,20 @@ message that starts a turn and for one drained from the queue **[run]**, and for
 **[types]**. That is how a `user.message` is known to be a prompt of the app, whether `send()` has answered or
 not. `send()` answers the message id, which the `user.message` also carries (`messageId`) **[run]**; errors name
 a prompt by that id. A prompt is *waiting* until its `user.message` arrives, *running* after it, and *settled*
-once: it resolves or rejects exactly one time, and every later event for it is ignored.
+once: it resolves or rejects exactly one time, and every later event for it is ignored. One exception: a
+non-steering `user.message` of a prompt that has already settled (its `send()` failed after the runtime took the
+message, or the runtime ran it although the queue was cleared) is handled as another client's message, the third
+row of the table: the running prompt settles there and the turn is `busy`, instead of prolonging that prompt.
 
 **One `send()` at a time.** Two sends that overlap are not kept in order: of two sent back to back, the second
 was answered first and ran first, and the first ran after it as a queued message **[run]**. So the backend sends
 the next prompt of a session only when the previous `send()` has answered (a chain per session). In every run the
-answer came before the prompt's `user.message` **[run]**, but nothing depends on that.
+answer came before the prompt's `user.message` **[run]**, but nothing depends on that. A prompt that waits in
+the chain is *queued*: a `cancel()` settles it `"cancelled"` at once, a close rejects it, and whether it is a
+mid-turn send (section 4.2) is decided when its `send()` goes out, not when `prompt()` was called.
+
+Stored events of a replay are never given to these rules: a history has no idle events (section 3.6), so `busy`
+would never end.
 
 A prompt that settles **rejects with its kept error** when it has one (see Errors), resolves `"cancelled"` when
 it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below means that.
@@ -386,7 +420,7 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
 - An interrupt with a queued prompt is `abort { user_abort }` and then the queued prompt's `user.message`, with
   no idle between them **[run]**: the first row settles the interrupted prompt, as `"cancelled"` because the
   abort marked it.
-- **`cancel()`** (section 4.2) first lets the `send()` that is under way answer, then empties the queue: when
+- **`cancel()`** (section 4.2) first lets the `send()` that is under way answer (it waits 5 s at most), then empties the queue: when
   `queue.clear()` has answered, every prompt still waiting settles `"cancelled"` at once, because the runtime no
   longer has it. The running prompt settles by the rows above; when nothing was running, nothing is left to
   settle. A `send()` that is cut off by a clear or an abort rejects ("Plugin admission was canceled" **[run]**);
@@ -445,8 +479,8 @@ cancelled by user" }` **[run]** (fixtures `abort`, `interrupt-queued`, `permissi
 
 ### 3.6 History replay (task 3.6)
 
-`openSession` resumes the session; `start()` translates `session.getEvents()` with `replay: true` and emits the
-updates:
+`openSession` resumes the session; `start()` puts `session.getEvents()` through the handle's translator, in one
+synchronous loop between `replaying(true)` and `replaying(false)`, and emits the updates:
 
 - root `user.message` → `user_message_chunk`; `assistant.message` → one whole chunk with its `messageId`;
   `tool.execution_start` and `tool.execution_complete` → a `tool_call` and its final update; sub-agent events keep
@@ -460,6 +494,15 @@ updates:
   first turn **[run]**, so no `usage_update` follows a replay; the first `session.usage_info` of the next turn brings it. Main's context meter
   reads the usage of an idle session from `events.jsonl` today and keeps doing so.
 - A stored `session.error` (a failed prompt has no other trace) is not shown in a replay.
+- A stored root `abort` becomes the chunk `Info: Operation cancelled by user`, where the live turn showed it
+  **[run]** (the `session.info` that made the live line is ephemeral). Not for `abort { user_abort }`: that is
+  the reason of `interruptMainTurn`, the app's own mid-turn switch, whose line the live window uses as a marker
+  and never shows (section 4.2). Another client's interrupt has the same reason and loses its line in a replay
+  (backlog). The
+  text a Stop cut off is not stored (no `assistant.message` follows its deltas **[run]**), so a replay shows less
+  of that turn than the live window did.
+- Every `user_message_chunk` carries its `messageId` and the renderer starts a new bubble per id: two messages
+  with nothing shown between them (a turn that left only an error, an app killed during a turn) stay two bubbles.
 - Events from before a compaction are still returned **[run]** and are shown, as `session/load` showed them.
 - The keeper's ping turns are in the history as user messages; main's replay filter drops them as today.
 - What `getEvents()` returns right after a resume **[run]**: the events of `events.jsonl` in the file's order and
@@ -522,7 +565,9 @@ updates:
   app's own size limit stays.
 - `prompt()` sends with a new `clientTurnId` and through the session's send chain: one `send()` at a time
   (section 3.5).
-- `cancel()`: wait for the `send()` that is under way to answer or fail, `await queue.clear()`, then
+- `cancel()`: the prompts still queued in the send chain settle `"cancelled"`; wait for the `send()` that is
+  under way to answer or fail, 5 s at most (a send that answers or fails later is covered by the cut-off rule of
+  section 3.5); `await queue.clear()`, then
   `session.abort()`. The prompts that were still waiting settle `"cancelled"` when `clear()` has answered, the
   running one by the abort (section 3.5). Open permission requests
   are cancelled by the runtime itself **[run]**; the backend drops its cards' entries when `permission.completed`
@@ -541,6 +586,8 @@ updates:
   - `interrupted: false` (the turn ended in between): no line; the first prompt settles by its own idle or by the
     second prompt's `user.message`, whichever the runtime sends.
   - Either way the second prompt settles at the end of its own turn.
+  - The check and the interrupt run inside the send chain, when the send goes out: an interrupt cannot overlap
+    the `send()` of the prompt after it.
   - A `prompt()` while the backend has no running prompt (the session is idle, or busy with a turn the app did not
     start, or an earlier prompt is still waiting) is a plain `send()`: nothing is interrupted.
   - A narrow race stays: when the first turn ends between the check and the runtime's handling of the interrupt,
@@ -613,7 +660,8 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 - **Context tier.**
   - **At create and at resume** the session's stored tier is passed as `inference: { contextTier }`. At create it
     sets the tier at once, also for a session without a model (`session.start` and `model.getCurrent()` then
-    carry `contextTier` **[run]**); at resume it replaces the tier the session was left with **[run]**. So the
+    carry `contextTier`, and so does the `startup` model change of its first turn **[run]**); at resume it
+    replaces the tier the session was left with **[run]**. So the
     app's stored tier is what a session starts with, as `--context` does today, and no `switchTo` is needed for
     it. Without the option a resume keeps the session's own tier **[run]** (V5).
   - **`setContextTier(tier)`** on a live session: `session.rpc.model.switchTo({ modelId: <current>, contextTier:
@@ -622,22 +670,42 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     **[run]**: while the session's model is not known yet (a new session before its first turn, section 6) the
     answer is `{ reopen: true }`, and the reopen applies the tier through the resume option. `capabilities
     .liveContextTier` is false for that time.
-  - **Every `switchTo` of the backend passes the tier it wants.** A switch that names only the model drops the
-    tier to the default, with `contextTier: null` in its event **[run]**; an effort-only switch keeps the tier
-    **[run]**. So a model change passes `contextTier: <the session's tier>`, and a model that has no such tier
-    answers by refusing or by a `model_change` without it; `liveTier` then shows the truth.
+  - **Every `switchTo` of the backend names everything the app wants**: the model, the tier, and for an effort
+    or a tier change the effort.
+    - A switch that names only the model drops the tier to the default, with `contextTier: null` in its event
+      **[run]**. An effort-only switch keeps the tier while the session is idle **[run]**, but not always: a
+      switch made during a turn is deferred (section 6), and a deferred switch is applied with the state of the
+      moment it was **called**. Of two deferred switches, a tier change and then an effort change, the second put
+      the old tier back **[run]**.
+    - A model change passes `{ modelId, contextTier }`; the runtime carries the effort over to the new model
+      **[run]**. When an effort change is still pending and the new model lists that effort, the model change
+      names it too: a deferred switch takes the effort of the moment of its call, which is the old one. A model that has no such tier answers by refusing or by a `model_change` without it; `liveTier`
+      then shows the truth.
+    - An effort change passes `{ modelId, reasoningEffort, contextTier }`, a tier change `{ modelId, contextTier }`
+      and the effort when one is known. All three in one call are accepted **[run]**.
+    - What a call does not change is taken from the last deferred switch that has not arrived yet (`pending`,
+      section 6), else from the live state. The tier is the session's **effective** tier
+      (`effectiveTier(override, default)`), not the stored override, which is `null` for a session that follows
+      the Settings default; without one, `liveTier`.
   - `switchTo` without `requireAvailable` accepts a model id that does not exist and the next prompt fails
     **[run]**: every `switchTo` passes `requireAvailable: true`.
-  - **`liveTier`** is the tier of the session as the runtime last reported it: `contextTier` of
-    `model.getCurrent()`, of `session.start` / `session.resume`, or of the last root `session.model_change` that
-    has the key (`null` there means `default`); `null` while nothing reported one. A change of the reasoning
-    effort sends a `session.model_change` **without** the key **[run]**, which changes nothing.
+  - **`liveTier`** is the tier of the session as the runtime last reported it; `null` while nothing reported one.
+    - A snapshot reports it by its `contextTier`: `model.getCurrent()`, the `modelState` of an applied
+      `switchTo`, the data of `session.start` / `session.resume`. A snapshot without the key, or with `null`,
+      means `default` **[run]** (after a model-only switch and after a resume of a session on the default tier
+      the key is absent and the window is the default one).
+    - A root `session.model_change` reports it only when it has the key (`null` there means `default`). A change
+      that leaves the tier alone, such as an effort change on an idle session, has no key **[run]** and changes
+      nothing.
+    - The `modelState` of a deferred result is the state before the switch **[run]** and is not read.
   - **The `tier` event** (Copilot changed the tier by itself; main stores it, as `followNativeTier` does today)
     is emitted only for a root `session.model_change` whose `contextTier` is `default` or `long_context`, whose
     `previousModel` equals `newModel`, whose `source` is neither `"sdk"` (a `switchTo` of the app **[run]**) nor
     `"startup"`, and whose tier differs from the session's effective tier. A change of the model, an event
     without the key and a `null` never touch the stored tier: `tiers.set(id, null)` would delete the user's
-    choice.
+    choice. A deferred switch of the app arrives with `source: "sdk"` too **[run]**. The sources `plan_mode` and
+    `agent` follow the app's own `mode.set` and `agent.select`; a tier they bring counts as Copilot's own change
+    and is stored, which is a known limit of the rule.
   - A tier that could not be applied (the model has none) gives a `notice` with the reason; the session goes on
     with the tier it has.
 
@@ -662,23 +730,32 @@ session registers a handler, and the handler always answers `{ kind: "no-result"
 result })`. One path for every request, an answer may come minutes later **[run]**, and `pendingRequests()` can
 rebuild the cards if that is ever needed.
 
-`backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer }` or `{ card }`, and
-`resultFor(card, optionId)` returns the decision. `context` holds what the backend knows about the tool call from
-its `tool.execution_start` (owner, MCP source), found by `toolCallId`; the start event always comes first **[run]**.
+`backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
+`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` holds what the
+backend knows about the tool call from its `tool.execution_start` (owner, MCP source), found by `toolCallId`; the
+start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
 
-**Decided without a card**, in this order:
+**Decided without showing a card**, in this order:
 
 1. `resolvedByHook` is set: nothing to do.
 2. (in main, not in the backend) A keeper turn is running: main answers the card's request with `reject_once`
    through `answerPermission` and stops the keeper turn, as it does today. Only main knows which prompt is the
    keeper's, so the backend emits the `permission` event and main decides before it reaches the window.
-3. The relay is on, the request is `kind: "mcp"` with `serverName: "relay"`, `isRelayTool(toolName)` holds
+3. (classified by the backend, applied by main) The request is the relay's: `kind: "mcp"` with `serverName: "relay"`, `isRelayTool(toolName)` holds
    (`toolName` is `relay-<tool>` **[run]**), `managedApprovalRequired` is not set, **and the tool call's
    `mcpConfigSource` is the one the app's own server gets** (`"user"` for a server passed in the session options
-   **[run]**): `{ kind: "approve-once" }`. With config discovery on, a repository can declare an MCP server of its
+   **[run]**), and the start event is this request's (its `mcpServerName` and tool are the request's). The backend
+   marks such a card `relay: true`; main, after rule 2 and when the relay is on, answers it `allow_once` without
+   showing it, and tells the keeper about the activity first, as today. With config discovery on, a repository can declare an MCP server of its
    own named `relay`; the source check keeps such a server from being approved by the app. Which of two servers
    with one name the runtime keeps is not known (section 9, open). The title map main keeps today (`toolTitles`)
-   is not needed.
+   is not needed, and main's rule on a card's title (`isRelayTool(title)`) must not approve anything on this
+   path: a repository's own server named `relay` gets the same title. Main approves a card only by `relay: true`;
+   the title rule serves the ACP backend, whose cards have no such field, and goes with it (task 3.33).
+   - The approval is not made inside the backend, because rule 2 has to come first: a relay tool called during a
+     keeper turn is refused today and stays refused.
+   - `"user"` is also the source of a server in the user's own global MCP configuration; a server named `relay`
+     there passes the rule. That is the user's own doing and is accepted.
 
 In `assisted` permission mode the runtime decides what it can by itself and asks for the rest; a request that
 arrives is handled as above, whatever `assistedApprovalAssessment` says.
@@ -692,7 +769,7 @@ arrives is handled as above, whatever `assistedApprovalAssessment` says.
 | `read` | `intention` | `read` | `path` | `{ path }` |
 | `mcp` | `toolName` (`<server>-<tool>`) | `other` | none | `args` |
 | `url` | `intention ?? url` | `fetch` | none | `{ url }` |
-| any other | `intention ?? kind` | `other` | none | the request without ids, sanitized to JSON |
+| any other | `intention ?? kind`; the tool's name for `custom-tool` and `hook`, the subject or fact for `memory` | `other` | none | the request without ids, sanitized to JSON |
 
 `toolCall.toolCallId` is the request's `toolCallId`. The card's owner is the owner of that tool call (the envelope
 `agentId` of its `tool.execution_start`); `permission.requested.ownerAgentId` is something else (a remote agent)
@@ -702,13 +779,18 @@ today.
 | Option | `optionId` | `kind` | Shown when | Decision |
 |---|---|---|---|---|
 | Allow once | `allow_once` | `allow_once` | always | `{ kind: "approve-once" }` |
-| Allow for this session | `allow_session` | `allow_always` | `shell` and `write` with `canOfferSessionApproval`; `read`; `mcp` | `{ kind: "approve-for-session", approval }` |
+| Allow for this session | `allow_session` | `allow_always` | `shell` and `write` with `canOfferSessionApproval`; `read`; `mcp`; each only when the request's `promptRequest` is a tool prompt (`commands`, `write`, `read`, `mcp`) | `{ kind: "approve-for-session", approval }` |
 | Deny | `reject_once` | `reject_once` | always | `{ kind: "reject" }` |
 
-`approval` is built from the request: `shell` → `{ kind: "commands", commandIdentifiers: commands[].identifier }`
-**[run]**; `write` → `{ kind: "write" }`, `read` → `{ kind: "read" }`, `mcp` → `{ kind: "mcp", serverName,
+`approval` is built from the request: `shell` → `{ kind: "commands", commandIdentifiers }` with the identifiers of
+`promptRequest.commandIdentifiers` (what the runtime says the approval covers **[types]**), else of
+`commands[].identifier` **[run]**; `write` → `{ kind: "write" }`, `read` → `{ kind: "read" }`, `mcp` → `{ kind: "mcp", serverName,
 toolName: <the tool's bare name> }` **[types]**: these three are checked by the live smoke test or a probe run
-before task 3.11 is done. A request with `managedApprovalRequired` offers no session option.
+before task 3.11 is done. A request with `managedApprovalRequired` offers no session option. Nor does a
+request whose prompt is a `path` or `url` prompt: the types give a session approval no `approval` for those, and
+a `{ kind: "read" }` sent for one path outside the workspace could allow every read (V25). The prompt's own
+`canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
+not offered.
 
 `answerPermission(reqId, null)` (the card was dismissed: a mid-turn switch, a dead session) answers `{ kind:
 "reject" }` unless the request is already settled **[owner]**. Today's answer is ACP's "cancelled". The SDK has a
@@ -731,13 +813,14 @@ description?, _meta?: { copilotUsage } }] }`: the renderer shows only `type: "se
 |---|---|---|---|---|
 | `mode` | "Mode", `mode` | `interactive` ("Agent"), `plan` ("Plan"), `autopilot` ("Autopilot") | `mode.get()`, `session.mode_changed.newMode` | `mode.set({ mode })` |
 | `model` | "Model", `model` | `client.listModels()` without the entries whose `policy.state` is set and not `enabled`: `value` = `id`, `name`, `description` = "<picker category> · <price category> cost" | see "The current model" below | `model.switchTo({ modelId, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5: without the tier the switch drops it) |
-| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, requireAvailable: true })` |
+| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5) |
 | `agent` | "Agent", `_agent` | `""` ("Copilot", "Default Copilot agent") and `agent.list({ includeBuiltInAgents: false })` **[types]**: `value` = `name`, `name` = `displayName`, `description`; present only when the list is not empty | `agent.getCurrent().agent?.name ?? ""` | `agent.select({ name })`, `agent.deselect()` for `""` |
 | `allow_all` | "Permissions", `permissions` | `off` ("Manual"), `auto` ("Assisted"), `on` ("Allow All") | `permissions.getMode()` | `permissions.setMode({ mode })` with `manual`, `assisted`, `allow-all` |
 
-The order is ACP's: `mode`, `model`, `reasoning_effort`, `agent`, `allow_all` **[run]**. Each option and each value
-also gets ACP's `description` (the header shows it as a tooltip); the texts are copied from an ACP session of CLI
-1.0.119 into `sdk-config.mjs`.
+The order is ACP's: `mode`, `model`, `reasoning_effort`, `agent`, `allow_all` **[run]**. ACP also gave each option and
+each value a `description` (the header shows it as a tooltip). Those texts were never captured (the probe report
+holds the values only), so only the model entries and the "Copilot" agent entry have one; the rest is open
+(backlog).
 
 - The ids, categories and names are ACP's **[run]** (all five were read from ACP sessions on the Pro account, the
   `agent` option in a repository with a custom agent), so the header renders the same selects. ACP's mode values were URLs (`…/session-modes#agent`); nothing in the app stores or
@@ -749,8 +832,10 @@ also gets ACP's `description` (the header shows it as a tooltip); the texts are 
 - **The model value is the selected id, never the resolved model.** With `auto` selected the events name the model
   that answered (`assistant.usage.model`); the option stays `auto`, as under ACP. The keeper and `usage.mjs` match
   the cache state by this id and already treat `auto` as "any model".
-- **The current model.** The first that is known: `model.getCurrent().modelId`; the `selectedModel` of the
-  session's `session.start` or `session.resume`; the `newModel` of the last root `session.model_change`. A session
+- **The current model.** `model.getCurrent().modelId` when it names one; else whichever came last of the
+  `selectedModel` of the session's `session.start` / `session.resume` and the `newModel` of a root
+  `session.model_change`. A root `session.model_deselected` (a provider withdrew the model **[types]**) clears
+  what the events said. After the first turn `getCurrent()` and a later resume name the model **[run]**. A session
   created without a model has none of them until its first turn (section 3.4): `getCurrent()` answers `{}` and
   `session.start` has no `selectedModel` **[run]**, while ACP names the account's default at once (Claude Sonnet
   5.5 here; the model list's `is_chat_default` flag points at another model, so it cannot be computed from the
@@ -774,9 +859,24 @@ also gets ACP's `description` (the header shows it as a tooltip); the texts are 
 - **Set results.** `applied` → the rebuilt options. `confirmation_required` → the options unchanged. For the
   model, today's "not changed" notice (`configNotApplied`) then fires until task 4.1 adds the dialog; that notice
   knows only the model, so for a mode change that was not applied the handle emits a `notice` itself.
-  `deferred: true` (a switch during a turn) → the options with the requested value as current, corrected by
-  `session.model_change` when it arrives **[owner]**: the alternative, reporting "not changed" for a switch that
-  will happen, is worse.
+  A result's `deprecationWarnings` and `persistenceError` are added to the notice.
+- **A switch during a turn is deferred** **[run]**: the answer is `{ status: "applied", deferred: true, queueId,
+  modelState: <the state before the switch> }`, `getCurrent()` does not change, and the change arrives as a root
+  `session.model_change { source: "sdk" }` after the turn's last `assistant.turn_end` and before its
+  `assistant.idle`.
+  - The handle keeps the call's parameters as `pending` and shows the requested value as current **[owner]**: the
+    alternative, reporting "not changed" for a switch that will happen, is worse. The next switch builds on
+    `pending` (section 4.5), and a rebuild of the options while it is set shows its values, with the effort list
+    of the pending model.
+  - Each deferred switch drains as one root `session.model_change { source: "sdk" }` **[run]**. `pending` is
+    cleared when as many of them have arrived as switches were queued; the events are counted, not compared (a
+    change that leaves the tier alone has no tier key, so a comparison cannot tell the first drain from the
+    last). A switch that is answered without `deferred`, or that throws, ends `pending` as well: it named
+    everything the app wants, and a `pending` left behind would send the next change back to an old model.
+  - If the root `assistant.idle` comes and `pending` is still there (a Stop empties the queue the switch waits in
+    **[types]**, V24; the model was not available at the drain), the backend sends the switch once more: the
+    session is idle, so it applies at once or fails. Then the options are rebuilt from `getCurrent()`, and a
+    failure gives the "not changed" notice.
 - After an agent change main records `agentSetAt` as today; the reply fallback keeps reading the agent's tools
   from `events.jsonl` (task 3.27).
 - ACP has a sixth option for some models: `contextTier` ("Context Size", values `default (272K)` and
@@ -784,7 +884,7 @@ also gets ACP's `description` (the header shows it as a tooltip); the texts are 
   although the SDK accepts `contextTier: "long_context"` for a Claude model and reports a larger window
   **[run]**. The window never shows that option today (`context-tier.mjs`), and the SDK backend does not build it.
 - The Context select stays main's synthetic option (`withContextOption`), fed with the handle's `liveTier` where
-  it reads Copilot's own context option today. The helpers that looked for that option in ACP's list
+  it reads Copilot's own context option today (`withContextOption` gets a parameter for it in task 3.20). The helpers that looked for that option in ACP's list
   (`nativeContextOption`, `nativeValueFor`, `followedTier`) have nothing to find on this path and go away with the
   ACP backend.
 
@@ -796,14 +896,18 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
 `beforeReply`, `afterReply`.
 
 - **`backend/history-cut.mjs`** (pure): the stored events of the session and a target give `{ eventId | null,
-  removedUserMessages, removedEvents, prefill }`. It uses today's `cutIndex` and `countFrom` (they move here from
-  `history.mjs`) and returns the `id` of the event at the cut index; `null` when the index is the end of the
+  removedUserMessages, removedEvents, prefill }`. It uses today's `cutIndex` and `countFrom` (copied from
+  `history.mjs`, which keeps its own until task 3.33) and returns the `id` of the event at the cut index; `null` when the index is the end of the
   list.
 - **The stored events come from the SDK**, not from a second reader of the file:
   `client.rpc.sessions.readPersistedEvents({ sessionId })`, paged by its `cursor` while `hasMore`. It answers
   with the events of `events.jsonl` in the file's order and with the file's ids, the two bookkeeping types
   included, and it works for a session that is connected and for one that is not **[run]**. `fork`, `countFrom`
-  and `truncate` read the list this way.
+  and `truncate` read the list this way. The list is complete only when every page says `cursorStatus: "ok"` and
+  the last one `hasMore: false` (an expired cursor answers an empty last page **[types]**); anything else is
+  refused, because a cut on a short list finds "nothing to remove" and a fork would then copy everything. As
+  `history.mjs` does, the cut also refuses a list that does not start with `session.start` and a cut at its first
+  event.
 - **A user message is a root `user.message` that is not a keep-alive and that the runtime did not inject** (no
   `source`, no `isAutopilotContinuation`: the rule of section 3.1, so the ordinals match the bubbles). Today's `isUser` and the "next user
   message" of `afterReply` do not look at `agentId`, so the prompt of a task counts as a message of the user: on a
@@ -824,7 +928,9 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   the cut "before the reply" names the stored `system.message`, after a later one the `assistant.turn_start`;
   `fork` and `truncate` took both **[run]**.
 - A slash command's message is stored with the text the user typed (section 4.3), so the `text` of a target
-  matches it like any other message.
+  matches it like any other message. A skill's `skill.invoked` is stored before its `user.message` (section 4.3),
+  so a cut before such a message is made before that event: the kept history must not end with a `skill.invoked`
+  nobody answers. No fixture has a skill; the rule is tested with hand-written events.
 - **Fork:** `client.rpc.sessions.fork({ sessionId, toEventId: eventId ?? undefined, name: "Fork of <name>" })`,
   where `<name>` is the title main shows for the session (it passes it, as it passes `cwd`). It
   answers `{ sessionId, name? }`; `cwd` in the result is the source session's (main passes it), `name` the one
@@ -924,6 +1030,8 @@ Found while writing this spec, not in the plan's list:
 | V21 | Which model a session without a model option will run on, before its first turn; and the source of ACP's usage label (`1x`, `0.33x`). | 3.12 (section 6 shows "Default" and no label until then) |
 | V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
+| V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
+| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |
 
 The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
 rows are checks on the company account before the cut-over is released there; none of them changes a rule of this
@@ -946,23 +1054,23 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 1.5 | `setPrompt` joins `setContextTier`; the handle's `liveTier` and `tier` event replace main's reading of the native option |
 | 2.1 | the session list, and fork or delete of a session that is not open, hold a lease too; a lease has `lost()` for a holder that finds the client unusable |
 | 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned, the `clientTurnId` of the send and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
-| 3.1 | a sub-agent's `user.message` is dropped; `reasoningText` only in replay |
+| 3.1 | a sub-agent's `user.message` is dropped; `reasoningText` only in replay; a `user_message_chunk` carries its `messageId` |
 | 3.2 | paths of a patch are parsed at start; paths never come from a diff text; `diffContent(detailedContent, fileEdits)` |
 | 3.3 | `subagent.failed` becomes the `Error:` chunk only for a task that already completed |
 | 3.4 | every state event is root only; `commands.changed` is only a signal; the plan update comes from `plan.readSqlTodos()` |
-| 3.5 | prompts are tied to their `clientTurnId` (echoed in `user.message`) and, for errors, to the message id of `send()`; one `send()` at a time; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, a waiting prompt with an error rejects at `assistant.idle`, a waiting prompt at `session.idle` rejects as not run, another client's message ends the running prompt; `busy` for turns the app did not start |
-| 3.6 | the replay input is `getEvents()`; its tests derive it from the live fixtures; no `usage_update` after a replay |
+| 3.5 | prompts are tied to their `clientTurnId` (echoed in `user.message`) and, for errors, to the message id of `send()`; one `send()` at a time; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, a waiting prompt with an error rejects at `assistant.idle`, a waiting prompt at `session.idle` rejects as not run, another client's message ends the running prompt; `busy` for turns the app did not start; a prompt waiting in the send chain is `queued`; the message of a prompt that already settled counts as another client's |
+| 3.6 | the replay input is `getEvents()`; its tests derive it from the live fixtures; no `usage_update` after a replay; one translator per handle (`replaying(on)`); a stored `abort` other than `user_abort` becomes the cancellation line |
 | 3.7 | no `interaction` handler in parity scope |
 | 3.8 | `checkInUse` before a resume, with a notice |
 | 3.9a | required, not conditional; decided in main for the sources `app` and `human`; `/rename` stays the renderer's; skills are commands, prompt files are not |
-| 3.10 | cancel waits for the send under way, then `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
-| 3.11 | decisions from the event, answers by RPC, the handler answers `no-result`; the relay approval also checks the server's source; the keeper refusal stays in main; a dismissed card answers `reject` (O4) |
-| 3.12, 3.13 | the `allow_all` (Permissions) and `reasoning_effort` selects are added (the latter was a 4.7 candidate); the `agent` option's category is `_agent`; models without an enabled policy are left out; the model of a new session is unknown until its first turn ("Default", O9); the usage label is left out when the list has no multiplier; a switch during a turn is shown at once (O5); every `switchTo` passes the tier |
+| 3.10 | cancel waits for the send under way, then `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line; the wait for the send under way is bounded (5 s) |
+| 3.11 | decisions from the event, answers by RPC, the handler answers `no-result`; the backend marks the relay's request (`relay: true`: server, tool, config source, and the start event is the request's) and main approves it after the keeper refusal; main's title rule approves nothing on this path; a session approval only for a tool prompt; a dismissed card answers `reject` (O4) |
+| 3.12, 3.13 | the `allow_all` (Permissions) and `reasoning_effort` selects are added (the latter was a 4.7 candidate); the `agent` option's category is `_agent`; models without an enabled policy are left out; the model of a new session is unknown until its first turn ("Default", O9); the usage label is left out when the list has no multiplier; a switch during a turn is shown at once (O5); every `switchTo` passes the tier; every `switchTo` names the model, the tier and (for an effort or tier change) the effort, on top of a deferred switch that has not arrived; a switch still pending at the idle is sent again; descriptions other than the models' are open |
 | 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |
 | 3.14 | a child's final name is set by `rename()` after registration; names are cut to 100 characters |
 | 3.18, 3.21 | a prompt folder per handle through `instructions.directories`; a prompt change is a new folder and `options.update`, no reopen |
-| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown; a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered |
-| 3.22 | `history-cut.mjs` works on the stored events, read with `sessions.readPersistedEvents`, and skips sub-agent events and injected messages (a fix of today's rule) |
+| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown; a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered; the tier a switch passes is the effective tier; a snapshot without `contextTier` means `default` |
+| 3.22 | `history-cut.mjs` works on the stored events, read with `sessions.readPersistedEvents`, and skips sub-agent events and injected messages (a fix of today's rule); a cut before a skill's message is made before its `skill.invoked`; an incomplete snapshot is refused |
 | 3.24 | the handle closes after a truncate so that the renderer's reload replays (until 4.3); the confirm text no longer promises a backup file |
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
