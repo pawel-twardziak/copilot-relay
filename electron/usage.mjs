@@ -185,7 +185,7 @@ function lastContext(lines, sessionId) {
 
 /**
  * Prompt-cache expiry from the session's last usage checkpoint that has a non-empty modelCacheState.
- * With a modelId only that model's entry counts; with none (or "auto") the entry that expires last wins.
+ * With a modelId only that model's entry counts; with none (or "auto", or "") the entry that expires last wins.
  * Null for an invalid id, a missing file, no such checkpoint, no matching entry or an unparsable date.
  */
 export async function readCacheExpiry(sessionId, { copilotHome, modelId } = {}) {

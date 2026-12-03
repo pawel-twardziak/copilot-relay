@@ -354,6 +354,7 @@ describe("a set becomes an SDK call", () => {
       method: "model.switchTo",
       params: { modelId: "claude-haiku-5.5", contextTier: "long_context", reasoningEffort: "low", requireAvailable: true },
     });
+    // the legacy string form knows no effort
     assert.deepEqual(tierCall("long_context", "claude-haiku-5.5"), { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context", requireAvailable: true } });
     assert.deepEqual(tierCall("default", DEFAULT_MODEL), { reopen: true });
     assert.deepEqual(tierCall("default", undefined), { reopen: true });
@@ -370,33 +371,86 @@ describe("a switch queued during a turn (deferred)", () => {
   // ...and drained after the turn's last assistant.turn_end, before assistant.idle (data as logged):
   const drain1 = { type: "session.model_change", id: "d1", data: { source: "sdk", contextTier: "default", newModel: "gpt-6-luna", previousModel: "gpt-6-luna", reasoningEffort: null } };
   const drain2 = { type: "session.model_change", id: "d2", data: { source: "sdk", contextTier: "long_context", newModel: "gpt-6-luna", previousModel: "gpt-6-luna", reasoningEffort: "high" } };
-  const live = { modelId: "gpt-6-luna", tier: "long_context", liveTier: "long_context" };
+  const live = { modelId: "gpt-6-luna", effort: "low", tier: "long_context", liveTier: "long_context" };
+  const applied = { status: "applied", deferred: false };
+  const sdkChange = (data = {}) => ({ type: "session.model_change", id: "c", data: { source: "sdk", previousModel: "gpt-6-luna", newModel: "gpt-6-luna", ...data } });
 
   test("the outcome is deferred, not applied; its modelState (the old state) does not move liveTier", () => {
     assert.deepEqual(outcomeOf("context_tier", deferred1), { status: "deferred" });
     assert.deepEqual(outcomeOf("reasoning_effort", deferred2), { status: "deferred" });
-    assert.equal(observeResult({ liveTier: "default" }, { ...deferred1, modelState: { modelId: "gpt-6-luna", contextTier: "long_context" } }).liveTier, "default");
+    assert.equal(observeResult({ liveTier: "default" }, deferred1).liveTier, "default");
     // an applied result's modelState is read; a result without one changes nothing
     assert.equal(observeResult({ liveTier: "long_context" }, { status: "applied", modelState: { modelId: "gpt-6-luna", contextTier: "default" } }).liveTier, "default");
     assert.equal(observeResult({ liveTier: "long_context" }, { status: "applied" }).liveTier, "long_context");
     assert.equal(observeResult({ liveTier: "long_context" }, undefined).liveTier, "long_context");
   });
 
-  test("the effort switch queued after a tier switch names the queued tier, so the old one is not put back", () => {
+  test("the effort switch queued after a tier switch names the queued tier; two drains clear it at the second", () => {
     const first = tierCall("default", live);
-    assert.deepEqual(first.params, { modelId: "gpt-6-luna", contextTier: "default", requireAvailable: true });
+    assert.deepEqual(first.params, { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "low", requireAvailable: true });
     let pending = pendingAfter(null, first, deferred1);
-    assert.deepEqual(pending, { modelId: "gpt-6-luna", contextTier: "default" });
-    // the app stored the new tier as well; even if it had not, the queued tier is the base
+    assert.deepEqual(pending, { params: { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "low" }, count: 1 });
     const second = setCall("reasoning_effort", "high", { ...live, pending });
     assert.deepEqual(second.params, { modelId: "gpt-6-luna", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
     pending = pendingAfter(pending, second, deferred2);
-    assert.deepEqual(pending, { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "high" });
-    // the measured drain of the calls as they were made (without the tier): change 1 is not the last call's
-    assert.equal(pendingSeen(pending, drain1), pending, "drain 1 has no effort high");
-    assert.equal(pendingSeen(pending, drain2), pending, "drain 2 put long_context back: not what was asked");
-    // the drain of the calls this module makes
-    assert.equal(pendingSeen(pending, { ...drain2, data: { ...drain2.data, contextTier: "default" } }), null);
+    assert.deepEqual(pending, { params: { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "high" }, count: 2 });
+    pending = pendingSeen(pending, drain1);
+    assert.deepEqual(pending, { params: { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "high" }, count: 1 });
+    pending = pendingSeen(pending, drain2);
+    assert.equal(pending, null);
+    // an unrelated third sdk change after that does nothing
+    assert.equal(pendingSeen(pending, sdkChange({ reasoningEffort: "medium" })), null);
+  });
+
+  test("review sequence: effort high, then tier default: the first drain (no tier key) does not clear it early", () => {
+    let pending = null;
+    const effort = setCall("reasoning_effort", "high", { ...live, pending });
+    assert.deepEqual(effort.params, { modelId: "gpt-6-luna", reasoningEffort: "high", contextTier: "long_context", requireAvailable: true });
+    pending = pendingAfter(pending, effort, { status: "applied", deferred: true, queueId: "1" });
+    const tier = tierCall("default", { ...live, tier: "default", pending });
+    assert.deepEqual(tier.params, { modelId: "gpt-6-luna", contextTier: "default", reasoningEffort: "high", requireAvailable: true });
+    pending = pendingAfter(pending, tier, { status: "applied", deferred: true, queueId: "2" });
+    // drain 1: effort high, tier unchanged, so no tier key
+    pending = pendingSeen(pending, sdkChange({ previousReasoningEffort: "low", reasoningEffort: "high" }));
+    assert.deepEqual(pending, { params: { modelId: "gpt-6-luna", reasoningEffort: "high", contextTier: "default" }, count: 1 });
+    pending = pendingSeen(pending, sdkChange({ contextTier: "default", reasoningEffort: "high" }));
+    assert.equal(pending, null);
+  });
+
+  test("review sequence: effort high, then model B: the queued effort goes with B when B lists it", () => {
+    let pending = pendingAfter(null, setCall("reasoning_effort", "high", live), { deferred: true });
+    const haiku = MODELS[2].supportedReasoningEfforts; // none, low, medium, high
+    assert.deepEqual(setCall("model", "claude-haiku-5.5", { ...live, pending, targetEfforts: haiku }).params, { modelId: "claude-haiku-5.5", reasoningEffort: "high", contextTier: "long_context", requireAvailable: true });
+    // the target lacks it, or its list is not given: no effort, as before
+    assert.deepEqual(setCall("model", "claude-haiku-5.5", { ...live, pending, targetEfforts: ["low"] }).params, { modelId: "claude-haiku-5.5", contextTier: "long_context", requireAvailable: true });
+    assert.deepEqual(setCall("model", "claude-haiku-5.5", { ...live, pending }).params, { modelId: "claude-haiku-5.5", contextTier: "long_context", requireAvailable: true });
+    // no queued effort: none named, whatever the target lists
+    assert.equal(setCall("model", "claude-haiku-5.5", { ...live, targetEfforts: haiku }).params.reasoningEffort, undefined);
+    const call = setCall("model", "claude-haiku-5.5", { ...live, pending, targetEfforts: haiku });
+    pending = pendingAfter(pending, call, { deferred: true });
+    assert.deepEqual(pending, { params: { modelId: "claude-haiku-5.5", reasoningEffort: "high", contextTier: "long_context" }, count: 2 });
+  });
+
+  test("a switch to another model that names no effort drops a queued one; the tier call goes to the queued model", () => {
+    const withEffort = { params: { modelId: "gpt-6-luna", contextTier: "long_context", reasoningEffort: "xhigh" }, count: 1 };
+    const pending = pendingAfter(withEffort, { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context" } }, { deferred: true });
+    assert.deepEqual(pending, { params: { modelId: "claude-haiku-5.5", contextTier: "long_context" }, count: 2 });
+    assert.deepEqual(tierCall("default", { ...live, pending }).params, { modelId: "claude-haiku-5.5", contextTier: "default", requireAvailable: true });
+    assert.equal(setCall("reasoning_effort", "high", { ...live, pending }).params.modelId, "claude-haiku-5.5");
+  });
+
+  test("review sequence: a pending that never drained ends with the next answer that is not deferred", () => {
+    let pending = { params: { modelId: "claude-haiku-5.5", contextTier: "long_context" }, count: 1 };
+    const call = setCall("model", "mai-code-2", { modelId: "gpt-6-luna", tier: "long_context", pending });
+    pending = pendingAfter(pending, call, { status: "applied", deferred: false, modelState: { modelId: "mai-code-2", contextTier: "long_context" } });
+    assert.equal(pending, null);
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "mai-code-2", tier: "long_context", pending }).params.modelId, "mai-code-2");
+    assert.equal(tierCall("default", { modelId: "mai-code-2", effort: "low", pending }).params.modelId, "mai-code-2");
+    // not applied, a confirmation, an answer without deferred: all end it too
+    const p = { params: { modelId: "x" }, count: 1 };
+    for (const result of [{ status: "failed" }, { status: "confirmation_required", confirmation: { targetModelDisplayName: "X", currentTokens: 1, targetLimit: 1 } }, {}, undefined]) {
+      assert.equal(pendingAfter(p, call, result), null, JSON.stringify(result));
+    }
   });
 
   test("the measured drain events are the app's own: no tier event, and liveTier follows them in order", () => {
@@ -407,47 +461,42 @@ describe("a switch queued during a turn (deferred)", () => {
     assert.equal(observe(after1, drain2).liveTier, "long_context");
   });
 
-  test("a tier call while a switch to another model is queued goes to the queued model, without the old effort", () => {
-    const pending = pendingAfter(null, setCall("model", "claude-haiku-5.5", { ...live, effort: "low" }), { deferred: true });
-    assert.deepEqual(pending, { modelId: "claude-haiku-5.5", contextTier: "long_context" });
-    assert.deepEqual(tierCall("default", { ...live, effort: "low", pending }).params, { modelId: "claude-haiku-5.5", contextTier: "default", requireAvailable: true });
-    assert.equal(setCall("reasoning_effort", "high", { ...live, pending }).params.modelId, "claude-haiku-5.5");
-    // an effort queued for the old model is dropped when a switch to another model is queued after it
-    const withEffort = { modelId: "gpt-6-luna", contextTier: "long_context", reasoningEffort: "xhigh" };
-    assert.deepEqual(pendingAfter(withEffort, { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context" } }, { deferred: true }), { modelId: "claude-haiku-5.5", contextTier: "long_context" });
-  });
-
-  test("pendingAfter: only a deferred switchTo changes it", () => {
+  test("pendingAfter: another call leaves it; a deferred switch without a model is nothing to wait for", () => {
     const call = { method: "model.switchTo", params: { modelId: "gpt-6-luna", contextTier: "default", requireAvailable: true } };
-    assert.equal(pendingAfter(null, call, { status: "applied", deferred: false }), null);
-    assert.equal(pendingAfter(null, call, undefined), null);
-    assert.equal(pendingAfter(null, { method: "mode.set", params: { mode: "plan" } }, { deferred: true }), null);
-    assert.equal(pendingAfter(null, { method: "model.switchAutoTier", params: { modelId: "x" } }, { deferred: true }), null, "another method");
-    const p = { modelId: "x", contextTier: "default" };
-    assert.equal(pendingAfter(p, call, { status: "applied" }), p);
+    assert.equal(pendingAfter(null, call, applied), null);
+    const p = { params: { modelId: "x", contextTier: "default" }, count: 1 };
+    assert.equal(pendingAfter(p, { method: "mode.set", params: { mode: "plan" } }, { deferred: true }), p);
+    assert.equal(pendingAfter(p, { method: "model.switchAutoTier", params: { modelId: "y" } }, { deferred: true }), p, "another method");
     assert.equal(pendingAfter(undefined, { refused: "no" }, { deferred: true }), null);
-    assert.equal(pendingAfter(null, { method: "model.switchTo", params: {} }, { deferred: true }), null, "no model: nothing to wait for");
+    assert.equal(pendingAfter(null, { method: "model.switchTo", params: {} }, { deferred: true }), null);
+    assert.equal(pendingAfter(p, { method: "model.switchTo", params: {} }, { deferred: true }).count, 2, "merged over the queued model");
   });
 
-  test("pendingSeen: a root live sdk change of the pending model, tier and effort as named; a missing key matches", () => {
-    const p = { modelId: "gpt-6-luna", contextTier: "long_context", reasoningEffort: "low" };
-    const change = (data, over = {}) => ({ type: "session.model_change", id: "e", data: { source: "sdk", previousModel: "gpt-6-luna", newModel: "gpt-6-luna", ...data }, ...over });
-    // measured, spec6.log H: the idle switch "tier long + effort low": the tier key is present when it changed...
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" })), null);
-    // ...and absent when it did not (spec6b.log H, the same switch from long_context)
-    assert.equal(pendingSeen(p, change({ previousReasoningEffort: "high", reasoningEffort: "low" })), null);
-    assert.equal(pendingSeen({ modelId: "gpt-6-luna", contextTier: "default" }, change({ contextTier: null })), null, "null is the default tier");
-    assert.equal(pendingSeen(p, change({ contextTier: "default", reasoningEffort: "low" })), p);
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "high" })), p);
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low", newModel: "claude-haiku-5.5" })), p);
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low", source: "startup" })), p);
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" }, { agentId: "a" })), p);
-    assert.equal(pendingSeen(p, change({ contextTier: "long_context", reasoningEffort: "low" }, { checkpoint: true })), p);
-    assert.equal(pendingSeen(p, { type: "assistant.idle", data: {} }), p);
-    assert.equal(pendingSeen(p, undefined), p);
-    assert.equal(pendingSeen(null, change({})), null);
-    // a pending switch without an effort ignores the event's effort
-    assert.equal(pendingSeen({ modelId: "gpt-6-luna", contextTier: "long_context" }, change({ contextTier: "long_context", reasoningEffort: "high" })), null);
+  test("pendingSeen: counts root, live sdk changes; nothing else counts", () => {
+    const p = { params: { modelId: "gpt-6-luna", contextTier: "long_context" }, count: 2 };
+    assert.deepEqual(pendingSeen(p, sdkChange()), { params: p.params, count: 1 });
+    assert.equal(pendingSeen({ ...p, count: 1 }, sdkChange({ newModel: "anything" })), null, "no field is compared");
+    for (const e of [sdkChange({ source: "startup" }), { ...sdkChange(), agentId: "a" }, { ...sdkChange(), checkpoint: true }, { type: "assistant.idle", data: {} }, undefined]) {
+      assert.equal(pendingSeen(p, e), p, JSON.stringify(e));
+    }
+    assert.equal(pendingSeen(null, sdkChange()), null);
+    assert.equal(pendingSeen({ params: {}, count: 2 }, sdkChange()), null, "no model: nothing pending");
+    assert.equal(pendingSeen({ params: p.params }, sdkChange()), null, "no count: one");
+  });
+
+  test("a rebuild while a switch is pending shows the queued model and effort", () => {
+    const pending = { params: { modelId: "gpt-6-luna", reasoningEffort: "high", contextTier: "long_context" }, count: 1 };
+    const options = buildConfigOptions(base({ pending }));
+    assert.equal(byId(options, "model").currentValue, "gpt-6-luna");
+    const effort = byId(options, "reasoning_effort");
+    assert.deepEqual(values(effort), ["low", "medium", "high", "xhigh"], "the coming model's efforts");
+    assert.equal(effort.currentValue, "high");
+    // no queued effort: that model's default, not the live effort of the other model
+    const noEffort = buildConfigOptions(base({ pending: { params: { modelId: "gpt-6-luna" }, count: 1 } }));
+    assert.equal(byId(noEffort, "reasoning_effort").currentValue, "medium");
+    // without pending nothing changes
+    assert.equal(byId(buildConfigOptions(base({ pending: null })), "model").currentValue, "claude-haiku-5.5");
+    assert.equal(byId(buildConfigOptions(base({ pending: { params: {}, count: 1 } })), "reasoning_effort").currentValue, "low");
   });
 });
 
@@ -555,6 +604,8 @@ describe("liveTier and the tier event (section 4.5)", () => {
     assert.equal(observeCurrent({ liveTier: "default" }, undefined).liveTier, "default", "nothing read");
     assert.equal(observe({ liveTier: "long_context" }, { type: "session.resume", data: { selectedModel: "gpt-6-luna" } }).liveTier, "default");
     assert.equal(observe({ liveTier: "long_context" }, { type: "session.start", data: { contextTier: null } }).liveTier, "default");
+    // a start without the key at all (every other start here has contextTier: null)
+    assert.equal(observe({ liveTier: "long_context" }, { type: "session.start", data: { selectedModel: "gpt-6-luna" } }).liveTier, "default");
     // a value that is not a tier changes nothing
     assert.equal(observe({ liveTier: "default" }, { type: "session.model_change", data: { newModel: "x", contextTier: "huge" } }).liveTier, "default");
     assert.equal(observeCurrent({ liveTier: "long_context" }, { contextTier: "huge" }).liveTier, "long_context");

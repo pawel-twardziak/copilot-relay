@@ -105,7 +105,10 @@ export function buildConfigOptions(s = {}) {
   if (isString(mode)) out.push(select("mode", "Mode", "mode", mode, MODES.map(([value, name]) => ({ value, name }))));
 
   const all = (Array.isArray(s.models) ? s.models : []).filter((m) => isString(m?.id));
-  const modelId = currentModelId(s.current, s.tracked);
+  // a switch still queued is what the header shows (withCurrentValue showed it at the call): a rebuild during the
+  // turn (a mode change, custom_agents_updated) must not snap it back, and the efforts are the coming model's
+  const queued = pendingParams(s.pending);
+  const modelId = queued ? queued.modelId : currentModelId(s.current, s.tracked);
   const model = all.find((m) => m.id === modelId);
   // a model whose policy is not enabled is left out, unless the session runs on it: the select shows the truth
   const modelValues = all.filter((m) => enabled(m) || m === model).map(modelEntry);
@@ -114,7 +117,8 @@ export function buildConfigOptions(s = {}) {
 
   const efforts = (Array.isArray(model?.supportedReasoningEfforts) ? model.supportedReasoningEfforts : []).filter(isString);
   if (efforts.length) {
-    const effort = s.current?.reasoningEffort ?? model.defaultReasoningEffort ?? efforts[0];
+    const shown = queued ? queued.reasoningEffort : s.current?.reasoningEffort;
+    const effort = (isString(shown) && shown ? shown : null) ?? model.defaultReasoningEffort ?? efforts[0];
     out.push(select("reasoning_effort", "Reasoning Effort", "thought_level", effort, efforts.map((e) => ({ value: e, name: e }))));
   }
 
@@ -171,9 +175,15 @@ function permissionValue(mode) {
  * at the drain with the values of that moment (spec6b.log: an effort switch queued after a tier switch put the old
  * tier back). So every switchTo names everything the app wants, on top of what is still queued.
  */
+/** The parameters of a pending switch ({ params, count }), or null. */
+function pendingParams(pending) {
+  const p = pending?.params;
+  return p && typeof p === "object" && isString(p.modelId) && p.modelId ? p : null;
+}
+
 function switchBase(state) {
   const s = state && typeof state === "object" ? state : {};
-  const p = s.pending && typeof s.pending === "object" ? s.pending : null;
+  const p = pendingParams(s.pending);
   const modelId = isString(p?.modelId) && p.modelId ? p.modelId : isString(s.modelId) ? s.modelId : DEFAULT_MODEL;
   // a queued switch to another model has no effort of its own: the runtime carries the live one over
   const effort = p ? p.reasoningEffort : s.effort;
@@ -193,7 +203,8 @@ function switchBase(state) {
  *   stored override (null when the session has none). When it is not a tier, `liveTier` is used; with neither the
  *   switch names no tier.
  * - `liveTier`: what observe/observeCurrent learned.
- * - `pending`: the switch still queued, kept with pendingAfter and pendingSeen; null when none.
+ * - `pending`: the switches still queued, { params, count }, kept with pendingAfter and pendingSeen; null when none.
+ * - `targetEfforts`: for a model change, the target model's supportedReasoningEfforts, when the caller has them.
  * - `efforts`: the base model's supportedReasoningEfforts, when the caller has them (an effort not in it is refused).
  * Every switchTo names the tier, or the switch drops it (section 4.5), and requireAvailable, or an unknown id is
  * accepted and the next prompt fails.
@@ -203,10 +214,14 @@ export function setCall(id, value, state = {}) {
   switch (id) {
     case "model": {
       if (v === DEFAULT_MODEL) return { unchanged: true }; // "Default" is not a model: there is nothing to switch to
-      // no effort: the runtime carries the live one over to the new model; a queued effort chosen for the old model
-      // is dropped (it may not exist on the new one)
+      // The runtime carries the effort over to the new model. A queued switch takes what it leaves out from the
+      // state at the moment of the call, so it would carry the LIVE effort, not a queued one: a queued effort is
+      // named, when the target model has it. Derived from the measured rule (spec6b.log), not measured itself.
+      // Without the target's list, or when it lacks the effort, none is named.
       const { tier } = switchBase(state);
-      return { method: "model.switchTo", params: { modelId: v, ...(tier ? { contextTier: tier } : {}), requireAvailable: true } };
+      const queued = pendingParams(state?.pending)?.reasoningEffort;
+      const keep = isString(queued) && queued && Array.isArray(state?.targetEfforts) && state.targetEfforts.includes(queued);
+      return { method: "model.switchTo", params: { modelId: v, ...(keep ? { reasoningEffort: queued } : {}), ...(tier ? { contextTier: tier } : {}), requireAvailable: true } };
     }
     case "reasoning_effort": {
       const { modelId, tier } = switchBase(state);
@@ -233,8 +248,8 @@ export function setCall(id, value, state = {}) {
 
 /** The call of a live change of the context tier (section 4.5): a switchTo on the base model (the queued one, else
  *  the live one) with the base effort when there is one, or { reopen: true } while the model is not known (switchTo
- *  needs one; the reopen applies the tier through the resume option). `state` as for setCall; a string is taken
- *  for the live model id. */
+ *  needs one; the reopen applies the tier through the resume option). `state` as for setCall. The legacy form,
+ *  a string for the live model id, never sends an effort (it knows none). */
 export function tierCall(tier, state = {}) {
   const t = normalizeTier(tier);
   if (!t) return { refused: `Unknown context window: ${tier}` };
@@ -245,35 +260,46 @@ export function tierCall(tier, state = {}) {
 
 const SWITCH_FIELDS = ["modelId", "reasoningEffort", "contextTier"];
 
-/** `state.pending` after a call and its result: a model.switchTo that answered `deferred: true` puts its parameters
- *  over the queued ones (a switch to another model drops a queued effort, as setCall does); anything else leaves
- *  it as it was. */
+/**
+ * The switches still queued, as the backend keeps them: `{ params, count }`. `params` are the merged parameters of
+ * the queued switches (what the next call builds on and what the header shows), `count` the number of deferred
+ * switches not yet seen drained. The backend:
+ * - after every model.switchTo answer: `pending = pendingAfter(pending, call, result)`;
+ * - after every root session event: `pending = pendingSeen(pending, event)`;
+ * - when the call throws: `pending = null` (nothing was queued that it knows of);
+ * - at the root `assistant.idle` with `pending` still set (a switch that did not drain): sends `params` once more
+ *   as a switchTo (with requireAvailable; idle, it applies at once), then sets `pending = null`.
+ */
+
+/** `pending` after a call and its result. A model.switchTo answered `deferred: true` puts its parameters over the
+ *  queued ones (a switch to another model that names no effort drops a queued one: the runtime takes the live
+ *  one) and counts one more. Any other model.switchTo answer (applied, not applied, confirmation required) ends
+ *  it: the session is idle and its state is what the answer says, so a stale queue must not steer the next call.
+ *  Any other call leaves it. */
 export function pendingAfter(pending, call, result) {
-  if (call?.method !== "model.switchTo" || result?.deferred !== true) return pending ?? null;
+  if (call?.method !== "model.switchTo") return pending ?? null;
+  if (result?.deferred !== true) return null;
   const params = call.params ?? {};
-  const next = { ...(pending ?? {}) };
+  const before = pendingParams(pending);
+  const next = { ...(before ?? {}) };
   if (isString(params.modelId) && params.modelId !== next.modelId) delete next.reasoningEffort;
   for (const key of SWITCH_FIELDS) if (isString(params[key]) && params[key]) next[key] = params[key];
-  return isString(next.modelId) ? next : pending ?? null;
+  if (!isString(next.modelId)) return pending ?? null;
+  return { params: next, count: (before ? pending.count : 0) + 1 };
 }
 
 /**
- * `state.pending` after a session event: null once the queued switch is seen applied, else unchanged. Seen is a
- * root, live session.model_change with source "sdk" (a drained switch is the app's own) whose newModel is the
- * pending model, and:
- * - the tier: the pending tier, or no `contextTier` key (the runtime leaves the key out when the tier did not
- *   change, so the switch kept the tier it named, as far as the event can tell); null is the default tier;
- * - the effort, when pending names one: the event's `reasoningEffort` is it, or the key is missing.
- * A queued switch that never drains is not seen: the backend rebuilds from getCurrent() at the turn's end.
+ * `pending` after a session event. Each queued switch drains as exactly one root session.model_change with source
+ * "sdk" (measured, spec6b.log: two calls, two events), so every such live event (not a checkpoint record, not a
+ * sub-agent's) takes one off the count; at zero it is null. No field is compared: an unchanged tier has no key,
+ * and a drain resolved against the state at its call may differ from what the header shows.
  */
 export function pendingSeen(pending, event) {
-  if (!pending) return null;
+  if (!pendingParams(pending)) return null;
   if (!event || event.agentId || event.checkpoint === true || event.type !== "session.model_change") return pending;
-  const d = event.data ?? {};
-  if (d.source !== "sdk" || d.newModel !== pending.modelId) return pending;
-  if (pending.contextTier && Object.hasOwn(d, "contextTier") && (d.contextTier ?? "default") !== pending.contextTier) return pending;
-  if (pending.reasoningEffort && Object.hasOwn(d, "reasoningEffort") && d.reasoningEffort !== pending.reasoningEffort) return pending;
-  return null;
+  if (event.data?.source !== "sdk") return pending;
+  const count = pending.count - 1; // a count that is not a number ends it
+  return count > 0 ? { params: pending.params, count } : null;
 }
 
 const LABEL = { model: "Model", reasoning_effort: "Reasoning effort", mode: "Mode", agent: "Agent", allow_all: "The permission setting", context_tier: "The context window" };
