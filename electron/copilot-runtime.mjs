@@ -1,7 +1,12 @@
 // Copilot SDK clients over the user's own Copilot command. The command runs through the system shell in headless TCP
 // mode (`--headless --port 0`); the port it prints is where an SDK client connects, keyed by command. A process is
 // started on first use, replaced if it died, and stopped after it has been idle for a while. No session options live
-// here: callers only use account-level calls (`client.rpc.account.getQuota({})`).
+// here.
+//
+// Two ways to use a client:
+// - withClient: one account-level call (`client.rpc.account.getQuota({})`); the process may stop when idle.
+// - acquire: a lease, for sessions. A leased process is not stopped when idle and not by another caller's deadline;
+//   when it ends, every lease is told with the exit code, the signal and the end of its stderr.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
@@ -10,6 +15,18 @@ import { killTree as nodeKillTree } from "./job-runner.mjs";
 
 const TAIL_MAX = 4000;
 const PORT_RE = /listening on port (\d+)/i;
+// client.start() checks the protocol version itself; this is its error (SDK 2.0.1, verifyProtocolVersion)
+const PROTOCOL_RE = /protocol version mismatch/i;
+const SERVER_PROTOCOL_RE = /server reports version (\d+)/i;
+const SDK_PROTOCOLS_RE = /supports versions (\d+)-(\d+)/i;
+
+/** What a start that failed on the protocol version says: which version the CLI speaks and which the app needs. */
+function protocolDetail(message) {
+  const server = SERVER_PROTOCOL_RE.exec(message)?.[1];
+  const sdk = SDK_PROTOCOLS_RE.exec(message);
+  const needs = sdk ? (sdk[1] === sdk[2] ? `version ${sdk[1]}` : `versions ${sdk[1]} to ${sdk[2]}`) : "another version";
+  return `this Copilot speaks ${server ? `protocol version ${server}` : "no protocol version the app knows"}; the app needs ${needs}`;
+}
 
 export function createCopilotRuntime({
   spawn = nodeSpawn,
@@ -78,6 +95,7 @@ export function createCopilotRuntime({
       }
     }
     await terminate(entry);
+    ended(entry, null, null); // a process that did not exit in time: its leases are told all the same
   }
 
   function begin(command) {
@@ -85,6 +103,7 @@ export function createCopilotRuntime({
     const entry = {
       command, proc: null, client: null, started: false, inFlight: 0, idleTimer: null, failedAt: null, error: null,
       exited: false, exitedPromise: null, terminating: null, stderrTail: "", starting: null,
+      leases: new Set(), end: null,
     };
     entries.set(command, entry);
 
@@ -92,13 +111,14 @@ export function createCopilotRuntime({
       let settled = false;
       let portTimer = null;
       let startTimer = null;
-      const fail = (detail) => {
+      // more: fields for the caller's wording of the failure (protocolMismatch, detail)
+      const fail = (detail, more = {}) => {
         if (settled) return;
         settled = true;
         clearTimer(portTimer);
         clearTimer(startTimer);
         const tail = entry.stderrTail.trim();
-        entry.error = new Error(`Could not start "${command}": ${detail}${tail ? `\n${tail}` : ""}`);
+        entry.error = Object.assign(new Error(`Could not start "${command}": ${detail}${tail ? `\n${tail}` : ""}`), more);
         entry.failedAt = now();
         if (entry.proc && !entry.exited) terminate(entry);
         reject(entry.error);
@@ -139,6 +159,7 @@ export function createCopilotRuntime({
       proc.on("exit", (code, signal) => {
         entry.exited = true;
         entry.markExited();
+        ended(entry, code, signal);
         clearTimer(portTimer);
         clearTimer(startTimer);
         if (!isWin) { try { killTree(proc, "SIGKILL"); } catch { /* group already gone */ } } // sweep the group
@@ -166,7 +187,10 @@ export function createCopilotRuntime({
           settled = true;
           resolve(client);
         } catch (e) {
-          fail(e?.message ?? String(e));
+          const message = e?.message ?? String(e);
+          // the SDK's own advice ("update your SDK or server") is not something the app's user can follow
+          if (PROTOCOL_RE.test(message)) fail(protocolDetail(message), { protocolMismatch: true });
+          else fail(message);
         }
       }
     });
@@ -174,17 +198,24 @@ export function createCopilotRuntime({
     return entry;
   }
 
-  function armIdle(entry) {
-    clearTimer(entry.idleTimer);
-    entry.idleTimer = timer(() => {
-      entry.idleTimer = null;
-      if (entry.inFlight === 0) stop(entry).catch(() => {});
-    }, idleMs);
+  // The process is gone (or given up on): every lease hears it, once.
+  function ended(entry, code, signal) {
+    if (entry.end) return;
+    entry.end = { code: code ?? null, signal: signal ?? null, stderr: entry.stderrTail };
+    const leases = [...entry.leases];
+    entry.leases.clear();
+    for (const lease of leases) {
+      for (const fn of [...lease.listeners]) {
+        try { fn(entry.end); } catch { /* a listener's own problem */ }
+      }
+    }
   }
 
-  // `deadlineMs` (optional) bounds the whole call: past it the call rejects and the entry is stopped, so the next
-  // call starts a fresh CLI. The SDK's rpc has no per-request timeout of its own.
-  async function withClient({ command, deadlineMs }, fn) {
+  const unused = (entry) => entry.inFlight === 0 && entry.leases.size === 0;
+
+  // The entry of a command for a new call: none while stopAll runs, the held failure of a recent start, else the
+  // running one or a new one. The caller counts as in flight until it calls rest().
+  function claim(command) {
     if (stopping > 0) throw new Error("Copilot is stopping");
     let entry = entries.get(command);
     if (entry?.failedAt != null) {
@@ -196,6 +227,29 @@ export function createCopilotRuntime({
     entry.inFlight++;
     clearTimer(entry.idleTimer);
     entry.idleTimer = null;
+    return entry;
+  }
+  function rest(entry) {
+    entry.inFlight--;
+    idleIfUnused(entry);
+  }
+  function idleIfUnused(entry) {
+    if (unused(entry) && entry.started && !entry.exited && entries.get(entry.command) === entry) armIdle(entry);
+  }
+
+  function armIdle(entry) {
+    clearTimer(entry.idleTimer);
+    entry.idleTimer = timer(() => {
+      entry.idleTimer = null;
+      if (unused(entry)) stop(entry).catch(() => {});
+    }, idleMs);
+  }
+
+  // `deadlineMs` (optional) bounds the whole call: past it the call rejects and the entry is stopped, so the next
+  // call starts a fresh CLI. The SDK's rpc has no per-request timeout of its own. A process that sessions hold a
+  // lease on is not stopped for it: one slow account call must not end every session.
+  async function withClient({ command, deadlineMs }, fn) {
+    const entry = claim(command);
     try {
       const run = (async () => fn(await entry.starting))();
       if (deadlineMs == null) return await run;
@@ -203,7 +257,7 @@ export function createCopilotRuntime({
       let deadlineTimer;
       const deadline = new Promise((_, reject) => {
         deadlineTimer = timer(() => {
-          stop(entry).catch(() => {});
+          if (entry.leases.size === 0) stop(entry).catch(() => {});
           reject(new Error(`Copilot did not answer in ${deadlineMs / 1000} s`));
         }, deadlineMs);
       });
@@ -213,8 +267,67 @@ export function createCopilotRuntime({
         clearTimer(deadlineTimer);
       }
     } finally {
-      entry.inFlight--;
-      if (entry.inFlight === 0 && entry.started && !entry.exited && entries.get(command) === entry) armIdle(entry);
+      rest(entry);
+    }
+  }
+
+  // Whether the CLI is signed in. null: it did not say (an older runtime, no answer in time); the caller goes on and
+  // a real problem shows at the first session call.
+  async function signedIn(client) {
+    let authTimer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => client.getAuthStatus()),
+        new Promise((r) => { authTimer = timer(() => r(null), startDeadlineMs); }),
+      ]);
+    } catch {
+      return null;
+    } finally {
+      clearTimer(authTimer);
+    }
+  }
+
+  /**
+   * A lease on the command's process, for sessions: `{ client, release(), onExit(fn) }`. The process stays up until
+   * the last lease is released (then the idle rule applies again). onExit(fn): fn({ code, signal, stderr }) once when
+   * the process ends for any reason, also when the app stops it; not after release(). It returns its own remover.
+   * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
+   * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
+   * acquire and is not held as a failed start: after `copilot login` the next try works.
+   */
+  async function acquire(command) {
+    const entry = claim(command);
+    try {
+      const client = await entry.starting;
+      const auth = await signedIn(client);
+      if (auth && auth.isAuthenticated === false) {
+        const said = typeof auth.statusMessage === "string" && auth.statusMessage.trim() ? `: ${auth.statusMessage.trim()}` : "";
+        throw Object.assign(new Error(`Copilot ("${command}") is not signed in${said}`), { needsLogin: true });
+      }
+      if (entry.end || entry.exited) throw new Error(`Copilot ("${command}") stopped while it was starting`);
+      const lease = { listeners: new Set(), released: false };
+      entry.leases.add(lease);
+      return {
+        client,
+        release() {
+          if (lease.released) return;
+          lease.released = true;
+          lease.listeners.clear();
+          if (entry.leases.delete(lease)) idleIfUnused(entry);
+        },
+        onExit(fn) {
+          if (lease.released) return () => {};
+          if (entry.end) {
+            // it ended before the caller listened (between acquire's return and this call)
+            queueMicrotask(() => { if (!lease.released) fn(entry.end); });
+            return () => {};
+          }
+          lease.listeners.add(fn);
+          return () => lease.listeners.delete(fn);
+        },
+      };
+    } finally {
+      rest(entry);
     }
   }
 
@@ -230,6 +343,7 @@ export function createCopilotRuntime({
 
   return {
     withClient,
+    acquire,
     stopAll,
     size: () => [...entries.values()].filter((e) => e.failedAt == null).length,
   };

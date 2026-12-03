@@ -8,11 +8,13 @@ import { createCopilotRuntime } from "../copilot-runtime.mjs";
 const ARGS = ["--headless", "--no-auto-update", "--port", "0"];
 const tick = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
 
-function harness({ platform = "linux", killExits = true, startFails = false } = {}) {
+// auth: what client.getAuthStatus() answers (a function; it may throw or never resolve); startError: the message
+// client.start() throws
+function harness({ platform = "linux", killExits = true, startFails = false, auth = () => ({ isAuthenticated: true }), startError = null } = {}) {
   let clock = 0;
   let timerId = 0;
   const timers = new Map();
-  const h = { children: [], spawns: [], kills: [], forTcp: [], clients: [], tokens: 0 };
+  const h = { children: [], spawns: [], kills: [], forTcp: [], clients: [], tokens: 0, authCalls: 0 };
   const setTimeout_ = (fn, ms) => {
     const id = ++timerId;
     timers.set(id, { at: clock + ms, fn });
@@ -53,7 +55,8 @@ function harness({ platform = "linux", killExits = true, startFails = false } = 
         this.rpc = { account: { getQuota: async () => ({ quotaSnapshots: {} }) } };
         h.clients.push(this);
       }
-      async start() { if (startFails) await new Promise(() => {}); this.started = true; }
+      async start() { if (startFails) await new Promise(() => {}); if (startError) throw new Error(startError); this.started = true; }
+      async getAuthStatus() { h.authCalls++; return auth(); }
       async stop() { this.stopped++; }
     },
   };
@@ -310,4 +313,297 @@ test("stopAll resolves even if a process never exits", async () => {
   assert.equal(done, false);
   await h.advance(1);
   assert.equal(done, true);
+});
+// --- leases (sessions hold the process)
+
+/** A started runtime with one lease on "copilot". */
+async function leased(h, command = "copilot") {
+  const p = h.rt.acquire(command);
+  p.catch(() => {}); // a test that expects a failure reads it from the returned promise
+  await tick();
+  await h.port(h.children.at(-1));
+  return p;
+}
+
+test("a leased process is not stopped when idle; after the release the idle rule applies again", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  assert.equal(lease.client, h.clients[0]);
+  await h.advance(900_000);
+  assert.equal(h.kills.length, 0);
+  assert.equal(h.rt.size(), 1);
+  lease.release();
+  await h.advance(299_999);
+  assert.equal(h.kills.length, 0);
+  await h.advance(1);
+  assert.equal(h.clients[0].stopped, 1);
+  assert.equal(h.rt.size(), 0);
+});
+
+test("two leases share one process; it stays while one of them is held", async () => {
+  const h = harness();
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  assert.equal(h.spawns.length, 1);
+  assert.equal(a.client, b.client);
+  a.release();
+  a.release(); // twice is harmless
+  await h.advance(900_000);
+  assert.equal(h.kills.length, 0);
+  b.release();
+  await h.advance(300_000);
+  assert.equal(h.rt.size(), 0);
+});
+
+test("the end of the process reaches every lease with code, signal and the stderr tail, once", async () => {
+  const h = harness();
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  const c = await h.rt.acquire("copilot");
+  const heard = [];
+  a.onExit((e) => heard.push(["a", e]));
+  a.onExit((e) => heard.push(["a2", e]));
+  b.onExit((e) => heard.push(["b", e]));
+  const remove = c.onExit((e) => heard.push(["c", e]));
+  remove();
+  h.children[0].stderr.write("fatal: out of memory\n");
+  await tick();
+  h.children[0].exitCode = 3;
+  h.children[0].emit("exit", 3, null);
+  await tick();
+  assert.deepEqual(heard.map(([who]) => who), ["a", "a2", "b"]);
+  assert.deepEqual(heard[0][1], { code: 3, signal: null, stderr: "fatal: out of memory\n" });
+  assert.equal(h.rt.size(), 0);
+  // nothing more after the end: a release, a second exit event
+  a.release();
+  h.children[0].emit("exit", 3, null);
+  await tick();
+  assert.equal(heard.length, 3);
+});
+
+test("a signal that ended the process is reported", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  h.children[0].signalCode = "SIGKILL";
+  h.children[0].emit("exit", null, "SIGKILL");
+  await tick();
+  assert.deepEqual(end, { code: null, signal: "SIGKILL", stderr: "" });
+});
+
+test("a released lease hears nothing", async () => {
+  const h = harness();
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  let heardA = 0;
+  let heardB = 0;
+  a.onExit(() => heardA++);
+  b.onExit(() => heardB++);
+  a.release();
+  assert.equal(typeof a.onExit(() => heardA++), "function"); // listening after a release: nothing, and no throw
+  h.exit(h.children[0], 1);
+  await tick();
+  assert.equal(heardA, 0);
+  assert.equal(heardB, 1);
+  // also not when it asks after the end, or releases right after asking
+  a.onExit(() => heardA++);
+  b.onExit(() => heardB++);
+  b.release();
+  await tick();
+  assert.equal(heardA, 0);
+  assert.equal(heardB, 1);
+});
+
+test("a listener added after the process ended is still told", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  h.exit(h.children[0], 9);
+  await tick();
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  await tick();
+  assert.equal(end.code, 9);
+});
+
+test("a listener that throws does not keep the others from hearing", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let heard = 0;
+  lease.onExit(() => { throw new Error("mine"); });
+  lease.onExit(() => heard++);
+  h.exit(h.children[0], 1);
+  await tick();
+  assert.equal(heard, 1);
+});
+
+test("a leased process that died is replaced on the next acquire", async () => {
+  const h = harness();
+  const first = await leased(h);
+  h.exit(h.children[0], 1);
+  await tick();
+  const second = await leased(h);
+  assert.equal(h.spawns.length, 2);
+  assert.notEqual(second.client, first.client);
+  let heard = 0;
+  second.onExit(() => heard++);
+  first.release(); // the old lease: no effect on the new process
+  await h.advance(900_000);
+  assert.equal(h.kills.filter((k) => k.child === h.children[1]).length, 0);
+  assert.equal(heard, 0);
+});
+
+test("stopAll tells the leases", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  await h.rt.stopAll();
+  assert.deepEqual(end, { code: null, signal: null, stderr: "" });
+  assert.equal(h.rt.size(), 0);
+});
+
+test("stopAll tells the leases of a process that never exits", async () => {
+  const h = harness({ killExits: false });
+  const lease = await leased(h);
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  const stopping = h.rt.stopAll();
+  await h.advance(3_499);
+  assert.equal(end, null);
+  await h.advance(1);
+  await stopping;
+  assert.deepEqual(end, { code: null, signal: null, stderr: "" });
+});
+
+test("acquire during stopAll is refused and spawns nothing", async () => {
+  const h = harness({ killExits: false });
+  await leased(h);
+  const stopping = h.rt.stopAll();
+  await assert.rejects(h.rt.acquire("copilot"), /Copilot is stopping/);
+  assert.equal(h.spawns.length, 1);
+  await h.advance(3_500);
+  await stopping;
+});
+
+test("acquire fails like a call when the start fails, and the failure is held", async () => {
+  const h = harness();
+  const caught = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  h.exit(h.children[0], 1);
+  const e = await caught;
+  assert.match(e.message, /Could not start "copilot": the process ended before it printed its port/);
+  await assert.rejects(h.rt.acquire("copilot"), (again) => again === e);
+  assert.equal(h.spawns.length, 1);
+});
+
+test("an account call past its deadline does not stop a process that sessions hold", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  let ended = 0;
+  lease.onExit(() => ended++);
+  const err = h.rt.withClient({ command: "copilot", deadlineMs: 10_000 }, () => new Promise(() => {})).catch((e) => e);
+  await h.advance(10_000);
+  assert.match((await err).message, /did not answer in 10 s/);
+  await h.advance(900_000);
+  assert.equal(h.kills.length, 0);
+  assert.equal(ended, 0);
+  assert.equal(h.rt.size(), 1);
+  lease.release(); // the stuck call still counts as in flight: nothing stops the process
+});
+
+test("a call and a lease share the process; the call's end does not start the idle timer", async () => {
+  const h = harness();
+  const lease = await leased(h);
+  assert.equal(await h.rt.withClient({ command: "copilot" }, async (client) => client === lease.client), true);
+  await h.advance(900_000);
+  assert.equal(h.kills.length, 0);
+});
+
+// --- start checks
+
+test("a CLI that is not signed in gives no lease, with needsLogin on the error; it is asked again on the next try", async () => {
+  let signedIn = false;
+  const h = harness({ auth: () => ({ isAuthenticated: signedIn, statusMessage: signedIn ? undefined : " Run copilot login " }) });
+  const e = await leased(h).catch((x) => x);
+  assert.equal(e.needsLogin, true);
+  assert.equal(e.message, 'Copilot ("copilot") is not signed in: Run copilot login');
+  // no lease was taken: the process idles out
+  assert.equal(h.rt.size(), 1);
+  signedIn = true;
+  const lease = await h.rt.acquire("copilot"); // not held as a failed start
+  assert.equal(h.spawns.length, 1);
+  assert.equal(lease.client, h.clients[0]);
+  assert.equal(h.authCalls, 2);
+});
+
+test("not signed in: without a lease the process stops when idle", async () => {
+  const h = harness({ auth: () => ({ isAuthenticated: false }) });
+  const e = await leased(h).catch((x) => x);
+  assert.equal(e.message, 'Copilot ("copilot") is not signed in');
+  await h.advance(300_000);
+  assert.equal(h.rt.size(), 0);
+});
+
+test("an account call does not ask whether the CLI is signed in", async () => {
+  const h = harness({ auth: () => ({ isAuthenticated: false }) });
+  const p = h.rt.withClient({ command: "copilot" }, async () => 4);
+  await tick();
+  await h.port(h.children[0]);
+  assert.equal(await p, 4);
+  assert.equal(h.authCalls, 0);
+});
+
+test("a runtime that cannot say whether it is signed in gives the lease", async () => {
+  for (const auth of [() => { throw new Error("Unhandled method auth.getStatus"); }, () => null, () => ({})]) {
+    const h = harness({ auth });
+    const lease = await leased(h);
+    assert.equal(lease.client, h.clients[0]);
+  }
+});
+
+test("a runtime that does not answer the sign-in question in 10 s gives the lease", async () => {
+  const h = harness({ auth: () => new Promise(() => {}) });
+  let lease = null;
+  h.rt.acquire("copilot").then((l) => { lease = l; });
+  await tick();
+  await h.port(h.children[0]); // the question is asked now, at time 0
+  await h.advance(9_999);
+  assert.equal(lease, null);
+  await h.advance(1);
+  await tick();
+  assert.equal(lease.client, h.clients[0]);
+});
+
+test("a process that ends during the sign-in question gives no lease", async () => {
+  let answer;
+  const h = harness({ auth: () => new Promise((r) => { answer = r; }) });
+  const caught = leased(h).catch((e) => e);
+  await tick();
+  h.exit(h.children[0], 1);
+  await tick();
+  answer({ isAuthenticated: true });
+  assert.match((await caught).message, /stopped while it was starting/);
+});
+
+test("a CLI that speaks another protocol version fails the start in the app's words", async () => {
+  const h = harness({ startError: "SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 3. Please update your SDK or server to ensure compatibility." });
+  const e = await leased(h).catch((x) => x);
+  assert.equal(e.protocolMismatch, true);
+  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4');
+  assert.ok(h.kills.some((k) => k.child === h.children[0]), "the process is stopped");
+  // held like any failed start, for calls and for leases
+  await assert.rejects(h.rt.withClient({ command: "copilot" }, async () => 1), (again) => again === e);
+  assert.equal(h.spawns.length, 1);
+});
+
+test("a protocol mismatch without a version, and a range of versions", async () => {
+  let h = harness({ startError: "SDK protocol version mismatch: SDK supports versions 4-6, but server does not report a protocol version. Please update your server to ensure compatibility." });
+  let e = await leased(h).catch((x) => x);
+  assert.equal(e.protocolMismatch, true);
+  assert.equal(e.message, 'Could not start "copilot": this Copilot speaks no protocol version the app knows; the app needs versions 4 to 6');
+  h = harness({ startError: "connect ECONNREFUSED 127.0.0.1:41529" });
+  e = await leased(h).catch((x) => x);
+  assert.equal(e.protocolMismatch, undefined);
+  assert.match(e.message, /ECONNREFUSED/);
 });
