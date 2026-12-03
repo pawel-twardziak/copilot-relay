@@ -1061,12 +1061,14 @@ export function createSdkBackend({
   }
 
   /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else
-   *  the Settings command's (a fork or delete of a session that is not open). Bounded like a start, so a call that
-   *  hangs cannot hold main's history guards for ever; a lost connection is told, the lease given back. */
-  async function onHistoryLease(sessionId, work) {
+   *  that of `command`, the session's own command as main resolves it to open the session (a fork or delete of a
+   *  session that is not open), else the Settings command's. Bounded like a start, so a call that hangs cannot hold
+   *  main's history guards for ever; a lost connection is told, the lease given back. */
+  async function onHistoryLease(sessionId, command, work) {
     const open = [...shared.handles].find((h) => h.sessionId === sessionId && !h.exited);
+    const own = typeof command?.command === "string" && command.command ? command : null;
     const deadline = Date.now() + startTimeoutMs; // the lease and the calls together (main's delete guard waits for it)
-    const held = await bounded(lease(open?._command ?? settingsCommand()), deadline, START_TIMEOUT_TEXT, (l) => l.release());
+    const held = await bounded(lease(open?._command ?? own ?? settingsCommand()), deadline, START_TIMEOUT_TEXT, (l) => l.release());
     try {
       return await bounded(Promise.resolve().then(() => work(held.client)), deadline, START_TIMEOUT_TEXT);
     } catch (e) {
@@ -1133,9 +1135,9 @@ export function createSdkBackend({
     },
 
     /** What a cut at `target` would remove, for the confirm dialog: { removedUserMessages, removedEvents }. Read-only;
-     *  throws for a target that is not in the history. */
-    countFrom(sessionId, target) {
-      return onHistoryLease(sessionId, async (client) => {
+     *  throws for a target that is not in the history. `command`: the session's own (see onHistoryLease). */
+    countFrom(sessionId, target, { command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
         const { cut } = await cutOf(client, sessionId, target, cutRetryMs);
         return { removedUserMessages: cut.removedUserMessages, removedEvents: cut.removedEvents };
       });
@@ -1144,9 +1146,10 @@ export function createSdkBackend({
     /** A copy of the history before the cut at `target`, as a new session named "Fork of <title>" (design 7): { sessionId,
      *  cwd, name, prefill }. The runtime copies the files; the source stays as it is. `cwd` and `name` are what main
      *  knows of the source (its folder, the title it shows); without them the folder of the stored session.start and
-     *  the title of Copilot's list are taken, and "session" when there is none (as history.mjs names such a fork). */
-    fork(sessionId, target, { cwd = null, name = null } = {}) {
-      return onHistoryLease(sessionId, async (client) => {
+     *  the title of Copilot's list are taken, and "session" when there is none (as history.mjs names such a fork).
+     *  `command`: the session's own, whose runtime makes the fork when the session is not open (onHistoryLease). */
+    fork(sessionId, target, { cwd = null, name = null, command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
         const { cut, events } = await cutOf(client, sessionId, target, cutRetryMs);
         let title = nonEmpty(name);
         if (!title) {
@@ -1163,9 +1166,10 @@ export function createSdkBackend({
 
     /** Removes the session for good (design 7): Copilot removes its folder and its rows of session-store.db. Main has
      *  closed an open handle first. { leftover: null, store: {} }: today's shape, with nothing left behind. A delete
-     *  that fails for a session Copilot no longer lists counts as done, as a session without a folder did. */
-    delete(sessionId) {
-      return onHistoryLease(sessionId, async (client) => {
+     *  that fails for a session Copilot no longer lists counts as done, as a session without a folder did. `command`:
+     *  the session's own, whose runtime deletes it (main closed it, so no handle names it; onHistoryLease). */
+    delete(sessionId, { command = null } = {}) {
+      return onHistoryLease(sessionId, command, async (client) => {
         try {
           await client.deleteSession(sessionId);
         } catch (e) {

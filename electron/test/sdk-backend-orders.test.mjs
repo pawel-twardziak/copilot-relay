@@ -736,3 +736,25 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`]);
   assert.equal(await second, "cancelled");
 });
+
+test("a session with its own command, closed, is counted, forked and deleted on that command's runtime; an open one on its handle's", async (t) => {
+  const s = setup(t);
+  const acquired = [];
+  s.rt.impl.acquire = async (command) => void acquired.push(command); // the command's text: one runtime per text
+  const own = { command: "own-copilot", source: "session" };
+  const target = { ordinal: 1, text: "x", where: "beforeUser" };
+  const { handle } = await created(t, s, { command: own });
+  const id = handle.sessionId;
+  // open here: the runtime the handle runs on, whatever main passes
+  await s.backend.countFrom(id, target, { command: { command: "other-copilot", source: "session" } });
+  // main closed it: the command it passes, the one an open of the session would start
+  await handle.close();
+  await s.backend.countFrom(id, target, { command: own });
+  assert.equal((await s.backend.fork(id, target, { cwd: null, name: "x", command: own })).sessionId, "forked");
+  assert.deepEqual(await s.backend.delete(id, { command: own }), { leftover: null, store: {} });
+  // no command, or one without its text: the Settings command
+  await s.backend.delete("s9");
+  await s.backend.delete("s9", { command: { command: "", source: "session" } });
+  assert.deepEqual(acquired, ["own-copilot", "own-copilot", "own-copilot", "own-copilot", "own-copilot", "copilot", "copilot"]);
+  assert.ok(s.rt.leases.every((l) => l.released > 0), "every lease given back");
+});

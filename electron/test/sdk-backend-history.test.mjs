@@ -215,8 +215,17 @@ test("a history call holds the open session's own runtime, else the Settings com
   await handle.close();
   await s.backend.countFrom(sessionId, at(2, "second"));
   await s.backend.delete(fork.sessionId);
-  assert.equal(asked, 2, "not open: the Settings command");
+  assert.equal(asked, 2, "not open, no command from main: the Settings command");
   assert.deepEqual(started(), [true, false]);
+
+  // not open, with the session's own command from main (commandFor): that command's runtime
+  const again = await s.backend.fork(sessionId, at(2, "second"), { cwd, name: "y", command: own });
+  await s.backend.delete(again.sessionId, { command: own });
+  await s.backend.delete(sessionId, { command: own });
+  assert.equal(asked, 2, "the Settings command was not asked");
+  assert.deepEqual(started().slice(0, 2), [true, false]);
+  assert.ok(started().slice(2).every(Boolean), `started again with --own only: ${started()}`);
+  assert.equal((await s.backend.listSessions()).sessions.some((e) => [sessionId, again.sessionId].includes(e.sessionId)), false, "both deleted");
   assert.ok(s.leases.every((l) => l.released));
 });
 

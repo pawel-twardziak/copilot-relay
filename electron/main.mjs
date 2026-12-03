@@ -1486,8 +1486,9 @@ async function refuseWhilePrompting(sessionId) {
   if (turnRunning(open.get(sessionId))) throw new Error("Wait until Copilot finishes this turn.");
 }
 
-// how many messages a delete would remove, for the confirm dialog
-handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target)));
+// how many messages a delete would remove, for the confirm dialog. `command`: the SDK backend reads a session that is
+// not open on its own command's runtime, the one an open would start (ACP's ignores it)
+handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target), { command: commandFor(sessionId) }));
 
 /** Close a session's process and wait until it is gone: until then the agent may still write to its files, and
  *  could recreate a deleted session dir. One that does not exit is "lingering" (backend.lingering) and this throws. */
@@ -1521,9 +1522,10 @@ handle("sessions:fork", async (sessionId, target) => {
   target = cutTarget(target);
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
-  // the SDK backend's is a promise; it names the fork after the title the window shows and takes the source's folder
+  // the SDK backend's is a promise; it names the fork after the title the window shows, takes the source's folder,
+  // and forks a session that is not open on its own command's runtime (ACP's ignores the options)
   const source = open.get(sessionId);
-  const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null });
+  const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null, command: commandFor(sessionId) });
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   keeperOptOut.copy(sessionId, res.sessionId);
@@ -1606,8 +1608,9 @@ handle("sessions:delete", async (sessionId) => {
     } catch (err) {
       return { stuck: err.message }; // the window must not reopen it while the old process lives
     }
-    // a session that never wrote its dir (or is already gone) just has its store rows removed
-    const res = await backend.delete(sessionId);
+    // a session that never wrote its dir (or is already gone) just has its store rows removed. The SDK backend deletes
+    // on the session's own command's runtime: the handle that named it is closed (ACP's ignores the option)
+    const res = await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
     pendingForwards.drop(sessionId);

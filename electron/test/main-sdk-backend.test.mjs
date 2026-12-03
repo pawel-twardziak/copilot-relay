@@ -52,6 +52,15 @@ test("a delete cancels a running turn, also one the app did not start, closes th
   assert.match(body('handle("sessions:cancel"'), /\{\n\s+cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
 });
 
+test("a fork, a delete and a count of a session that is not open run on its own command's runtime", () => {
+  assert.match(body('handle("sessions:delete"'), /await backend\.delete\(sessionId, \{ command: commandFor\(sessionId\) \}\);/);
+  assert.match(body('handle("sessions:fork"'), /await backend\.fork\(sessionId, target, \{ [^}]*command: commandFor\(sessionId\) \}\);/);
+  assert.match(main, /handle\("sessions:countFrom", async \(sessionId, target\) => backend\.countFrom\(sessionId, cutTarget\(target\), \{ command: commandFor\(sessionId\) \}\)\);/);
+  // the command store is cleaned only after the backend's delete, which reads it through commandFor
+  const del = body('handle("sessions:delete"');
+  assert.ok(del.indexOf("await backend.delete(") < del.indexOf("commands.delete(sessionId)"));
+});
+
 test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
   // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
@@ -69,7 +78,7 @@ test("a truncate of an open SDK session runs on its handle, which closes itself;
 test("a fork is named after the title the window shows, and gets the source's folder", () => {
   assert.match(main, /if \(u\?\.sessionUpdate === "session_info_update" && u\.title\) entry\.title = u\.title;/);
   const fork = body('handle("sessions:fork"');
-  assert.match(fork, /const source = open\.get\(sessionId\);\n\s+const res = await backend\.fork\(sessionId, target, \{ cwd: source\?\.cwd \?\? null, name: source\?\.title \?\? null \}\);/);
+  assert.match(fork, /const source = open\.get\(sessionId\);\n\s+const res = await backend\.fork\(sessionId, target, \{ cwd: source\?\.cwd \?\? null, name: source\?\.title \?\? null, /);
 });
 
 test("the context tier: the handle reads main's stored tier, the Context select shows its live tier, a live set that turns into a reopen is refused", () => {
