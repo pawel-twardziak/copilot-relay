@@ -5,13 +5,26 @@
 // allow (the limits are named where they apply). A { perm: toolCall } step becomes a permission.requested of the
 // matching kind (design section 5).
 //
-// An event here is { type, data, agentId?, ephemeral? }; the runtime adds id, timestamp and parentId. Nothing here
-// does I/O: the converter only keeps what the next steps need (the tools seen and the message being streamed).
+// An event here is { type, data, agentId?, ephemeral? }; the runtime adds id, timestamp and parentId, and the turn
+// fields of root events (turnId, interactionId, originatingMessageId). Nothing here does I/O: the converter only keeps
+// what the next steps need (the tools and sub-agents seen, the message and the thought being streamed).
+//
+// Shapes follow the recordings in fixtures/sdk/events (named where they matter):
+// - every tool call is announced by an assistant.message whose toolRequests name it: the message being streamed, or
+//   an empty one (mcp, subagents, tools-edit-claude). The real runtime puts the calls of one model answer in one
+//   message; here each call that follows no text gets its own empty message (a known difference).
+// - a thought rides on the message after it as reasoningText, and assistant.reasoning (ephemeral) follows that
+//   message (tools-edit-claude 74-75, queue 191-193); a thought that nothing follows gets an empty message.
+// - a sub-agent's events are framed as in fixture subagents (61-95): subagent.started, its own user.message with the
+//   task's prompt, its turns, then assistant.turn_end and subagent.completed before the task's completion. A turn
+//   ends after a tool round, and the next content opens the next turn (subagents 84-85).
 
 const OWNER_KEY = "github.com/copilot";
 const ownerOf = (u) => u?._meta?.[OWNER_KEY]?.agentId ?? null;
 const lastWord = (text) => String(text ?? "").trim().split(/\s+/).at(-1) ?? "";
 const slash = (p) => String(p).replaceAll("\\", "/");
+const isTask = (input) => Boolean(input && typeof input === "object" && "agent_type" in input && "prompt" in input);
+const BACKGROUND_ID = /agent_id: ([\w-]+)/;
 
 /** The text of a tool update's content items and raw output, as the runtime puts it in `result.content`. */
 function resultText(u) {
@@ -22,8 +35,9 @@ function resultText(u) {
 }
 
 /** A `diff --git` text for one diff item, in the runtime's layout (fixture tools-edit): the paths with forward
- *  slashes, /dev/null for a file that did not exist, then one hunk of the removed and the added lines. */
-function gitDiff({ path: file, oldText, newText }) {
+ *  slashes, /dev/null for a file that did not exist, then one hunk of the removed and the added lines. `marker` adds
+ *  the copilot:whole-file-v1 line a write permission's diff has (design section 5 strips it). */
+function gitDiff({ path: file, oldText, newText }, marker = false) {
   const name = slash(file);
   const lines = (t) => (t ? t.replace(/\n$/, "").split("\n") : []);
   const removed = lines(oldText);
@@ -37,6 +51,7 @@ function gitDiff({ path: file, oldText, newText }) {
     "index 0000000..0000000 100644",
     `--- ${from}`,
     `+++ ${to}`,
+    ...(marker ? ["copilot:whole-file-v1"] : []),
     `@@ -1,${removed.length} +1,${added.length} @@`,
     ...removed.map((l) => `-${l}`),
     ...added.map((l) => `+${l}`),
@@ -54,6 +69,12 @@ function patchText(kind, paths) {
   return ["*** Begin Patch", ...lines, "*** End Patch", ""].join("\n");
 }
 
+/** The MCP fields of a tool of the app's relay server, as the runtime gives them (fixture mcp, line 46): the server
+ *  came from the session options, so its config source is "user" (design section 5). */
+export function relayToolFields(tool) {
+  return { toolTitle: tool, mcpServerName: "relay", mcpConfigServerName: "relay", mcpTransport: "http", mcpConfigSource: "user", mcpToolName: tool };
+}
+
 /**
  * The tool a tool_call update stands for: the tool name, arguments and the other start fields the translator reads
  * (design 3.2, the tool table read backwards). rawInput is always passed on as the arguments when present, as the
@@ -63,11 +84,9 @@ export function toolOf(u) {
   const input = u.rawInput;
   const title = u.title ?? "";
   const paths = (u.locations ?? []).map((l) => l.path).filter(Boolean);
-  if (input && typeof input === "object" && "agent_type" in input && "prompt" in input) return { toolName: "task", arguments: input };
-  if (title.startsWith("relay-")) {
-    // an MCP tool's name already is <server>-<tool> (design 3.2, [run])
-    return { toolName: title, toolTitle: title.slice("relay-".length), arguments: input ?? {}, mcpServerName: "relay", mcpToolName: title.slice("relay-".length) };
-  }
+  if (isTask(input)) return { toolName: "task", arguments: input };
+  // an MCP tool's name already is <server>-<tool> (design 3.2, [run])
+  if (title.startsWith("relay-")) return { toolName: title, arguments: input ?? {}, ...relayToolFields(title.slice("relay-".length)) };
   switch (u.kind) {
     case "execute":
       // the translator titles a shell tool by its command; a call without rawInput gets its title as the command
@@ -96,6 +115,13 @@ export function toolOf(u) {
   }
 }
 
+/** The toolRequests entry of a tool's start fields (fixture mcp, line 45). */
+function toolRequest(toolCallId, tool) {
+  const { toolName, arguments: args, ...rest } = tool;
+  const mcp = rest.mcpServerName ? { mcpServerName: rest.mcpServerName, mcpToolName: rest.mcpToolName } : {};
+  return { toolCallId, name: toolName, arguments: args, type: "function", ...(rest.toolTitle ? { toolTitle: rest.toolTitle } : {}), ...mcp };
+}
+
 /** The permission.requested data of a { perm: toolCall } step (design section 5 read backwards; shapes of the
  *  fixtures permission-shell, tools-edit and mcp). */
 export function permissionData(toolCall, requestId) {
@@ -112,18 +138,25 @@ export function permissionData(toolCall, requestId) {
   } else if (toolCall.kind === "execute") {
     const command = typeof input?.command === "string" ? input.command : title;
     const identifier = command.trim().split(/\s+/)[0] ?? "";
+    // the intention is the model's own words (fixture permission-shell); a description, else made from the command
+    const intention = typeof input?.description === "string" ? input.description : `Run ${command}`;
     permissionRequest = {
-      kind: "shell", toolCallId, fullCommandText: command, intention: title, commands: [{ identifier, readOnly: false }],
-      possiblePaths: [], possibleUrls: [], hasWriteFileRedirection: false, canOfferSessionApproval: true,
+      kind: "shell", toolCallId, fullCommandText: command, shellType: "bash", intention, commands: [{ identifier, readOnly: false, allowMatchIdentifier: null }],
+      hasParseErrors: false, possiblePaths: [], canOfferSessionApproval: true, hasWriteFileRedirection: false, possibleUrls: [],
     };
-    promptRequest = { kind: "commands", fullCommandText: command, intention: title, commandIdentifiers: [identifier], canOfferSessionApproval: true, toolCallId };
+    promptRequest = { kind: "commands", fullCommandText: command, intention, commandIdentifiers: [identifier], canOfferSessionApproval: true, toolCallId };
   } else if (toolCall.kind === "edit" || toolCall.kind === "delete" || toolCall.kind === "move") {
     const diffs = (toolCall.content ?? []).filter((c) => c?.type === "diff");
     const intention = toolCall.kind === "delete" ? "Delete file" : diffs[0] && editKind(diffs[0]) === "create" ? "Create file" : "Update file";
-    permissionRequest = { kind: "write", toolCallId, intention, fileName: diffs[0]?.path ?? path0, diff: diffs.map(gitDiff).join(""), canOfferSessionApproval: true };
+    const newFileContents = diffs[0]?.newText;
+    permissionRequest = {
+      kind: "write", toolCallId, intention, fileName: diffs[0]?.path ?? path0, diff: diffs.map((d) => gitDiff(d, true)).join(""),
+      ...(newFileContents != null ? { newFileContents } : {}), canOfferSessionApproval: true,
+      fileEdits: diffs.map((d) => ({ ...(d.oldText ? { before: { path: d.path, content: d.oldText } } : {}), after: { path: d.path, content: d.newText ?? "" } })),
+    };
     promptRequest = { ...permissionRequest };
   } else if (toolCall.kind === "read") {
-    permissionRequest = { kind: "read", toolCallId, intention: title, path: path0 };
+    permissionRequest = { kind: "read", toolCallId, intention: `Read file: ${path0}`, path: path0 };
     promptRequest = { ...permissionRequest };
   } else if (toolCall.kind === "fetch") {
     permissionRequest = { kind: "url", toolCallId, intention: title, url: input?.url ?? title };
@@ -149,10 +182,15 @@ export function completedResult(decision) {
       return { kind: "denied-interactively-by-user", ...(decision.feedback ? { feedback: decision.feedback } : {}) };
     case "user-not-available":
       return { kind: "denied-no-approval-rule-and-could-not-request-from-user" };
+    case "cancelled":
+      return { kind: "cancelled", ...(decision.reason ? { reason: decision.reason } : {}) }; // [run] spec2.log F
     default:
       return { kind: "approved" };
   }
 }
+
+/** Whether a decision lets the tool run. */
+export const approves = (decision) => String(decision?.kind ?? "").startsWith("approve");
 
 /** The to-do rows (plan.readSqlTodos) a plan update stands for: the translator maps a row's title and status back
  *  (design 3.4). */
@@ -181,7 +219,7 @@ export function configEvents(before, after) {
     const was = current(before, option.id);
     const now = option.currentValue;
     if (was === now) continue;
-    if (option.id === "model") events.push({ type: "session.model_change", data: { previousModel: was ?? null, newModel: now, source: "sdk" } });
+    if (option.id === "model") events.push({ type: "session.model_change", data: { source: "sdk", previousModel: was ?? null, newModel: now } });
     else if (option.id === "mode") events.push({ type: "session.mode_changed", data: { previousMode: was, newMode: now } });
     else if (option.id === "agent") events.push(agentEvent(option, now));
     else if (option.id === "allow_all") events.push({ type: "session.permissions_changed", data: { previousMode: PERMISSION_MODES[was] ?? "manual", mode: PERMISSION_MODES[now] ?? "manual" } });
@@ -201,89 +239,187 @@ export function agentEvent(option, value, tools) {
 
 /**
  * A converter for one session's steps. convert(update) returns the events of a { u } step; permission(toolCall,
- * requestId) the permission.requested event of a { perm } step; flush() the events that close a message being
- * streamed (call it before anything that is not a step of this converter: a turn's end, a permission request, an
- * event of an { e } step). It throws on an update it cannot express as SDK events.
+ * requestId) the permission.requested event of a { perm } step; flush() the events that close the message or thought
+ * being streamed (call it before anything that is not a step of this converter: a turn's end, a permission request,
+ * an event of an { e } step); discard() forgets them instead (a Stop or an interrupt: the runtime stores no partial
+ * message, fixtures abort and interrupt-queued). It throws on an update it cannot express as SDK events.
  *
  * newId: ids for messages the scenario did not name.
  */
 export function createConverter({ newId = () => globalThis.crypto.randomUUID() } = {}) {
-  const tools = new Map(); // toolCallId -> { agentId, kind, toolName, completed }
-  let open = null; // the message being streamed: { kind: "message" | "reasoning", id, agentId, text }
+  const tools = new Map(); // toolCallId -> { agentId, toolName, completed, task: rawInput of a task, agent: its agentId }
+  const agents = new Map(); // agentId -> { taskId, opened, finished, turnId, toolRound, interactionId }
+  let open = null; // the message being streamed: { id, agentId, text, reasoning }
+  let thought = null; // a thought that waits for its message: { id, agentId, text }
 
   const envelope = (event, agentId) => (agentId ? { ...event, agentId } : event);
 
-  function flush() {
-    if (!open) return [];
-    const { kind, id, agentId, text } = open;
+  function messageEvents({ id, agentId, text, reasoning }, requests = []) {
+    const out = [envelope({ type: "assistant.message", data: { messageId: id, content: text, toolRequests: requests, ...(reasoning ? { reasoningText: reasoning.text } : {}) } }, agentId)];
+    if (reasoning) out.push(envelope({ type: "assistant.reasoning", data: { reasoningId: reasoning.id, content: reasoning.text }, ephemeral: true }, agentId));
+    return out;
+  }
+
+  /** Closes what is being streamed: the open message (with the tool requests that end it), and a thought nothing
+   *  took (an empty message carries it, or the tool requests' message). */
+  function flush(requests = []) {
+    const out = [];
+    if (open) {
+      out.push(...messageEvents(open, requests));
+      requests = [];
+      open = null;
+    }
+    if (thought || requests.length) {
+      const agentId = thought?.agentId ?? null;
+      out.push(...messageEvents({ id: newId(), agentId, text: "", reasoning: thought }, requests));
+      thought = null;
+    }
+    return out;
+  }
+  function discard() {
     open = null;
-    if (kind === "message") return [envelope({ type: "assistant.message", data: { messageId: id, content: text, toolRequests: [] } }, agentId)];
-    // assistant.reasoning is ephemeral, so a stored history has no thought of its own; the runtime keeps one as the
-    // reasoningText of a message, which the translator replays as a thought (design 3.1). An empty message that only
-    // carries it is a guess at what the runtime stores for a thought before a tool call.
+    thought = null;
+  }
+
+  /** The sub-agent of an owned event: started when first seen (a sync task that is open and has none yet), its own
+   *  user.message and first turn; a new turn after a tool round. */
+  function agentTurn(agentId) {
+    if (!agentId) return [];
+    let agent = agents.get(agentId);
+    const out = [];
+    if (!agent) {
+      const taskId = [...tools].find(([, t]) => t.task && !t.completed && !t.agent && t.task.mode !== "background")?.[0] ?? null;
+      agent = { taskId, opened: false, finished: false, turnId: 0, toolRound: false, interactionId: newId() };
+      agents.set(agentId, agent);
+      if (taskId) {
+        tools.get(taskId).agent = agentId;
+        out.push(started(agentId, taskId, "sync"));
+      }
+      // an agent no task started (panel-scenario, prompt 3): its events come without the frame
+    }
+    if (!agent.taskId) return out;
+    const parentToolCallId = agent.taskId;
+    if (!agent.opened) {
+      agent.opened = true;
+      const prompt = tools.get(agent.taskId)?.task?.prompt ?? "";
+      out.push(envelope({ type: "user.message", data: { content: prompt, messageId: newId(), interactionId: agent.interactionId } }, agentId));
+      out.push(envelope({ type: "assistant.turn_start", data: { turnId: "0", interactionId: agent.interactionId, agentMode: "interactive", parentToolCallId } }, agentId));
+    } else if (agent.toolRound) {
+      agent.toolRound = false;
+      out.push(envelope({ type: "assistant.turn_end", data: { turnId: String(agent.turnId), parentToolCallId } }, agentId));
+      agent.turnId++;
+      out.push(envelope({ type: "assistant.turn_start", data: { turnId: String(agent.turnId), interactionId: agent.interactionId, agentMode: "interactive", parentToolCallId } }, agentId));
+    }
+    return out;
+  }
+  function started(agentId, taskId, executionMode) {
+    const task = tools.get(taskId)?.task ?? {};
+    return envelope({ type: "subagent.started", data: { toolCallId: taskId, agentName: task.agent_type ?? "", agentDisplayName: task.description ?? task.name ?? "", agentDescription: task.description ?? "", executionMode } }, agentId);
+  }
+  /** The end of a sync sub-agent, before its task completes: its turn's end and subagent.completed. */
+  function agentEnd(taskId) {
+    const agentId = tools.get(taskId)?.agent;
+    const agent = agentId && agents.get(agentId);
+    if (!agent || agent.finished || tools.get(taskId).task.mode === "background") return [];
+    agent.finished = true;
+    const task = tools.get(taskId).task;
     return [
-      envelope({ type: "assistant.reasoning", data: { reasoningId: id, content: text }, ephemeral: true }, agentId),
-      envelope({ type: "assistant.message", data: { messageId: `${id}-reasoning`, content: "", toolRequests: [], reasoningText: text } }, agentId),
+      ...(agent.opened ? [envelope({ type: "assistant.turn_end", data: { turnId: String(agent.turnId), parentToolCallId: taskId } }, agentId)] : []),
+      envelope({ type: "subagent.completed", data: { toolCallId: taskId, agentName: task.agent_type ?? "", agentDisplayName: task.description ?? task.name ?? "" } }, agentId),
     ];
   }
 
   function text(kind, u) {
     const agentId = ownerOf(u);
     const chunk = u.content?.type === "text" ? u.content.text : "";
-    if (kind === "message" && !u.messageId && agentId && chunk.startsWith("Error:")) {
-      // an owned chunk without a message id that starts with "Error:" marks a failed sub-agent (design 1, 3.3): the
-      // runtime says so with subagent.failed; which task it ran for is not in the update, so the last task that
-      // completed is named (the translator wants a completed task)
-      const task = [...tools].reverse().find(([, t]) => t.toolName === "task" && t.completed)?.[0] ?? "";
-      return [...flush(), envelope({ type: "subagent.failed", data: { toolCallId: task, agentName: "", error: chunk.replace(/^Error:\s*/, "") } }, agentId)];
-    }
+    if (kind === "message" && !u.messageId && agentId && chunk.startsWith("Error:")) return failed(agentId, chunk.replace(/^Error:\s*/, ""));
     const id = u.messageId ?? newId();
     const events = [];
-    if (!open || open.kind !== kind || open.id !== id || open.agentId !== agentId) {
-      events.push(...flush());
-      open = { kind, id, agentId, text: "" };
+    if ((open && open.agentId !== agentId) || (thought && thought.agentId !== agentId)) events.push(...flush());
+    events.push(...agentTurn(agentId));
+    if (kind === "reasoning") {
+      // a thought after text: that text's message is complete, the thought goes with the next one
+      if (open) events.push(...flush());
+      if (thought && thought.id !== id) events.push(...flush());
+      thought ??= { id, agentId, text: "" };
+      thought.text += chunk;
+      events.push(envelope({ type: "assistant.reasoning_delta", data: { reasoningId: id, deltaContent: chunk }, ephemeral: true }, agentId));
+      return events;
+    }
+    if (open && open.id !== id) events.push(...flush());
+    if (!open) {
+      open = { id, agentId, text: "", reasoning: thought };
+      thought = null;
+      events.push(envelope({ type: "assistant.message_start", data: { messageId: id }, ephemeral: true }, agentId));
     }
     open.text += chunk;
-    const delta = kind === "message"
-      ? { type: "assistant.message_delta", data: { messageId: id, deltaContent: chunk }, ephemeral: true }
-      : { type: "assistant.reasoning_delta", data: { reasoningId: id, deltaContent: chunk }, ephemeral: true };
-    events.push(envelope(delta, agentId));
+    events.push(envelope({ type: "assistant.message_delta", data: { messageId: id, deltaContent: chunk }, ephemeral: true }, agentId));
     return events;
+  }
+
+  /** An owned "Error:" chunk: the sub-agent failed (design 1, 3.3). Its task is the one it was started for; an agent
+   *  without one cannot say which task failed. Fixture subagents-failed: the agent's turn ends, its session.error,
+   *  then subagent.failed. */
+  function failed(agentId, error) {
+    const agent = agents.get(agentId);
+    if (!agent?.taskId) throw new Error(`from-update: a failed sub-agent (${agentId}) with no task it was started for`);
+    agent.finished = true;
+    const task = tools.get(agent.taskId)?.task ?? {};
+    return [
+      ...flush(),
+      ...(agent.opened ? [envelope({ type: "assistant.turn_end", data: { turnId: String(agent.turnId), parentToolCallId: agent.taskId } }, agentId)] : []),
+      envelope({ type: "session.error", data: { errorType: "query", message: `Execution failed: ${error}` } }, agentId),
+      envelope({ type: "subagent.failed", data: { toolCallId: agent.taskId, agentName: task.agent_type ?? "", agentDisplayName: task.description ?? task.name ?? "", error } }, agentId),
+    ];
   }
 
   function complete(u, agentId) {
     const known = tools.get(u.toolCallId);
     if (known) known.completed = true;
+    if (agentId && agents.get(agentId)) agents.get(agentId).toolRound = true;
+    const before = known?.task ? agentEnd(u.toolCallId) : [];
     if (u.status === "failed") {
       const message = typeof u.rawOutput?.message === "string" ? u.rawOutput.message : resultText(u) || "failed";
       const error = { message, ...(u.rawOutput?.code != null ? { code: u.rawOutput.code } : {}) };
-      return envelope({ type: "tool.execution_complete", data: { toolCallId: u.toolCallId, success: false, error } }, agentId);
+      return [...before, envelope({ type: "tool.execution_complete", data: { toolCallId: u.toolCallId, success: false, error } }, agentId)];
     }
     const diffs = (u.content ?? []).filter((c) => c?.type === "diff");
-    const data = { toolCallId: u.toolCallId, success: true, result: { content: resultText(u) } };
+    const content = resultText(u);
+    const data = { toolCallId: u.toolCallId, success: true, result: { content } };
     if (diffs.length) {
       // the paths of an edit come from fileEdits at completion, the diff from detailedContent (design 3.2)
       data.fileEdits = diffs.map((d) => ({ path: d.path, kind: editKind(d) }));
-      data.result.detailedContent = diffs.map(gitDiff).join("");
+      data.result.detailedContent = diffs.map((d) => gitDiff(d)).join("");
       if (!data.result.content) data.result.content = `Modified ${diffs.length} file(s): ${diffs.map((d) => d.path).join(", ")}`;
     }
-    return envelope({ type: "tool.execution_complete", data }, agentId);
+    // a background task names its sub-agent in its result: the sub-agent starts as the task completes (design 3.3)
+    const background = known?.task?.mode === "background" ? BACKGROUND_ID.exec(content)?.[1] : null;
+    if (background && !agents.has(background)) {
+      known.agent = background;
+      agents.set(background, { taskId: u.toolCallId, opened: false, finished: false, turnId: 0, toolRound: false, interactionId: newId() });
+      before.push(started(background, u.toolCallId, "background"));
+    }
+    return [...before, envelope({ type: "tool.execution_complete", data }, agentId)];
   }
 
   function toolCall(u) {
     const agentId = ownerOf(u);
     const tool = toolOf(u);
-    tools.set(u.toolCallId, { agentId, kind: u.kind, toolName: tool.toolName, completed: false });
-    const events = [envelope({ type: "tool.execution_start", data: { toolCallId: u.toolCallId, ...tool } }, agentId)];
+    const events = [];
+    if ((open && open.agentId !== agentId) || (thought && thought.agentId !== agentId)) events.push(...flush());
+    events.push(...agentTurn(agentId));
+    events.push(...flush([toolRequest(u.toolCallId, tool)]));
+    tools.set(u.toolCallId, { agentId, toolName: tool.toolName, completed: false, task: isTask(u.rawInput) ? u.rawInput : null, agent: null });
+    events.push(envelope({ type: "tool.execution_start", data: { toolCallId: u.toolCallId, ...tool } }, agentId));
     if (u.status === "in_progress") events.push(envelope({ type: "tool.execution_progress", data: { toolCallId: u.toolCallId, progressMessage: "" }, ephemeral: true }, agentId));
-    if (u.status === "completed" || u.status === "failed") events.push(complete(u, agentId));
+    if (u.status === "completed" || u.status === "failed") events.push(...complete(u, agentId));
     return events;
   }
 
   function toolUpdate(u) {
     // a sub-agent's tool events all carry its agentId, also when the update does not repeat the owner
     const agentId = ownerOf(u) ?? tools.get(u.toolCallId)?.agentId ?? null;
-    if (u.status === "completed" || u.status === "failed") return [complete(u, agentId)];
+    if (u.status === "completed" || u.status === "failed") return [...flush(), ...complete(u, agentId)];
     if (u.status === "in_progress") return [envelope({ type: "tool.execution_progress", data: { toolCallId: u.toolCallId, progressMessage: "" }, ephemeral: true }, agentId)];
     throw new Error(`from-update: a tool_call_update without a new status has no SDK event (${JSON.stringify(u)})`);
   }
@@ -298,9 +434,9 @@ export function createConverter({ newId = () => globalThis.crypto.randomUUID() }
         // a message of the user that no prompt of the app sent (a turn the runtime queued itself)
         return [...flush(), { type: "user.message", data: { content: u.content?.text ?? "", messageId: newId(), delivery: "queued" } }];
       case "tool_call":
-        return [...flush(), ...toolCall(u)];
+        return toolCall(u);
       case "tool_call_update":
-        return [...flush(), ...toolUpdate(u)];
+        return toolUpdate(u);
       case "plan":
         // the plan comes from plan.readSqlTodos() after this event (design 3.4); the runtime stores todoRows(u)
         return [...flush(), { type: "session.todos_changed", data: {}, ephemeral: true }];
@@ -324,5 +460,18 @@ export function createConverter({ newId = () => globalThis.crypto.randomUUID() }
     return envelope({ type: "permission.requested", data: permissionData(toolCall, requestId) }, agentId);
   }
 
-  return { convert, permission, flush, ownerOf: (toolCallId) => tools.get(toolCallId)?.agentId ?? null };
+  /** Whether an update is root content that a model answer brings (a new turn after a tool round, design 3.5). */
+  const isRootContent = (u) => !ownerOf(u) && ["agent_message_chunk", "agent_thought_chunk", "tool_call"].includes(u?.sessionUpdate);
+
+  return {
+    convert, permission, flush: () => flush(), discard, isRootContent,
+    ownerOf: (toolCallId) => tools.get(toolCallId)?.agentId ?? null,
+    /** Starts a tool call the runtime makes itself (a relay tool): its announcing message and start event. */
+    startTool(toolCallId, tool) {
+      const events = flush([toolRequest(toolCallId, tool)]);
+      tools.set(toolCallId, { agentId: null, toolName: tool.toolName, completed: false, task: null, agent: null });
+      events.push({ type: "tool.execution_start", data: { toolCallId, ...tool } });
+      return events;
+    },
+  };
 }

@@ -1,29 +1,40 @@
 // A fake of @microsoft/copilot-sdk 2.0.1 for tests and the UI checks: the part of its surface the app uses, spoken to
 // the scripted runtime (scripted-runtime.mjs) over its TCP port, one JSON object per line. It has no dependency on the
-// real SDK. The app loads it instead of the real one when COPILOT_RELAY_SDK_MODULE names this file
-// (copilot-runtime.mjs, loadCopilotSdk).
+// real SDK. An unpackaged app loads it instead of the real one when COPILOT_RELAY_SDK_MODULE names this file
+// (main.mjs, copilot-runtime.mjs loadCopilotSdk).
 //
-// What it keeps of the real SDK (names and shapes from its .d.ts files):
+// What it keeps of the real SDK (names and shapes from its .d.ts files and dist/client.js, session.js):
 // - RuntimeConnection.forTcp(host, port, { connectionToken }); new CopilotClient({ mode, runtime }); start() sends
 //   `connect` with the token and checks the protocol version as the real start does (same error text).
-// - client.rpc.* and session.rpc.* forward any method path: client.rpc.sessions.list(p) is "sessions.list",
-//   session.rpc.model.switchTo(p) is "session.model.switchTo" with the session id added. The runtime answers what
-//   it has; anything else fails with code -32601 and "Unhandled method <name>".
+// - client.rpc and session.rpc have exactly the methods of the real SDK (rpc-paths.json, made from the installed
+//   SDK by make-rpc-paths.mjs): a path the real SDK does not have is undefined here too, so calling it throws the same
+//   TypeError. client.rpc throws "Client is not connected. Call start() first." before start(), as the real getter.
+//   The runtime answers what it has; a method it does not have fails with code -32601 and "Unhandled method <name>".
+//   The wire names only the class methods use (session.create, session.resume, session.getMessages, session.detach,
+//   session.delete, status.get, …) are not on rpc, as in the real SDK.
 // - A failed call rejects with an Error that has the runtime's `code` (as vscode-jsonrpc's ResponseError has).
 // - Messages from the runtime are handled one per macrotask, as vscode-jsonrpc does: the code that awaits an answer
 //   runs before the next event reaches a handler, so an answer and the events after it keep their order.
 // - Session events go to session.on(type, handler) and session.on(handler) (typed first), and to
 //   options.events.onEvent, which is registered before the session is created, so the events a create sends reach it.
+// - create and resume send the options as the real SDK does where the runtime reads them: permissions.request is
+//   whether a handler was given at create, and true at every resume (client.js: the resume compares the handler with
+//   the SDK's default, which a caller never passes); events.includeSubAgentStreamingEvents defaults to true. Other
+//   handlers (functions) are sent as true, the rest as given.
 // - permission.requested calls options.permissions.onRequest(request, { sessionId, promptRequest }) as the real
 //   session does; a result other than { kind: "no-result" } is sent with permissions.handlePendingPermissionRequest,
 //   a handler that throws answers user-not-available.
 // What it does not have: the other runtime connections (stdio, in-process), tools, hooks, canvases, sendAndWait,
-// workflows, lifecycle events (onLifecycle registers nothing: no run saw one for a lost runtime).
+// workflows, lifecycle events (onLifecycle registers nothing: no run saw one for a lost runtime), a session id made
+// by the SDK (the runtime picks it: scripted-<folder>), capabilities (always {}).
+import { readFileSync } from "node:fs";
 import net from "node:net";
 import { createInterface } from "node:readline";
 
 const MIN_PROTOCOL_VERSION = 4;
 const MAX_PROTOCOL_VERSION = 4;
+const RPC_PATHS = JSON.parse(readFileSync(new URL("./rpc-paths.json", import.meta.url), "utf8"));
+const HOLD_MS = 30_000; // events of a session nobody created on this client are dropped after this long
 
 export const RuntimeConnection = {
   forTcp: (host, port, opts = {}) => ({ kind: "tcp", host, port, ...(opts.connectionToken ? { connectionToken: opts.connectionToken } : {}) }),
@@ -36,21 +47,32 @@ function notHere(what) {
   throw new Error(`scripted SDK: ${what} is not supported; connect with RuntimeConnection.forTcp`);
 }
 
-/** A callable path: proxy.a.b(params) calls call("a.b", params). `then` is left out so that it is not a thenable. */
-function methodProxy(call, path) {
-  return new Proxy(function () {}, {
-    get: (_, key) => (typeof key === "string" && key !== "then" ? methodProxy(call, [...path, key]) : undefined),
-    apply: (_, __, [params]) => call(path.join("."), params),
-  });
+/** The rpc object: nested plain objects with a function at every path of `paths` (path -> wire name). */
+function rpcObject(paths, call) {
+  const root = {};
+  for (const [p, wire] of Object.entries(paths)) {
+    const keys = p.split(".");
+    let node = root;
+    for (const k of keys.slice(0, -1)) node = node[k] ??= {};
+    node[keys.at(-1)] = (params) => call(wire, params);
+  }
+  return root;
 }
 
-/** Options as they go to the runtime: functions (handlers) become true, so the runtime can record that one was
- *  given. */
-function toWire(value) {
-  if (typeof value === "function") return true;
-  if (Array.isArray(value)) return value.map(toWire);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, toWire(v)]));
-  return value;
+/** Options as the runtime gets them (see the header). */
+function wireOptions(options, { resume }) {
+  const asFlags = (value) => {
+    if (typeof value === "function") return true;
+    if (Array.isArray(value)) return value.map(asFlags);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, asFlags(v)]));
+    return value;
+  };
+  const { permissions, events, ...rest } = options;
+  return {
+    ...asFlags(rest),
+    permissions: asFlags({ request: resume ? true : Boolean(permissions?.onRequest), sandbox: permissions?.sandbox, mode: permissions?.mode }),
+    events: asFlags({ streaming: events?.streaming, includeSubAgentStreamingEvents: events?.includeSubAgentStreamingEvents ?? true }),
+  };
 }
 
 class Connection {
@@ -122,6 +144,7 @@ export class CopilotSession {
   #all = new Set();
   #permissionHandler;
   #disconnected = false;
+  #rpc = null;
 
   /** @internal made by CopilotClient */
   constructor(sessionId, call, { onRequest, onEvent, forget }) {
@@ -136,7 +159,8 @@ export class CopilotSession {
     return this.#id;
   }
   get rpc() {
-    return methodProxy((method, params) => this.#call(method, { ...params, sessionId: this.#id }), ["session"]);
+    this.#rpc ??= rpcObject(RPC_PATHS.session, (method, params) => this.#call(method, { ...params, sessionId: this.#id }));
+    return this.#rpc;
   }
   get capabilities() {
     return {};
@@ -147,11 +171,12 @@ export class CopilotSession {
 
   async send(options) {
     const o = typeof options === "string" ? { prompt: options } : options;
-    const params = toWire({
+    const params = {
       prompt: o.prompt, source: o.source, displayPrompt: o.displayPrompt, clientTurnId: o.clientTurnId, attachments: o.attachments,
       mode: o.mode, agentMode: o.agentMode, requestHeaders: o.requestHeaders,
-    });
-    return (await this.#call("session.send", { ...params, sessionId: this.#id })).messageId;
+    };
+    for (const k of Object.keys(params)) if (params[k] === undefined) delete params[k];
+    return (await this.#call("session.send", { sessionId: this.#id, ...params })).messageId;
   }
   async abort() {
     await this.#call("session.abort", { sessionId: this.#id });
@@ -220,8 +245,9 @@ export class CopilotClient {
   #starting = null;
   #stopped = false;
   #sessions = new Map(); // id -> CopilotSession
-  #held = new Map(); // events of a session that is still being created: id -> events
+  #held = new Map(); // events of a session whose create has not answered yet: id -> { events, timer }
   #models = null;
+  #rpc = null;
 
   constructor(options = {}) {
     this.options = options;
@@ -229,7 +255,9 @@ export class CopilotClient {
   }
 
   get rpc() {
-    return methodProxy((method, params) => this.#call(method, params), []);
+    if (!this.#conn) throw new Error("Client is not connected. Call start() first."); // client.js, the rpc getter
+    this.#rpc ??= rpcObject(RPC_PATHS.server, (method, params) => this.#call(method, params));
+    return this.#rpc;
   }
 
   start() {
@@ -291,9 +319,14 @@ export class CopilotClient {
   #event({ sessionId, event }) {
     const session = this.#sessions.get(sessionId);
     if (session) return session._dispatch(event);
-    // a session whose create has not been answered yet: its events wait for it
-    if (!this.#held.has(sessionId)) this.#held.set(sessionId, []);
-    this.#held.get(sessionId).push(event);
+    // a session whose create has not been answered yet: its events wait for it, for a while
+    let held = this.#held.get(sessionId);
+    if (!held) {
+      held = { events: [], timer: setTimeout(() => this.#held.delete(sessionId), HOLD_MS) };
+      held.timer.unref?.();
+      this.#held.set(sessionId, held);
+    }
+    held.events.push(event);
   }
 
   #session(id, options) {
@@ -321,6 +354,7 @@ export class CopilotClient {
     this.#conn?.close();
     this.#conn = null;
     this.#models = null;
+    this.#dropHeld();
     return errors;
   }
   async forceStop() {
@@ -328,6 +362,11 @@ export class CopilotClient {
     for (const session of [...this.#sessions.values()]) session._markDisconnected();
     this.#conn?.close();
     this.#conn = null;
+    this.#dropHeld();
+  }
+  #dropHeld() {
+    for (const { timer } of this.#held.values()) clearTimeout(timer);
+    this.#held.clear();
   }
 
   async ping(message) {
@@ -350,18 +389,21 @@ export class CopilotClient {
 
   async createSession(options = {}) {
     await this.#started();
-    const { sessionId } = await this.#call("session.create", toWire(options));
+    const { sessionId } = await this.#call("session.create", wireOptions(options, { resume: false }));
     const session = this.#session(sessionId, options);
-    const held = this.#held.get(sessionId) ?? [];
+    const held = this.#held.get(sessionId);
     this.#held.delete(sessionId);
-    for (const event of held) session._dispatch(event);
+    if (held) {
+      clearTimeout(held.timer);
+      for (const event of held.events) session._dispatch(event);
+    }
     return session;
   }
   async resumeSession(sessionId, options = {}) {
     await this.#started();
     const session = this.#session(sessionId, options); // the events of the resume reach its handlers
     try {
-      await this.#call("session.resume", { ...toWire(options), sessionId });
+      await this.#call("session.resume", { ...wireOptions(options, { resume: true }), sessionId });
     } catch (e) {
       session._markDisconnected();
       throw e;
@@ -377,7 +419,8 @@ export class CopilotClient {
   async listSessions(filter) {
     await this.#started();
     const { workingDirectory, ...rest } = filter ?? {};
-    const { sessions } = await this.#call("sessions.list", filter ? { filter: { ...rest, cwd: workingDirectory } } : {});
+    // the wire name of the class method is session.list (client.js); rpc.sessions.list is another method
+    const { sessions } = await this.#call("session.list", { filter: filter ? { ...rest, cwd: workingDirectory } : undefined });
     // as the real one: times as Date, and no `name` (design 4.1, [run])
     return sessions.map(({ name, startTime, modifiedTime, ...entry }) => ({ ...entry, startTime: new Date(startTime), modifiedTime: new Date(modifiedTime) }));
   }
