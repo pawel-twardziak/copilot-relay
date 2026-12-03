@@ -18,7 +18,7 @@ import { KEEPALIVE_MARKER } from "../../electron/cache-keeper.mjs";
 import { NOTE_MARK, fallbackNote } from "../../electron/relay-tools.mjs";
 import * as FB from "../../electron/test/fixtures/scenarios/fallback-scenario.mjs";
 import { gitIn } from "../../electron/test/git-helper.mjs";
-import { launch, until } from "./driver.mjs";
+import { AGENT_COMMAND, launch, until } from "./driver.mjs";
 
 /** copilot-env-managed: the relay variables of every start of the scripted agent ($SCRIPTED_ENV_FILE). */
 const ENV_FILE = path.join(os.tmpdir(), `ui-check-env-${process.pid}.jsonl`);
@@ -31,10 +31,23 @@ const SETTINGS_NOTE = "Changes here reach a running session the next time its Co
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FIXTURES = path.join(ROOT, "electron", "test", "fixtures", "acp");
 const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); // the scripted agent's scenarios
-const SCRIPTED_AGENT = path.join(FIXTURES, "scripted-agent.mjs"); // the command settings.json holds in a launch
+const SCRIPTED_AGENT = path.join(FIXTURES, "scripted-agent.mjs"); // on Linux the command settings.json holds (AGENT_COMMAND)
 const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
+
+// --- command lines a user types for a session (the app hands them to the system shell as written)
+const WIN = process.platform === "win32";
+/** The scripted agent with args (text) and the variables vars in its environment, in the system shell's syntax:
+ *  sh (`A='v' '…/scripted-agent.mjs' --tag x`), or cmd.exe (`set "A=v" && "…\node.exe" "…\scripted-agent.mjs" --tag
+ *  x`: cmd would hand the .mjs to its file association, see AGENT_COMMAND). */
+function agentLine(args, vars = {}) {
+  const set = Object.entries(vars).map(([k, v]) => (WIN ? `set "${k}=${v}" && ` : `${k}='${v}' `)).join("");
+  return `${set}${WIN ? AGENT_COMMAND : `'${SCRIPTED_AGENT}'`} ${args}`;
+}
+/** A line that starts the scripted agent (with the app's arguments) only while the file flag exists; otherwise it
+ *  exits at once with 1. */
+const agentIfFile = (flag) => (WIN ? `if not exist "${flag}" (exit 1) else ${AGENT_COMMAND}` : `sh -c 'test -f "$0" || exit 1; exec "$@"' '${flag}' '${SCRIPTED_AGENT}'`);
 
 let recording = false;
 /** run.mjs --record: the baseline checks write their file instead of comparing with it. */
@@ -329,25 +342,13 @@ async function stubEditCount(app) {
   assert.equal(ok, true, "startEdit calls api.countFrom once");
 }
 /** The pids of the scripted agents running in the launch's work folder, or in `work` (the session's Copilot
- *  processes). Only the agent itself (`node …/scripted-agent.mjs`) counts, not the shell that started it
- *  (`sh -c '…scripted-agent.mjs' …`). */
-function agentPids(app, work = path.join(app.dir, "work")) {
-  return readdirSync("/proc")
-    .filter((p) => /^\d+$/.test(p))
-    .filter((p) => {
-      try {
-        return readlinkSync(`/proc/${p}/cwd`) === work && readFileSync(`/proc/${p}/cmdline`, "utf8").split("\0")[1]?.endsWith("scripted-agent.mjs");
-      } catch {
-        return false; // gone, or not ours
-      }
-    })
-    .map(Number);
-}
+ *  processes): the agents themselves, not the shells that started them (driver.mjs: agentsIn). */
+const agentPids = (app, work) => app.agentsIn(work);
 /** A parent started with its own command (--tag parent) asks for a child; the card's command field, which starts
  *  with the parent's command, is set to a command with --tag <tag> (null: cleared) and the card is approved. */
 async function childFromCard(app, tag) {
   const argvFile = path.join(app.dir, "argv.jsonl");
-  const withTag = (t) => `SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag ${t}`;
+  const withTag = (t) => agentLine(`--tag ${t}`, { SCRIPTED_ARGV_FILE: argvFile });
   const typed = tag === null ? "" : withTag(tag);
   const lines = () => (existsSync(argvFile) ? readFileSync(argvFile, "utf8").split("\n").filter(Boolean) : []);
   const stored = () => JSON.parse(readFileSync(path.join(app.dir, "config", "copilot-relay-desktop", "session-commands.json"), "utf8"));
@@ -450,6 +451,9 @@ async function notesWritten(app, work) {
   const id = await app.newSession();
   await app.send("Write the notes.");
   await app.idle();
+  // the start point is taken in the background (git status, git rev-parse): the turn can be over before it is (seen
+  // with git on Windows)
+  await app.check(`api.changesList(${JSON.stringify(id)}).then((l) => l.repos.length === 1)`, "the start point to be recorded");
   // written after the turn: it did not exist at the start point
   writeFileSync(path.join(work, "notes.txt"), "hello\n");
   await app.check(`api.changesList(${JSON.stringify(id)}).then((l) => l.repos[0]?.files.some((f) => f.path === "notes.txt" && f.touched))`, "the edit to be recorded");
@@ -4055,7 +4059,9 @@ export const checks = [
       await app.ev(`document.querySelector("#prompt-ok").click()`);
       await app.check(`${D}.querySelector("#prompt-note").textContent.startsWith("Could not start the session:")`, "the start error in the dialog");
       const note = await app.ev(`${D}.querySelector("#prompt-note").textContent`);
-      assert.match(note, /The program was not found, or cannot be run\./);
+      // cmd.exe ends with an ordinary exit code for a program that is not there, so on Windows the app cannot tell it
+      // from a command that stopped by itself: its hint names both (copilot-command.mjs, stoppedHint)
+      assert.match(note, WIN ? /The command stopped \(see above\)\. Check that the program is installed/ : /The program was not found, or cannot be run\./);
       assert.match(note, /This is the command from Settings\./);
       assert.equal(await app.ev(`${D}.open`), true, "the dialog stays open");
       assert.equal(await app.ev(`${D}.querySelector(".pe-own").value`), "Keep me.");
@@ -4234,7 +4240,7 @@ export const checks = [
     broker: true,
     async run(app) {
       const argvFile = path.join(app.dir, "argv.jsonl");
-      const command = `SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag parent`;
+      const command = agentLine("--tag parent", { SCRIPTED_ARGV_FILE: argvFile });
       const lines = () => (existsSync(argvFile) ? readFileSync(argvFile, "utf8").split("\n").filter(Boolean) : []);
       const stored = () => JSON.parse(readFileSync(path.join(app.dir, "config", "copilot-relay-desktop", "session-commands.json"), "utf8"));
       const D = `document.querySelector("#prompt-dialog")`;
@@ -4365,7 +4371,7 @@ export const checks = [
     broker: true,
     async run(app) {
       const argvFile = path.join(app.dir, "argv.jsonl");
-      const command = `SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag parent`;
+      const command = agentLine("--tag parent", { SCRIPTED_ARGV_FILE: argvFile });
       const lines = () => (existsSync(argvFile) ? readFileSync(argvFile, "utf8").split("\n").filter(Boolean) : []);
       const D = `document.querySelector("#prompt-dialog")`;
       const card = (i) => `${V}.el.querySelectorAll(".perm.delegation")[${i}]`;
@@ -4650,14 +4656,14 @@ export const checks = [
       const lines = () => (existsSync(argvFile) ? readFileSync(argvFile, "utf8").split("\n").filter(Boolean) : []);
       await app.ev(`(window.__newSession = newSession(${JSON.stringify(work)}), true)`);
       await app.check(`${D}.open && !!${D}.querySelector(".pe-command")`, "the prompt dialog with the command field");
-      assert.equal(await app.ev(`${D}.querySelector(".pe-command").placeholder`), `Settings: ${SCRIPTED_AGENT}`);
-      await app.ev(`(() => { const t = ${D}.querySelector(".pe-command"); t.value = ${JSON.stringify(`SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag one`)}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      assert.equal(await app.ev(`${D}.querySelector(".pe-command").placeholder`), `Settings: ${AGENT_COMMAND}`);
+      await app.ev(`(() => { const t = ${D}.querySelector(".pe-command"); t.value = ${JSON.stringify(agentLine("--tag one", { SCRIPTED_ARGV_FILE: argvFile }))}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       await app.ev(`document.querySelector("#prompt-ok").click()`);
       await app.ev(`window.__newSession`, "newSession to return");
       await app.check(`views.has(${JSON.stringify(HISTORY_ID)})`, "the view");
       assert.equal(lines().at(-1), JSON.stringify(["--tag", "one", "--acp", "--stdio"]));
       const stored = JSON.parse(readFileSync(path.join(app.dir, "config", "copilot-relay-desktop", "session-commands.json"), "utf8"));
-      assert.equal(stored[HISTORY_ID], `SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag one`);
+      assert.equal(stored[HISTORY_ID], agentLine("--tag one", { SCRIPTED_ARGV_FILE: argvFile }));
     },
   },
   {
@@ -4672,12 +4678,12 @@ export const checks = [
       const D = `document.querySelector("#prompt-dialog")`;
       await app.ev(`(window.__newSession = newSession(${JSON.stringify(work)}), true)`);
       await app.check(`${D}.open && !!${D}.querySelector(".pe-command")`, "the prompt dialog");
-      await app.ev(`(() => { for (const [sel, text] of [[".pe-own", "Keep me."], [".pe-command", ${JSON.stringify(`'${SCRIPTED_AGENT}' --tag enter`)}]]) { const t = ${D}.querySelector(sel); t.value = text; t.dispatchEvent(new Event("input", { bubbles: true })); } ${D}.querySelector(".pe-command").focus(); })()`);
+      await app.ev(`(() => { for (const [sel, text] of [[".pe-own", "Keep me."], [".pe-command", ${JSON.stringify(agentLine("--tag enter"))}]]) { const t = ${D}.querySelector(sel); t.value = text; t.dispatchEvent(new Event("input", { bubbles: true })); } ${D}.querySelector(".pe-command").focus(); })()`);
       await app.pressEnter();
       await app.ev("new Promise((r) => setTimeout(r, 300))");
       assert.equal(await app.ev(`${D}.open`), true, "plain Enter leaves the dialog open");
       assert.equal(await app.ev(`${D}.querySelector(".pe-own").value`), "Keep me.");
-      assert.equal(await app.ev(`${D}.querySelector(".pe-command").value`), `'${SCRIPTED_AGENT}' --tag enter`);
+      assert.equal(await app.ev(`${D}.querySelector(".pe-command").value`), agentLine("--tag enter"));
       await app.pressEnter({ ctrl: true });
       await app.ev(`window.__newSession`, "newSession to return");
       await app.check(`!${D}.open && views.has(${JSON.stringify(HISTORY_ID)})`, "Ctrl+Enter to start the session");
@@ -4697,7 +4703,7 @@ export const checks = [
       const btn = `${V}.el.querySelector(".head .prompt-btn")`;
       const lines = () => (existsSync(argvFile) ? readFileSync(argvFile, "utf8").split("\n").filter(Boolean) : []);
       const set = (sel, text) => app.ev(`(() => { const t = ${D}.querySelector(${JSON.stringify(sel)}); t.value = ${JSON.stringify(text)}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
-      const command = `SCRIPTED_ARGV_FILE='${argvFile}' '${SCRIPTED_AGENT}' --tag two`;
+      const command = agentLine("--tag two", { SCRIPTED_ARGV_FILE: argvFile });
       await app.newSession();
       assert.equal(await app.ev(`${btn}.textContent`), "Setup");
       assert.equal(await app.ev(`${btn}.title`), SETUP_TITLE);
@@ -4705,7 +4711,7 @@ export const checks = [
       await app.check(`${D}.open && !!${D}.querySelector(".pe-command")`, "the Setup dialog");
       assert.ok((await app.ev(`${D}.querySelector("#prompt-title").textContent`)).startsWith("Setup: "));
       assert.equal(await app.ev(`${D}.querySelector(".pe-command").value`), "");
-      assert.equal(await app.ev(`${D}.querySelector(".pe-command").placeholder`), `Settings: ${SCRIPTED_AGENT}`);
+      assert.equal(await app.ev(`${D}.querySelector(".pe-command").placeholder`), `Settings: ${AGENT_COMMAND}`);
       assert.equal(await app.ev(`${D}.querySelector("label.pe-command-row > span").textContent`), "Copilot command");
       await set(".pe-command", command);
       await set(".pe-own", "Own text.");
@@ -4768,7 +4774,7 @@ export const checks = [
       const D = `document.querySelector("#prompt-dialog")`;
       const flag = path.join(app.dir, "agent-ok");
       // starts the scripted agent only while the flag file exists; otherwise it exits at once
-      const command = `sh -c 'test -f "$0" || exit 1; exec "$@"' '${flag}' '${SCRIPTED_AGENT}'`;
+      const command = agentIfFile(flag);
       await app.newSession();
       await app.ev(`${V}.el.querySelector(".head .prompt-btn").click()`);
       await app.check(`${D}.open && !!${D}.querySelector(".pe-command")`, "the Setup dialog");
@@ -4794,7 +4800,7 @@ export const checks = [
       const work = path.join(app.dir, "work");
       const storeFile = path.join(app.dir, "config", "copilot-relay-desktop", "session-commands.json");
       const stored = () => JSON.parse(readFileSync(storeFile, "utf8"));
-      const command = `'${SCRIPTED_AGENT}' --tag fork`;
+      const command = agentLine("--tag fork");
       await app.ev(`(window.__newSession = newSession(${JSON.stringify(work)}), true)`);
       await app.check(`${D}.open`, "the prompt dialog");
       await app.ev(`(() => { const t = ${D}.querySelector(".pe-command"); t.value = ${JSON.stringify(command)}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
