@@ -53,7 +53,7 @@ verified by anything yet (resolved in Phase 0).
 | A10 | 669-698 | `session/new`, early updates held until the answer, `configOptions` from the answer | `client.createSession(options)` **[probe]**; config options synthesized | 1.3b, 3.7, 3.12 |
 | A11 | 716-768 | `session/load`: history replayed as updates, `acp:replayed`, replay filter | `client.resumeSession` + `session.getEvents()` **[probe]** | 1.3b, 3.6, 3.8 |
 | A12 | 924-960, 976 | prompt as ACP content blocks; images as base64 blocks when `agentCapabilities.promptCapabilities.image` | `send({ prompt, attachments: [{ type: "blob", … }] })` **[probe]** | 1.3g, 3.9 |
-| A13 | 962-1003 | `session/prompt` resolves with `stopReason` | `session.send` + `session.idle` / abort / error | 1.3c, 3.5, 3.9 |
+| A13 | 962-1003 | `session/prompt` resolves with `stopReason` | `session.send` + `assistant.idle` or the next prompt's `user.message` / abort / error (design, section 3.5) | 1.3c, 3.5, 3.9 |
 | A14 | 1020-1046 | rename by the prompt `/rename <name>`, its reply line swallowed | a rename call **[open]**; `session.title_changed` | 1.3e, 3.14 |
 | A15 | 1049-1055 | `session/cancel`, open permission requests answered "cancelled" | `session.abort()` **[probe]** | 1.3c, 3.10 |
 | A16 | 1058-1073 | `session/close` then kill of the process | `session.disconnect()` | 1.3c, 3.16 |
@@ -131,7 +131,8 @@ the finished specs, plans and backlog files (history).
   `getAuthStatus()`, `onLifecycle(handler)` **[types]**.
 - **Session:** `sessionId`, `send(options)` returning the message id, `abort()`, `disconnect()`, `getEvents()`,
   `on(handler)`, `setModel(model, { contextTier, reasoningEffort })`, `capabilities`, `rpc` **[types]**.
-  `sendAndWait` has a 60 s default timeout, so the app uses `send` and waits for `session.idle`.
+  `sendAndWait` has a 60 s default timeout, so the app uses `send`. It does **not** wait for `session.idle` (that comes only when nothing runs in the
+  background): a prompt ends at `assistant.idle` or at the next prompt's `user.message` (design, section 3.5).
 - **Options every session needs:** `enableConfigDiscovery: true` (without it 0 of 48 agents, 3 of 22 skills), a
   permission handler (without one a request is refused at once) **[probe]**.
 - **Permissions:** results `approve-once`, `approve-for-session` (remembered only with an `approval` rule the app
@@ -203,14 +204,12 @@ electron/
   copilot-runtime.mjs        + leases for sessions (2.1)
 ```
 
-The interface main uses (names final in the Phase 1 spec):
-
-- backend: `listSessions()`, `createSession(params)`, `openSession(params)`, `fork(sessionId, target)`,
-  `delete(sessionId)`, `needsLogin(error)`, `stopAll()`
-- session handle (an EventEmitter with `update`, `permission`, `exit`): `sessionId`, `configOptions`,
-  `capabilities`, `prompt(blocks)`, `cancel()`, `answerPermission(reqId, optionId)`, `setConfigOption(id, value)`,
-  `setContextTier(tier)`, `rename(name)`, `compact(text)`, `truncate(target)`, `close()`, `exited`
-- `params`: `{ cwd, sessionId?, command, tier, prompt, relay: { name, url, headers } | null }`
+The interface main uses is section 2 of the design
+(`docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`): the backend (`listSessions`, `createSession`,
+`openSession`, `fork`, `countFrom`, `delete`, `needsLogin`, `stopAll`) and the session handle (`start()`, the
+events `update`, `permission`, `notice`, `tier`, `exit`; `pendingPermissions`, `busy`, `liveTier`, `prompt`,
+`command`, `cancel`, `answerPermission`, `setConfigOption`, `setContextTier`, `setPrompt`, `rename`, `compact`,
+`truncate`, `close`, `exited`, `capabilities`). The sketch that stood here is replaced by it.
 
 ---
 
@@ -218,6 +217,53 @@ The interface main uses (names final in the Phase 1 spec):
 
 "Done when" names the proof. A task that adds a module also adds it to `electron/package.json` `build.files`
 (`packaging.test.mjs` enforces it).
+
+### Amendments from the design (2026-12-03)
+
+The design (`docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`, task 0.5) changed what several tasks mean.
+The table is its section 10. **Where a row of the phase tables below and a row here differ, the row here holds**,
+together with the section of the design it comes from; the phase tables keep their original wording so that the
+history of a task stays readable.
+
+| Where | Change |
+|---|---|
+| section 3.1, "waits for `session.idle`" | the turn end is `assistant.idle` and the next prompt's `user.message`, not `session.idle` (section 3.5 here) |
+| section 4, interface | replaced by section 2 of this spec: `start()`, `command`, `setPrompt`, `countFrom`, `fork(sessionId, target, { cwd })`, `pendingPermissions`, `busy`, `liveTier`, the `notice` and `tier` events, `promptText` and `name` in `params` |
+| new 1.7 | main's refusals during a prompt (`refuseWhilePrompting`, the restart guards) also read the handle's `busy`; the ACP backend answers false |
+| 1.3b | the handle's `start()` carries the held early updates and the replay; `session:replayed` stays in main |
+| 1.3d | the handle exposes `pendingPermissions` |
+| 1.3e | the ACP backend answers `capabilities.commands: false` and gets `compact()` |
+| 1.5 | `setPrompt` joins `setContextTier`; the handle's `liveTier` and `tier` event replace main's reading of the native option |
+| 2.1 | the session list, and fork or delete of a session that is not open, hold a lease too; a lease has `lost()` for a holder that finds the client unusable |
+| 2.4, 2.5 | the double sends a `user.message` with the id `send()` returned, the `clientTurnId` of the send and its `delivery`, `assistant.idle` and `abort` in the shapes of section 3.5 with the `session.info` cancellation after an abort, and has `interruptMainTurn`, `queue.clear`, `commands.*`, the permission RPCs with a `no-result` handler, `readPersistedEvents`; events and answers leave it in order |
+| 3.1 | a sub-agent's `user.message` is dropped; `reasoningText` only in replay |
+| 3.2 | paths of a patch are parsed at start; paths never come from a diff text; `diffContent(detailedContent, fileEdits)` |
+| 3.3 | `subagent.failed` becomes the `Error:` chunk only for a task that already completed |
+| 3.4 | every state event is root only; `commands.changed` is only a signal; the plan update comes from `plan.readSqlTodos()` |
+| 3.5 | prompts are tied to their `clientTurnId` (echoed in `user.message`) and, for errors, to the message id of `send()`; one `send()` at a time; the rules of section 3.5: exactly-once settling, steering joins, any abort marks, errors kept by `originatingMessageId` or shown as a notice, a waiting prompt with an error rejects at `assistant.idle`, a waiting prompt at `session.idle` rejects as not run, another client's message ends the running prompt; `busy` for turns the app did not start |
+| 3.6 | the replay input is `getEvents()`; its tests derive it from the live fixtures; no `usage_update` after a replay |
+| 3.7 | no `interaction` handler in parity scope |
+| 3.8 | `checkInUse` before a resume, with a notice |
+| 3.9a | required, not conditional; decided in main for the sources `app` and `human`; `/rename` stays the renderer's; skills are commands, prompt files are not |
+| 3.10 | cancel waits for the send under way, then `await queue.clear()`, the waiting prompts settle, then `abort()`; every `session.info` cancellation becomes the "Operation cancelled" line |
+| 3.11 | decisions from the event, answers by RPC, the handler answers `no-result`; the relay approval also checks the server's source; the keeper refusal stays in main; a dismissed card answers `reject` (O4) |
+| 3.12, 3.13 | the `allow_all` (Permissions) and `reasoning_effort` selects are added (the latter was a 4.7 candidate); the `agent` option's category is `_agent`; models without an enabled policy are left out; the model of a new session is unknown until its first turn ("Default", O9); the usage label is left out when the list has no multiplier; a switch during a turn is shown at once (O5); every `switchTo` passes the tier |
+| 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |
+| 3.14 | a child's final name is set by `rename()` after registration; names are cut to 100 characters |
+| 3.18, 3.21 | a prompt folder per handle through `instructions.directories`; a prompt change is a new folder and `options.update`, no reopen |
+| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown; a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered |
+| 3.22 | `history-cut.mjs` works on the stored events, read with `sessions.readPersistedEvents`, and skips sub-agent events and injected messages (a fix of today's rule) |
+| 3.24 | the handle closes after a truncate so that the renderer's reload replays (until 4.3); the confirm text no longer promises a backup file |
+| 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
+| 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
+| 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
+| 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit |
+| 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
+| section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
+
+State on 2026-12-03: Phase 0 is on `main` except task 0.4 (the packaged app, on the owner's company PC), with the
+open probe items above. Tasks 1.1 and 1.2 are on `main`. What each finished task left open is in
+`docs/superpowers/backlog/`.
 
 ### Phase 0: facts and fixtures (no behaviour change)
 
@@ -250,7 +296,7 @@ was added for the tool mapping of task 3.2. What the reviews left open is in
 
 State of task 0.2 on 2026-12-03: 21 fixtures from runs on the development machine (SDK 2.0.1, CLI 1.0.119) are in
 `electron/test/fixtures/sdk/events/`, made by `scripts/sdk-probe/make-fixtures.mjs` from probe runs with
-`--raw-events`; `electron/test/sdk-fixtures.test.mjs` pins the facts the design reads from them. Sixteen come from
+`--raw-events`; `electron/test/sdk-fixtures.test.mjs` pins the facts the design reads from them. Fifteen come from
 a run on the free plan (model `auto`); after the account moved to Copilot Pro the same day, the ones that were
 waiting for the company PC were made here: a sub-agent that works, a background sub-agent with `read_agent`, a
 failed turn of the main agent (`error`), edits by a model without `apply_patch`, a custom agent of a repository,
@@ -280,6 +326,7 @@ Every task: unit tests and the UI checks pass unchanged.
 | 1.4 | History intents: `fork`, `truncate`, `delete` (the ACP backend keeps `history.mjs`, `closeAndWait`, `lingering`). | `main.mjs`, `acp-backend.mjs` | main imports no writing function of `history.mjs` |
 | 1.5 | Tier and setup intents: `setContextTier` and a setup change answer `{ configOptions }` or `{ reopen: true }`. | `main.mjs`, `context-tier.mjs`, `session-setup.mjs` | main calls no `tierArgs`, `nativeContextOption` |
 | 1.6 | Guard test: `main.mjs` does not import `acp.mjs` and holds no `"session/…"` method string. | `test/backend-seam.test.mjs` | test passes |
+| 1.7 | The handle's `busy` (design, sections 2 and 3.5): main's refusals during a prompt (`refuseWhilePrompting`, the restart guards) also read it; the ACP backend answers false. | `main.mjs`, `backend/acp-backend.mjs` | a unit test of the refusal with a busy handle |
 
 ### Phase 2: runtime and test double (on `main`; the app does not use them for sessions yet)
 

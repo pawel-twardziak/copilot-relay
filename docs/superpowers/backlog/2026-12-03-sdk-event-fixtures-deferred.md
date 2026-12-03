@@ -39,6 +39,38 @@ The first try refused `tools-edit-claude`: a home folder path was cut between tw
 where no pattern saw it. The script now replaces the home folder in the joined text of a stream
 (`make-fixtures.mjs`, `cleanStreams`). Open points of this round are marked (round 3).
 
+**Rounds 2 and 3 were reviewed (Opus 5.5, high).** The reviewer read every string of the seven new fixtures,
+searched them for the names this machine knows and compared them with the raw files: nothing personal is left,
+and the five commands of the fixture README give the 21 committed files byte for byte. Its findings were fixed in
+a fourth round:
+
+- the deny step for "the repository the probe ran in" never ran: the report writes the home folder as `~`, so the
+  folder was never found. `make-fixtures.mjs` (`probeCwd`) now expands it, stops when a report's folder cannot be
+  found on this machine, and takes the repository by hand with `--repo <owner>/<name>` (or `--repo none`); the
+  probe no longer cuts `meta.cwd` at 300 characters. No committed fixture was affected (the throw-away repository
+  has no `origin`, the other runs used this repository);
+- the test now joins the pieces of every stream and checks the joined text for a home folder and the secret
+  shapes (`fixture-rules.mjs`, `STREAMS` and `joinedStreams`, shared with the script), so `cleanStreams` has a
+  guard: a path cut between two pieces fails the test;
+- a piece of a stream is no longer cleaned for the home folder a second time on its own (a piece that ended with
+  the folder's name was replaced although the next piece went on with another folder's name);
+- `turn-error` reports a refused `switchTo` as the cause and switches back to the model the session had;
+  `subagent-background` fails, instead of skipping, when the sub-agent's events carry no `agentId`, and saves its
+  events also when the turn times out;
+- the "error" test says what it pins (an `originatingMessageId` is there; that it is the id of `send()` is the
+  probe's check), and the `tools-edit-claude` test no longer pins the English label of a tool title.
+
+The changed scenarios were not run again against Copilot (a run costs premium requests): `selftest.mjs` runs
+them against its fake without a crash. Open points of this round are marked (round 4).
+
+That round was reviewed again (Opus 5.5, high): no blocking finding, the 21 fixtures reproduce byte for byte.
+Fixed after it: `turn-error` read the session's model from the wrong field of its own helper's answer, so the
+switch back still used `--model`; `--repo` switched off the lookup for every results folder, also for one that
+can be read (it adds to the lookup now, takes several repositories, and drops a `.git` ending); the script itself
+now looks for the deny words and the secret shapes in the joined text of every stream, with the grouping it
+shares with the test (`fixture-rules.mjs`, `streamOf`); the documented command of `agent-discovered` has
+`--repo none`, because its throw-away repository is gone.
+
 ## A. Worth doing first
 
 1. **(round 3) Three turn shapes still have no fixture** (the two this item named before, `error` and a
@@ -102,11 +134,23 @@ Nothing: the task has no user interface.
 10. (round 3) `make-fixtures.mjs`, `cleanStreams`: only the home folder is looked for in the joined text of a
     stream, and only in `assistant.message_delta`, `assistant.reasoning_delta` and `assistant.tool_call_delta`.
     A denied word or a service id cut between two pieces, or a path cut between two `tool.shell_output` events,
-    is not cleaned. The deny check then refuses the file (a word cut in two would pass it: nothing looks at the
-    joined text of a stream for the deny list).
+    is not cleaned. The deny check then refuses the file; since round 4 it also reads the joined text of the
+    three stream types, so a word or a token cut between their pieces is refused too (not cleaned).
 11. (round 3) `scenarios-migration.mjs`, `turn-error`: the failure is "model not available", which the runtime
     reports before it records the prompt. A turn that fails in the middle (network, a refusal by the service)
     may look different: a `user.message` first, perhaps no `originatingMessageId`.
+12. (round 4) `make-fixtures.mjs`, `probeCwd`: a results folder made on another machine (the company PC), or one
+    whose probe folder was removed, does not resolve here, so the script stops and asks for `--repo`. The
+    repositories given there are denied for every results folder of the call.
+15. (round 4) `make-fixtures.mjs`, `probeCwd`: a report from another machine whose folder path also exists on
+    this one resolves to this machine's folder, so this machine's `origin` (or none) is taken, without a stop.
+    The report does not record which machine made it. A hand-edited relative `meta.cwd` resolves against the
+    current folder (the probe always writes an absolute path).
+13. (round 4) `make-fixtures.mjs`, `denyWords`: a probe folder that exists and has no `origin` adds nothing and
+    says nothing. A repository whose remote has another name than `origin` is in that case too.
+14. (round 4) `scenarios-migration.mjs`, `subagent-background`: when the model never calls `read_agent`, the
+    background sub-agent may still run when the session is closed. Whether the runtime stops it was not looked at.
+
 ## D. Tests and housekeeping
 
 1. `electron/test/sdk-fixtures.test.mjs`, test "tools-edit": it requires exactly the edit kinds `create`, `delete`,
@@ -132,3 +176,12 @@ Nothing: the task has no user interface.
 9. (round 3) The fixtures now come from four probe runs and two account plans (the fixture folder's README lists
    the commands). Making all of them again needs all four results folders, which are not in git; a fresh run on
    one plan gives other ids and texts, and the tests are written to survive that, not the files' bytes.
+10. (round 4) Not verified by any run: the two changed scenarios on another model, on Linux or macOS, or on a
+    runtime that validates the model id in `switchTo` (the scenario then reports that as its one failed check);
+    the deny step for a probe folder outside the home folder with a real `origin` (no such run exists).
+11. (round 4) `electron/test/sdk-fixtures.test.mjs`, the stream check: it looks for a home folder and the secret
+    shapes in the joined text. A denied word (a login, a host) cut between two pieces is found by the script,
+    which knows the words, and not by the test, which does not.
+12. (round 4) The test refuses any `X:\Users\…` path in a fixture, per line and in a joined stream, also a
+    harmless one (`C:\Users\Public`, an example path the model writes). Such a fixture has to be made again
+    or the rule narrowed.

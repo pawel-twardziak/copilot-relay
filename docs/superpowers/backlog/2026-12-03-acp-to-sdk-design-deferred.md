@@ -8,7 +8,18 @@ gaps it named (the handle's `start()`, the relay approval's source check, the pr
 rule, the config option shapes). The same day the account moved to Copilot Pro and most rows that waited for the
 company PC were measured here (sections 3.2, 3.3, 3.5, 3.6, 4.3, 4.5, 6, 7).
 
-What is still open is below. Nothing here blocks Phase 1 or 2.
+The revised spec was reviewed a second time (Opus 5.5, high). It found five rules that would have failed as
+written: a new session could not get its stored context tier (no model to switch on), the `tier` event would have
+erased the stored tier, an error could be lost or land on a prompt that was gone, prompts could hang after a
+cancel, a delete or an abort with another reason, and steering had no rule. All five were rewritten (sections 3.5,
+4.2, 4.5), with three more measurements on the Pro account (two prompts): `inference.contextTier` sets the tier at
+create and at resume; a `switchTo` that names only the model drops the tier, while tier-only and effort-only
+switches keep the other; a `cancelled` permission decision is taken from a client and reads to the model as
+"nobody could answer"; `sessions.readPersistedEvents` returns the stored events with the file's ids, so
+`history-cut` reads through the SDK. Its other findings are in the spec too (the `busy` flag, the keeper rule in
+main, aliases, the task title and mode, the cancellation line after a Stop, section 10's missing rows).
+
+What is still open is below, the second review's items marked (review 2). Nothing here blocks Phase 1 or 2.
 
 ## A. Worth doing first
 
@@ -37,6 +48,29 @@ What is still open is below. Nothing here blocks Phase 1 or 2.
    the app's own registration; which of the two servers the runtime keeps was not run.
    - Proposal: a probe scenario with a `.mcp.json` in the workspace that names `relay`, before task 3.11 is closed.
 
+5. **(review 2) The order of events and RPC answers (V22, section 3.5) is measured only in part.** A run on
+   2026-12-03 (three prompts, GPT-6 Luna) showed: `user.message` echoes the send's `clientTurnId` (section 3.5
+   now matches prompts by it); two sends that overlap are answered and run in the other order (so the backend
+   chains sends); a `send()` that a clear or an abort cuts off rejects with "Plugin admission was canceled";
+   `queue.clear`'s answer, that error and the `abort` event arrived in the order the runtime handled them. Not
+   seen: a `send()` answer that arrives after its prompt's `user.message`, and which of clear and abort cut the
+   send off. The rules no longer depend on the first; the second only decides an error text nobody shows.
+   - Proposal: nothing before the cut-over; keep the measuring script's cases as a probe scenario when the probe
+     is next extended.
+
+6. **(review 2) An autonomous run was never observed (V23, section 3.5).** Autopilot is a value of the Mode
+   select. The spec covers it with `busy` and by dropping injected user messages (`isAutopilotContinuation`,
+   `source`), both from the types. Not known: when its idles come (`IdleData.mode` says the agent may go on after
+   one), and whether a prompt resolves at the first idle while the run continues.
+   - Proposal: one probe run in autopilot mode with a task of two steps, before task 3.5 is closed.
+
+7. **(review 2) The mid-turn race that stays (section 4.2).** When the first turn ends between the backend's check
+   and the runtime's handling of `interruptMainTurn`, the interrupt hits the second prompt's own turn; the user's
+   new message is then shown as cancelled and has to be sent again. The abort event names no message, so the
+   backend cannot tell which turn it hit.
+   - Proposal: measure how wide the window is in the probe (`steering-tools` has the calls); if it shows up, send
+     the interrupt only after the second prompt's `delivery` is known to be `queued`.
+
 ## B. Window and wording
 
 1. A command that answers `completed` without a message (`/model` without input) gives the notice "/<name>:
@@ -45,6 +79,12 @@ What is still open is below. Nothing here blocks Phase 1 or 2.
 3. The notice of a session that is open in another Copilot (section 4.1, O2) is new text; it has no UI check.
 4. The titles of file tool cards are built from the SDK's generic label and the path (`Viewing <path>`); ACP's
    exact titles are known only from the app's test data. The UI checks of task 3.2 decide.
+
+5. (review 2) `session.info` and `session.warning` (section 4.2): only the cancellation line is shown. The
+   fixtures also have `fork`, `file_created` and `search_subagent_exploration_guidance`; which lines ACP showed
+   besides the cancellation is not known.
+6. (review 2) The confirm text of a truncate promises `events.jsonl.bak` (`renderer/app.js`); the SDK path writes
+   no backup. The new wording is not written (task 3.24).
 
 ## C. Small behaviour
 
@@ -66,6 +106,21 @@ What is still open is below. Nothing here blocks Phase 1 or 2.
 6. `commands.list` was read in a repository with one skill. Company skills, plugin commands and a skill with its
    own `mode` or `allowDuringAgentExecution: true` were not seen.
 
+7. (review 2) Whether `session.abort()` also stops background sub-agents and shells was not run
+   (`cancelAllBackgroundAgents` exists). The renderer's `keepCardAtTurnEnd` rule assumes today's behaviour.
+8. (review 2) A background sub-agent that ends while the main agent is idle was not seen (section 3.3); the
+   `system.notification` and the turn it starts are known from a background shell only (`steering-immediate`).
+9. (review 2) Thoughts of old turns in a replay (V20): what `session/load` showed that `getEvents()` does not,
+   and the other way round, is left to the UI check of task 3.6.
+10. (review 2) A turn-fatal error that carries no `originatingMessageId` would be shown as a notice while its
+    prompt resolves `end_turn` at the idle (section 3.5 treats an error without the id as session-wide, from the
+    types).
+11. (review 2) `agent.list({ includeBuiltInAgents: false })`, the `add-timeline-entry` result and the `notice` of
+    an `agent-prompt` are read from the types only.
+12. (review 2) A session created with `inference.contextTier: "long_context"` and no model runs its first turn on
+    the account's default model; what happens when that model has no long tier was not run (the `liveTier` rule
+    shows what the runtime reports).
+
 ## D. Tests and housekeeping
 
 1. Not verifiable on this machine: the packaged app (V17, task 0.4), an MCP server that needs a login (V14), the
@@ -79,3 +134,16 @@ What is still open is below. Nothing here blocks Phase 1 or 2.
    only their results are in the spec. If one is doubted, the probe needs a scenario for it.
 4. Section 10 lists the changes to the master plan; they are applied to the plan in the commit that follows the
    spec's merge. Until then the plan's task texts are older than this spec, and the spec wins.
+5. (review 2) The cut-over's release notes must say: close the old release before the new one opens a session
+   (V16: nothing blocks a second holder, and the histories diverge).
+6. (review 2) Phase 1 was built against section 2 before it was final; the ACP backend has members the table
+   does not (`kill()`, `close({ wait })`, `canSetContextTier()`, the lister's paging, `lingering`) and lacks
+   `busy`. Task 1.7 adds `busy`; the rest goes with the ACP backend in 3.33.
+7. (review 2) The three measurements of the second review were made with a throw-away script
+   (`inference.contextTier`, the `switchTo` variants, a `cancelled` decision, `readPersistedEvents`), on one model
+   each (GPT-6 Luna, Claude Haiku 5.5).
+8. (review of task 3.5) `auto_mode_switch.requested`: after a rate limit the runtime may ask whether to switch
+   models. Nothing in the design answers or forwards that request; a turn that waits for it would hang. Read from
+   the types, never seen.
+9. (review of task 3.5) A steering message of another client joins the app's running prompt; an error for it
+   would fail the app's prompt. Accepted.
