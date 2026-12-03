@@ -2,7 +2,7 @@
 // command's result (design section 4.3).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { commandCall, commandNames, invokeOutcome, stripAnsi } from "../backend/sdk-commands.mjs";
+import { commandCall, commandNames, compactedText, invokeOutcome, stripAnsi } from "../backend/sdk-commands.mjs";
 
 const LIST = [
   { name: "compact", description: "Summarize" },
@@ -84,4 +84,14 @@ test("invokeOutcome: a kind the window cannot show needs Copilot's terminal", ()
     assert.deepEqual(invokeOutcome("model", { kind }), { notice: "/model needs Copilot's own terminal interface." }, kind);
   }
   assert.deepEqual(invokeOutcome("x", null), { notice: "/x needs Copilot's own terminal interface." });
+});
+
+test("compactedText: ACP's words for the /compact reply, with the messages removed when there were any", () => {
+  assert.equal(compactedText({ success: true, tokensRemoved: 900, messagesRemoved: 4 }), "Compacted conversation history and removed 4 messages.");
+  // removed nothing, or does not say: a success all the same
+  for (const r of [{ success: true, tokensRemoved: 0, messagesRemoved: 0 }, { success: true }, { messagesRemoved: 1.5 }, null]) {
+    assert.equal(compactedText(r), "Compacted conversation history.", JSON.stringify(r));
+  }
+  // the keeper's notice reads the count with the runner's pattern
+  assert.equal(/removed (\d+) messages/.exec(compactedText({ messagesRemoved: 12 }))?.[1], "12");
 });

@@ -608,7 +608,6 @@ test("the members not built yet answer honestly", async (t) => {
   // the model is not known before the first turn here (no model option): the tier changes by a reopen
   assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: false, modelConfirmation: false, commands: true });
   assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
-  await assert.rejects(handle.compact("i"), /task 3\.15/);
   await assert.rejects(handle.truncate({}), /task 3\.24/);
   await assert.rejects(s.backend.fork("x", {}, {}), /task 3\.23/);
   await assert.rejects(s.backend.countFrom("x", {}), /task 3\.22/);

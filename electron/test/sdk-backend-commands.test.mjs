@@ -1,7 +1,7 @@
 // Tests for backend/sdk-backend.mjs on the double (fixtures/sdk/scripted-sdk.mjs and scripted-runtime.mjs, through the
-// real createCopilotRuntime): Copilot's slash commands and their list (task 3.9a, design 4.3). The helpers are in
-// sdk-backend-helper.mjs; main's part (which text runs as a command) is in sdk-commands.test.mjs and, read from main's
-// text, in main-sdk-backend.test.mjs.
+// real createCopilotRuntime): Copilot's slash commands and their list (task 3.9a, design 4.3) and the keeper's
+// compaction (task 3.15, design 4.4). The helpers are in sdk-backend-helper.mjs; main's part (which text runs as a
+// command) is in sdk-commands.test.mjs and, read from main's text, in main-sdk-backend.test.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { created, fresh, record, scenarioFile, setup as setupWith, sleep, spyRpc, textOf, until } from "./sdk-backend-helper.mjs";
@@ -181,4 +181,42 @@ test("close while a command is invoked: it rejects with the close; a closed hand
   await handle.close();
   await p;
   await assert.rejects(handle.command("stats"), /closed/);
+});
+
+// ---- compact() ----------------------------------------------------------------------------------------------------
+
+test("compact: history.compact with the keeper's instructions; its success is the answer, also with nothing removed", async (t) => {
+  const s = await setup(t);
+  const calls = [];
+  let answer = null;
+  s.w.session.rpc = spyRpc(calls, { "history.compact": (p, original) => (answer ? answer : original(p)) });
+  const { handle, rec } = await created(t, s);
+  const n = rec.seen.length;
+  // the double answers success with tokensRemoved 0 and messagesRemoved 0, as the runtime did [run]
+  assert.deepEqual(await handle.compact("Keep the last exchange."), { success: true, text: "Compacted conversation history." });
+  assert.deepEqual(calls.filter(([at]) => at === "history.compact"), [["history.compact", { customInstructions: "Keep the last exchange." }]]);
+  assert.ok(s.w.raw.some((e) => e.type === "session.compaction_complete"));
+  assert.deepEqual(rec.seen.slice(n), [], "the compaction shows nothing in the window");
+  answer = { success: true, tokensRemoved: 900, messagesRemoved: 4 };
+  assert.deepEqual(await handle.compact(""), { success: true, text: "Compacted conversation history and removed 4 messages." });
+  assert.deepEqual(calls.filter(([at]) => at === "history.compact").at(-1), ["history.compact", {}], "no instructions: none sent");
+  answer = { success: false, tokensRemoved: 0, messagesRemoved: 0 };
+  assert.deepEqual(await handle.compact("i"), { success: false, text: "" });
+  assert.equal(handle.busy, false);
+  assert.equal(await handle.prompt([{ type: "text", text: "hi" }]), "end_turn");
+});
+
+test("compact: a failed call rejects with the runtime's words; a close ends the wait; a closed handle compacts nothing", async (t) => {
+  const s = await setup(t);
+  let impl = () => Promise.reject(new Error("Request session.history.compact failed with message: Nothing to compact"));
+  s.w.session.rpc = spyRpc([], { "history.compact": (...a) => impl(...a) });
+  const { handle } = await created(t, s);
+  await assert.rejects(handle.compact("i"), /Nothing to compact/);
+  assert.equal(s.leases.some((l) => l.released), false, "an answer of the runtime is no lost connection");
+  impl = () => new Promise(() => {});
+  const p = assert.rejects(handle.compact("i"), /The session was closed/);
+  await sleep(50);
+  await handle.close();
+  await p;
+  await assert.rejects(handle.compact("i"), /closed/);
 });

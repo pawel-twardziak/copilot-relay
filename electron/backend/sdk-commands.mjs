@@ -1,5 +1,6 @@
 // Copilot's slash commands on the SDK path (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md, section 4.3):
-// which typed text main runs as a command, and what the backend shows of a command's result. Pure: no SDK, no I/O.
+// which typed text main runs as a command, and what the backend shows of a command's result; and the line of the
+// keeper's compaction (4.4), which ACP got as the reply to /compact. Pure: no SDK, no I/O.
 //
 // Main keeps the names of the session's last available_commands_update (commandNames) and asks commandCall whether a
 // prompt is a command; the backend calls commands.invoke and maps its result with invokeOutcome.
@@ -80,4 +81,12 @@ export function invokeOutcome(name, result, typed = "") {
       // select-subcommand, show-dialog, set-model, …: a dialog of Copilot's terminal
       return { notice: `/${name} needs Copilot's own terminal interface.`, ...refresh };
   }
+}
+
+/** The line of a successful history.compact (design 4.4), in the words of ACP's reply to /compact ("Compacted
+ *  conversation history and removed 4 messages ..."): the keeper's notice reads the count from it
+ *  (cache-keeper-runner.mjs). A compaction that removed nothing, or does not say, succeeded too [run]. */
+export function compactedText(result) {
+  const n = Number(result?.messagesRemoved);
+  return Number.isInteger(n) && n > 0 ? `Compacted conversation history and removed ${n} messages.` : "Compacted conversation history.";
 }

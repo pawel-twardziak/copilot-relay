@@ -8,15 +8,15 @@
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
-// commands and their list (3.9a, sdk-commands.mjs). The other members exist with honest placeholders that name their
-// task.
+// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15). The other members exist with
+// honest placeholders that name their task.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
-import { invokeOutcome } from "./sdk-commands.mjs";
+import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
@@ -897,8 +897,24 @@ class SdkSession extends EventEmitter {
     }
     return cut;
   }
-  compact() {
-    return notBuilt("Compacting a session", "3.15");
+  /**
+   * The keeper's compaction (design 4.4): history.compact with the keeper's instructions as its customInstructions
+   * (no `/compact ` in front: no command is typed). Resolves { success, text }: `success` as the runtime answers it
+   * (tokensRemoved 0 is a success too, [run]); `text`, on success, the line the keeper's notice reads (compactedText).
+   * Rejects with the runtime's error, or when the handle ends.
+   */
+  async compact(instructions) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const params = typeof instructions === "string" && instructions.trim() ? { customInstructions: instructions } : {};
+    let result;
+    try {
+      result = await this.#untilEnd(() => this.#session.rpc.history.compact(params));
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    const success = result?.success === true;
+    return { success, text: success ? compactedText(result) : "" };
   }
   truncate() {
     return notBuilt("Deleting messages", "3.24");

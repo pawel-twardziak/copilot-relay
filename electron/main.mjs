@@ -456,9 +456,12 @@ async function keeperRun(sessionId, text, kind) {
       if (open.get(sessionId) === entry) usage.refresh(sessionId);
     }
   }
+  // what Copilot said: over ACP the /compact reply as it streamed; when no reply streams (the SDK's history.compact),
+  // the backend's own line, which the keeper's notice reads the removed messages from
+  const said = turn.text || (kind === "compact" && typeof compacted?.text === "string" ? compacted.text : "");
   // Copilot did not confirm the compaction: its reply says why (e.g. too little to compact)
-  if (!error && kind === "compact" && !compacted?.success) error = turn.text.trim().slice(0, 300) || "Copilot did not confirm it.";
-  return { text: turn.text, toolCalled: turn.toolCalled, error };
+  if (!error && kind === "compact" && !compacted?.success) error = said.trim().slice(0, 300) || "Copilot did not confirm it.";
+  return { text: said, toolCalled: turn.toolCalled, error };
 }
 
 /** The keeper is on in Settings and this session is not opted out. */
