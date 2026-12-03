@@ -11,8 +11,16 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { copilotEnv, shellLine } from "./copilot-command.mjs";
 import { killTree as nodeKillTree } from "./job-runner.mjs";
+
+/** The SDK module: @microsoft/copilot-sdk, or for tests the file $COPILOT_RELAY_SDK_MODULE names (an absolute path;
+ *  the fake SDK of electron/test/fixtures/sdk/scripted-sdk.mjs). */
+export function loadCopilotSdk(env = process.env) {
+  const file = env.COPILOT_RELAY_SDK_MODULE;
+  return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
+}
 
 const TAIL_MAX = 4000;
 const PORT_RE = /listening on port (\d+)/i;
@@ -35,7 +43,7 @@ const isUnknownMethod = (e) => e?.code === -32601 || /unhandled method|method no
 
 export function createCopilotRuntime({
   spawn = nodeSpawn,
-  loadSdk = () => import("@microsoft/copilot-sdk"),
+  loadSdk = () => loadCopilotSdk(),
   killTree = nodeKillTree,
   platform = process.platform,
   homedir = os.homedir,
