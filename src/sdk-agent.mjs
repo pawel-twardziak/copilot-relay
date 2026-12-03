@@ -14,6 +14,7 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createTranslator } from "../electron/backend/sdk-events.mjs";
+import { isLostConnection } from "../electron/backend/sdk-options.mjs";
 import { decide, RELAY_SERVER, resultFor } from "../electron/backend/sdk-permissions.mjs";
 import { createTurns } from "../electron/backend/sdk-turns.mjs";
 import { isRelayTool } from "../electron/delegation.mjs";
@@ -40,14 +41,6 @@ export function autoApproveNames(list) {
   return { names, notRelay };
 }
 
-/** A failed call whose connection to the runtime is gone (the fake SDK's and vscode-jsonrpc's words), not an answer
- *  of the runtime. The same reading as the SDK backend's `isLostConnection` (electron/backend/sdk-options.mjs on the
- *  backend's branch). */
-export function isLostConnection(error) {
-  if (error?.code === "ECONNRESET" || error?.code === "EPIPE") return true;
-  return /connection is disposed|client not connected|connection (?:got )?(?:closed|lost)|socket hang up|ECONNRESET|EPIPE/i.test(String(error?.message ?? ""));
-}
-
 /** At most `ms`, then go on, whatever `promise` does; the timer keeps no process alive. */
 function atMost(promise, ms) {
   let timer;
@@ -71,16 +64,6 @@ function endText({ code = null, signal = null, stderr = "" } = {}) {
 
 const asError = (e) => (e instanceof Error ? e : new Error(String(e)));
 const ownerOf = (update) => update?._meta?.[OWNER_KEY]?.agentId ?? null;
-
-/** The start of a tool call in the shape decide() reads as `context.start` (the tool.execution_start's owner and the
- *  fields it compares, never the arguments), made from what the translator keeps of the call; null once it ended. */
-function startOf(translator, toolCallId) {
-  const tool = typeof toolCallId === "string" ? translator.tool(toolCallId) : null;
-  if (!tool || tool.completed) return null;
-  const data = { toolCallId, toolName: tool.toolName, mcpServerName: tool.mcpServerName, mcpConfigSource: tool.mcpConfigSource, mcpToolName: tool.mcpToolName };
-  for (const k of Object.keys(data)) if (data[k] == null) delete data[k];
-  return { ...(tool.owner ? { agentId: tool.owner } : {}), data };
-}
 
 export class SdkAgent extends EventEmitter {
   #runtime;
@@ -328,7 +311,7 @@ export class SdkAgent extends EventEmitter {
       return;
     }
     const request = data.permissionRequest ?? {};
-    const start = startOf(this.#translator, request.toolCallId);
+    const start = typeof request.toolCallId === "string" ? this.#translator.start(request.toolCallId) : null;
     // relay: true, every broker session has the relay
     const decided = decide(event, { relay: true, start });
     if (decided.answer === null) return; // a hook of Copilot answered it

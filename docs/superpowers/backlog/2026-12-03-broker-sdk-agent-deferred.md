@@ -45,15 +45,8 @@ W6 is closed for the scripted runtime on Windows (A2 says what is left). What is
      start the runtime with a watcher of the broker's pid, or the broker could kill a runtime it finds recorded
      from its previous run at start.
 
-3. **Two shared helpers are copied, because this branch's base does not have them.** The translator's
-   `start(toolCallId)` (commit `c1c79a6` on `feat/sdk-session`) and `isLostConnection` of
-   `electron/backend/sdk-options.mjs` are not on `feat/sdk-backend`.
-   - `src/sdk-agent.mjs` `startOf()` builds `decide()`'s `context.start` from `translator.tool(id)`; on this base
-     the translator keeps no `mcpToolName`, so the card's `tool` falls back to the request's `toolName` without
-     its `relay-` prefix (the same name for every relay tool).
-   - `src/sdk-agent.mjs` `isLostConnection()` is a copy of the backend's regular expression.
-   - Proposal: after both branches are merged, use `translator.start(id)` and import `isLostConnection` from
-     `sdk-options.mjs` (the guard test then checks that module's imports too), and delete the copies.
+3. (Done: after the merge of the backend's first wave the agent uses the translator's `start(toolCallId)` and
+   imports `isLostConnection` from `electron/backend/sdk-options.mjs`; the copies are gone.)
 
 4. **One runtime carries every broker session** (design B1). A crash of it ends all of them; each gets one red
    line "Copilot stopped …" and its column turns grey. How many sessions one runtime carries well was not
