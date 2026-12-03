@@ -16,7 +16,7 @@ import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.m
 import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
-import { createCopilotRuntime } from "./copilot-runtime.mjs";
+import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
 import { createQuotaService, createUsagePusher, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
 import { createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
 import { TURN_CONTENT } from "./session-updates.mjs";
@@ -369,7 +369,11 @@ const backend = createBackend({ settingsCommand, promptRoot, startTimeoutMs: STA
 
 // context/credits/quota figures for the window, debounced per session
 // The live quota comes from a Copilot CLI the runtime starts on demand (one at a time, stopped on quit)
-const runtime = createCopilotRuntime();
+// COPILOT_RELAY_SDK_MODULE swaps the SDK for a test double (electron/test/fixtures/sdk/scripted-sdk.mjs), for the
+// UI checks; a packaged app never reads it
+const testSdk = !app.isPackaged && process.env.COPILOT_RELAY_SDK_MODULE;
+if (testSdk) console.log(`[runtime] a test SDK module is in use: ${testSdk}`);
+const runtime = createCopilotRuntime(testSdk ? { loadSdk: () => loadCopilotSdk() } : {});
 const quota = createQuotaService({
   readLive: () => readLiveQuota({ runtime, command: settingsCommand().command }),
   onChange: (state) => send("quota:update", quotaView(state)),

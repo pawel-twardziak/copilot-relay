@@ -238,7 +238,7 @@ UI checks in `scripts/ui-check` with the scripted ACP agent.
 - Modify: `electron/test/fixtures/acp/scripted-agent.mjs` (on `session/set_config_option` with `configId "agent"`,
   append to the session's `events.jsonl` `subagent.selected { agentName, agentDisplayName, tools }` from the scenario's
   optional `agentTools: { [name]: string[] }`, or `subagent.deselected {}` for `""`)
-- Create: `electron/test/fixtures/acp/fallback-scenario.mjs`
+- Create: `electron/test/fixtures/scenarios/fallback-scenario.mjs`
 - Modify: `scripts/ui-check/checks.mjs`
 
 **Interfaces:**

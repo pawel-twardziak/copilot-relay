@@ -476,7 +476,7 @@ git commit -m "feat(desktop): list a session's changed files, their commits and 
 
 **Files:**
 - Modify: `electron/main.mjs`, `electron/preload.cjs`, `electron/package.json` (`build.files`)
-- Create: `electron/test/fixtures/acp/changes-scenario.mjs`
+- Create: `electron/test/fixtures/scenarios/changes-scenario.mjs`
 - Modify: `scripts/ui-check/checks.mjs`
 
 **Interfaces:**
@@ -530,7 +530,7 @@ Expected: the check prints one passing line; `npm test` PASS (`packaging.test.mj
 - [ ] **Step 5: Commit**
 
 ```bash
-git add electron/main.mjs electron/preload.cjs electron/package.json electron/test/fixtures/acp/changes-scenario.mjs scripts/ui-check/checks.mjs
+git add electron/main.mjs electron/preload.cjs electron/package.json electron/test/fixtures/scenarios/changes-scenario.mjs scripts/ui-check/checks.mjs
 git commit -m "feat(desktop): record and serve a session's repository changes"
 ```
 

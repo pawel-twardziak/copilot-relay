@@ -15,8 +15,9 @@ import { pathToFileURL } from "node:url";
 import { copilotEnv, shellLine } from "./copilot-command.mjs";
 import { killTree as nodeKillTree } from "./job-runner.mjs";
 
-/** The SDK module: @microsoft/copilot-sdk, or for tests the file $COPILOT_RELAY_SDK_MODULE names (an absolute path;
- *  the fake SDK of electron/test/fixtures/sdk/scripted-sdk.mjs). */
+/** The SDK module: @microsoft/copilot-sdk, or the file $COPILOT_RELAY_SDK_MODULE names (an absolute path; the fake
+ *  SDK of electron/test/fixtures/sdk/scripted-sdk.mjs). Not the runtime's default: a caller passes it as `loadSdk`
+ *  on purpose (main does so only in an unpackaged app), so the variable cannot swap the SDK of a shipped app. */
 export function loadCopilotSdk(env = process.env) {
   const file = env.COPILOT_RELAY_SDK_MODULE;
   return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
@@ -43,7 +44,7 @@ const isUnknownMethod = (e) => e?.code === -32601 || /unhandled method|method no
 
 export function createCopilotRuntime({
   spawn = nodeSpawn,
-  loadSdk = () => loadCopilotSdk(),
+  loadSdk = () => import("@microsoft/copilot-sdk"),
   killTree = nodeKillTree,
   platform = process.platform,
   homedir = os.homedir,
