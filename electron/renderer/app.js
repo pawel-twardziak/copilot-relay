@@ -3387,7 +3387,7 @@ function activate(id, { keepSchedules = false } = {}) {
 }
 
 let replaySeq = 0;
-const replayEnds = new Map(); // id of an open -> resolves its wait for main's acp:replayed (sent after its last update)
+const replayEnds = new Map(); // id of an open -> resolves its wait for main's session:replayed (sent after its last update)
 
 /** activate false: resumed in the background (a reopen the user approved in another session's view). */
 async function openSession(s, { activate: show = true } = {}) {
