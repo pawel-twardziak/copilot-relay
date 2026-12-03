@@ -620,6 +620,43 @@ test("a switch during a turn is deferred: the state before in the answer, one mo
   assert.deepEqual([idle.deferred, idle.modelState], [false, { modelId: "m-b", reasoningEffort: "high", contextTier: "long_context" }]);
 });
 
+test("a deferred switch waits in the queue as a command, in call order with the prompts: it applies between them", async (t) => {
+  const turn = [{ u: text("w1", "working") }, { wait: 400 }, { end: "end_turn" }];
+  const quick = [{ u: text("q", "quick") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], prompts: [turn, quick, LONG, quick] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const rpc = session.rpc;
+  let from = rec.events.length;
+  await session.send({ prompt: "first" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  const at = rec.events.length;
+  const deferred = await rpc.model.switchTo({ modelId: "m-b" });
+  assert.equal(deferred.deferred, true);
+  assert.equal(rec.events[at]?.type, "pending_messages.modified", "the queue changed with the switch ([run] spec6b.log H)");
+  const second = await session.send({ prompt: "second", mode: "enqueue" });
+  assert.deepEqual((await rpc.queue.pendingItems()).items.map((i) => [i.kind, i.id, i.messageId, i.displayText]), [["command", deferred.queueId, undefined, "/model m-b"], ["message", (await rpc.queue.pendingItems()).items[1].id, second, "second"]]);
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
+    "session.model_change",
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.equal((await rpc.model.getCurrent()).modelId, "m-b", "the second prompt ran on the new model");
+
+  // the same after interruptMainTurn({ flushQueued: true })
+  from = rec.events.length;
+  await session.send({ prompt: "third" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  await rpc.model.switchTo({ modelId: "m-a" });
+  await session.send({ prompt: "fourth", mode: "enqueue" });
+  await rpc.interruptMainTurn({ flushQueued: true });
+  await rec.waitFor(isType("session.idle"), from);
+  const types = rec.types(from);
+  const change = types.indexOf("session.model_change");
+  assert.deepEqual(types.slice(change - 3, change + 2), ["assistant.turn_end", "abort", "session.info", "session.model_change", "user.message"]);
+  assert.equal((await rpc.model.getCurrent()).modelId, "m-a");
+});
+
 test("the scenario's models option is the model list as given; no auto value means no assisted approval", async (t) => {
   const models = [{ id: "x", name: "X", capabilities: { supports: {}, limits: { max_context_window_tokens: 1 } }, policy: { state: "disabled", terms: "" } }];
   const rt = await startRuntime(t, { scenario: scenarioFile({ models, configOptions: [select("allow_all", "off", ["off", "on"])] }) });
