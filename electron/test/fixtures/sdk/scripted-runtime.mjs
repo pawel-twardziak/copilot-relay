@@ -38,7 +38,9 @@
 // A prompt is user.message { messageId of send(), clientTurnId, delivery }, a root system.message, then
 // assistant.turn_start, its steps, assistant.turn_end, then assistant.idle and session.idle { mode } (fixture turn).
 // A send() during a turn is queued (delivery "queued") and runs when the turn ends, with no idle between (fixture
-// queue). abort() and interruptMainTurn() as design section 3.5.
+// queue). Its messages name it, or the prompt before it when it was sent "immediate". A model.switchTo during a turn
+// is deferred: it waits in the same queue as a /model command and applies, with its session.model_change, when the
+// queue reaches it (design 6). abort() and interruptMainTurn() as design section 3.5.
 //
 // Copilot's history file: every stored (not ephemeral) event goes to $COPILOT_HOME/session-state/<id>/events.jsonl
 // with its id, as the runtime writes it, and getEvents(), readPersistedEvents and the file hold the same ids. The
@@ -239,7 +241,7 @@ function hold(record, events, conn, options) {
     // whether the SDK answers permission requests (create: a handler was given; resume: always, design 5)
     requestPermission: Boolean(options.permissions?.request),
     mcpServers: options.mcp?.servers ?? {},
-    queue: [], switches: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
   };
   live.set(s.id, s);
@@ -325,13 +327,13 @@ const noteToolRound = (s, events) => {
   if (s.turn && events.some((e) => e.type === "tool.execution_complete" && !e.agentId)) s.turn.toolRound = true;
 };
 
-/** After a turn, or a prompt that never started: the next queued prompt at once (no idle between: fixture queue),
- *  else assistant.idle, a turn some player waits for, and session.idle when nothing is left to play. */
+/** After a turn, or a prompt that never started: the queue drains in its order (deferred switches apply, the next
+ *  prompt starts at once: no idle between, fixture queue), else assistant.idle, a turn some player waits for, and
+ *  session.idle when nothing is left to play. */
 function afterTurn(s, { aborted = false } = {}) {
   s.turn = null;
-  if (s.queue.length) return startPrompt(s, s.queue.shift());
+  if (nextQueued(s)) return;
   s.origin = null;
-  drainSwitches(s);
   emit(s, { type: "assistant.idle", data: aborted ? { aborted: true } : {}, ephemeral: true });
   const waiter = s.waiters.shift();
   if (waiter) return waiter();
@@ -339,16 +341,23 @@ function afterTurn(s, { aborted = false } = {}) {
   s.idleAborted = aborted;
   settleIdle(s);
 }
-/** The switches made during the turn, in their order, each as it was resolved at its call (design 6, [run]
- *  spec6b.log H): one session.model_change each, after the turn's last assistant.turn_end, before assistant.idle. */
-function drainSwitches(s) {
-  for (const target of s.switches.splice(0)) {
+/** Drains the queue's head: the deferred switches before the next prompt apply, each as it was resolved at its call,
+ *  with one session.model_change each (design 6, [run] spec6b.log H: after the turn's last assistant.turn_end,
+ *  before assistant.idle); then the next prompt starts. A switch waits in the queue as a /model command, in call
+ *  order with the prompts (rpc.d.ts: ModelSwitchToResult.deferred, QueuePendingItemsKind, deferIfModelChangeQueued;
+ *  the order between a switch and a prompt is from the types, not from a run). Whether a prompt started. */
+function nextQueued(s) {
+  while (s.queue[0]?.kind === "command") {
+    const { target } = s.queue.shift();
     applySwitch(s, target);
     emit(s, {
       type: "session.model_change",
       data: { source: "sdk", contextTier: target.contextTier, newModel: target.modelId, previousModel: target.before.modelId ?? null, reasoningEffort: target.reasoningEffort },
     });
   }
+  if (!s.queue.length) return false;
+  startPrompt(s, s.queue.shift());
+  return true;
 }
 
 /** What a switchTo leads to, resolved against the state of the moment of the call ([run] spec2.log A, spec6.log H,
@@ -431,7 +440,9 @@ function startPrompt(s, job) {
     return afterTurn(s);
   }
   const player = createPlayer(s, job.steps, job.text);
-  s.origin ??= job.messageId;
+  // the messages of a turn name the prompt that began it; a prompt sent "immediate" joins the chain of the prompt
+  // before it (fixtures queue 221 and 252, interrupt-queued 87)
+  s.origin = job.mode === "immediate" ? (s.origin ?? job.messageId) : job.messageId;
   s.turn = { owner: player, turnId: 0, interactionId: randomUUID(), messageId: job.messageId, origin: s.origin, toolRound: false };
   emit(s, {
     type: "user.message",
@@ -448,7 +459,7 @@ function startPrompt(s, job) {
 }
 
 const pump = (s) => {
-  if (!s.turn && s.queue.length && live.get(s.id) === s) startPrompt(s, s.queue.shift());
+  if (!s.turn && s.queue.length && live.get(s.id) === s) nextQueued(s);
 };
 
 /** One prompt's steps, or what is left of them after its end. */
@@ -731,8 +742,8 @@ const sessionCalls = {
     // "immediate" in a turn without tool calls arrived as queued (fixture queue); steering is not played here
     const busy = Boolean(s.turn || s.queue.length);
     s.queue.push({
-      messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
-      clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode,
+      kind: "message", messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
+      clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode, mode: p.mode,
     });
     if (busy) emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     setImmediate(() => pump(s)); // after the answer: send() resolves before its user.message arrives
@@ -741,7 +752,8 @@ const sessionCalls = {
   abort(s) {
     // Stop: the remaining steps are not played, including those after an end step
     cutAdmissions(s);
-    s.switches.length = 0; // a Stop empties the queue the deferred switches wait in ([types] V24; a guess that it drops them)
+    // a Stop empties the queue the deferred switches wait in ([types] V24; a guess that it drops them, and only them)
+    s.queue = s.queue.filter((j) => j.kind !== "command");
     const turn = s.turn;
     stopPlayers(s);
     if (turn) stopTurn(s);
@@ -762,7 +774,6 @@ const sessionCalls = {
       emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
       emit(s, { type: "abort", data: { reason: "user_abort" } });
       emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
-      if (!p.flushQueued) s.switches.length = 0; // as a plain abort (a guess)
       if (!p.flushQueued && s.queue.length) {
         s.queue.length = 0;
         emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
@@ -796,8 +807,10 @@ const sessionCalls = {
     const message = `Model changed from ${label(before)} to ${label(target)}`;
     if (s.turn) {
       // during a turn the switch waits for the turn's end; the answer has the state before it (design 6, [run])
-      s.switches.push(target);
-      return { status: "applied", deferred: true, modelId: p.modelId, queueId: String((s.switchCount = (s.switchCount ?? 0) + 1)), message, deprecationWarnings: [], modelState: before };
+      const queueId = String((s.switchCount = (s.switchCount ?? 0) + 1));
+      s.queue.push({ kind: "command", queueId, target, content: `/model ${p.modelId}`, agentMode: currentMode(s) });
+      emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true }); // [run] spec6b.log H
+      return { status: "applied", deferred: true, modelId: p.modelId, queueId, message, deprecationWarnings: [], modelState: before };
     }
     applySwitch(s, target);
     emit(s, {
@@ -893,14 +906,13 @@ const sessionCalls = {
   },
   "queue.clear"(s) {
     cutAdmissions(s);
-    s.queue.length = 0;
-    s.switches.length = 0; // a deferred switch waits in the queue ([types] V24)
+    s.queue.length = 0; // prompts and deferred switches ([types] V24)
     emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     settleIdle(s);
     return null;
   },
   "queue.pendingItems": (s) => ({
-    items: s.queue.map((j) => ({ id: j.queueId, messageId: j.messageId, kind: "message", displayText: j.content, agentMode: j.agentMode ?? "interactive" })),
+    items: s.queue.map((j) => ({ id: j.queueId, ...(j.kind === "message" ? { messageId: j.messageId } : {}), kind: j.kind, displayText: j.content, agentMode: j.agentMode ?? "interactive" })),
     steeringMessages: [],
   }),
   "name.get": (s) => ({ name: s.record.name ?? null }),

@@ -376,23 +376,25 @@ test("Stop during a message stores no partial message (fixture abort 45-61)", as
 const SLOW = [{ u: text("s1", "slow") }, { wait: 400 }, { end: "end_turn" }];
 const QUICK = (id) => [{ u: text(id, id) }, { end: "end_turn" }];
 
-test("a send during a turn is queued and runs when the turn ends, with no idle between; its messages name the first prompt", async (t) => {
-  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1")] }) });
+test("a send during a turn is queued and runs when the turn ends, with no idle between; its messages name it, or the first prompt when sent immediate", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1"), QUICK("q2")] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
   const from = rec.events.length;
   const first = await session.send({ prompt: "first", clientTurnId: "c1" });
   await rec.waitFor(isType("assistant.message_delta"), from);
-  const second = await session.send({ prompt: "second", clientTurnId: "c2" });
-  assert.equal((await session.rpc.queue.pendingItems()).items[0].messageId, second);
+  const second = await session.send({ prompt: "second", clientTurnId: "c2", mode: "immediate" });
+  const third = await session.send({ prompt: "third", clientTurnId: "c3", mode: "enqueue" });
+  assert.deepEqual((await session.rpc.queue.pendingItems()).items.map((i) => i.messageId), [second, third]);
   await rec.waitFor(isType("session.idle"), from);
   assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
   ]);
   const users = rec.events.slice(from).filter(isType("user.message"));
-  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "queued"]]);
-  // the messages of the queued prompt's turn name the first prompt (design 3.5, fixture queue)
-  assert.deepEqual(rec.events.slice(from).filter(isType("assistant.message")).map((e) => e.data.originatingMessageId), [first, first]);
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "queued"], [third, "c3", "queued"]]);
+  // fixture queue: the prompt sent immediate (221) names the first prompt, the one sent enqueue (252) itself
+  assert.deepEqual(rec.events.slice(from).filter(isType("assistant.message")).map((e) => e.data.originatingMessageId), [first, first, third]);
 });
 
 test("queue.clear drops the queued prompts", async (t) => {
@@ -445,6 +447,8 @@ test("interruptMainTurn with flushQueued: interrupted call, turn end, abort user
   ]);
   assert.deepEqual(rec.events.slice(from).find(isType("abort")).data, { reason: "user_abort" });
   assert.equal(rec.events.slice(from).find(isType("user.message")).data.messageId, second);
+  // the queued prompt's messages name it (fixture interrupt-queued 87)
+  assert.equal(rec.events.slice(from).find(isType("assistant.message")).data.originatingMessageId, second);
 });
 
 test("interruptMainTurn without flushQueued clears the queue as a plain abort does; the session goes on", async (t) => {
@@ -614,6 +618,43 @@ test("a switch during a turn is deferred: the state before in the answer, one mo
   // a switch while idle applies at once, and a model change carries the effort over ([run] spec6.log H)
   const idle = await rpc.model.switchTo({ modelId: "m-b", contextTier: "long_context" });
   assert.deepEqual([idle.deferred, idle.modelState], [false, { modelId: "m-b", reasoningEffort: "high", contextTier: "long_context" }]);
+});
+
+test("a deferred switch waits in the queue as a command, in call order with the prompts: it applies between them", async (t) => {
+  const turn = [{ u: text("w1", "working") }, { wait: 400 }, { end: "end_turn" }];
+  const quick = [{ u: text("q", "quick") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], prompts: [turn, quick, LONG, quick] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const rpc = session.rpc;
+  let from = rec.events.length;
+  await session.send({ prompt: "first" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  const at = rec.events.length;
+  const deferred = await rpc.model.switchTo({ modelId: "m-b" });
+  assert.equal(deferred.deferred, true);
+  assert.equal(rec.events[at]?.type, "pending_messages.modified", "the queue changed with the switch ([run] spec6b.log H)");
+  const second = await session.send({ prompt: "second", mode: "enqueue" });
+  assert.deepEqual((await rpc.queue.pendingItems()).items.map((i) => [i.kind, i.id, i.messageId, i.displayText]), [["command", deferred.queueId, undefined, "/model m-b"], ["message", (await rpc.queue.pendingItems()).items[1].id, second, "second"]]);
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
+    "session.model_change",
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.equal((await rpc.model.getCurrent()).modelId, "m-b", "the second prompt ran on the new model");
+
+  // the same after interruptMainTurn({ flushQueued: true })
+  from = rec.events.length;
+  await session.send({ prompt: "third" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  await rpc.model.switchTo({ modelId: "m-a" });
+  await session.send({ prompt: "fourth", mode: "enqueue" });
+  await rpc.interruptMainTurn({ flushQueued: true });
+  await rec.waitFor(isType("session.idle"), from);
+  const types = rec.types(from);
+  const change = types.indexOf("session.model_change");
+  assert.deepEqual(types.slice(change - 3, change + 2), ["assistant.turn_end", "abort", "session.info", "session.model_change", "user.message"]);
+  assert.equal((await rpc.model.getCurrent()).modelId, "m-a");
 });
 
 test("the scenario's models option is the model list as given; no auto value means no assisted approval", async (t) => {

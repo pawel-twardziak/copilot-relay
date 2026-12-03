@@ -29,6 +29,17 @@ backend could come to rely on, and all of its must-fix and should-fix items were
 After main gained the design's revised sections 3.5, 4.2, 4.5 and 6, the double also defers a `switchTo` made
 during a turn (spec6b.log).
 
+A re-review of the fixed branch (Opus 5.5, high) found nothing that blocks the merge. It asked for three fidelity
+fixes, and all three were made with tests:
+- a sub-agent's tool call with nothing open is announced by that agent's message, not a root one (subagents 72);
+- a queued prompt's messages name that prompt unless it was sent `immediate` (queue 221 and 252,
+  interrupt-queued 87);
+- a deferred switch waits in the session's queue as a `/model` command, in call order with the prompts.
+
+Those three fixes were not reviewed on their own; the final review of the whole migration covers them.
+
+Its other findings are below.
+
 What is left is below. Nothing here blocks the SDK backend's tasks: the double is good enough to drive them, and
 every place where it differs from the real runtime is named, so a backend test does not lean on it unknowingly.
 
@@ -52,6 +63,17 @@ every place where it differs from the real runtime is named, so a backend test d
      sends no event.
    - `scripted-runtime.mjs` `createPlayer` (`error` step inside a turn): the order is error, turn end, idle; no
      run showed an error after a turn started.
+   - `scripted-runtime.mjs` `nextQueued`, `model.switchTo`: a deferred switch waits in the session's queue as a
+     `/model` command and drains in call order with the prompts. When a switch and then a prompt are queued, its
+     `session.model_change` comes between the two prompts, and the second runs on the new model. This order is
+     taken from the SDK's types (`ModelSwitchToResult.deferred`, `QueuePendingItemsKind`,
+     `deferIfModelChangeQueued`), not from a run; spec6b.log queued no prompt behind its switches.
+   - `scripted-runtime.mjs` `createPlayer` `turn()`: sub-agent content that arrives while no root turn runs opens
+     a root turn. One example is the late note of `late-group-scenario`. The turn rules then report `busy` for
+     that span. No recording covers a sub-agent that finishes while the session is idle.
+   - `from-update.mjs` `agentTurn`: a sub-agent is linked to the earliest open sync task that has none yet. In
+     `panel-scenario`'s second prompt (index 1) the PB agent (which answers for `t7`) is linked to `t6`. The real runtime names
+     the task in `subagent.started`.
    - Proposal: one probe run that records an idle turn with a tool round, a Stop with a deferred switch, an
      interrupt with an empty queue and a model change without a tier; then turn the answers into fixtures and
      drop the guesses.
@@ -68,6 +90,15 @@ every place where it differs from the real runtime is named, so a backend test d
    - The tool events have no `model`.
    - A session created without a model gets no `session.model_change { source: "startup" }` in its first turn
      (spec6.log G).
+   - Sub-agent events:
+     - a sub-agent's `user.message` has no `source: "agent-…"`;
+     - its events have no `turnId`, `interactionId` or `originatingMessageId` (subagents 65 to 91).
+   - `agent.interrupted` always says `activity: "model_call"`. permission-abort 47 has `"tool_call"`, with the
+     tool call ids.
+   - A drained (deferred) `session.model_change` never carries `previousReasoningEffort`.
+   - At a Stop with an open permission request, the real `permission.completed` has the `abort` as its parent: it
+     was emitted before the abort and delivered after it (permission-abort 44 and 45). The double chains in
+     delivery order. No pure module reads `parentId`.
    - Proposal: add the fields the translator or main read, when a task reads them; until then a test of the
      backend that needs one of them uses the recorded fixtures, not the double.
 
@@ -100,8 +131,10 @@ every place where it differs from the real runtime is named, so a backend test d
    one.
 3. The `readPersistedEvents` cursor is an index into the stored events (`sessions.readPersistedEvents`). The real
    cursor's format is the runtime's own, and an expired cursor (`cursorStatus` other than `ok`) is never given.
-4. `session.start` carries `contextTier: null` when no tier was given (`session.create`). Whether the real event
-   has the key then was not run.
+4. `session.start` carries `contextTier: null` when no tier was given (`session.create`), as every recording
+   in `fixtures/sdk/events` does, `agent-discovered` included (checked in this checkout; the re-review read that
+   file as having no key). The double omits the key from `session.resume` on the default tier (spec2.log D).
+   Whether `session.start` ever comes without the key was not seen.
 
 ## D. Tests and housekeeping
 
@@ -130,7 +163,9 @@ every place where it differs from the real runtime is named, so a backend test d
 4. The review's minor items, checked once against `fixtures/sdk/events`:
    - `assistant.message_start`: matches, without `phase`.
    - The turn fields `turnId`, `interactionId` and `originatingMessageId` on root `assistant.message` and the tool
-     events: match (turn, mcp).
+     events: match (turn, mcp). After the re-review's fix, a queued prompt's `originatingMessageId` matches too:
+     its own id when sent `enqueue`, the prompt before it when sent `immediate` (queue 221 and 252,
+     interrupt-queued 87). Sub-agent events have none of these fields (A2).
    - The fork note on the source: matches (history 91).
    - `session.snapshot_rewind` after a truncate: matches (history 92).
    - Truncate recounts the prompts: the double's own state, with no recording.
@@ -142,6 +177,35 @@ every place where it differs from the real runtime is named, so a backend test d
      - write: matches, except the marker line (A2).
    - The refused mode change's `confirmation`: no recording; shaped from rpc.d.ts.
    - Held events of an unknown session dropped after a while: no recording; the double's own.
+5. `electron/copilot-runtime.mjs` `begin`: no deadline covers the SDK import. After the port line the port timer
+   is cleared, and the start timer is armed only once `await sdkLoading` resolves, so a `loadSdk` that never
+   settles hangs `acquire`.
+   - Proposal: arm the start deadline when the port line arrives.
+6. The seeded `uniqueIds` fault (re-review) is caught by a hang, not by a clean failure.
+   - Proposal: give the uniqueIds test its own short timeout, or bound the id loop in `session.create`.
+7. The packaged-app guard has limits:
+   - `app.isPackaged` follows the executable's name;
+   - no Electron fuses are set, so `ELECTRON_RUN_AS_NODE` and `NODE_OPTIONS` can already load code into a
+     shipped app;
+   - the text check of `sdk-module-switch.test.mjs` would miss a computed key (`process.env[name]`).
+
+   The real protection is the untouched default `loadSdk` of `createCopilotRuntime`, which a unit test pins.
+   - Proposal: set the Electron fuses (`RunAsNode`, `EnableNodeOptionsEnvironmentVariable`) in the packaging
+     task.
+
+## Task 1.7 (commit 6bb4f53), reviewed with this branch
+
+The commit is correct for its scope: `turnRunning` takes the handle's `busy` into account in the three
+refusals. Gaps:
+
+1. The plan asked for a unit test of the refusal with a busy handle. The commit has a text check of `main.mjs`
+   instead.
+2. `sessions:delete` cancels only when `prompting || pendingPermissions`, not for a busy handle. The design's
+   section 7 says a delete cancels a busy session too.
+3. `keeperFacts.busy` and the `working` count of `broker:status` ignore `handle.busy`.
+
+Proposal: take these up in the task that wires the SDK backend's `busy` into main (the refusals, the delete and
+the keeper read the same predicate), with a unit test of a busy handle for each.
 
 ## Deliberate differences from the real runtime and SDK
 
