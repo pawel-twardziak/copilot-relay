@@ -634,9 +634,9 @@ describe("readCacheExpiry", () => {
     assert.equal(await readCacheExpiry(id, { copilotHome: home, modelId: "gpt-6-luna" }), null);
   });
 
-  test("readCacheExpiry falls back to the latest entry for an unknown model", async () => {
+  test("readCacheExpiry falls back to the latest entry for an unknown model (\"\": the SDK path's not-known-yet value)", async () => {
     const id = put(fixture("events-cache.jsonl"));
-    for (const opts of [{ modelId: "auto" }, { modelId: null }, {}]) {
+    for (const opts of [{ modelId: "auto" }, { modelId: null }, { modelId: "" }, {}]) {
       const hit = await readCacheExpiry(id, { copilotHome: home, ...opts });
       assert.equal(hit.expiresAt, T("2026-11-25T10:16:00Z"));
       assert.equal(hit.modelId, "claude-haiku-5.5");
