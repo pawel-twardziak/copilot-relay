@@ -19,7 +19,18 @@ switches keep the other; a `cancelled` permission decision is taken from a clien
 `history-cut` reads through the SDK. Its other findings are in the spec too (the `busy` flag, the keeper rule in
 main, aliases, the task title and mode, the cancellation line after a Stop, section 10's missing rows).
 
-What is still open is below, the second review's items marked (review 2). Nothing here blocks Phase 1 or 2.
+The first modules built from the spec (the translator, the turn rules, permissions, config options, the history
+cut) were each reviewed (Opus 5.5, high), and those reviews changed the spec a third time: the relay approval is
+classified by the backend and applied by main, after the keeper refusal; a session approval only for a tool
+prompt; every `switchTo` names the model, the tier and the effort; one translator per handle with a bounded
+state; user chunks carry their message id; a prompt waiting in the send chain is `queued`. Two more measurements
+were made for it (three prompts): a session created without a model and with a long tier keeps the tier through
+its first turn and a resume; a `switchTo` during a turn is deferred to the turn's end, arrives with `source:
+"sdk"`, and is applied with the state of the moment it was called, so a later deferred switch can undo an earlier
+one.
+
+What is still open is below, the second review's items marked (review 2), the module reviews' (review 3). Nothing
+here blocks Phase 1 or 2.
 
 ## A. Worth doing first
 
@@ -48,12 +59,15 @@ What is still open is below, the second review's items marked (review 2). Nothin
    the app's own registration; which of the two servers the runtime keeps was not run.
    - Proposal: a probe scenario with a `.mcp.json` in the workspace that names `relay`, before task 3.11 is closed.
 
-5. **(review 2) The order of events and RPC answers is assumed, not measured (V22, section 3.5).** Two rules
-   lean on it: after `queue.clear()` answers, the prompts still waiting are settled as cancelled; and a
-   `session.idle` settles every prompt in flight. If a `user.message` could arrive after the answer of the
-   `clear()` that followed it, a prompt that runs would be reported as cancelled.
-   - Proposal: a probe scenario that logs events and answers with their arrival index (`send`, `queue.clear`,
-     `interruptMainTurn`), before task 3.10 is closed.
+5. **(review 2) The order of events and RPC answers (V22, section 3.5) is measured only in part.** A run on
+   2026-12-03 (three prompts, GPT-6 Luna) showed: `user.message` echoes the send's `clientTurnId` (section 3.5
+   now matches prompts by it); two sends that overlap are answered and run in the other order (so the backend
+   chains sends); a `send()` that a clear or an abort cuts off rejects with "Plugin admission was canceled";
+   `queue.clear`'s answer, that error and the `abort` event arrived in the order the runtime handled them. Not
+   seen: a `send()` answer that arrives after its prompt's `user.message`, and which of clear and abort cut the
+   send off. The rules no longer depend on the first; the second only decides an error text nobody shows.
+   - Proposal: nothing before the cut-over; keep the measuring script's cases as a probe scenario when the probe
+     is next extended.
 
 6. **(review 2) An autonomous run was never observed (V23, section 3.5).** Autopilot is a value of the Mode
    select. The spec covers it with `busy` and by dropping injected user messages (`isAutopilotContinuation`,
@@ -67,6 +81,11 @@ What is still open is below, the second review's items marked (review 2). Nothin
    backend cannot tell which turn it hit.
    - Proposal: measure how wide the window is in the probe (`steering-tools` has the calls); if it shows up, send
      the interrupt only after the second prompt's `delivery` is known to be `queued`.
+8. **(review 3) A deferred switch and a Stop (V24, section 6).** A switch made during a turn waits in the
+   runtime's queue (`queueId`), and `cancel()` empties that queue. Whether the switch is dropped was not run.
+   - Why it matters: the header would show a model the session never got.
+   - Proposal: the rule of section 6 (a switch still pending at the idle is sent again) covers it either way;
+     run it once in the live smoke test: a switch during a turn, Stop, then `getCurrent()`.
 
 ## B. Window and wording
 
@@ -82,6 +101,11 @@ What is still open is below, the second review's items marked (review 2). Nothin
    besides the cancellation is not known.
 6. (review 2) The confirm text of a truncate promises `events.jsonl.bak` (`renderer/app.js`); the SDK path writes
    no backup. The new wording is not written (task 3.24).
+7. (review 3) The tooltips of the header selects: ACP gave every option and value a `description`; the texts
+   were never captured (the probe report holds values only). Only the model entries and the "Copilot" agent
+   entry have one on the SDK path (section 6).
+8. (review 3) The "200k" / "1M" labels of the Context select (`context-tier.mjs`) do not match the measured
+   windows (872000 and 936000 tokens on the long tier, 272000 on the default tier of GPT-6 Luna).
 
 ## C. Small behaviour
 
@@ -115,8 +139,19 @@ What is still open is below, the second review's items marked (review 2). Nothin
 11. (review 2) `agent.list({ includeBuiltInAgents: false })`, the `add-timeline-entry` result and the `notice` of
     an `agent-prompt` are read from the types only.
 12. (review 2) A session created with `inference.contextTier: "long_context"` and no model runs its first turn on
-    the account's default model; what happens when that model has no long tier was not run (the `liveTier` rule
-    shows what the runtime reports).
+    the account's default model. Measured since (review 3): the `startup` model change carries the tier, and
+    `getCurrent()` and a resume name model and tier. What happens when the default model has no long tier was
+    not run (the `liveTier` rule shows what the runtime reports).
+13. (review 3) A session approval for a request whose prompt is a `path` or `url` prompt (V25, section 5) is not
+    offered. What the runtime would do with one was not run.
+14. (review 3) A tier that arrives with `source: "plan_mode"` or `"agent"` (after the app's own `mode.set` or
+    `agent.select`) is stored as if Copilot had changed it by itself (section 4.5).
+15. (review 3) A model change drops an effort that was chosen during the same turn for the old model: the model
+    switch names no effort, and the runtime carries the live one over (section 4.5).
+16. (review 3) A person's answer on a card is sent without `approvedInteractively` or a `decisionContext`; the
+    SDK's notes say that is how an answer counts for assisted approval (`allow_all: auto`). Phase 4.
+17. (review 3) A server named `relay` in the user's own global MCP configuration passes the relay rule (its
+    source is `"user"` too). Accepted.
 
 ## D. Tests and housekeeping
 
@@ -139,3 +174,11 @@ What is still open is below, the second review's items marked (review 2). Nothin
 7. (review 2) The three measurements of the second review were made with a throw-away script
    (`inference.contextTier`, the `switchTo` variants, a `cancelled` decision, `readPersistedEvents`), on one model
    each (GPT-6 Luna, Claude Haiku 5.5).
+8. (review of task 3.5) `auto_mode_switch.requested`: after a rate limit the runtime may ask whether to switch
+   models. Nothing in the design answers or forwards that request; a turn that waits for it would hang. Read from
+   the types, never seen.
+9. (review of task 3.5) A steering message of another client joins the app's running prompt; an error for it
+   would fail the app's prompt. Accepted.
+10. (review 3) The measurements of the third round were made with throw-away scripts (`spec6.mjs`: three prompts
+    on GPT-6 Luna and the default model). Their logs are not in the repository; the facts are in sections 4.5 and
+    6 with a **[run]** mark.

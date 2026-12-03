@@ -52,6 +52,21 @@ test("startFailureText names the command and where it is set", () => {
     'Could not start "cop --x": copilot exited (127)\n\nGENERAL This is the command from the child\'s approval card. Change it on the card and approve again, or reject the request.');
   assert.equal(startFailureText({ ...base, source: "settings", notFound: false, login: true }), 'Could not start "cop --x": copilot exited (127)\n\nLOGIN');
 });
+test("startFailureText for a Copilot that speaks another protocol version says to update, and where the command is set", () => {
+  const text = startFailureText({ command: "copilot", source: "settings", detail: "this Copilot speaks protocol version 3; the app needs version 4", notFound: false, login: false, loginHint: "LOGIN", generalHint: "GENERAL", protocol: true });
+  assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4\n\n' +
+    "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app. " +
+    "This is the command from Settings. Change it there, or give the session its own Copilot command.");
+  // the side that is behind names the remedy
+  const side = (protocol) => startFailureText({ command: "c", source: "settings", detail: "d", protocol, generalHint: "GENERAL" });
+  assert.match(side("cli-older"), /^Could not start "c": d\n\nThis GitHub Copilot CLI is too old for this version of the app\. Update it \(`copilot update`\)\. This is the command from Settings\./);
+  assert.match(side("cli-newer"), /is newer than this version of the app supports\. Update the app\. This is the command from Settings\./);
+  // it started, so the hint of a command that stopped by itself does not apply
+  assert.doesNotMatch(startFailureText({ command: "c", source: "settings", detail: "d", protocol: true, stopped: true, generalHint: "GENERAL" }), /The command stopped/);
+  // a program that is not there, and a login, come first
+  assert.match(startFailureText({ command: "c", source: "settings", detail: "d", notFound: true, protocol: true }), /was not found/);
+  assert.match(startFailureText({ command: "c", source: "settings", detail: "d", login: true, loginHint: "LOGIN", protocol: true }), /LOGIN$/);
+});
 // Copilot (or the shell) ran the command and it ended with a message of its own, e.g. an argument it does not take:
 // the remedy is the command, not installing Copilot
 test("startFailureText: a command that stopped by itself is told to check its arguments", () => {

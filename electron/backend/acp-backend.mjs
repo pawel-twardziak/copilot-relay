@@ -57,6 +57,7 @@ function mcpServersOf(relay) {
  */
 class AcpSession extends EventEmitter {
   #shared;
+  #conn; // the AcpConnection: private, so nothing outside the backend can send ACP methods
   #queue = []; // what the agent sent before start(), played by it in order
   #started = false;
   #load = null; // { mcpServers } of an opened session: start() runs session/load
@@ -69,7 +70,7 @@ class AcpSession extends EventEmitter {
   constructor(shared, conn, cwd) {
     super();
     this.#shared = shared;
-    this.conn = conn;
+    this.#conn = conn;
     this.cwd = cwd;
     this.sessionId = null;
     this.configOptions = [];
@@ -83,7 +84,7 @@ class AcpSession extends EventEmitter {
 
   get capabilities() {
     return {
-      images: this.conn.init?.agentCapabilities?.promptCapabilities?.image === true,
+      images: this.#conn.init?.agentCapabilities?.promptCapabilities?.image === true,
       liveContextTier: nativeContextOption(this.configOptions) !== null,
       nativeHistory: false,
       modelConfirmation: false,
@@ -92,11 +93,16 @@ class AcpSession extends EventEmitter {
   }
 
   get exited() {
-    return this.conn.exited;
+    return this.#conn.exited;
   }
 
   get pendingPermissions() {
     return this.#pending.size;
+  }
+
+  /** Copilot works on the session although no prompt of the app is in flight. ACP has no signal for that. */
+  get busy() {
+    return false;
   }
 
   /** The tier Copilot's own context option is set to now, or null (no such option, or a value of neither tier). */
@@ -140,14 +146,14 @@ class AcpSession extends EventEmitter {
     for (const play of this.#queue.splice(0)) play();
     if (!this.#load) return {};
     this.#replaying = true;
-    const res = await this.conn.request("session/load", { sessionId: this.sessionId, cwd: this.cwd, mcpServers: this.#load.mcpServers }).finally(() => (this.#replaying = false));
+    const res = await this.#conn.request("session/load", { sessionId: this.sessionId, cwd: this.cwd, mcpServers: this.#load.mcpServers }).finally(() => (this.#replaying = false));
     this.configOptions = res?.configOptions ?? this.configOptions;
     return { configOptions: res?.configOptions };
   }
 
   /** A turn: resolves with its stop reason. `blocks` are ACP content blocks. */
   async prompt(blocks) {
-    const res = await this.conn.request("session/prompt", { sessionId: this.sessionId, prompt: blocks });
+    const res = await this.#conn.request("session/prompt", { sessionId: this.sessionId, prompt: blocks });
     return res?.stopReason ?? "end_turn";
   }
 
@@ -157,22 +163,23 @@ class AcpSession extends EventEmitter {
 
   /** Stop the turn: pending permission questions are answered as cancelled, then session/cancel. */
   cancel() {
-    for (const rpcId of this.#pending.values()) this.conn.respond(rpcId, { outcome: { outcome: "cancelled" } });
+    for (const rpcId of this.#pending.values()) this.#conn.respond(rpcId, { outcome: { outcome: "cancelled" } });
     this.#pending.clear();
-    this.conn.notify("session/cancel", { sessionId: this.sessionId });
+    this.#conn.notify("session/cancel", { sessionId: this.sessionId });
   }
 
-  /** false when the request is not (or no longer) open; a falsy optionId answers "cancelled". */
+  /** false when the request is not (or no longer) open; an optionId of null (or undefined) answers "cancelled", any
+   *  other is selected as it is (main turns a falsy answer of the window into null). */
   answerPermission(reqId, optionId) {
     const rpcId = this.#pending.get(reqId);
     if (rpcId == null) return false;
     this.#pending.delete(reqId);
-    this.conn.respond(rpcId, optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } });
+    this.#conn.respond(rpcId, optionId != null ?{ outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } });
     return true;
   }
 
   async #setRaw(configId, value) {
-    const res = await this.conn.request("session/set_config_option", { sessionId: this.sessionId, configId, value });
+    const res = await this.#conn.request("session/set_config_option", { sessionId: this.sessionId, configId, value });
     if (res?.configOptions) this.configOptions = res.configOptions;
     return res?.configOptions ?? null;
   }
@@ -204,7 +211,7 @@ class AcpSession extends EventEmitter {
     const set = target === native.currentValue ? null : this.#setRaw(native.id, target);
     let updated;
     try {
-      updated = set && (await withDeadline(set, Date.now() + LIVE_TIER_TIMEOUT_MS, LIVE_TIER_TIMEOUT_TEXT).catch((e) => {
+      updated = set && (await withDeadline(set, Date.now() + this.#shared.liveTierTimeoutMs,LIVE_TIER_TIMEOUT_TEXT).catch((e) => {
         // a late answer still changes Copilot: the stored tier follows it and the window gets the options
         set.then((late) => {
           if (!late || this.#gone) return;
@@ -232,7 +239,7 @@ class AcpSession extends EventEmitter {
   async rename(name) {
     this.#renaming = true;
     try {
-      await this.conn.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text: `/rename ${name}` }] });
+      await this.#conn.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text: `/rename ${name}` }] });
     } finally {
       this.#renaming = false;
     }
@@ -245,7 +252,7 @@ class AcpSession extends EventEmitter {
     const turn = { text: "" };
     this.#compacting = turn;
     try {
-      await this.conn.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text: `/compact ${instructions}` }] });
+      await this.#conn.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text: `/compact ${instructions}` }] });
     } finally {
       if (this.#compacting === turn) this.#compacting = null;
     }
@@ -257,7 +264,7 @@ class AcpSession extends EventEmitter {
    *  kill() is killed again; one that still lives is "lingering" (see the backend's lingering()) and this throws. */
   async close({ wait = false } = {}) {
     this.#gone = true;
-    const { conn } = this;
+    const conn = this.#conn;
     await Promise.race([conn.request("session/close", { sessionId: this.sessionId }).catch(() => {}), new Promise((r) => setTimeout(r, 2000))]);
     conn.kill();
     if (!wait) return;
@@ -276,7 +283,7 @@ class AcpSession extends EventEmitter {
   /** Stop the process at once, without session/close (a failed start, quitting). */
   kill() {
     this.#gone = true;
-    this.conn.kill();
+    this.#conn.kill();
   }
 
   /** Internal to the backend: the session/load to run in start(). */
@@ -292,11 +299,12 @@ class AcpSession extends EventEmitter {
  * @param {number} [deps.startTimeoutMs]  how long a start may take
  * @param {string} deps.setupTimeoutText  the error of a caller's deadline (a delegated child's setup)
  * @param {object} [deps.env]             the environment the processes start from (read at each start)
+ * @param {number} [deps.liveTierTimeoutMs]  how long setContextTier waits for Copilot's answer (a test's is short)
  */
-export function createAcpBackend({ settingsCommand, promptRoot, startTimeoutMs = 60_000, setupTimeoutText, env = process.env }) {
+export function createAcpBackend({ settingsCommand, promptRoot, startTimeoutMs = 60_000, setupTimeoutText, env = process.env, liveTierTimeoutMs = LIVE_TIER_TIMEOUT_MS }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
   const promptProcs = new Set(); // connections whose prompt folder goes when they exit (the app waits for them at quit)
-  const shared = { permSeq: 0, lingering: new Map() }; // lingering: id -> connection whose Copilot would not exit
+  const shared = { permSeq: 0, lingering: new Map(), liveTierTimeoutMs }; // lingering: id -> connection whose Copilot would not exit
   let lister = null; // one long-lived connection used for session/list
   let purging = Promise.resolve(); // leftovers of failed deletes are removed before the first list
 
