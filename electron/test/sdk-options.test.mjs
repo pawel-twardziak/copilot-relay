@@ -1,0 +1,84 @@
+// Tests for backend/sdk-options.mjs: the options of a session (design section 4.1), a prompt's send() options
+// (section 4.2) and the session list's entries.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+import { CLIENT_NAME, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
+
+const onEvent = () => {};
+
+test("every session: client name, folder, config discovery, streaming with sub-agents, the no-result handler", async () => {
+  const o = sessionOptions({ cwd: "/work", onEvent });
+  assert.deepEqual(Object.keys(o).sort(), ["clientName", "enableConfigDiscovery", "events", "permissions", "workingDirectory"]);
+  assert.equal(o.clientName, CLIENT_NAME);
+  assert.equal(CLIENT_NAME, "copilot-relay-desktop");
+  assert.equal(o.workingDirectory, "/work");
+  assert.equal(o.enableConfigDiscovery, true);
+  assert.deepEqual(o.events, { streaming: true, includeSubAgentStreamingEvents: true, onEvent });
+  assert.deepEqual(Object.keys(o.permissions), ["onRequest"]);
+  assert.deepEqual(await o.permissions.onRequest({ kind: "shell" }), { kind: "no-result" });
+  assert.equal("model" in o, false);
+  assert.equal("interaction" in o, false);
+});
+
+test("the relay server only when the relay is on, always named relay, all its tools", () => {
+  assert.equal("mcp" in sessionOptions({ cwd: "/w", relay: null, onEvent }), false);
+  const relay = { name: "something-else", url: "http://127.0.0.1:7777/mcp?peer=app%3A1", headers: { a: "b" } };
+  const o = sessionOptions({ cwd: "/w", relay, onEvent });
+  assert.deepEqual(o.mcp, { servers: { relay: { type: "http", url: relay.url, headers: { a: "b" }, tools: ["*"] } } });
+  assert.notEqual(o.mcp.servers.relay.headers, relay.headers, "a copy");
+  assert.deepEqual(sessionOptions({ cwd: "/w", relay: { url: "u" }, onEvent }).mcp.servers.relay.headers, {});
+});
+
+test("the prompt folder, the tier, and the name on create only", () => {
+  const o = sessionOptions({ cwd: "/w", promptDir: "/p/run/p-1", tier: "long_context", name: "child", onEvent, create: true });
+  assert.deepEqual(o.instructions, { directories: ["/p/run/p-1"] });
+  assert.deepEqual(o.inference, { contextTier: "long_context" });
+  assert.equal(o.name, "child");
+  const resumed = sessionOptions({ cwd: "/w", promptDir: "/p/run/p-1", tier: "default", name: "child", onEvent });
+  assert.equal("name" in resumed, false);
+  assert.deepEqual(resumed.inference, { contextTier: "default" });
+  const bare = sessionOptions({ cwd: "/w", onEvent, create: true, name: "" });
+  for (const k of ["instructions", "inference", "name"]) assert.equal(k in bare, false, k);
+});
+
+test("send options: text blocks joined, image blocks as blobs with their file name", () => {
+  const uri = pathToFileURL(process.platform === "win32" ? "C:\\tmp\\paste-1.png" : "/tmp/paste-1.png").href;
+  assert.deepEqual(sendOptions([{ type: "text", text: "look @x" }]), { prompt: "look @x" });
+  assert.deepEqual(sendOptions([{ type: "text", text: "a" }, { type: "image", mimeType: "image/png", data: "QUJD", uri }, { type: "text", text: "b" }]), {
+    prompt: "a\n\nb",
+    attachments: [{ type: "blob", data: "QUJD", mimeType: "image/png", displayName: "paste-1.png" }],
+  });
+  assert.deepEqual(sendOptions([{ type: "image", mimeType: "image/gif", data: "R0" }]), { prompt: "", attachments: [{ type: "blob", data: "R0", mimeType: "image/gif" }] });
+  assert.throws(() => sendOptions([{ type: "resource", resource: {} }]), /type resource/);
+  assert.throws(() => sendOptions([{ type: "image", data: "x" }]), /type image/);
+});
+
+test("session entries: name, else summary, else empty; folder required; times as text", () => {
+  const when = new Date("2026-12-03T10:00:00.000Z");
+  assert.deepEqual(
+    sessionEntries([
+      { sessionId: "a", name: "Named", summary: "S", modifiedTime: "2026-12-03T09:00:00.000Z", context: { cwd: "/a" } },
+      { sessionId: "b", summary: "Summary", modifiedTime: when, context: { cwd: "/b" } },
+      { sessionId: "c", modifiedTime: "t", context: { cwd: "/c" } },
+      { sessionId: "d", name: "no folder", modifiedTime: "t" },
+      { sessionId: "e", context: {} },
+      null,
+    ]),
+    [
+      { sessionId: "a", cwd: "/a", title: "Named", updatedAt: "2026-12-03T09:00:00.000Z" },
+      { sessionId: "b", cwd: "/b", title: "Summary", updatedAt: "2026-12-03T10:00:00.000Z" },
+      { sessionId: "c", cwd: "/c", title: "", updatedAt: "t" },
+    ],
+  );
+  assert.deepEqual(sessionEntries(undefined), []);
+});
+
+test("a lost connection is told from an answer of the runtime", () => {
+  assert.equal(isLostConnection(new Error("Connection is disposed.")), true);
+  assert.equal(isLostConnection(new Error("Client not connected")), true);
+  assert.equal(isLostConnection(Object.assign(new Error("read"), { code: "ECONNRESET" })), true);
+  assert.equal(isLostConnection(new Error("Request session.send failed with message: Session not found: x")), false);
+  assert.equal(isLostConnection(new Error("Plugin admission was canceled")), false);
+  assert.equal(isLostConnection(undefined), false);
+});
