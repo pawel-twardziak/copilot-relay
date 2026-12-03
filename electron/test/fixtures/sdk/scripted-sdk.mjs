@@ -34,7 +34,6 @@ import { createInterface } from "node:readline";
 const MIN_PROTOCOL_VERSION = 4;
 const MAX_PROTOCOL_VERSION = 4;
 const RPC_PATHS = JSON.parse(readFileSync(new URL("./rpc-paths.json", import.meta.url), "utf8"));
-const HOLD_MS = 30_000; // events of a session nobody created on this client are dropped after this long
 
 export const RuntimeConnection = {
   forTcp: (host, port, opts = {}) => ({ kind: "tcp", host, port, ...(opts.connectionToken ? { connectionToken: opts.connectionToken } : {}) }),
@@ -241,6 +240,8 @@ export class CopilotSession {
 }
 
 export class CopilotClient {
+  /** How long events of a session nobody created on this client are held (the fake's own; tests shorten it). */
+  static holdEventsMs = 30_000;
   #conn = null;
   #starting = null;
   #stopped = false;
@@ -322,7 +323,7 @@ export class CopilotClient {
     // a session whose create has not been answered yet: its events wait for it, for a while
     let held = this.#held.get(sessionId);
     if (!held) {
-      held = { events: [], timer: setTimeout(() => this.#held.delete(sessionId), HOLD_MS) };
+      held = { events: [], timer: setTimeout(() => this.#held.delete(sessionId), CopilotClient.holdEventsMs) };
       held.timer.unref?.();
       this.#held.set(sessionId, held);
     }

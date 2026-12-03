@@ -820,6 +820,49 @@ test("the fake SDK handles one message per macrotask: code after an answer runs 
   assert.deepEqual(order, ["after ping", "session.idle"]);
 });
 
+test("events of a session whose create has not answered are held for it, and dropped after a while", async (t) => {
+  // a runtime of the test's own: an event of session s1 comes before the create's answer, which comes after `delay`
+  let delay = 0;
+  const server = net.createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (b) => {
+      buffer += b;
+      let i;
+      while ((i = buffer.indexOf("\n")) >= 0) {
+        const msg = JSON.parse(buffer.slice(0, i));
+        buffer = buffer.slice(i + 1);
+        if (msg.method === "connect") socket.write(JSON.stringify({ id: msg.id, result: { protocolVersion: 4 } }) + "\n");
+        else if (msg.method === "session.create") {
+          const event = { type: "session.start", data: {}, id: "e1", timestamp: new Date().toISOString(), parentId: null };
+          socket.write(JSON.stringify({ method: "session.event", params: { sessionId: "s1", event } }) + "\n");
+          setTimeout(() => socket.write(JSON.stringify({ id: msg.id, result: { sessionId: "s1" } }) + "\n"), delay);
+        }
+      }
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const before = CopilotClient.holdEventsMs;
+  CopilotClient.holdEventsMs = 100;
+  const clients = [];
+  t.after(async () => {
+    CopilotClient.holdEventsMs = before;
+    await Promise.all(clients.map((c) => c.forceStop()));
+    server.close();
+  });
+  const created = async () => {
+    const client = new CopilotClient({ runtime: RuntimeConnection.forTcp("127.0.0.1", server.address().port, {}) });
+    clients.push(client);
+    await client.start();
+    const seen = [];
+    await client.createSession({ events: { onEvent: (e) => seen.push(e.type) } });
+    await sleep(20);
+    return seen;
+  };
+  assert.deepEqual(await created(), ["session.start"], "an event before the answer reaches the new session");
+  delay = 300;
+  assert.deepEqual(await created(), [], "held longer than holdEventsMs: dropped");
+});
+
 test("a resume that fails forgets its session: the events of a later session of that id reach only the later one", async (t) => {
   const home = freshDir("home");
   const cwd = freshDir();
