@@ -6,7 +6,7 @@
 // node --test drives it against the scripted runtime.
 //
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
-// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
+// 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20, 4.2), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
@@ -19,7 +19,7 @@ import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { completeSnapshot, cutAt } from "./history-cut.mjs";
-import { buildConfigOptions, currentModelId, DEFAULT_MODEL, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
+import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
@@ -241,8 +241,8 @@ class SdkSession extends EventEmitter {
   get capabilities() {
     return {
       images: this.#vision(),
-      // switchTo needs a model: while the session has none yet the tier changes by a reopen (design 4.5)
-      liveContextTier: this.#baseModel() !== DEFAULT_MODEL,
+      // always: a switchTo once the model is known, the session's options before (design 4.5, task 4.2)
+      liveContextTier: true,
       nativeHistory: true, // fork, truncate and delete are calls of the runtime (design 7): no process to wait for
       modelConfirmation: false,
       commands: true, // command(): commands.invoke (design 4.3)
@@ -848,15 +848,15 @@ class SdkSession extends EventEmitter {
   }
 
   /**
-   * The context tier, live (design 4.5): a switchTo on the base model with the tier and the known effort.
-   * { configOptions } when applied (or queued behind a turn), { refused } with the reason when not, { reopen: true }
-   * while the session has no model yet (the reopen passes the tier as the resume option).
+   * The context tier, live (design 4.5): a switchTo on the base model with the tier and the known effort; while the
+   * session has no model yet, the session's options (#tierOption). { configOptions } when applied (or queued behind a
+   * turn), { refused } with the reason when not. Never a reopen.
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     const call = tierCall(tier, this.#switchState());
-    if (call.reopen) return { reopen: true };
     if (call.refused) return { refused: call.refused };
+    if (call.method === "options.update") return this.#tierOption(call);
     let result;
     try {
       result = await this.#switch(call);
@@ -878,6 +878,41 @@ class SdkSession extends EventEmitter {
     this.#knownTier = normalizeTier(tier);
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
     await this.#refresh();
+    return { configOptions: this.configOptions };
+  }
+
+  /**
+   * The tier of a session whose model is not known yet (a new one before its first turn; design 4.5, task 4.2): the
+   * session's options take it, options.update({ inference: { contextTier } }). Copilot answers { success } and tells
+   * no event ([run] CLI 1.0.119), so an answer of success counts as the tier set, and the getCurrent() of the read
+   * after it says what runs (`liveTier`): another tier there is refused, as a switch that kept another tier is. Only
+   * `success: false` is a refusal of the answer (an answer without the key counts as set). A read that fails keeps the
+   * tier of the answer. A close at any point, also one that cut the call off, rejects with the closed text. That the
+   * first turn then runs on it was not measured (it needs a turn): its `startup` model change is expected to carry
+   * it, as it carries the tier of the create.
+   */
+  async #tierOption(call) {
+    const asked = call.params.inference.contextTier;
+    let result;
+    try {
+      result = await this.#rpcCall(call);
+    } catch (e) {
+      if (this.#gone) throw new Error(CLOSED_TEXT);
+      this.#lostIf(e);
+      await this.#refresh();
+      return { refused: e?.message ?? String(e) };
+    }
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (result?.success === false) {
+      await this.#refresh();
+      return { refused: "Copilot kept the setting." };
+    }
+    this.#cfg.tracked = { ...this.#cfg.tracked, liveTier: asked };
+    await this.#refresh();
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const got = this.#cfg.tracked.liveTier ?? "default";
+    if (got !== asked) return { refused: `Copilot did not set the ${TIER_WORDS[asked]}: the session runs with the ${TIER_WORDS[got]}.` };
+    this.#knownTier = asked;
     return { configOptions: this.configOptions };
   }
 

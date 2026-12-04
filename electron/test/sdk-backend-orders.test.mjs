@@ -969,6 +969,110 @@ test("a switch sent again at the idle is deferred once more (a new turn began): 
   assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
 });
 
+// ---- the context tier before the first turn (task 4.2) -------------------------------------------------------------
+
+const tierCalls = (session) => session.calls.filter(([p]) => p === "options.update" || p === "model.switchTo" || p === "model.getCurrent").map(([p]) => p);
+
+test("the tier of a session without a model: options.update, then a getCurrent() sent after its answer says the live tier; no switchTo", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s); // getCurrent() answers {}: no model, the default window
+  assert.equal(handle.capabilities.liveContextTier, true);
+  assert.equal(handle.liveTier, "default");
+  session.calls.length = 0;
+  const held = deferred();
+  session.impl["options.update"] = () => held.promise;
+  const setting = handle.setContextTier("long_context");
+  await sleep(20);
+  assert.deepEqual(tierCalls(session), ["options.update"], "nothing read before Copilot answered");
+  assert.deepEqual(session.calls[0][1], { inference: { contextTier: "long_context" } });
+  session.impl["model.getCurrent"] = () => ({ contextTier: "long_context" });
+  held.resolve({ success: true });
+  assert.deepEqual(await setting, { configOptions: handle.configOptions });
+  assert.deepEqual(tierCalls(session), ["options.update", "model.getCurrent"]);
+  assert.equal(handle.liveTier, "long_context");
+  assert.ok(seen.some(([k, p]) => k === "update" && p.sessionUpdate === "config_option_update"), "the live tier changed: the window is told");
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+});
+
+test("the tier of a session without a model: a failed or refused update and a getCurrent() with another tier are refusals; a getCurrent() that fails keeps the answer's tier", async (t) => {
+  const s = setup(t);
+  const { handle, session, lease, seen } = await created(t, s);
+  const warn = t.mock.method(console, "warn", () => {});
+  session.impl["options.update"] = () => Promise.reject(new Error("Request session.options.update failed with message: nope"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Request session.options.update failed with message: nope" });
+  assert.equal(lease.lostCalls, 0, "an answer of the runtime is no lost connection");
+  assert.equal(handle.liveTier, "default");
+  session.impl["options.update"] = () => Promise.reject(new Error("Connection is disposed."));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Connection is disposed." });
+  assert.equal(lease.lostCalls, 1, "a lost connection is told");
+  session.impl["options.update"] = () => ({ success: false });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot kept the setting." });
+  assert.equal(handle.liveTier, "default");
+  // applied, says Copilot, but getCurrent() reports the default window: what runs wins
+  session.impl["options.update"] = () => ({ success: true });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot did not set the long context window: the session runs with the default context window." });
+  assert.equal(handle.liveTier, "default");
+  // no getCurrent(): the answer's tier stands
+  session.impl["model.getCurrent"] = () => Promise.reject(new Error("Request session.model.getCurrent failed with message: busy"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "long_context");
+  assert.equal(session.calls.filter(([p]) => p === "model.switchTo").length, 0, "never a switchTo without a model");
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+  warn.mock.restore();
+});
+
+test("the tier of a session without a model: a close while the update is under way rejects closed and tells nothing", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  const held = deferred();
+  session.impl["options.update"] = () => held.promise;
+  const setting = handle.setContextTier("long_context");
+  await sleep(20);
+  const n = seen.length;
+  await handle.close();
+  held.resolve({ success: true });
+  await assert.rejects(setting, /The session was closed\./);
+  assert.deepEqual(seen.slice(n), []);
+});
+
+test("the tier of a session without a model: a close that cuts the update off, or comes during the read after it, rejects closed too", async (t) => {
+  const s = setup(t);
+  // the update fails because of the close (the connection goes with it): the closed text, not Copilot's words, and no
+  // lost connection told
+  const cut = await created(t, s);
+  const update = deferred();
+  cut.session.impl["options.update"] = () => update.promise;
+  const first = cut.handle.setContextTier("long_context");
+  await sleep(20);
+  await cut.handle.close();
+  update.reject(new Error("Connection is disposed."));
+  await assert.rejects(first, /^Error: The session was closed\.$/);
+  assert.equal(cut.lease.lostCalls, 0);
+  // Copilot took the tier, the close comes while getCurrent() is read: no answer of the tier
+  const read = await created(t, s);
+  const current = deferred();
+  read.session.impl["options.update"] = () => ({ success: true });
+  read.session.impl["model.getCurrent"] = () => current.promise;
+  const second = read.handle.setContextTier("long_context");
+  await until(() => read.session.calls.some(([p]) => p === "options.update") && read.session.calls.filter(([p]) => p === "model.getCurrent").length === 2);
+  const n = read.seen.length;
+  await read.handle.close();
+  current.resolve({ contextTier: "long_context" });
+  await assert.rejects(second, /^Error: The session was closed\.$/);
+  assert.deepEqual(read.seen.slice(n), []);
+});
+
+test("the tier of a session without a model: an answer without `success` counts as set; getCurrent() decides", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ contextTier: "long_context" });
+  for (const answer of [undefined, {}, { pluginHookCount: 0 }]) {
+    session.impl["options.update"] = () => answer;
+    assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions }, JSON.stringify(answer));
+    assert.equal(handle.liveTier, "long_context");
+  }
+});
+
 // ---- the state after a replay (3.6) -----------------------------------------------------------------------------
 
 test("open: a name.get that fails falls back to the list entry; to-do rows that never come do not hold start()", async (t) => {

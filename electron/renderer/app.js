@@ -1329,7 +1329,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
+    // a new prompt or command may take a restart; a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     renderList();
@@ -2700,9 +2700,11 @@ class SessionView {
     }
   }
 
-  /** A new context window: live when Copilot's own option takes it (main answers { configOptions }); otherwise it
-   *  needs a new Copilot process: main closes the session, the reopen replays it. */
-  async switchContext(sel, previous) {
+  /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
+   *  it needs a new Copilot process: main closes the session, the reopen replays it. `live`: the select's
+   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on the SDK path; over
+   *  ACP while Copilot's own context option is there), so the line after it speaks of no restart. */
+  async switchContext(sel, previous, live = false) {
     if (this.busy || this.dead || this.deleting) {
       sel.value = previous;
       sel._retitle?.();
@@ -2727,7 +2729,7 @@ class SessionView {
       if (res?.configOptions) {
         this.setConfig(res.configOptions);
         this.setBusy(false);
-        this.statusEl.textContent = "Context window changed (no restart needed).";
+        this.statusEl.textContent = live ? "Context window changed." : "Context window changed (no restart needed).";
         return;
       }
     } catch (e) {
@@ -2816,7 +2818,7 @@ class SessionView {
           sel._retitle();
           sel.addEventListener("change", async () => {
             sel._retitle();
-            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue);
+            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue, c._meta?.liveSwitch === true);
             try {
               const requested = sel.value;
               const busy = this.busy;

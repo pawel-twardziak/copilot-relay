@@ -83,11 +83,30 @@ test("a fork is named after the title the window shows, and gets the source's fo
 });
 
 test("the context tier: the handle reads main's stored tier, the Context select shows its live tier, a live set that turns into a reopen is refused", () => {
-  assert.match(main, /const viewConfig = \(sessionId, configOptions\) => withContextOption\(configOptions, tiers\.get\(sessionId\), loadSettings\(\)\.contextTier, open\.get\(sessionId\)\?\.handle\?\.liveTier\);/);
+  const view = body("const viewConfig = ");
+  assert.match(view, /const handle = open\.get\(sessionId\)\?\.handle;/);
+  assert.match(view, /withContextOption\(configOptions, tiers\.get\(sessionId\), loadSettings\(\)\.contextTier, handle\?\.liveTier, /);
   assert.match(body("async function createSession("), /tierOf: sessionTier,/);
   assert.match(body("async function openSession("), /tierOf: sessionTier,/);
   const live = body("function liveTierSwitch(");
   assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(res\.reopen \|\| !Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
+});
+
+test("the Context select of an SDK session always switches live (task 4.2): no reopen, and no restart in its wording", () => {
+  // the handle's capability decides the select's wording (context-tier.mjs contextOption) and its _meta.liveSwitch
+  assert.match(body("const viewConfig = "), /handle\?\.liveTier, handle\?\.capabilities\?\.liveContextTier === true\);/);
+  // the SDK handle has no canSetContextTier: its capability (always true) makes the switch live, so switchTier never
+  // takes the reopen for an open SDK session
+  const live = body("function liveTierSwitch(");
+  assert.match(live, /const live = entry && \(entry\.handle\.canSetContextTier \? entry\.handle\.canSetContextTier\(tier\) : entry\.handle\.capabilities\.liveContextTier\);\n\s+if \(!live\) return null;/);
+  assert.match(body('handle("sessions:setContextTier"'), /live: liveTierSwitch\(sessionId, value\)/);
+  // the window: the select's flag goes to switchContext, whose line after a live change then names no restart
+  assert.match(appJs, /if \(c\.id === "context_tier"\) return this\.switchContext\(sel, c\.currentValue, c\._meta\?\.liveSwitch === true\);/);
+  const at = appJs.indexOf("  async switchContext(sel, previous, live = false) {");
+  assert.notEqual(at, -1, "switchContext takes the flag");
+  const fn = appJs.slice(at, appJs.indexOf("\n  }\n", at));
+  assert.match(fn, /this\.statusEl\.textContent = live \? "Context window changed\." : "Context window changed \(no restart needed\)\.";/);
+  assert.deepEqual(fn.match(/"[^"\n]*restart[^"\n]*"/g), ['"Context window changed (no restart needed)."'], "the only restart wording is the ACP line");
 });
 
 test("a new prompt alone goes to the open session live; the restart stays for the rest", () => {
