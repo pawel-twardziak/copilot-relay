@@ -83,7 +83,8 @@ function createToolTracker() {
  * The prompts of one view that are pending at once: a mid-turn delivery is a second `session/prompt` that
  * interrupts the running one, and the app treats the whole chain as one turn.
  *
- * Record (one per prompt, from start()): { midTurn, steer, delivery, interrupted, interrupts }
+ * Record (one per prompt, from start()): { midTurn, steer, command, delivery, interrupted, interrupts }
+ *   command: a slash command (no message of yours is steered while it runs: chain.steerBlocked());
  *   interrupted: a later mid-turn prompt took over, so its "cancelled" answer is not a Stop of yours;
  *   interrupts: the records this mid-turn prompt marked interrupted (restored if it fails before its switch point);
  *   delivery: opaque, handed back at the switch point (the relay acknowledgement of a mid-turn relay item);
@@ -125,7 +126,7 @@ function createChain() {
     active: () => records.length > 0,
     /** A prompt goes out; midTurn: it interrupts the pending ones (they answer "cancelled" when it ends); steer: a
      *  message of yours to Copilot's own queue (no interruption, see the record). */
-    start({ midTurn = false, delivery = null, steer = false } = {}) {
+    start({ midTurn = false, delivery = null, steer = false, command = false } = {}) {
       if (!records.length) {
         tracker = createToolTracker();
         midTurnSent = false;
@@ -136,7 +137,7 @@ function createChain() {
         errorsShown = new Set();
       }
       if (steer && !midTurn) steered = true;
-      const record = { midTurn, steer: steer && !midTurn, delivery, interrupted: false, interrupts: [] };
+      const record = { midTurn, steer: steer && !midTurn, command, delivery, interrupted: false, interrupts: [] };
       if (midTurn) {
         record.interrupts = records.filter((r) => !r.interrupted);
         for (const r of record.interrupts) r.interrupted = true;
@@ -154,8 +155,9 @@ function createChain() {
      *  interrupt of a mid-turn send would cut it, or run it out of its place (design 4.2, task 4.7). */
     midTurnBlocked: () => pendingSwitch !== null || stopping || records.some((r) => r.steer),
     /** No message of yours goes to Copilot's own queue now (canSteer's `blocked`): a mid-turn send of the app's queue
-     *  waits for its switch point, or you stopped. */
-    steerBlocked: () => pendingSwitch !== null || stopping,
+     *  waits for its switch point, you stopped, or a slash command runs (the backend runs no prompt then: the message
+     *  would be a turn of its own, and the command's turn could not be told from it in the history's count). */
+    steerBlocked: () => pendingSwitch !== null || stopping || records.some((r) => r.command),
     /** An agent chunk: the switch point when it is the abort marker of a pending mid-turn send (it is not shown).
      *  Returns { record, dropped } (the mid-turn record, the tools it killed) or null. */
     marker(text) {

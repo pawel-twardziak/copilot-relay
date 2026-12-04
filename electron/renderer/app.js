@@ -1086,15 +1086,16 @@ class SessionView {
   }
 
   /** Un-number a turn that Copilot did not record (a CLI command such as /context, a message Copilot never took): strip
-   *  its actions. One before the latest turn (a message you sent during a turn, task 4.7) also moves the later
-   *  bubbles' ordinals down by one, so that they keep naming their own messages of the history. */
-  dropTurn(userEl) {
-    const n = userEl._turn;
-    if (!n || userEl._kind !== "user") return;
-    const latest = n === this.turn;
-    const reply = latest ? this.turnReplyEl : [...this.log.children].find((el) => el._turn === n && el._kind === "reply");
-    for (const el of [userEl, reply]) {
-      if (!el) continue;
+   *  its actions (ViewCut.dropTurn says what changes). The later bubbles' ordinals move down by one, so that they
+   *  keep naming their own messages of the history, and the view counts on from the latest turn left.
+   *  replyToPrevious: the output after the message is the turn before's (Copilot never took the message, task 4.7):
+   *  its first block becomes that turn's reply when it has none yet. */
+  dropTurn(userEl, { replyToPrevious = false } = {}) {
+    const children = [...this.log.children];
+    const index = children.indexOf(userEl);
+    const plan = index === -1 ? null : ViewCut.dropTurn(children.map((el) => ({ kind: el._kind, turn: el._turn })), index, { replyToPrevious });
+    if (!plan) return;
+    for (const el of plan.strip.map((k) => children[k])) {
       for (const bar of el.querySelectorAll(".acts")) {
         if (bar.tagName === "DIV") {
           const copy = [...bar.children].find((c) => c.classList.contains("copy"));
@@ -1105,11 +1106,17 @@ class SessionView {
       delete el._turn;
       delete el._kind;
     }
-    if (!latest) for (const el of this.log.children) if (el._turn > n) el._turn--;
-    this.turn--;
-    if (!latest) return;
-    this.turnReplied = true;
-    this.turnReplyEl = null;
+    if (plan.toPrevious !== -1) {
+      // its actions stay; they now name the turn before (historyAction reads _turn and _matchText when clicked)
+      const prev = children[plan.prev];
+      Object.assign(children[plan.toPrevious], { _turn: prev._turn, _matchText: prev._matchText ?? (() => "") });
+    }
+    for (const k of plan.renumber) children[k]._turn--;
+    const { marks } = plan;
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (children[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : children[marks.reply];
+    this.turnReplied = marks.reply !== -1;
   }
 
   /** "Fork" / "Delete" buttons next to the element's Copy button (in a tool card: in its summary line). */
@@ -3436,7 +3443,7 @@ class SessionView {
     this.panelToBottom();
     // a mid-turn prompt owns the turn's updates (and is acknowledged) only from its switch point on (the record
     // keeps its delivery until then)
-    const record = this.chain.start({ midTurn, delivery, steer });
+    const record = this.chain.start({ midTurn, delivery, steer, command: isCmd });
     // a mid-turn send interrupts the task: it is continued after the answers (undone if the send never took over)
     const undoInterrupt = midTurn ? this.followUp.interrupted() : null;
     this.setBusy(true);
@@ -3480,7 +3487,7 @@ class SessionView {
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
-      if (unread) this.dropTurn(bubble);
+      if (unread) this.dropTurn(bubble, { replyToPrevious: true });
       if (end.steerStopped) this.steerNote(bubble, unread ? MessageQueue.STEER_UNREAD : MessageQueue.STEER_STOPPED);
     } catch (e) {
       delivery?.failed(); // (nothing once acknowledged at the switch point)

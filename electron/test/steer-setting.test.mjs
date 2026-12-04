@@ -82,7 +82,9 @@ test("runPrompt: only a steering prompt asks main to steer; it keeps the turn's 
   assert.match(run, /api\.prompt\(this\.sessionId, sent, source, fb\.meta \?\? undefined, steer \? \{ steer: true \} : undefined\)/);
   assert.match(run, /if \(!midTurn && !steer\) this\.delivery = delivery;/);
   assert.match(run, /this\.fallbackPrompt\(\{ source, item, midTurn: midTurn \|\| steer, answer, isCmd, isContinue \}\)/);
-  assert.match(run, /this\.chain\.start\(\{ midTurn, delivery, steer \}\)/);
+  // a slash command's record blocks steering while it runs (chain.steerBlocked, re-review 4.7)
+  assert.match(run, /const isCmd = SlashCommands\.isCommandPrompt\(text\);/);
+  assert.match(run, /this\.chain\.start\(\{ midTurn, delivery, steer, command: isCmd \}\)/);
   assert.match(run, /if \(steer\) this\.steerNote\(bubble, MessageQueue\.STEER_NOTE\);/);
   assert.match(run, /if \(end\.steerStopped\) this\.steerNote\(bubble, unread \? MessageQueue\.STEER_UNREAD : MessageQueue\.STEER_STOPPED\);/);
   // the IPC carries the options to main
@@ -106,13 +108,16 @@ test("unread (review 4.7, finding 2): main answers \"unread\" for a message Copi
   assert.ok(prompt.indexOf("entry.chain.stopped(stop, chainN)") < prompt.indexOf('return unread ? "unread" : stop;'), "the relay chain hears the handle's stop");
   const run = method("async runPrompt(");
   assert.match(run, /const unread = outcome === "unread";\n\s+const stop = unread \? "cancelled" : outcome;/);
-  assert.match(run, /if \(unread\) this\.dropTurn\(bubble\);/);
-  assert.ok(run.indexOf("this.chain.returned(record, stop)") < run.indexOf("if (unread) this.dropTurn(bubble);"));
-  // dropTurn: also a turn before the latest one; the later bubbles' ordinals move down by one
-  const drop = method("dropTurn(userEl) {");
-  assert.match(drop, /const n = userEl\._turn;\n\s+if \(!n \|\| userEl\._kind !== "user"\) return;/);
-  assert.match(drop, /const reply = latest \? this\.turnReplyEl : \[\.\.\.this\.log\.children\]\.find\(\(el\) => el\._turn === n && el\._kind === "reply"\);/);
-  assert.match(drop, /if \(!latest\) for \(const el of this\.log\.children\) if \(el\._turn > n\) el\._turn--;\n\s+this\.turn--;/);
+  assert.match(run, /if \(unread\) this\.dropTurn\(bubble, \{ replyToPrevious: true \}\);/);
+  assert.ok(run.indexOf("this.chain.returned(record, stop)") < run.indexOf("if (unread) this.dropTurn(bubble"));
+  // dropTurn applies ViewCut.dropTurn (view-cut.test.mjs has its rules): strip, the reply to the turn before,
+  // renumber, and the marks the view counts on from
+  const drop = method("dropTurn(userEl, { replyToPrevious = false } = {}) {");
+  assert.match(drop, /const plan = index === -1 \? null : ViewCut\.dropTurn\(children\.map\(\(el\) => \(\{ kind: el\._kind, turn: el\._turn \}\)\), index, \{ replyToPrevious \}\);/);
+  assert.match(drop, /for \(const el of plan\.strip\.map\(\(k\) => children\[k\]\)\) \{/);
+  assert.match(drop, /Object\.assign\(children\[plan\.toPrevious\], \{ _turn: prev\._turn, _matchText: prev\._matchText \?\? \(\(\) => ""\) \}\);/);
+  assert.match(drop, /for \(const k of plan\.renumber\) children\[k\]\._turn--;/);
+  assert.match(drop, /this\.turn = marks\.turn;\n\s+this\.turnText = marks\.user === -1 \? null : \(children\[marks\.user\]\._matchText \?\? \(\(\) => ""\)\);\n\s+this\.turnReplyEl = marks\.reply === -1 \? null : children\[marks\.reply\];\n\s+this\.turnReplied = marks\.reply !== -1;/);
 });
 
 test("one error for one run (review 4.7, finding 3): runPrompt shows a prompt's error only when the chain says so", () => {

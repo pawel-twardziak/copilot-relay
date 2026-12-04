@@ -669,3 +669,15 @@ test("chain (review 4.7, finding 3): the prompts of one run reject with one erro
   const y = off.start({ midTurn: true });
   assert.deepEqual([off.failed(y, "boom").showError, off.failed(x, "boom").showError], [true, true]);
 });
+
+test("chain (re-review 4.7, finding 1): no steering while a slash command of the chain runs; the app's queue is unaffected", () => {
+  const c = MQ.createChain();
+  const cmd = c.start({ command: true });
+  assert.equal(cmd.command, true);
+  assert.deepEqual([c.steerBlocked(), c.midTurnBlocked()], [true, false]);
+  assert.equal(MQ.canSteer({ enabled: true, prompting: c.active(), blocked: c.steerBlocked(), command: false }), false);
+  const end = c.returned(cmd, "end_turn");
+  assert.equal(end.ended, true);
+  c.start();
+  assert.equal(c.steerBlocked(), false, "a plain prompt runs: steering is allowed");
+});
