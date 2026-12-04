@@ -696,6 +696,8 @@ test("config options: the model list, model switches as the runtime reports them
   const rpc = session.rpc;
   assert.equal(rec.events[0].data.selectedModel, "m-a");
   assert.deepEqual(await rpc.model.getCurrent(), { modelId: "m-a" });
+  // the session's model catalog first (design 4.5, [run]): a switch with requireAvailable needs it
+  await rpc.model.list({});
 
   // [run] spec2.log A: the event carries what was passed; an effort-only switch keeps the tier; a model-only switch
   // drops it (contextTier: null)
@@ -716,7 +718,10 @@ test("config options: the model list, model switches as the runtime reports them
   await rpc.model.switchTo({ modelId: "m-a", contextTier: "long_context" });
   await rpc.model.switchTo({ modelId: "m-a", contextTier: "long_context", reasoningEffort: "low" });
   assert.deepEqual(rec.events.slice(from).map((e) => e.data.contextTier === undefined ? "no key" : e.data.contextTier), ["long_context", "no key"]);
-  await assert.rejects(rpc.model.switchTo({ modelId: "nope", requireAvailable: true }), /Request session\.model\.switchTo failed with message: Model "nope" is not available\./);
+  // [run] CLI 1.0.119: a model the catalog does not have is cancelled, not thrown; the answer names the model that runs
+  from = rec.events.length;
+  assert.deepEqual(await rpc.model.switchTo({ modelId: "nope", requireAvailable: true }), { status: "cancelled", deferred: false, modelId: "m-a", modelState: { modelId: "m-a", reasoningEffort: "low", contextTier: "long_context" } });
+  assert.equal(rec.events.length, from, "a cancelled switch sends no event");
   await assert.rejects(rpc.model.switchTo({ contextTier: "default" }), /missing string parameter 'modelId'/);
   from = rec.events.length;
   const refused = await rpc.model.switchTo({ modelId: "small", requireAvailable: true });
@@ -850,6 +855,50 @@ test("startupModel: a session on no named model learns it at its first prompt, b
   await session.send({ prompt: "again" });
   await rec.waitFor(isType("session.idle"), from);
   assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
+});
+
+test("the session's model catalog: none until model.list or a turn, a switch with requireAvailable cancelled before; a resume in a new runtime has none again; catalogReady keeps it", async (t) => {
+  // [run] CLI 1.0.119 (design 4.5): the answers measured on a new session and on a session resumed in a fresh runtime
+  const home = freshDir("home");
+  const cwd = freshDir();
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const sc = scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn] });
+  const NOT_READY = { catalogReady: false, requiresEnablement: false, claimedEnablement: false };
+  const a = await startRuntime(t, { home, scenario: sc });
+  const client = await a.connect();
+  const { session, rec } = await newSession(client, cwd, { name: "stored at its disconnect" });
+  const rpc = session.rpc;
+  assert.deepEqual(await rpc.model.startupAdmission({}), NOT_READY);
+  const from = rec.events.length;
+  assert.deepEqual(await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true }), { status: "cancelled", deferred: false, modelState: {} });
+  assert.equal(rec.events.length, from, "nothing changed: no event");
+  await client.listModels();
+  assert.deepEqual(await rpc.model.startupAdmission({}), NOT_READY, "the account's list does not resolve the session's catalog");
+  const list = await rpc.model.list({});
+  assert.deepEqual(Object.keys(list), ["list", "modelPriceCategories", "quotaSnapshots", "resolvedAuthLogin", "auto", "providers"], "the keys of the real answer");
+  assert.deepEqual(list.list.map((m) => m.id), ["m-a", "m-b"]);
+  assert.deepEqual(await rpc.model.startupAdmission({}), { ...NOT_READY, catalogReady: true });
+  const applied = await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true });
+  assert.deepEqual([applied.status, applied.deferred, applied.modelState], ["applied", false, { modelId: "m-a" }]);
+  assert.deepEqual(await rpc.model.startupAdmission({}), { selectedModel: "m-a", ...NOT_READY, catalogReady: true });
+  await session.disconnect();
+  await a.stop();
+
+  // a new runtime: the resumed session holds its model, not its catalog; a turn resolves it
+  const b = await startRuntime(t, { home, scenario: sc });
+  const resumed = recorder();
+  const again = await (await b.connect()).resumeSession(session.sessionId, { workingDirectory: cwd, permissions: { onRequest: noResult }, events: { onEvent: resumed.onEvent } });
+  assert.deepEqual(await again.rpc.model.startupAdmission({}), { selectedModel: "m-a", ...NOT_READY });
+  assert.deepEqual(await again.rpc.model.switchTo({ modelId: "m-b", requireAvailable: true }), { status: "cancelled", deferred: false, modelId: "m-a", modelState: { modelId: "m-a" } });
+  assert.deepEqual(await again.rpc.model.switchTo({ modelId: "m-b" }).then((r) => r.status), "applied", "without requireAvailable any id applies");
+  await again.send({ prompt: "go" });
+  await resumed.waitFor(isType("session.idle"));
+  assert.equal((await again.rpc.model.startupAdmission({})).catalogReady, true, "a turn resolves it");
+
+  const c = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], catalogReady: true }) });
+  const ready = await newSession(await c.connect(), freshDir());
+  assert.equal((await ready.session.rpc.model.startupAdmission({})).catalogReady, true, "the scenario's catalogReady");
+  assert.equal((await ready.session.rpc.model.switchTo({ modelId: "m-b", requireAvailable: true })).status, "applied");
 });
 
 test("options.update with inference.contextTier sets the tier: getCurrent() reports it, no event; the first turn's startup change carries it", async (t) => {

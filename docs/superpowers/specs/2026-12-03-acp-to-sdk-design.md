@@ -742,7 +742,12 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       fails keeps the tier of the answer;
     - answers `{ refused: "Copilot kept the setting." }` for `success: false`, and `{ refused }` with the message
       when the call throws (a lost connection is told to the lease);
-    - names no effort (none is known before the model) and calls no `switchTo`.
+    - names no effort (none is known before the model) and calls no `switchTo`;
+    - sends it in the order of the handle's switches (below): it waits for the switches asked for before it (not for
+      the catalog, which it does not need), sets `liveTier` as soon as the answer is not `success: false`, and a
+      model switch asked for after it waits for that answer and names the tier. A tier asked for without a model
+      whose turn comes after a switch that gave the session one is made as a `switchTo` on that model (through the
+      catalog).
 
     So `capabilities.liveContextTier` is always true on the SDK handle and `setContextTier` never answers
     `{ reopen: true }`: main's `liveTierSwitch` always switches an open SDK session live, and the window's line after
@@ -770,6 +775,52 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       the Settings default; without one, `liveTier`.
   - `switchTo` without `requireAvailable` accepts a model id that does not exist and the next prompt fails
     **[run]**: every `switchTo` passes `requireAvailable: true`.
+  - **The session's model catalog comes first** (measured on CLI 1.0.119 with free calls, 2026-12-04). With
+    `requireAvailable` a `switchTo` checks the model against the session's own model catalog, and a session has
+    none until `session.rpc.model.list({})` resolves it or a turn runs (the types: "`session.model.list` is the
+    prerequisite and the signal"). Until then every such `switchTo` answers `{ status: "cancelled", deferred:
+    false, modelState: <the state as it is> }` (and `modelId: <the model that runs>` when there is one), with no
+    message and no event **[run]**: on a new session, and on a session resumed in a fresh runtime before a turn
+    there (named at its create and resumed, with a model and without) **[run]**. `client.listModels()` does not
+    resolve it **[run]**. `model.startupAdmission({})` reads it without a fetch: `{ selectedModel?, catalogReady,
+    requiresEnablement, claimedEnablement }`, `catalogReady: false` until the list **[run]**. After `model.list`
+    (keys `list, modelPriceCategories, quotaSnapshots, resolvedAuthLogin, auto, providers`; about one second on a
+    fresh runtime, about 10 ms once the runtime has the account's list; no model request **[run]**)
+    `catalogReady` is true and a known model applies, with `contextTier` too **[run]**. Two lists at once both
+    answer **[run]**.
+    - So before every `switchTo` (the Model and Reasoning Effort selects, the live tier, the resend at the idle,
+      the carry to a recreate of section 4.6) the backend makes sure of the catalog, once per handle:
+      `startupAdmission`, then `model.list` when it says `catalogReady: false`. Concurrent switches share the one
+      call, and a resolved catalog is kept. A list that fails refuses the change with "Copilot could not list the
+      models of this session: <its message>" (a lost connection is told) and sends nothing; the next switch tries
+      again. A failed `startupAdmission` only leads to the list; a runtime without `model.list` (method not found)
+      leaves the switch to answer for itself. A close while it runs rejects the change as closed. It is not done
+      at the open: most sessions never switch, and the list is a fetch.
+    - The switches of a handle go one at a time, in the order they were asked for, and each is made when its turn
+      comes, from the state the answers before it left: a call made at the ask, while another switch waited for the
+      catalog, would name the state before that switch and undo it (Model, then Reasoning Effort during the list
+      sent the effort with the old model). A change that is no longer valid then (an effort the new model lacks,
+      or any effort on a listed model that names none: the Effort select offers none for it) is refused, and
+      nothing is sent. A switch never answered rejects at the handle's end with the end's words (closed, or
+      Copilot stopped), and so do the switches behind it. The tier of a session without a model (`options.update`,
+      above) is one of them, without the catalog wait.
+    - The tier a switch names while a live tier switch runs: main stores the new tier before it asks for the live
+      switch and puts its old one back only once a refusal returned (`switchTier`, context-tier.mjs), while a switch
+      queued behind the tier switch is made as soon as that answer came. So from the tier switch's ask until a
+      macrotask after it returned, a switch names the tier the session runs with (`liveTier`) instead of the store
+      (`#switchTier`). Without that, Context 1M on a model without it and then Model m-b at once sent m-b with 1M:
+      the session ran 1M while main's store said 200k.
+    - **A model the catalog does not have** answers `{ status: "cancelled", deferred: false, modelId: <the model
+      that runs>, modelState: { modelId: <it> } }`: no error, no message **[run]**. The backend refuses a
+      `cancelled` switch with "<model> is not available to this session (Copilot cancelled the switch)." (Copilot's
+      message instead when it gives one): `setConfigOption` throws it, so the window says "Could not change Model:
+      …" and puts the select back, instead of its own "not changed" line, which blames the context size;
+      `setContextTier` answers `{ refused }` with it; the resend at the idle and the carry to a recreate name it in
+      their notice. Nothing is carried, and nothing the backend knows changes: the answer's `modelState` names the
+      running model only (or nothing), so it is not read as a snapshot (it would drop the effort and set the default
+      window); the read after the refusal says what runs.
+    - Not measured: a session resumed in a fresh runtime **after** turns (a turn costs a premium request); the
+      backend treats it the same way (`startupAdmission` says whether it needs the list).
   - **`liveTier`** is the tier of the session as the runtime last reported it; `null` while nothing reported one.
     - A snapshot reports it by its `contextTier`: `model.getCurrent()`, the `modelState` of an applied
       `switchTo`, the data of `session.start` / `session.resume`. A snapshot without the key, or with `null`,
@@ -1068,8 +1119,8 @@ description?, _meta?: { copilotUsage } }] }`: the renderer shows only `type: "se
 | `id` | `name`, `category` | Values | Current value | Set by |
 |---|---|---|---|---|
 | `mode` | "Mode", `mode` | `interactive` ("Agent"), `plan` ("Plan"), `autopilot` ("Autopilot") | `mode.get()`, `session.mode_changed.newMode` | `mode.set({ mode })` |
-| `model` | "Model", `model` | `client.listModels()` without the entries whose `policy.state` is set and not `enabled`: `value` = `id`, `name`, `description` = "<picker category> · <price category> cost" | see "The current model" below | `model.switchTo({ modelId, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5: without the tier the switch drops it) |
-| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5) |
+| `model` | "Model", `model` | `client.listModels()` without the entries whose `policy.state` is set and not `enabled`: `value` = `id`, `name`, `description` = "<picker category> · <price category> cost" | see "The current model" below | `model.switchTo({ modelId, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5: without the tier the switch drops it), once the session's model catalog is resolved (section 4.5: before it Copilot cancels every switch **[run]**) |
+| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5), once the session's model catalog is resolved |
 | `agent` | "Agent", `_agent` | `""` ("Copilot", "Default Copilot agent") and `agent.list({ includeBuiltInAgents: false })` **[types]**: `value` = `name`, `name` = `displayName`, `description`; present only when the list is not empty | `agent.getCurrent().agent?.name ?? ""` | `agent.select({ name })`, `agent.deselect()` for `""` |
 | `allow_all` | "Permissions", `permissions` | `off` ("Manual"), `auto` ("Assisted"), `on` ("Allow All") | `permissions.getMode()` | `permissions.setMode({ mode })` with `manual`, `assisted`, `allow-all` |
 
@@ -1097,7 +1148,8 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   5.5 here; the model list's `is_chat_default` flag points at another model, so it cannot be computed from the
   list). Until the model is known the option has `currentValue: ""` and a first entry `{ value: "", name:
   "Default" }`, which goes away with the first `session.model_change` **[owner]**. Choosing a model before the
-  first turn works as always. The keeper and `usage.mjs` treat the `""` value like `auto`: any model (today they
+  first turn works as always, because the backend resolves the session's model catalog before the switch: without
+  it Copilot cancels every switch of such a session **[run]** (section 4.5). The keeper and `usage.mjs` treat the `""` value like `auto`: any model (today they
   know `undefined`, `null` and `"auto"`).
 - `providerId` is not passed to `switchTo` (no custom provider in the app). A `switchTo` answers `{ status:
   "applied", modelState: { modelId, reasoningEffort?, contextTier? } }` and `getCurrent()` then has the same
@@ -1115,7 +1167,9 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
 - **Set results.** `applied` → the rebuilt options. `confirmation_required` → the options unchanged. For the
   model, today's "not changed" notice (`configNotApplied`) then fires until task 4.1 adds the dialog; that notice
   knows only the model, so for a mode change that was not applied the handle emits a `notice` itself.
-  A result's `deprecationWarnings` and `persistenceError` are added to the notice.
+  A result's `deprecationWarnings` and `persistenceError` are added to the notice. `cancelled` (a model the
+  session's catalog does not have **[run]**) → the change is refused with the reason (section 4.5): that notice's
+  words about the context size would be wrong for it.
 - **A switch during a turn is deferred** **[run]**: the answer is `{ status: "applied", deferred: true, queueId,
   modelState: <the state before the switch> }`, `getCurrent()` does not change, and the change arrives as a root
   `session.model_change { source: "sdk" }` after the turn's last `assistant.turn_end` and before its

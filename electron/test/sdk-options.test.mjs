@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { CLIENT_NAME, cutName, isLostConnection, NAME_MAX, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
+import { CLIENT_NAME, cutName, isLostConnection, isUnknownMethod, NAME_MAX, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
 
 const onEvent = () => {};
 
@@ -103,4 +103,11 @@ test("a lost connection is told from an answer of the runtime", () => {
   assert.equal(isLostConnection(new Error("Request session.send failed with message: Session not found: x")), false);
   assert.equal(isLostConnection(new Error("Plugin admission was canceled")), false);
   assert.equal(isLostConnection(undefined), false);
+});
+
+test("a call the runtime does not have is told from one that failed", () => {
+  assert.equal(isUnknownMethod(Object.assign(new Error("x"), { code: -32601 })), true);
+  assert.equal(isUnknownMethod(new Error("Unhandled method session.model.list")), true);
+  assert.equal(isUnknownMethod(new Error("Request session.model.list failed with message: offline")), false);
+  assert.equal(isUnknownMethod(undefined), false);
 });
