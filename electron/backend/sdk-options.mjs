@@ -101,3 +101,7 @@ export function isLostConnection(error) {
   if (error?.code === "ECONNRESET" || error?.code === "EPIPE") return true;
   return /connection is disposed|client not connected|connection (?:got )?(?:closed|lost)|socket hang up|ECONNRESET|EPIPE/i.test(String(error?.message ?? ""));
 }
+
+/** A call the runtime does not have (JSON-RPC "method not found": an older runtime, not a broken one), as
+ *  copilot-runtime.mjs reads it. */
+export const isUnknownMethod = (error) => error?.code === -32601 || /unhandled method|method not found/i.test(String(error?.message ?? ""));

@@ -523,6 +523,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
     if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
     if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
+    if (u?.sessionUpdate === "mcp_servers_update") entry.mcp = u; // sent again to a window that reloaded (resumeSession)
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -751,6 +752,9 @@ async function resumeSession(sessionId, cwd, { inPlace = false } = {}) {
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
+    // the MCP servers come only when they change: the new view gets the last list (design 3.7)
+    const mcp = open.get(sessionId).mcp;
+    if (mcp) send("session:update", { sessionId, update: mcp });
     return { sessionId, cwd, configOptions: null, alreadyOpen: true };
   }
   refuseWhileDeleting(sessionId);
@@ -981,11 +985,15 @@ async function promptBlocks(text, cwd, { attachImages, imagesSupported }) {
   return { blocks, notes };
 }
 
-handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null) => {
+handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null, options = null) => {
   // source: "app"   – typed in this app: re-opens the relay budget and attaches mentioned images
   //         "human" – typed by a person in the relay web GUI: re-opens the budget only
   //         "relay" – sent by another session: neither
   // meta: { seq, first, origin } when the prompt belongs to a chain of the reply fallback (see chainPrompt)
+  // options: { steer: true } for a message the owner typed during a turn of the window with the Settings option
+  // "send messages during a turn to Copilot at once" on (design 4.2, task 4.7); the window decides when to ask
+  // Answers the handle's "end_turn" or "cancelled", or "unread": cancelled, and Copilot never took the message (a Stop
+  // took it out of Copilot's queue, or it never went out): the window takes its bubble out of the turn count
   // Images are only ever attached for "app": the broker can't prove who is behind a relay message, and reading
   // local files must never be triggered from outside this window.
   await keeper.whenIdle(sessionId); // a running ping or compaction finishes first (Goal 10 of the cache keeper)
@@ -1004,6 +1012,9 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
         imagesSupported: session.capabilities.images,
       });
   for (const note of notes) send("session:notice", { sessionId, text: note });
+  // Copilot's own queue (steering): only for text the owner typed here, never a command, and only on a handle that has
+  // it (the ACP path ignores the option)
+  const steer = options?.steer === true && source === "app" && !cmd && session.capabilities.steering === true;
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
@@ -1011,9 +1022,13 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks);
+    let unread = false;
+    const onUnread = () => {
+      unread = true;
+    };
+    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks, { steer, onUnread });
     if (chainN) entry.chain.stopped(stop, chainN);
-    return stop;
+    return unread ? "unread" : stop;
   } catch (e) {
     if (chainN) entry.chain.stopped("failed", chainN);
     throw e;
@@ -1781,6 +1796,17 @@ handle("sessions:delete", async (sessionId) => {
   }
 });
 
+// the session's MCP servers connect again (design 3.7; the SDK handle's reloadMcp): not during a turn, whose tools may
+// be using a connection; a running ping or compaction of the keeper finishes first (the window shows the session as
+// idle). The window's list follows the update the reload's events give.
+handle("sessions:mcpReload", async (sessionId) => {
+  await keeper.whenIdle(sessionId);
+  const entry = getOpen(sessionId);
+  if (typeof entry.handle.reloadMcp !== "function") throw new Error("This session cannot reload its MCP servers.");
+  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
+  await entry.handle.reloadMcp();
+});
+
 handle("sessions:setConfig", async (sessionId, configId, value) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
@@ -1949,6 +1975,10 @@ handle("settings:get", async () => ({
   relayUrl: relayConfig().url,
   contextTier: normalizeTier(loadSettings().contextTier) ?? "default",
   queueMidTurn: loadSettings().queueMidTurn === true,
+  // Copilot's own queue for messages typed during a turn (design 4.2, task 4.7): off unless saved on, also in a file
+  // from before the option; steerAvailable: the backend has it (the ACP one has not: the window then ignores it)
+  steerMidTurn: loadSettings().steerMidTurn === true,
+  steerAvailable: backend.steering === true,
   approveFallback: loadSettings().approveFallback !== false,
   activityPanel: normalizePanelMode(loadSettings().activityPanel),
   brokerRepo: loadSettings().brokerRepo ?? "",
@@ -1966,6 +1996,7 @@ handle("settings:set", async (s) => {
   const typed = normalizeCommand(s.copilotCommand ?? "");
   if (typed.refused) console.warn(`[settings] the Copilot command was not saved: ${typed.refused}`);
   const next = { ...loadSettings(), ...(typed.refused ? {} : { copilotCommand: typed.command }), relay: s.relay !== false, contextTier: normalizeTier(s.contextTier) ?? "default", queueMidTurn: s.queueMidTurn === true, approveFallback: s.approveFallback !== false, activityPanel: normalizePanelMode(s.activityPanel), brokerRepo: String(s.brokerRepo ?? "").trim() };
+  next.steerMidTurn = s.steerMidTurn === true; // Copilot's own queue (task 4.7): on only when the form says so
   // the keeper's settings only when sent, as the prompt parts
   if (s.cacheKeeper !== undefined) next.cacheKeeper = normalizeKeeperSettings(s.cacheKeeper);
   // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text

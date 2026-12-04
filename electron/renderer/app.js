@@ -289,6 +289,10 @@ const HOLD_TITLES = {
 const views = new Map(); // sessionId -> SessionView
 let activeId = null;
 let queueMidTurn = false; // setting: deliver queued messages while a turn runs
+// setting: a message you type during a turn goes to Copilot's own queue at once (MessageQueue.canSteer); only where the
+// backend has that queue (steerAvailable: the SDK path), off by default
+let steerMidTurn = false;
+let steerAvailable = false;
 let activityPanel = "off"; // setting: where activity group details open (off | subagents | all)
 /** Text of a replayed user message as the user sees it: a queued message comes back wrapped, the app's continue
  *  prompt as its label, a prompt with the reply fallback's note without it. */
@@ -310,6 +314,8 @@ api
   .getSettings()
   .then((s) => {
     queueMidTurn = s.queueMidTurn === true;
+    steerAvailable = s.steerAvailable === true;
+    steerMidTurn = s.steerMidTurn === true && steerAvailable;
     activityPanel = s.activityPanel ?? "off";
     for (const v of views.values()) v.settingChanged(); // views opened before the settings arrived
   })
@@ -405,6 +411,36 @@ class SessionView {
     } });
     this.keeperLabel = h("label", { class: "keeper-switch-label", title: "Keep this session's prompt cache warm, then compact it, while it is idle" }, this.keeperSwitch, " Keep cache");
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
+    // the session's MCP servers (mcp_servers_update, SDK only): "MCP 4/5" beside the selects, a click lists them
+    this.mcpServers = [];
+    this.mcpReloading = false;
+    this.mcpChip = h("button", { class: "mcp-chip", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => this.toggleMcp() });
+    this.mcpRows = h("div", { class: "mcp-rows" });
+    this.mcpReloadBtn = h("button", { title: "Start or connect every MCP server of this session again", onclick: () => this.reloadMcp() }, "Reload");
+    // tabindex -1: the list takes the focus when it opens, and a click on its text keeps the focus inside it
+    this.mcpPop = h(
+      "div",
+      { class: "mcp-pop", role: "dialog", "aria-label": "MCP servers", tabindex: "-1", hidden: true },
+      h("div", { class: "mcp-pop-head" }, h("span", { class: "title" }, "MCP servers"), this.mcpReloadBtn),
+      this.mcpRows,
+    );
+    // hidden with no server (always over ACP): no empty slot in the header
+    this.mcpBox = h("div", { class: "mcp", hidden: true }, this.mcpChip, this.mcpPop);
+    this.mcpPop.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation(); // Esc here does not also stop the turn
+      this.toggleMcp(false);
+      this.mcpChip.focus();
+    });
+    // the focus leaving the list and its chip (Tab, a click elsewhere that takes focus) closes it, as the ⋯ menu's does
+    this.mcpPop.addEventListener("focusout", (e) => {
+      if (!this.mcpPop.hidden && e.relatedTarget && !this.mcpPop.contains(e.relatedTarget) && e.relatedTarget !== this.mcpChip) this.toggleMcp(false);
+    });
+    this.onMcpOutside = (e) => {
+      if (!this.mcpPop.contains(e.target) && !this.mcpChip.contains(e.target)) this.toggleMcp(false);
+    };
+    this.onMcpResize = () => this.placeMcp(); // while the list is open: it stays inside the window
     this.log = h("div", { class: "log" });
     // the activity panel beside the log: in a panel mode it holds the bodies of groups (place), each in an entry
     this.panelBody = h("div", { class: "panel-body" }); // the panel's scroller, zoomed with the chat
@@ -541,6 +577,7 @@ class SessionView {
         this.relayChip,
         this.usageChip,
         this.keeperChip,
+        this.mcpBox,
         this.selects,
         h(
           "div",
@@ -1080,11 +1117,17 @@ class SessionView {
     return c.contains("group") && el._anchored !== false;
   }
 
-  /** Un-number a turn that Copilot did not record (a CLI command such as /context): strip its actions. */
-  dropTurn(userEl) {
-    if (userEl._turn !== this.turn) return;
-    for (const el of [userEl, this.turnReplyEl]) {
-      if (!el) continue;
+  /** Un-number a turn that Copilot did not record (a CLI command such as /context, a message Copilot never took): strip
+   *  its actions (ViewCut.dropTurn says what changes). The later bubbles' ordinals move down by one, so that they
+   *  keep naming their own messages of the history, and the view counts on from the latest turn left.
+   *  replyToPrevious: the output after the message is the turn before's (Copilot never took the message, task 4.7):
+   *  its first block becomes that turn's reply when it has none yet. */
+  dropTurn(userEl, { replyToPrevious = false } = {}) {
+    const children = [...this.log.children];
+    const index = children.indexOf(userEl);
+    const plan = index === -1 ? null : ViewCut.dropTurn(children.map((el) => ({ kind: el._kind, turn: el._turn })), index, { replyToPrevious });
+    if (!plan) return;
+    for (const el of plan.strip.map((k) => children[k])) {
       for (const bar of el.querySelectorAll(".acts")) {
         if (bar.tagName === "DIV") {
           const copy = [...bar.children].find((c) => c.classList.contains("copy"));
@@ -1095,9 +1138,17 @@ class SessionView {
       delete el._turn;
       delete el._kind;
     }
-    this.turn--;
-    this.turnReplied = true;
-    this.turnReplyEl = null;
+    if (plan.toPrevious !== -1) {
+      // its actions stay; they now name the turn before (historyAction reads _turn and _matchText when clicked)
+      const prev = children[plan.prev];
+      Object.assign(children[plan.toPrevious], { _turn: prev._turn, _matchText: prev._matchText ?? (() => "") });
+    }
+    for (const k of plan.renumber) children[k]._turn--;
+    const { marks } = plan;
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (children[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : children[marks.reply];
+    this.turnReplied = marks.reply !== -1;
   }
 
   /** "Fork" / "Delete" buttons next to the element's Copy button (in a tool card: in its summary line). */
@@ -1440,6 +1491,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
+    this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
     // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
@@ -1458,9 +1510,9 @@ class SessionView {
     return this.queue.length + this.held.filter((item) => item.typed).length;
   }
 
-  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on). */
+  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on), or send it to Copilot's own queue (the steering setting, while a prompt of this view runs). */
   sendsWhileBusy() {
-    return queueMidTurn || this.holdsTyped();
+    return queueMidTurn || this.holdsTyped() || (steerMidTurn && this.prompting);
   }
 
   /** Your own message typed during a turn waits in the "user" list (switch on). */
@@ -2325,6 +2377,9 @@ class SessionView {
         break;
       case "available_commands_update":
         this.setCommands(u.availableCommands ?? []);
+        break;
+      case "mcp_servers_update":
+        this.setMcp(u.servers ?? []);
         break;
       default:
         break; // current_mode_update, usage_update…
@@ -3313,12 +3368,118 @@ class SessionView {
     });
   }
 
+  // --- the header's MCP servers (mcp-status.js)
+
+  /** The servers of the last mcp_servers_update: the chip shows them, hidden when there is none (always over ACP). */
+  setMcp(servers) {
+    this.mcpServers = Array.isArray(servers) ? servers : [];
+    const sum = McpStatus.summary(this.mcpServers);
+    this.mcpBox.hidden = !sum;
+    if (!sum) return this.toggleMcp(false);
+    this.mcpChip.textContent = sum.label;
+    this.mcpChip.title = sum.title;
+    for (const level of McpStatus.LEVELS) this.mcpChip.classList.toggle(level, level === sum.level);
+    if (!this.mcpPop.hidden) {
+      this.renderMcp();
+      this.placeMcp(); // a long error widens the list
+    }
+  }
+
+  /** Whether Reload can be used now (mcp-status.js canReload). */
+  mcpCanReload() {
+    return McpStatus.canReload({ busy: this.busy, dead: this.dead, deleting: this.deleting, reloading: this.mcpReloading });
+  }
+
+  /** Reload on or off. A focused Reload that goes off (its own click, a turn that starts) hands the focus to the list,
+   *  so that Esc and Tab keep working there (a disabled button drops it to the page). */
+  setMcpReloadOff(off) {
+    if (off && document.activeElement === this.mcpReloadBtn) this.mcpPop.focus();
+    this.mcpReloadBtn.disabled = off;
+  }
+
+  /** Opens or closes the list; the focus goes into it (Esc, Tab out, or a press outside it and the chip close it). */
+  toggleMcp(open = this.mcpPop.hidden) {
+    if (open && this.mcpBox.hidden) open = false;
+    this.mcpPop.hidden = !open;
+    this.mcpChip.setAttribute("aria-expanded", String(open));
+    this.mcpChip.classList.toggle("open", open);
+    if (open) {
+      this.renderMcp();
+      this.placeMcp();
+      (this.mcpReloadBtn.disabled ? this.mcpPop : this.mcpReloadBtn).focus();
+      document.addEventListener("pointerdown", this.onMcpOutside, true);
+      window.addEventListener("resize", this.onMcpResize);
+    } else {
+      document.removeEventListener("pointerdown", this.onMcpOutside, true);
+      window.removeEventListener("resize", this.onMcpResize);
+    }
+  }
+
+  /** The list below its chip, kept inside the window (the page does not scroll: a list past its edge is cut off). */
+  placeMcp() {
+    this.mcpPop.style.left = "0px";
+    this.mcpPop.style.left = `${McpStatus.shiftInto(this.mcpPop.getBoundingClientRect(), document.documentElement.clientWidth)}px`;
+  }
+
+  /** One row per server: its name (the relay's marked as the app's own), status, tools, and the error of a failure. */
+  renderMcp() {
+    const note = McpStatus.note(this.mcpServers);
+    this.mcpRows.replaceChildren(
+      ...(note ? [h("div", { class: "mcp-note" }, note)] : []),
+      ...McpStatus.rows(this.mcpServers).map((r) =>
+        h(
+          "div",
+          { class: `mcp-row${r.warn ? " warn" : ""}` },
+          h(
+            "div",
+            { class: "mcp-line" },
+            h("span", { class: "mcp-name" }, r.name),
+            r.own ? h("span", { class: "mcp-own", title: "The app's own server: the relay tools and delegation need it" }, "app's own") : null,
+            h("span", { class: `mcp-status ${r.status}` }, r.statusText),
+            r.tools ? h("span", { class: "mcp-tools" }, r.tools) : null,
+          ),
+          r.error ? h("div", { class: "mcp-error" }, r.error) : null,
+        ),
+      ),
+    );
+    this.setMcpReloadOff(!this.mcpCanReload());
+  }
+
+  /** Reload: every server connects again (main refuses it during a turn); the list follows the events. */
+  async reloadMcp() {
+    if (!this.mcpCanReload()) {
+      if (this.busy && !this.mcpReloading) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
+      return;
+    }
+    this.mcpReloading = true;
+    this.setMcpReloadOff(true);
+    this.mcpReloadBtn.textContent = "Reloading…";
+    try {
+      await api.mcpReload(this.sessionId);
+    } catch (e) {
+      this.error(`Could not reload the MCP servers: ${e.message}`);
+    } finally {
+      this.mcpReloading = false;
+      this.mcpReloadBtn.textContent = "Reload";
+      this.renderMcp();
+    }
+  }
+
   send() {
     const text = this.input.value.trim();
     if (!text || this.dead || this.deleting) return;
     const cmd = this.agentAvailable() ? SlashCommands.parseAgentCommand(text) : null;
     const rename = SlashCommands.parseRenameCommand(text);
     if (this.busy) {
+      const command = SlashCommands.isCommandPrompt(text);
+      // the steering setting: plain text of yours goes to Copilot's own queue at once, past the app's queue and the
+      // hold of your messages; a command still waits as below
+      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.steerBlocked(), command: Boolean(cmd || rename || command) };
+      if (MessageQueue.canSteer({ ...steer, edit: this.edit, historyOp: this.historyOp, deleting: this.deleting, dead: this.dead })) {
+        this.takeInput();
+        this.runPrompt(text, this.userBubble(text), "app", null, { steer: true });
+        return;
+      }
       // agent changes, /rename and an edit are not queued or held; with the queue setting off and no held typed messages nothing is
       const holdIt = this.holdsTyped();
       if (cmd || rename || this.edit || this.historyOp || !(queueMidTurn || holdIt)) {
@@ -3327,10 +3488,11 @@ class SessionView {
         else if (this.historyOp && (queueMidTurn || holdIt)) {
           this.statusEl.textContent = this.historyOp.description === "edit" ? "Wait until the message has been replaced." : "Wait until the fork or delete of a message has finished.";
         }
+        // Send stays enabled with the steering setting on: a command, or a message after your Stop, waits for the turn's end
+        else if (steerMidTurn && this.prompting) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
         return;
       }
       this.takeInput();
-      const command = SlashCommands.isCommandPrompt(text);
       if (holdIt) this.holdTyped(text, command);
       else this.enqueue({ kind: "app", text, prompt: text, command });
       return;
@@ -3376,6 +3538,17 @@ class SessionView {
     this.autosize();
     this.updatePopup(); // the restored draft may be a "/command"
     return { recalled, typed };
+  }
+
+  /** The small line under a message you sent to Copilot's own queue during a turn (the steering setting). */
+  steerNote(el, text) {
+    el.classList.add("steered");
+    let note = el.querySelector(":scope > .steer-note");
+    if (!note) {
+      note = h("div", { class: "steer-note" });
+      (el.querySelector(":scope > .thumbs") ?? el.querySelector(":scope > .body"))?.after(note);
+    }
+    note.textContent = text;
   }
 
   /** The bubble of a prompt typed in the app: image thumbnails for its @mentions, clickable paths. */
@@ -3474,8 +3647,10 @@ class SessionView {
    *   turn). answer (default: midTurn): it goes out as an answer prompt (MessageQueue.wrap), more: other items are
    *   still queued behind it (the agent is told not to go back to its task yet). A command is never wrapped.
    *   item: the queue item sent (its sender is the reply fallback's origin).
+   *   steer: a message you typed while a prompt of this view runs, with the steering setting on (MessageQueue.canSteer):
+   *   it goes to Copilot's own queue at once, interrupts nothing and joins the turn's chain; its bubble says so.
    */
-  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null } = {}) {
+  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null, steer = false } = {}) {
     this.flush();
     // CLI commands (/context ...) are not recorded in events.jsonl; compare the recorded count to tell
     const isCmd = SlashCommands.isCommandPrompt(text);
@@ -3493,7 +3668,8 @@ class SessionView {
     let sent = wrapped(body);
     // the reply fallback: the chain's meta for main; its first prompt may get a note (asked below, once busy; never
     // with the default agent, whose prompts go out as before)
-    const fb = this.fallbackPrompt({ source, item, midTurn, answer, isCmd, isContinue });
+    // a steering message belongs to the turn it is sent in, as a mid-turn one does: it starts no chain of its own
+    const fb = this.fallbackPrompt({ source, item, midTurn: midTurn || steer, answer, isCmd, isContinue });
     if (sent !== text || fb.asksNote) {
       // history records what was sent, so fork/delete match that; the bubble and Left Shift+Up keep what you wrote.
       // Before append: markTurn hands _matchText on to the turn's reply. Read when asked: the note comes after the
@@ -3502,12 +3678,13 @@ class SessionView {
       bubble._ownText = own;
       bubble._matchText = () => (sent !== text ? sent : own());
     }
+    if (steer) this.steerNote(bubble, MessageQueue.STEER_NOTE);
     this.append(bubble);
     this.toBottom();
     this.panelToBottom();
     // a mid-turn prompt owns the turn's updates (and is acknowledged) only from its switch point on (the record
     // keeps its delivery until then)
-    const record = this.chain.start({ midTurn, delivery });
+    const record = this.chain.start({ midTurn, delivery, steer, command: isCmd });
     // a mid-turn send interrupts the task: it is continued after the answers (undone if the send never took over)
     const undoInterrupt = midTurn ? this.followUp.interrupted() : null;
     this.setBusy(true);
@@ -3534,25 +3711,35 @@ class SessionView {
       }
     }
     const before = isCmd ? await api.userMessages(this.sessionId).catch(() => null) : null;
-    if (!midTurn) this.delivery = delivery;
+    // the delivery of the prompt that runs stays the turn's: a mid-turn one takes over at its switch point, a steering
+    // one has none
+    if (!midTurn && !steer) this.delivery = delivery;
     let end = null;
     let failed = false; // the chain ended with this prompt's error
     try {
-      const stop = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined);
+      const outcome = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined, steer ? { steer: true } : undefined);
+      // "unread": a "cancelled" whose message Copilot never took (the Stop took it out of Copilot's queue, or it never
+      // went out): no turn of the history, so its bubble leaves the turn count (design 4.2)
+      const unread = outcome === "unread";
+      const stop = unread ? "cancelled" : outcome;
       delivery?.returned(); // (a mid-turn one whose marker never came is acknowledged here)
       this.flush();
       // a prompt interrupted by a queued one answers "cancelled": that is not a Stop of yours
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
+      if (unread) this.dropTurn(bubble, { replyToPrevious: true });
+      if (end.steerStopped) this.steerNote(bubble, unread ? MessageQueue.STEER_UNREAD : MessageQueue.STEER_STOPPED);
     } catch (e) {
       delivery?.failed(); // (nothing once acknowledged at the switch point)
+      let show = true;
       if (!end) {
-        end = this.chain.failed(record); // before its switch point: the prompts it was to interrupt run on
+        end = this.chain.failed(record, e.message); // before its switch point: the prompts it was to interrupt run on
         failed = true;
         if (end.beforeSwitch) undoInterrupt?.(); // the task was not interrupted
+        show = end.showError; // a steering prompt and the prompt it joined reject with the turn's one error
       }
-      this.error(e.message);
+      if (show) this.error(e.message);
     } finally {
       if (end?.ended) await this.chainEnded(before, bubble, end.dropped, end.stopped, failed || end.failed);
     }
@@ -3755,6 +3942,8 @@ class SessionView {
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
     this.error(text);
+    lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
+    this.setMcp([]);
     this.setBusy(false);
   }
 }
@@ -3804,7 +3993,10 @@ function activate(id, { keepSchedules = false } = {}) {
   activeId = id;
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
-    if (sid !== id) v.toggleMore(false); // a hidden view's ⋯ menu closes
+    if (sid !== id) {
+      v.toggleMore(false); // a hidden view's ⋯ menu closes, and its MCP list
+      v.toggleMcp(false);
+    }
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
   }
   $("#empty").style.display = id ? "none" : "";
@@ -3824,6 +4016,7 @@ async function openSession(s, { activate: show = true } = {}) {
   if (existing) {
     existing.el.remove();
     existing.stopKeeper();
+    existing.toggleMcp(false); // its document listener goes with it
     existing.findBar.close();
     views.delete(s.sessionId);
     // resuming a dead view: what was waiting in it moves to the new one (unpaused: a new view), with the delivery
@@ -3832,6 +4025,7 @@ async function openSession(s, { activate: show = true } = {}) {
   }
   const v = new SessionView(s);
   views.set(s.sessionId, v);
+  closedIds.delete(s.sessionId); // its new handle's MCP list and notices are this view's
   if (existing?.queue.length) {
     v.queue.push(...existing.queue); // delivered when the resumed session is idle
     v.renderQueue();
@@ -3919,9 +4113,12 @@ function dropView(id) {
   const v = views.get(id);
   v?.stopKeeper();
   v?.toggleMore(false); // its document listener goes with it
+  v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
+  closedIds.add(id); // until it is opened again
   lastCommands.delete(id);
+  lastMcp.delete(id);
   lastUsage.delete(id); // a re-opened session must not flash this stale snapshot
   early.delete(id);
   v?.el.remove();
@@ -3941,6 +4138,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.el.remove();
   old.stopKeeper();
   old.toggleMore(false);
+  old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
   await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded });
@@ -4837,6 +5035,9 @@ async function openSettings() {
   renderStorage();
   $("#set-relay").checked = s.relay;
   $("#set-queue").checked = s.queueMidTurn;
+  steerAvailable = s.steerAvailable === true;
+  $("#set-steer").checked = s.steerMidTurn === true;
+  $("#set-steer").disabled = !steerAvailable; // the ACP path has no such queue: the stored value is kept as it is
   $("#set-fallback").checked = s.approveFallback !== false;
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
   $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
@@ -4973,6 +5174,7 @@ $("#settings").addEventListener("close", async () => {
     relay: $("#set-relay").checked,
     contextTier: $("#set-context").value,
     queueMidTurn: $("#set-queue").checked,
+    steerMidTurn: $("#set-steer").checked, // main saves a missing one as off
     approveFallback: $("#set-fallback").checked, // main saves a missing one as on
     cacheKeeper: CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
     activityPanel: $("#set-activity").value,
@@ -4982,6 +5184,7 @@ $("#settings").addEventListener("close", async () => {
     promptTemplates: promptTemplatesOfForm(),
   });
   queueMidTurn = $("#set-queue").checked;
+  steerMidTurn = $("#set-steer").checked && steerAvailable;
   activityPanel = $("#set-activity").value;
   for (const v of views.values()) v.settingChanged();
   refresh();
@@ -4991,8 +5194,13 @@ $("#settings").addEventListener("close", async () => {
 // wiring
 
 const lastCommands = new Map(); // latest availableCommands per session (updates can precede the view)
+const lastMcp = new Map(); // latest MCP servers per session (a new session's arrive before its view)
+// the sessions whose view was closed in this run, until one is opened again: a late MCP list or notice of the closed
+// handle is not kept for a later view of the id (it would show the old servers, or an old line, there)
+const closedIds = new Set();
 api.onUpdate(({ sessionId, update }) => {
   if (update?.sessionUpdate === "available_commands_update") lastCommands.set(sessionId, update.availableCommands ?? []);
+  if (update?.sessionUpdate === "mcp_servers_update" && !closedIds.has(sessionId)) lastMcp.set(sessionId, update.servers ?? []);
   views.get(sessionId)?.onUpdate(update);
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
@@ -5004,7 +5212,11 @@ api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
-api.onNotice((n) => views.get(n.sessionId)?.system(n.text));
+// a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
+// one for a view closed in this run is dropped
+api.onNotice((n) => {
+  if (!closedIds.has(n.sessionId)) forView(n.sessionId, (v) => v.system(n.text));
+});
 
 // relay events can arrive before the view exists (right after session/new) – keep them until it does
 const early = new Map();
@@ -5018,6 +5230,7 @@ const forView = (sessionId, fn) => {
 function flushEarly(v) {
   if (lastUsage.has(v.sessionId)) v.usage(lastUsage.get(v.sessionId));
   if (lastCommands.has(v.sessionId)) v.setCommands(lastCommands.get(v.sessionId));
+  if (lastMcp.has(v.sessionId)) v.setMcp(lastMcp.get(v.sessionId));
   for (const fn of early.get(v.sessionId) ?? []) fn(v);
   early.delete(v.sessionId);
 }

@@ -66,6 +66,10 @@
               </label>
               <p class="hint">Messages for a working session are delivered after its current tool step. Off: they wait until the turn ends.</p>
               <label class="check">
+                <span><input id="set-steer" type="checkbox" /> Send messages during a turn to Copilot at once (steering)</span>
+              </label>
+              <p class="hint">What you type while Copilot works goes to Copilot's own queue at once: it reads it at its next step, or answers it right after the turn. The app's queue (edit, reorder, delete before sending) is not used for it. Slash commands and messages from other sessions wait as before.</p>
+              <label class="check">
                 <span><input id="set-fallback" type="checkbox" /> Approve forwarded replies of sessions without relay tools</span>
               </label>
               <p class="hint">A session whose agent has no relay tools cannot answer the session that wrote to it, so the app forwards its last reply. On: each forward waits for your Send in that session's view. A session's own "Forwarded replies" switch overrides this.</p>
@@ -272,6 +276,7 @@
     <script src="comms-layout.js"></script>
     <script src="comms-text.js"></script>
     <script src="comms-view.js"></script>
+    <script src="mcp-status.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
