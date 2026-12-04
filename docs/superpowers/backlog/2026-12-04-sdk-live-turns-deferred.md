@@ -123,7 +123,15 @@ scenario that plays the four tool calls with `{ perm }` steps.
 
 ## Results (for the coordinator)
 
-Left empty. To be filled in after the run with the variable:
+**Run 1 (2026-12-04, dev PC, Windows 11 ARM64, CLI 1.0.119, SDK 2.0.1, 1.9 s): stopped before any model request,
+nothing spent.** The model set failed ("the model set did not apply"): on a session before its first turn every
+`model.switchTo({ requireAvailable: true })` answers `status: "cancelled"` with no message, because the session's
+model catalog is not resolved until `session.rpc.model.list({})` (measured free the same day; see
+`2026-12-04-sdk-model-catalog-deferred.md`). That is a bug of the app's Model select on a new session, fixed on
+`fix/sdk-model-catalog`; the test runs again after that fix is merged. The guard worked as written: no prompt was
+sent, the session was deleted, the session-state folder count was the same before and after (14).
+
+To be filled in after the run that gets through:
 
 - Date, machine, CLI and SDK versions, and the run's duration:
 - The quota difference (both lines) and the per-step usage lines:
