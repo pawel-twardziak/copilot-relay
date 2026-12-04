@@ -883,9 +883,11 @@ class SdkSession extends EventEmitter {
    * The tier of a session whose model is not known yet (a new one before its first turn; design 4.5, task 4.2): the
    * session's options take it, options.update({ inference: { contextTier } }). Copilot answers { success } and tells
    * no event ([run] CLI 1.0.119), so an answer of success counts as the tier set, and the getCurrent() of the read
-   * after it says what runs (`liveTier`): another tier there is refused, as a switch that kept another tier is. A read
-   * that fails keeps the tier of the answer. That the first turn then runs on it was not measured (it needs a turn):
-   * its `startup` model change is expected to carry it, as it carries the tier of the create.
+   * after it says what runs (`liveTier`): another tier there is refused, as a switch that kept another tier is. Only
+   * `success: false` is a refusal of the answer (an answer without the key counts as set). A read that fails keeps the
+   * tier of the answer. A close at any point, also one that cut the call off, rejects with the closed text. That the
+   * first turn then runs on it was not measured (it needs a turn): its `startup` model change is expected to carry
+   * it, as it carries the tier of the create.
    */
   async #tierOption(call) {
     const asked = call.params.inference.contextTier;
@@ -893,6 +895,7 @@ class SdkSession extends EventEmitter {
     try {
       result = await this.#rpcCall(call);
     } catch (e) {
+      if (this.#gone) throw new Error(CLOSED_TEXT);
       this.#lostIf(e);
       await this.#refresh();
       return { refused: e?.message ?? String(e) };

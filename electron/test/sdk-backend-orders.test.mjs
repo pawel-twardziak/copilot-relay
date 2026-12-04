@@ -996,6 +996,44 @@ test("the tier of a session without a model: a close while the update is under w
   assert.deepEqual(seen.slice(n), []);
 });
 
+test("the tier of a session without a model: a close that cuts the update off, or comes during the read after it, rejects closed too", async (t) => {
+  const s = setup(t);
+  // the update fails because of the close (the connection goes with it): the closed text, not Copilot's words, and no
+  // lost connection told
+  const cut = await created(t, s);
+  const update = deferred();
+  cut.session.impl["options.update"] = () => update.promise;
+  const first = cut.handle.setContextTier("long_context");
+  await sleep(20);
+  await cut.handle.close();
+  update.reject(new Error("Connection is disposed."));
+  await assert.rejects(first, /^Error: The session was closed\.$/);
+  assert.equal(cut.lease.lostCalls, 0);
+  // Copilot took the tier, the close comes while getCurrent() is read: no answer of the tier
+  const read = await created(t, s);
+  const current = deferred();
+  read.session.impl["options.update"] = () => ({ success: true });
+  read.session.impl["model.getCurrent"] = () => current.promise;
+  const second = read.handle.setContextTier("long_context");
+  await until(() => read.session.calls.some(([p]) => p === "options.update") && read.session.calls.filter(([p]) => p === "model.getCurrent").length === 2);
+  const n = read.seen.length;
+  await read.handle.close();
+  current.resolve({ contextTier: "long_context" });
+  await assert.rejects(second, /^Error: The session was closed\.$/);
+  assert.deepEqual(read.seen.slice(n), []);
+});
+
+test("the tier of a session without a model: an answer without `success` counts as set; getCurrent() decides", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ contextTier: "long_context" });
+  for (const answer of [undefined, {}, { pluginHookCount: 0 }]) {
+    session.impl["options.update"] = () => answer;
+    assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions }, JSON.stringify(answer));
+    assert.equal(handle.liveTier, "long_context");
+  }
+});
+
 // ---- the state after a replay (3.6) -----------------------------------------------------------------------------
 
 test("open: a name.get that fails falls back to the list entry; to-do rows that never come do not hold start()", async (t) => {

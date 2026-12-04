@@ -751,6 +751,26 @@ test("startupModel: a session on no named model learns it at its first prompt, b
   assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
 });
 
+test("options.update with inference.contextTier sets the tier: getCurrent() reports it, no event; the first turn's startup change carries it", async (t) => {
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { inference: { contextTier: "default" } });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "default" });
+  const from = rec.events.length;
+  // [run] CLI 1.0.119, a session without a turn: { success: true }, then getCurrent() has the tier, and no event comes
+  assert.deepEqual(await session.rpc.options.update({ inference: { contextTier: "long_context" } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  // an update without the tier leaves it (the double's; not measured on the real runtime)
+  assert.deepEqual(await session.rpc.options.update({ instructions: { directories: [] } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  assert.deepEqual(rec.events.slice(from), [], "no event: answers and events leave in order, so one would have come by now");
+  // the first turn starts on it (a guess: it needs a turn to measure)
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.find(isType("session.model_change")).data, { previousModel: null, newModel: "m-b", source: "startup", contextTier: "long_context" });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", contextTier: "long_context" });
+});
+
 test("a switch step: Copilot changes the model state by itself, one root model_change with the source and what changed", async (t) => {
   const steps = [{ switch: { contextTier: "default" } }, { switch: { modelId: "m-b", reasoningEffort: "high", source: "agent" } }, { end: "end_turn" }];
   const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], prompts: [steps] }) });
