@@ -16,6 +16,8 @@
 // `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_SESSION_ID and COPILOT_HOME mean
 // what they mean there. The n-th send() of a session plays prompts[n]. Options of its own:
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
+//   catalogReady: true   every session has its model catalog resolved from the start (default: not until its
+//                        session.model.list or its first turn, as on the real runtime; see below)
 //   sendDelay: ms        holds every send() back that long; a queue.clear() or abort() meanwhile fails it with
 //                        "Plugin admission was canceled", as the runtime does (design 3.5, [run])
 //   startupModel: id     a session whose model option has the value "" runs on no named model (getCurrent() {},
@@ -77,6 +79,11 @@
 // (a guess: the types say "all pending queued items", no run had a steering message waiting). Also guesses: the
 // clientTurnId echoed in a steering user.message (the probe sent its steering message without one), and that its steps
 // play right after the step whose model call took it (the probe's model answered both in one reply).
+// The session's model catalog ([run] CLI 1.0.119, free calls, design 4.5): a session that was created or resumed in
+// this process has none until its session.model.list (or its first turn); model.startupAdmission says catalogReady
+// false until then. A switchTo with requireAvailable answers { status: "cancelled", deferred: false, modelState: <the
+// state now> } (with `modelId` the model that runs, when there is one; no message) until then, and for a model id the
+// catalog does not have (the values of the model option) after it. Without requireAvailable any id applies.
 //
 // Copilot's history file: every stored (not ephemeral) event goes to $COPILOT_HOME/session-state/<id>/events.jsonl
 // with its id, as the runtime writes it, and getEvents(), readPersistedEvents and the file hold the same ids. The
@@ -133,7 +140,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false } = scenario;
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
@@ -311,6 +318,7 @@ function hold(record, events, conn, options) {
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
     steering: [], // messages sent "immediate" during a turn, until the turn takes them (see the header)
+    catalog: Boolean(catalogReady), // the session's model catalog is resolved (see the header)
   };
   live.set(s.id, s);
   store.put(record, events, s.cache);
@@ -559,6 +567,7 @@ function startPrompt(s, job) {
     return afterTurn(s);
   }
   const player = createPlayer(s, job.steps, job.text);
+  s.catalog = true; // a turn resolves the session's model catalog (rpc.d.ts ModelGetReasoningSummariesResult.ready)
   if (startupModel && !modelState(s).modelId) {
     // a session created without a model learns it at its first turn, before the turn's user.message; the change
     // carries the tier the session has, null for none (design 3.4, [run] spec6.log)
@@ -993,11 +1002,33 @@ const sessionCalls = {
     return { success: true };
   },
   "model.getCurrent": (s) => modelState(s),
+  // a read of what the session holds, never a fetch (rpc.d.ts); the keys as measured ([run] CLI 1.0.119)
+  "model.startupAdmission": (s) => {
+    const { modelId } = modelState(s);
+    return { ...(modelId ? { selectedModel: modelId } : {}), catalogReady: s.catalog, requiresEnablement: false, claimedEnablement: false };
+  },
+  // resolves the session's catalog (see the header); the keys of the real answer ([run]), their values made up
+  "model.list": (s) => {
+    s.catalog = true;
+    const list = modelList();
+    return {
+      list,
+      modelPriceCategories: list.filter((m) => m.modelPickerPriceCategory).map((m) => ({ id: m.id, priceCategory: m.modelPickerPriceCategory })),
+      quotaSnapshots: {},
+      resolvedAuthLogin: "scripted",
+      auto: { defaultTier: "standard", tiers: [], providerId: "scripted" },
+      providers: [{ kind: "copilot", id: "scripted", label: "Scripted", ordering: 0 }],
+    };
+  },
   async "model.switchTo"(s, p) {
     if (typeof p.modelId !== "string") throw fail("missing string parameter 'modelId'"); // [run] spec2.log E
     const option = optionOf(s, "model");
     const values = option?.options?.map((o) => o.value) ?? [];
-    if (p.requireAvailable && !values.includes(p.modelId)) throw fail(`Model "${p.modelId}" is not available.`); // wording of fixture error
+    if (p.requireAvailable && (!s.catalog || !values.includes(p.modelId))) {
+      // [run] CLI 1.0.119: no catalog yet, or a model it does not have: cancelled, no message, the state as it is
+      const now = modelState(s);
+      return { status: "cancelled", deferred: false, ...(now.modelId ? { modelId: now.modelId } : {}), modelState: now };
+    }
     await slowly();
     if (refuse.model?.includes(p.modelId)) {
       // design section 6, "Set results": a switch the context does not fit is not applied; the figures are made up

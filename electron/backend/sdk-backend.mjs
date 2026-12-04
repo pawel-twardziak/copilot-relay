@@ -10,8 +10,11 @@
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30), and
 // behind the owner's Settings option a message typed during a turn sent to Copilot's own queue (steering, 4.7).
+// Every model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5), and the
+// switches of a session go one at a time, each made from the state the one before it left (#switch).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
+// A truncate leaves the session open (4.3): the window cuts its view in place.
 // A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
 // it in the same run creates it again with the same id (recreate), once Copilot has said it stores nothing of it.
 // Questions from the agent (4.4, design 5.1, sdk-questions.mjs): the SDK's user-input handler, a card for main, the
@@ -25,7 +28,7 @@ import { completeSnapshot, cutAt } from "./history-cut.mjs";
 import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
-import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
+import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
 import { answerFor, CANCELLED, questionCard } from "./sdk-questions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
@@ -150,6 +153,9 @@ class SdkSession extends EventEmitter {
   #translator = createTranslator();
   #turns;
   #busy = false;
+  // the sub-agents that run (agentId): live `subagent.started`, until its `subagent.completed` or `subagent.failed`.
+  // A root `session.idle` comes only when nothing runs in the background (design 3.5): it clears one that lost its end
+  #agents = new Set();
   #held = []; // before start(), and while an open replays: { event }, { notice } or { question: reqId }, in order
   #holding = true;
   #started = null;
@@ -179,6 +185,9 @@ class SdkSession extends EventEmitter {
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
   #shown = null; // the options and the live tier the window was last given, as JSON
   #resending = false; // the switch still pending at an idle is being sent again
+  #catalog = null; // the resolve of the session's model catalog (#catalogReady): shared while it runs, kept once done
+  #switches = Promise.resolve(); // the last model switch asked for (#switch): the next one goes out after it
+  #tierAsked = null; // { tier } of a live tier switch (setContextTier) until main's store is right again (#switchTier)
   #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
   #knownTier; // the effective tier as this handle last learned it: the create or resume option, a set, a `tier` event
   #refresh = coalesced(async () => {
@@ -401,6 +410,7 @@ class SdkSession extends EventEmitter {
     const { updates, signals } = this.#translator.push(event);
     if (!shown) for (const u of updates) this.#emit("update", u);
     this.#track(event);
+    this.#trackAgents(event);
     // Every live event goes to the turn rules: they read tool.execution_start for `busy` too (section 3.5), which
     // the translator gives no `turn` signal; the rules ignore what they do not read, and every sub-agent event
     this.#turns.event(event);
@@ -896,20 +906,37 @@ class SdkSession extends EventEmitter {
   }
 
   /** The `state` of setCall / tierCall (sdk-config.mjs): the live model and effort, the session's tier, what is
-   *  queued, and the effort lists of the base model and of a model being switched to. */
+   *  queued, and the effort lists of the base model and of a model being switched to (empty for a listed model that
+   *  names none: the Effort select offers none for it; none for a model the list does not have). */
   #switchState(targetModel = null) {
     const c = this.#cfg;
-    const effortsOf = (id) => (c.models ?? []).find((m) => m?.id === id)?.supportedReasoningEfforts;
+    const effortsOf = (id) => {
+      const model = (c.models ?? []).find((m) => m?.id === id);
+      if (!model) return undefined;
+      return Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
+    };
     const modelId = currentModelId(c.current, c.tracked);
     return {
       modelId,
       effort: typeof c.current?.reasoningEffort === "string" ? c.current.reasoningEffort : null,
-      tier: this.#effectiveTier(),
+      tier: this.#switchTier(),
       liveTier: c.tracked.liveTier,
       pending: c.pending,
       efforts: effortsOf(c.pending?.params?.modelId || modelId),
       ...(targetModel != null ? { targetEfforts: effortsOf(targetModel) } : {}),
     };
+  }
+
+  /** The tier a switch names (`state.tier`): the session's effective tier, except the tier of a live tier switch
+   *  (setContextTier) while it runs and until main has put its old tier back. Main stores the new tier before it asks
+   *  for the switch and puts its old one back only after a refusal returned (switchTier, context-tier.mjs), while a
+   *  switch queued behind the tier switch is made as soon as that answer came: it would name a tier the session
+   *  does not run with (a model switch after 1M refused on a model without it went out with 1M, and the session
+   *  ran 1M while main's store said 200k). Then none: the switch names the tier the session runs with (liveTier,
+   *  sdk-config.mjs switchBase), which is the asked one once the tier switch applied. */
+  #switchTier() {
+    const tier = this.#effectiveTier();
+    return this.#tierAsked && tier === this.#tierAsked.tier ? null : tier;
   }
 
   /** The session's effective tier as the app sees it: main's store when main gave a reader, else what this handle
@@ -941,6 +968,11 @@ class SdkSession extends EventEmitter {
     return `Copilot did not set the ${TIER_WORDS[asked]} for ${model}: the session runs with the ${TIER_WORDS[got]}.`;
   }
 
+  /** The error a call that the handle's end overtook rejects with: the end's own (closed, or Copilot stopped). */
+  #endError() {
+    return this._endError ?? new Error(CLOSED_TEXT);
+  }
+
   /** An SDK call as setCall / tierCall describe it: `method` is the path under session.rpc. */
   #rpcCall({ method, params }) {
     const [group, name] = method.split(".");
@@ -948,46 +980,142 @@ class SdkSession extends EventEmitter {
     return params === undefined ? api[name]() : api[name](params);
   }
 
-  /** A model.switchTo and what its answer means for `pending` and the tracked state. A switch that throws ends
-   *  `pending` (it named everything the app wants), and its error goes on. */
-  async #switch(call) {
-    const c = this.#cfg;
-    let result;
-    try {
-      result = await this.#rpcCall(call);
-    } catch (e) {
-      c.pending = null;
-      this.#lostIf(e);
+  /**
+   * Resolves once the session's model catalog is resolved, the prerequisite of every model.switchTo (design 4.5).
+   * Until it is, Copilot answers every switchTo with requireAvailable `cancelled`, with no message: on a new session
+   * and on one resumed in a fresh runtime, before their first turn ([run] CLI 1.0.119; client.listModels() does not
+   * resolve it). model.startupAdmission says whether it is (a read of what the runtime holds); when not, model.list
+   * resolves it (a fetch, about a second; no model request). Once per handle: callers share the promise while it runs,
+   * and one that succeeded is kept. Not at the open: most sessions never switch, and the list is a fetch.
+   * A list that fails rejects with its reason (and a lost connection is told); the promise is then dropped, so the next
+   * switch tries again. A failed startupAdmission only leads to the list; a runtime without the list (an unknown
+   * method) leaves the switch to answer for itself. A close or an end while it runs rejects the caller with the end.
+   */
+  #catalogReady() {
+    if (this.#gone) return Promise.reject(new Error(CLOSED_TEXT));
+    this.#catalog ??= this.#resolveCatalog().catch((e) => {
+      this.#catalog = null;
       throw e;
+    });
+    return this.#untilEnd(() => this.#catalog);
+  }
+
+  async #resolveCatalog() {
+    const model = this.#session.rpc.model;
+    try {
+      if ((await model.startupAdmission({}))?.catalogReady === true) return;
+    } catch (e) {
+      if (this.#gone) return;
+      this.#lostIf(e);
+      console.warn(`[sdk] model.startupAdmission: ${e?.message ?? e}`);
     }
-    c.pending = pendingAfter(c.pending, call, result);
-    c.tracked = observeResult(c.tracked, result);
-    // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
-    if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
-    return result;
+    if (this.#gone) return;
+    try {
+      await model.list({});
+    } catch (e) {
+      if (this.#gone) return;
+      if (isUnknownMethod(e)) return console.warn(`[sdk] model.list: ${e?.message ?? e}`);
+      this.#lostIf(e);
+      throw new Error(`Copilot could not list the models of this session: ${e?.message ?? e}`);
+    }
+  }
+
+  /**
+   * A model.switchTo, or the tier of a session without a model through its options (#tierOption), and what the answer
+   * means for `pending` and the tracked state. The switches of a handle go one at a time, in the order they were asked
+   * for: one goes out once the ones before it are answered, and a model.switchTo once the session's catalog is
+   * resolved too (#catalogReady; a failure there sends nothing: `pending` stays). `build()` makes the call then, from
+   * the state those answers left (setCall / tierCall on #switchState). A call made at the ask, while another switch
+   * waited for the catalog, would name the state before that switch and undo it (an effort change after a model
+   * change named the old model; a model switch asked for right after the tier of a new session named the old tier).
+   * The catalog is asked for at the ask when the call is a model.switchTo then (the switches waiting together share
+   * it); an options.update needs none and does not wait for it (a tier asked for before a model switch goes out
+   * first), and a tier asked for without a model becomes a model.switchTo when a switch before it gave the session
+   * one. Resolves { call, result }, or { call } when `build()` gives no call then (unchanged, refused). A failed call
+   * tells a lost connection; a switch that throws ends `pending` (it named everything the app wants), and its error
+   * goes on. A `cancelled` answer changes nothing known: its modelState names the running model only, or nothing
+   * ([run]), and would drop the effort and the tier. An options.update answered other than `success: false` sets
+   * `liveTier` at once (task 4.2: such an answer counts as set), so a switch after it names that tier. `resend`: the
+   * queued switch sent again at the idle (#resendPending), whose answer alone says what stays queued. Every call
+   * waits through #untilEnd: one never answered rejects at the end with the end's words.
+   */
+  #switch(build, resend = false) {
+    if (this.#gone) return Promise.reject(new Error(CLOSED_TEXT));
+    const before = this.#switches;
+    const ready = build()?.method === "model.switchTo" ? this.#catalogReady() : null;
+    const run = Promise.all([this.#untilEnd(() => before), ready]).then(async () => {
+      if (this.#gone) throw new Error(CLOSED_TEXT);
+      let call = build();
+      if (!ready && call?.method === "model.switchTo") {
+        await this.#catalogReady(); // a model known only now: a switch before it gave the session one
+        if (this.#gone) throw new Error(CLOSED_TEXT);
+        call = build();
+      }
+      if (call?.method === "options.update") {
+        let result;
+        try {
+          result = await this.#untilEnd(() => this.#rpcCall(call));
+        } catch (e) {
+          this.#lostIf(e);
+          throw e;
+        }
+        if (result?.success !== false) this.#cfg.tracked = { ...this.#cfg.tracked, liveTier: call.params.inference.contextTier };
+        return { call, result };
+      }
+      if (call?.method !== "model.switchTo") return { call };
+      const c = this.#cfg;
+      let result;
+      try {
+        result = await this.#untilEnd(() => this.#rpcCall(call)); // a switch never answered rejects at the end
+      } catch (e) {
+        c.pending = null;
+        this.#lostIf(e);
+        throw e;
+      }
+      c.pending = pendingAfter(resend ? null : c.pending, call, result);
+      if (result?.status !== "cancelled") {
+        c.tracked = observeResult(c.tracked, result);
+        // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
+        if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
+      }
+      return { call, result };
+    });
+    this.#switches = run.catch(() => {});
+    return run;
   }
 
   /**
    * A select of the header (design 6): the options as they are after it, as ACP's answer gave them. A switch during a
    * turn is deferred and shown at once (O5); a model switch that is not applied comes back with the old model, so the
    * window's own "not changed" line fires (configNotApplied); another option that is not applied gives a `notice`.
-   * A change that cannot be made (the model is not known yet, an unknown value) throws with the reason.
+   * A change that cannot be made (the model is not known yet, an unknown value, a model Copilot does not have for this
+   * session, a model catalog that could not be resolved) throws with the reason.
    */
   async setConfigOption(id, value) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
-    const call = setCall(id, value, this.#switchState(id === "model" ? value : null));
+    const build = () => setCall(id, value, this.#switchState(id === "model" ? value : null));
+    let call = build();
     if (call.unchanged) return this.configOptions;
     if (call.refused) throw new Error(call.refused);
     let result;
     try {
-      result = call.method === "model.switchTo" ? await this.#switch(call) : await this.#rpcCall(call);
+      // a switch is made again in its turn, from the state the switches before it left (#switch)
+      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build));
+      else result = await this.#rpcCall(call);
     } catch (e) {
       if (call.method !== "model.switchTo") this.#lostIf(e);
       await this.#refresh(); // the header shows what runs (a failed switch ended what was queued)
       throw e;
     }
     if (this.#gone) throw new Error(CLOSED_TEXT);
-    const outcome = outcomeOf(id, result);
+    if (call.unchanged) return this.configOptions;
+    if (call.refused) throw new Error(call.refused);
+    const outcome = outcomeOf(id, result, call.params);
+    if (outcome.refused) {
+      // a switch Copilot cancelled: the window says why and puts the select back (its own line would blame the context)
+      await this.#refresh();
+      throw new Error(outcome.refused);
+    }
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
     const kept = outcome.status === "applied" ? this.#tierKept(call, result) : null;
     if (kept) this.#emit("notice", { text: kept });
@@ -1003,25 +1131,44 @@ class SdkSession extends EventEmitter {
   /**
    * The context tier, live (design 4.5): a switchTo on the base model with the tier and the known effort; while the
    * session has no model yet, the session's options (#tierOption). { configOptions } when applied (or queued behind a
-   * turn), { refused } with the reason when not. Never a reopen.
+   * turn), { refused } with the reason when not. Never a reopen. Both go through the handle's switches (#switch), in
+   * the order asked for. Rejects when the handle ends meanwhile, with the end's words (closed, or Copilot stopped).
+   * Main has stored the tier before (switchTier): the switches made while it runs, and until main has put its old
+   * tier back after a refusal, do not read it (#switchTier). Main does that synchronously once the answer returned:
+   * the store counts again a macrotask later.
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
-    const call = tierCall(tier, this.#switchState());
+    const asked = (this.#tierAsked = { tier: normalizeTier(tier) });
+    try {
+      return await this.#liveTier(tier);
+    } finally {
+      setImmediate(() => {
+        if (this.#tierAsked === asked) this.#tierAsked = null;
+      });
+    }
+  }
+
+  /** setContextTier's call and what its answer means. */
+  async #liveTier(tier) {
+    const build = () => tierCall(tier, this.#switchState());
+    let call = build();
     if (call.refused) return { refused: call.refused };
-    if (call.method === "options.update") return this.#tierOption(call);
     let result;
     try {
-      result = await this.#switch(call);
+      ({ call, result } = await this.#switch(build)); // made again in its turn (#switch)
     } catch (e) {
+      if (this.#gone) throw this.#endError(); // the end's own words: closed, or Copilot stopped
       await this.#refresh();
       return { refused: e?.message ?? String(e) };
     }
-    if (this.#gone) throw new Error(CLOSED_TEXT);
-    const outcome = outcomeOf("context_tier", result);
+    if (this.#gone) throw this.#endError();
+    if (call.method === "options.update") return this.#tierOption(call, result);
+    if (call.refused) return { refused: call.refused };
+    const outcome = outcomeOf("context_tier", result, call.params);
     if (outcome.status === "not_applied") {
       await this.#refresh();
-      return { refused: notAppliedReason(result) };
+      return { refused: outcome.refused ?? notAppliedReason(result) };
     }
     const kept = this.#tierKept(call, result);
     if (kept) {
@@ -1036,33 +1183,23 @@ class SdkSession extends EventEmitter {
 
   /**
    * The tier of a session whose model is not known yet (a new one before its first turn; design 4.5, task 4.2): the
-   * session's options take it, options.update({ inference: { contextTier } }). Copilot answers { success } and tells
-   * no event ([run] CLI 1.0.119), so an answer of success counts as the tier set, and the getCurrent() of the read
-   * after it says what runs (`liveTier`): another tier there is refused, as a switch that kept another tier is. Only
+   * session's options take it, options.update({ inference: { contextTier } }), sent by #switch in its turn (a failure
+   * there is setContextTier's refusal). Copilot answers { success } and tells no event ([run] CLI 1.0.119), so an
+   * answer of success counts as the tier set (#switch set `liveTier` with it), and the getCurrent() of the read after
+   * it says what runs (`liveTier`): another tier there is refused, as a switch that kept another tier is. Only
    * `success: false` is a refusal of the answer (an answer without the key counts as set). A read that fails keeps the
-   * tier of the answer. A close at any point, also one that cut the call off, rejects with the closed text. That the
+   * tier of the answer. A close at any point, also one that cut the call off, rejects with the end's words. That the
    * first turn then runs on it was not measured (it needs a turn): its `startup` model change is expected to carry
    * it, as it carries the tier of the create.
    */
-  async #tierOption(call) {
+  async #tierOption(call, result) {
     const asked = call.params.inference.contextTier;
-    let result;
-    try {
-      result = await this.#rpcCall(call);
-    } catch (e) {
-      if (this.#gone) throw new Error(CLOSED_TEXT);
-      this.#lostIf(e);
-      await this.#refresh();
-      return { refused: e?.message ?? String(e) };
-    }
-    if (this.#gone) throw new Error(CLOSED_TEXT);
     if (result?.success === false) {
       await this.#refresh();
       return { refused: "Copilot kept the setting." };
     }
-    this.#cfg.tracked = { ...this.#cfg.tracked, liveTier: asked };
     await this.#refresh();
-    if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (this.#gone) throw this.#endError();
     const got = this.#cfg.tracked.liveTier ?? "default";
     if (got !== asked) return { refused: `Copilot did not set the ${TIER_WORDS[asked]}: the session runs with the ${TIER_WORDS[got]}.` };
     this.#knownTier = asked;
@@ -1076,25 +1213,25 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     if (this.#resending || !c.pending || this.#gone) return;
     this.#resending = true;
-    const call = { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } };
+    let asked = c.pending.params; // what a notice names: what was queued, or what was sent
     let why = null;
     try {
-      const result = await this.#rpcCall(call);
-      // null when it applied or failed; tracked again when a new turn deferred it once more
-      c.pending = pendingAfter(null, call, result);
-      c.tracked = observeResult(c.tracked, result);
-      if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
-      const outcome = outcomeOf("model", result);
-      if (outcome.status === "not_applied") why = notAppliedReason(result);
-      else if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+      // made in its turn (#switch): a switch asked for before it may have ended the queue, then nothing is sent. Its
+      // answer alone says what stays queued: null when it applied or failed, tracked again when a new turn deferred it
+      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true);
+      if (result) {
+        asked = call.params;
+        const outcome = outcomeOf("model", result, call.params);
+        if (outcome.status === "not_applied") why = outcome.refused ?? notAppliedReason(result);
+        else if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+      }
     } catch (e) {
-      c.pending = null;
-      this.#lostIf(e);
+      c.pending = null; // a catalog that failed sent nothing: the switch ends, with its reason (#switch told a lost connection)
       why = e?.message ?? String(e);
     } finally {
       this.#resending = false;
     }
-    if (why) this.#emit("notice", { text: `The switch to ${switchText(call.params)} asked for during the turn was not applied: ${why}` });
+    if (why) this.#emit("notice", { text: `The switch to ${switchText(asked)} asked for during the turn was not applied: ${why}` });
     await this.#refresh();
   }
 
@@ -1211,11 +1348,13 @@ class SdkSession extends EventEmitter {
   }
   /**
    * Cuts this session's history at `target` (design 7): where history-cut.mjs says on the stored events, by
-   * `history.truncate`. The handle then closes, so that the window's reload replays the cut history (until task 4.3):
-   * { removedUserMessages, reopen: true }. Refused while a turn runs, before the history is read and again before the
-   * cut (a prompt, the keeper's ping or a cancel may start during the read). A target that is not found, or a history
-   * that cannot be read whole, throws with the session still open; a truncate that fails closes it too (the history
-   * may be cut or not: the reload shows what is stored).
+   * `history.truncate`. The session stays open (task 4.3): the runtime cuts the live session too, and the next turn
+   * no longer knows the turns it removed [run]. Resolves { removedUserMessages, plan }: `plan`, the to-do rows the
+   * runtime has after the cut as the window shows them (planUpdate's entries), null when nothing was cut or they could
+   * not be read. Refused while a turn runs, before the history is read and again before the cut (a prompt, the
+   * keeper's ping or a cancel may start during the read). A target that is not found, or a history that cannot be read
+   * whole, throws with the session still open and its history as it was; a `history.truncate` that fails closes the
+   * handle and throws (the history may be cut or not: the window's reload shows what is stored).
    */
   async truncate(target) {
     this.#refuseCut();
@@ -1229,20 +1368,43 @@ class SdkSession extends EventEmitter {
       throw e;
     }
     this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
+    // no event id: the cut is the end of the history, nothing to remove
+    if (!cut.eventId) return { removedUserMessages: cut.removedUserMessages, plan: null };
     try {
-      // no event id: the cut is the end of the history, nothing to remove
-      if (cut.eventId) {
-        const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
-        // logged, not shown (design 7): the history is cut
-        if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
-      }
+      const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
+      // logged, not shown (design 7): the history is cut
+      if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
     } catch (e) {
       this.#lostIf(e);
-      throw e;
-    } finally {
       await this.close();
+      throw e;
     }
-    return { removedUserMessages: cut.removedUserMessages, reopen: true };
+    return { removedUserMessages: cut.removedUserMessages, plan: await this.#planAfterCut() };
+  }
+
+  /** The to-do rows after a cut, as the window shows them (planUpdate's entries), and from now on the last list shown:
+   *  a reload would show them after its replay (#readState), and the window shows them in place of the plans the cut
+   *  removed. null when the call fails or does not answer within configReadMs, or the handle ended meanwhile. */
+  async #planAfterCut() {
+    const session = this.#session;
+    let rows = null;
+    const read = Promise.resolve()
+      .then(() => session.rpc.plan.readSqlTodos())
+      .then(
+        (v) => {
+          if (Array.isArray(v?.rows)) rows = v.rows;
+        },
+        (e) => {
+          if (this.#gone) return;
+          this.#lostIf(e);
+          console.warn(`[sdk] plan.readSqlTodos after a cut: ${e?.message ?? e}`);
+        },
+      );
+    await atMost(read, this.#shared.configReadMs);
+    if (!rows || this.#gone) return null;
+    const { entries } = planUpdate(rows);
+    this.#planShown = JSON.stringify(entries);
+    return entries;
   }
 
   /** A cut is refused on a closed handle, and while a prompt is in flight, Copilot runs a turn the app did not start
@@ -1250,6 +1412,18 @@ class SdkSession extends EventEmitter {
   #refuseCut() {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
+    // the session stays open after a cut (task 4.3): a sub-agent started in a cut turn would go on, and its events and
+    // its result would come back to a view and a model that no longer know its task. `busy` does not see it: the turn
+    // rules ignore every sub-agent event, and a background task's turn ends while it runs
+    if (this.#agents.size) throw new Error("Wait until Copilot's sub-agents have finished.");
+  }
+
+  /** The running sub-agents (#agents), from the live events; a `checkpoint: true` record is not news (#track). */
+  #trackAgents(event) {
+    if (!event || event.checkpoint === true) return;
+    if (event.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
+    else if ((event.type === "subagent.completed" || event.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
+    else if (event.type === "session.idle" && !event.agentId) this.#agents.clear();
   }
 
   /**

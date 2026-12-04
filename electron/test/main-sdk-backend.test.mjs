@@ -71,18 +71,159 @@ test("a fork, a delete and a count of a session that is not open run on its own 
   assert.ok(del.indexOf("await backend.delete(") < del.indexOf("commands.delete(sessionId)"));
 });
 
-test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
+test("a truncate of an open SDK session runs on its handle and leaves it open; a cut call that failed closes it, main cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
   // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
-  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);");
-  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return historyOp(sessionId"));
+  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);");
+  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return await historyOp(sessionId"));
   assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
   assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
   assert.match(cut, /if \(!backend\.truncate\) throw new Error\("This session is not open\./, "a session that is not open is refused before anything changes");
   const open = body("async function truncateOpen(");
-  assert.match(open, /await entry\.handle\.truncate\(target\)/);
+  assert.match(open, /const \{ removedUserMessages, plan = null \} = await entry\.handle\.truncate\(target\);/);
   assert.match(open, /pendingForwards\.drop\(sessionId\)/);
-  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up also after a failed cut that closed the handle");
+  assert.doesNotMatch(open.slice(0, open.indexOf("} finally {")), /closeEntry/, "a cut that worked leaves the session open (task 4.3)");
+  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up after a failed cut that closed the handle");
+});
+
+test("a truncate that leaves the SDK session open: the window cuts its view in place, and main's state of its turns follows the cut (4.3)", () => {
+  const open = body("async function truncateOpen(");
+  // in place only while the entry is still the one cut and its handle is open; the window gets the rows after the cut
+  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+const dropped = inPlace \? followCut\(sessionId, entry, requests\) : \[\];\n\s+return \{ removedUserMessages, inPlace, plan, dropped \};/);
+  const follow = body("function followCut(");
+  // as a reopen starts it: the meter reads the cut file (forget first, or the last turn's live figures stay), the
+  // keeper waits for the next turn, the reply fallback's chain is over
+  for (const call of ["entry.contextUsed = undefined;", "entry.chain.start();", "keeper.activity(sessionId);"]) assert.ok(follow.includes(call), call);
+  assert.ok(follow.indexOf("usage.forget(sessionId);") !== -1 && follow.indexOf("usage.forget(sessionId);") < follow.indexOf("usage.refresh(sessionId);"), "forget, then refresh");
+});
+
+test("a cut in place drops the delegation requests whose cards the window cuts with their turns, as a reload dropped them (4.3)", () => {
+  // the window names them (preload passes them on); main keeps at most 100 strings, and drops them once the cut stands
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /truncateSession: \(sessionId, target, opts\) => call\("sessions:truncate", sessionId, target, opts\)/);
+  const cut = body('handle("sessions:truncate"');
+  assert.match(cut, /^handle\("sessions:truncate", async \(sessionId, target, opts\) => \{/);
+  assert.ok(cut.includes('const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];'));
+  assert.ok(cut.includes("return truncateOpen(sessionId, entry, target, requests);"));
+  assert.match(body("async function truncateOpen("), /^async function truncateOpen\(sessionId, entry, target, requests = \[\]\)/);
+  const follow = body("function followCut(");
+  assert.match(follow, /^function followCut\(sessionId, entry, requests = \[\]\)/);
+  // the answer names the ids really dropped: the window takes only those cards away
+  assert.match(follow, /\n\s+return pendingRequests\.dropIds\(sessionId, requests\);$/);
+  // the window: both flows name the requests of the span; the span takes a delegation card along
+  for (const flow of [method("  async deleteFrom("), method("  async sendEdit(")]) {
+    assert.ok(flow.includes("await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });"));
+  }
+  assert.ok(method("  cutSpan(").includes('.filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");'), "only a delegation card of the cut turns goes");
+  // every card not answered yet: an open one is dropped, one whose Approve is starting the child is marked
+  assert.ok(method("  cutRequests(").includes('.filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);'));
+  const inPlace = method("  cutInPlace(");
+  assert.match(inPlace, /^  cutInPlace\(span, plan, dropped = \[\]\) \{/);
+  // an open card main still holds (past the bound, answered meanwhile) stays in the view, answerable
+  assert.ok(inPlace.includes("const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));"));
+  assert.match(inPlace, /if \(this\.openCards\.has\(el\)\) \{\n\s+this\.closeCard\(el\);\n\s+names\.push\(el\._pending\?\.name \?\? ""\);\n\s+\}/);
+  // the line comes after the removal (it is appended to the log the cut left): a text check of the order, until the
+  // hidden-window harness of the backlog (A1) can show it
+  const loop = inPlace.indexOf("for (const el of removed) {");
+  const line = inPlace.indexOf('for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);');
+  assert.ok(loop !== -1 && line > loop, "the line after the removal");
+});
+
+test("a delegation card a cut takes away while its Approve starts the child: a failed start ends the request, the card is not opened again (4.3)", () => {
+  // main: the request being answered is known while the child starts; a cut in place marks it (followCut)
+  const answer = body('handle("delegation:answer"');
+  let at = 0;
+  for (const step of [
+    "answering.set(req.requestId, starting);",
+    "result = await createChild(",
+    "} finally {\n    answering.delete(req.requestId);\n  }",
+    "if (!result.retry) return result;",
+    "if (starting.cut) return { ...result, retry: false };",
+    "pendingRequests.add(req);",
+  ]) {
+    const next = answer.indexOf(step, at);
+    assert.ok(next >= at, `in order: ${step}`);
+    at = next;
+  }
+  assert.match(body("function followCut("), /for \(const id of requests\) \{\n\s+const starting = answering\.get\(id\);\n\s+if \(starting\?\.parentSessionId === sessionId\) starting\.cut = true;\n\s+\}/);
+  // the window: a card no longer in the log is not opened again (it would stay counted as waiting, out of sight)
+  assert.ok(method("  delegationCard(").includes('if (res?.outcome === "failed" && res.retry && card.isConnected) {'));
+});
+
+test("nothing of the view changes before the cut's answer: a refusal leaves it as it was (4.3)", () => {
+  // a text check until the hidden-window harness (backlog A1): nothing before the refusal check removes or closes
+  for (const [name, flow] of [["deleteFrom", method("  async deleteFrom(")], ["sendEdit", method("  async sendEdit(")]]) {
+    const at = flow.indexOf("if (res?.refused) {");
+    assert.ok(at > 0, name);
+    const before = flow.slice(0, at);
+    for (const change of ["closeCard(", ".remove(", "cutInPlace(", "removeGroup("]) assert.ok(!before.includes(change), `${name}: ${change}`);
+  }
+  for (const start of ["  cutSpan(", "  cutRequests("]) {
+    for (const change of ["closeCard(", ".remove(", "removeGroup("]) assert.ok(!method(start).includes(change), `${start}: ${change}`);
+  }
+});
+
+test("a truncate an SDK session refused or failed before its cut answers { refused }: the session is open and untouched, the window keeps its view", () => {
+  const cut = body('handle("sessions:truncate"');
+  // every refusal: the prompt refusal, historyOp's, the handle's (a turn, a target not found, a history not read whole)
+  assert.ok(cut.indexOf("try {") < cut.indexOf("await refuseWhilePrompting(sessionId);"));
+  assert.match(cut, /\} catch \(err\) \{\n(\s+\/\/.*\n)*\s+const e = open\.get\(sessionId\);\n\s+if \(e\?\.handle\.capabilities\?\.nativeHistory && !e\.handle\.exited\) return \{ refused: friendly\(err\) \};\n\s+throw err;\n\s+\}/);
+});
+
+test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (ACP, a view that does not match, a failed cut)", () => {
+  for (const [name, flow, error] of [["deleteFrom", method("  async deleteFrom("), "Could not delete"], ["sendEdit", method("  async sendEdit("), "Could not replace the message"]]) {
+    // what the cut removes is taken before the history is cut: what arrives meanwhile stays
+    assert.ok(flow.indexOf("const span = this.cutSpan(") !== -1 && flow.indexOf("const span = this.cutSpan(") < flow.indexOf("await api.truncateSession("), name);
+    // a refusal keeps the view (and an edit its text); nothing is reopened
+    assert.match(flow, new RegExp(`if \\(res\\?\\.refused\\) \\{\\n(\\s+//.*\\n)*[^]*?this\\.setBusy\\(false\\);\\n\\s+this\\.error\\(\`${error}: \\$\\{res\\.refused\\}\`\\);\\n\\s+return;\\n\\s+\\}`), name);
+    // in place: the cut view stays; a view that does not match is closed and reloaded from the history
+    const inPlace = flow.indexOf("if (res?.inPlace) {");
+    assert.ok(inPlace !== -1 && inPlace < flow.indexOf("reopenView("), name);
+    assert.match(flow, /if \(span && !this\.dead\) \{\n(\s+\/\/.*\n)*[^]*?this\.cutInPlace\(span, res\.plan, res\.dropped\);/, name);
+    assert.match(flow, /await api\.closeSession\(sessionId\)\.catch\(\(\) => \{\}\); \/\/ the view does not match the history: it is reloaded\n\s+\}/, name);
+  }
+  // the edited text goes out in the cut view, after the edit mode and the lock are released
+  const edit = method("  async sendEdit(");
+  let at = edit.indexOf("if (span && !this.dead) {");
+  for (const step of ["this.clearEdit();", "this.cutInPlace(span, res.plan, res.dropped);", "this.historyOp = false;", "await this.runPrompt(text, this.userBubble(text), \"app\");"]) {
+    const next = edit.indexOf(step, at);
+    assert.ok(at !== -1 && next > at, `in order: ${step}`);
+    at = next;
+  }
+  // cutInPlace: the span leaves the log at its scroll position; what tracks it and counts turns follows the cut
+  const cut = method("  cutInPlace(");
+  for (const call of [
+    "if (groups.has(el)) this.removeGroup(el);",
+    "this.activity.forget({ groups: goneGroups, tools: goneTools });",
+    "this.runs.drop((r) => removed.has(r.el));",
+    "ViewCut.turnAfterCut(",
+    "this.followUp.drop();",
+    "this.fbSeq = null;",
+    "this.forwards = [];",
+    "this.refreshBg();",
+    "this.log.scrollTop = top;",
+    "if (ViewCut.showPlan(shown, plan)) this.plan(plan);",
+  ]) {
+    assert.ok(cut.includes(call), call);
+  }
+  assert.ok(cut.indexOf("const top = this.log.scrollTop;") < cut.indexOf("el.remove()"), "the position is read before anything leaves");
+  assert.match(method("  cutSpan("), /\.filter\(\(el\) => !this\.openCards\.has\(el\) \|\|/, "a card still waiting for an answer stays");
+});
+
+test("cutInPlace: what tracks the removed elements follows them; cutSpan: a plan block of the span takes no update (4.3)", () => {
+  const cut = method("  cutInPlace(");
+  // a date line goes with the last message of its day: walked from the end, it stays only before a timed element
+  assert.match(cut, /for \(const el of \[\.\.\.this\.log\.children\]\.reverse\(\)\) \{\n\s+if \(el\.classList\.contains\("day-sep"\)\) \{\n\s+if \(!timedAfter\) el\.remove\(\);\n\s+\} else if \(el\._time != null\) timedAfter = true;\n\s+\}/);
+  // the tools of a removed group or a removed element, and the removed groups, leave the maps (activity.forget gets them)
+  assert.match(cut, /for \(const \[id, t\] of this\.tools\) \{\n\s+if \(!groups\.has\(t\.group\) && !removed\.has\(t\.el\)\) continue;\n\s+this\.tools\.delete\(id\);\n\s+goneTools\.push\(id\);\n\s+\}/);
+  assert.match(cut, /for \(const \[id, g\] of this\.groupEls\) \{\n\s+if \(!groups\.has\(g\)\) continue;\n\s+this\.groupEls\.delete\(id\);\n\s+goneGroups\.push\(id\);\n\s+\}/);
+  // a recalled message that was cut: the box gets back what was typed before it was recalled
+  assert.match(cut, /if \(this\.recallEl && removed\.has\(this\.recallEl\)\) \{\n(\s+\/\/.*\n)*\s+this\.setRecalled\(null\);\n\s+this\.input\.value = this\.draft;\n\s+this\.draft = "";\n\s+this\.autosize\(\);\n\s+\}/);
+  assert.ok(cut.includes("if (this.planEl && !this.planEl.isConnected) this.planEl = null;"));
+  // the sidebar's last activity is the cut history's
+  assert.match(cut, /\n\s+scheduleRefresh\(\);[^\n]*$/, "the last step");
+  // a plan update during the cut must not go into a block the cut removes
+  assert.ok(method("  cutSpan(").includes("if (span.includes(this.planEl)) this.planEl = null;"));
 });
 
 test("a fork is named after the title the window shows, and gets the source's folder", () => {

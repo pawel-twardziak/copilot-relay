@@ -43,6 +43,11 @@ describe("the card's options and their decisions", () => {
       { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" },
       { optionId: "reject_once", name: "Deny", kind: "reject_once" },
     ]);
+    // a write and an MCP tool keep the plain name
+    for (const [fixture, kind] of [["tools-edit-claude", "write"], ["mcp", "mcp"]]) {
+      const [{ event: e, start: s }] = only(fixture, kind);
+      assert.equal(decide(e, { start: s }).card.options.find((o) => o.optionId === "allow_session")?.name, "Allow for this session", kind);
+    }
     // the card's buttons: the allow ones are primary
     assert.deepEqual(card.options.map((o) => o.kind.startsWith("allow")), [true, true, false]);
   });
@@ -195,6 +200,8 @@ describe("request kinds from the fixtures", () => {
       assert.deepEqual(card.toolCall, { toolCallId: r.toolCallId, title: r.intention, kind: "read", locations: [{ path: r.path }], rawInput: { path: r.path } });
       assert.deepEqual(ids(card), ONCE_SESSION_REJECT);
       assert.deepEqual(approval, { kind: "read" });
+      // the approval names no path: Copilot then reads any file without asking (live turns run 2), and the card says so
+      assert.equal(card.options[1].name, "Allow all file reads this session");
     }
   });
 

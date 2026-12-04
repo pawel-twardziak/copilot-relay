@@ -5,7 +5,8 @@
 //
 // NO MODEL REQUESTS: nothing here calls prompt(), command() or compact(), or anything else that starts a turn (the
 // owner's premium requests). What runs: the session list, a create in a fresh temporary folder, the config options and
-// the command list, a mode change and back, a rename, a prompt change, the Context tier answer, a close (a disconnect,
+// the command list, a mode change and back, a rename, a prompt change, the Context tier answer, a model change before
+// the first turn (the session's model list first: a fetch, no model request), a close (a disconnect,
 // then the delete of a session without a turn), an open of it (the check of its persisted events, a create with the
 // same id) and its close, a session made on the runtime itself and disconnected, its refused resume and persisted
 // events (also after its delete), two deletes, an open that fails, the runtime's stop. Only the sessions this test
@@ -28,11 +29,12 @@
 // - 4.5: the tier passed at create is the live tier at once (`liveTier` "default"); setContextTier() while the model is
 //   not known goes to the session's options and answers { configOptions }, getCurrent() then reports the tier
 //   (`liveTier`), both ways (task 4.2); one prompt folder per handle, a prompt change is a new folder and
-//   { applied: true }, the folder goes at close.
+//   { applied: true }, the folder goes at close. A model chosen before the first turn applies (the backend resolves
+//   the session's model catalog first; without it Copilot cancels the switch), and so does its carry to the recreate.
 // - 4.6: close() disconnects, removes the prompt folder, releases the lease; the close of a session without a turn
 //   deletes it (Copilot removes its folder); an open of it in the same run checks its persisted events (Copilot's
 //   words for a session it stores nothing of) and creates it again with the same id: start() replays nothing, the
-//   mode and the name are set again, the session is still not listed, and its close deletes it again. Those words
+//   mode, the model and the name are set again, the session is still not listed, and its close deletes it again. Those words
 //   are pinned for a session without a turn and for a deleted one.
 // - 6: the options in ACP's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
 //   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
@@ -130,6 +132,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   const rt = createCopilotRuntime({ spawn: (...a) => { const c = spawn(...a); pids.push(c.pid); return c; } });
   const leases = [];
   const created = new Set(); // ids of every session the SDK created for this test
+  const sdkSessions = new Map(); // id -> the SDK session of its last create, for the free reads of the catalog check
   const deletes = []; // what client.deleteSession did: "ok" or "refused"
   const runtime = {
     async acquire(command) {
@@ -140,6 +143,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
             return async (options) => {
               const session = await target.createSession(options);
               created.add(session.sessionId);
+              sdkSessions.set(session.sessionId, session);
               return session;
             };
           if (key === "deleteSession")
@@ -312,6 +316,17 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   const secondDir = runDirs();
   assert.equal(secondDir.length, 1, "the old prompt folder is gone");
   assert.notEqual(secondDir[0], firstDir[0], "a prompt change is a new folder");
+  // the model, before any turn (4.5): Copilot cancels every switch until the session's model catalog is resolved
+  // ([run] CLI 1.0.119); the backend lists the session's models first (a fetch, no model request). "Default" is no
+  // model to go back to: the session is deleted at its close
+  const target = models.find((v) => v !== "auto") ?? models[0];
+  const catalogReady = async () => (await sdkSessions.get(id).rpc.model.startupAdmission({})).catalogReady;
+  assert.equal(await catalogReady(), false, "Copilot now resolves a new session's model catalog by itself: the backend's list before a switch (design 4.5) may go");
+  const switched = await timed(`model ${target} (the session's models listed first)`, () => handle.setConfigOption("model", target));
+  assert.equal(byId(switched, "model").currentValue, target, "a model chosen before the first turn applies");
+  await until(() => updates().some((u) => u.sessionUpdate === "config_option_update" && byId(u.configOptions, "model")?.currentValue === target), 5000, "the config_option_update of the model");
+  assert.equal(handle.capabilities.liveContextTier, true, "the model is known now: the tier can change live");
+  assert.equal(await catalogReady(), true, "the backend resolved the session's model catalog");
   assert.deepEqual(seen.filter(([k]) => k !== "update"), [], "no notice, permission, exit, tier or busy");
   assert.deepEqual(updates().filter((u) => /_chunk$|^tool_call|^plan$/.test(u.sessionUpdate)), [], "no content after the free changes: no turn started");
 
@@ -345,6 +360,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.deepEqual(startedAgain.configOptions, reopened.configOptions);
   assert.deepEqual(updatesAgain().filter((u) => /_chunk$|^tool_call|^plan$/.test(u.sessionUpdate)), [], "nothing replayed");
   assert.equal(byId(reopened.configOptions, "mode").currentValue, "interactive", "the mode it had");
+  assert.equal(byId(reopened.configOptions, "model").currentValue, target, "the model it had (its catalog listed again: a new session)");
   await until(() => updatesAgain().some((u) => u.sessionUpdate === "session_info_update" && u.title === NAME), 5000, "the name set again");
   assert.deepEqual(seenAgain.filter(([k]) => k !== "update"), [], "no notice, permission, exit, tier or busy");
   assert.equal(existsSync(folder), true, "Copilot made the folder again");

@@ -170,7 +170,7 @@ sketch in section 4 of the master plan.
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
 | `compact(instructions)` | `{ success, text? }` | for the keeper |
-| `truncate(target)` | `{ removedUserMessages, reopen }` | section 7 |
+| `truncate(target)` | ACP: `{ removedUserMessages, reopen }`; SDK: `{ removedUserMessages, plan }`, the session stays open | section 7 |
 | `close()` | promise | prompts in flight reject, as they do today when the session's process is killed; a session before its first turn is deleted after the disconnect (section 4.6); never rejects |
 | `exited` | boolean | |
 | `hadTurn` | boolean | SDK handle only: the session had a turn as far as the handle knows (section 4.6); main deletes a delegated child it discards only when this is `false` |
@@ -796,7 +796,12 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       fails keeps the tier of the answer;
     - answers `{ refused: "Copilot kept the setting." }` for `success: false`, and `{ refused }` with the message
       when the call throws (a lost connection is told to the lease);
-    - names no effort (none is known before the model) and calls no `switchTo`.
+    - names no effort (none is known before the model) and calls no `switchTo`;
+    - sends it in the order of the handle's switches (below): it waits for the switches asked for before it (not for
+      the catalog, which it does not need), sets `liveTier` as soon as the answer is not `success: false`, and a
+      model switch asked for after it waits for that answer and names the tier. A tier asked for without a model
+      whose turn comes after a switch that gave the session one is made as a `switchTo` on that model (through the
+      catalog).
 
     So `capabilities.liveContextTier` is always true on the SDK handle and `setContextTier` never answers
     `{ reopen: true }`: main's `liveTierSwitch` always switches an open SDK session live, and the window's line after
@@ -824,6 +829,52 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       the Settings default; without one, `liveTier`.
   - `switchTo` without `requireAvailable` accepts a model id that does not exist and the next prompt fails
     **[run]**: every `switchTo` passes `requireAvailable: true`.
+  - **The session's model catalog comes first** (measured on CLI 1.0.119 with free calls, 2026-12-04). With
+    `requireAvailable` a `switchTo` checks the model against the session's own model catalog, and a session has
+    none until `session.rpc.model.list({})` resolves it or a turn runs (the types: "`session.model.list` is the
+    prerequisite and the signal"). Until then every such `switchTo` answers `{ status: "cancelled", deferred:
+    false, modelState: <the state as it is> }` (and `modelId: <the model that runs>` when there is one), with no
+    message and no event **[run]**: on a new session, and on a session resumed in a fresh runtime before a turn
+    there (named at its create and resumed, with a model and without) **[run]**. `client.listModels()` does not
+    resolve it **[run]**. `model.startupAdmission({})` reads it without a fetch: `{ selectedModel?, catalogReady,
+    requiresEnablement, claimedEnablement }`, `catalogReady: false` until the list **[run]**. After `model.list`
+    (keys `list, modelPriceCategories, quotaSnapshots, resolvedAuthLogin, auto, providers`; about one second on a
+    fresh runtime, about 10 ms once the runtime has the account's list; no model request **[run]**)
+    `catalogReady` is true and a known model applies, with `contextTier` too **[run]**. Two lists at once both
+    answer **[run]**.
+    - So before every `switchTo` (the Model and Reasoning Effort selects, the live tier, the resend at the idle,
+      the carry to a recreate of section 4.6) the backend makes sure of the catalog, once per handle:
+      `startupAdmission`, then `model.list` when it says `catalogReady: false`. Concurrent switches share the one
+      call, and a resolved catalog is kept. A list that fails refuses the change with "Copilot could not list the
+      models of this session: <its message>" (a lost connection is told) and sends nothing; the next switch tries
+      again. A failed `startupAdmission` only leads to the list; a runtime without `model.list` (method not found)
+      leaves the switch to answer for itself. A close while it runs rejects the change as closed. It is not done
+      at the open: most sessions never switch, and the list is a fetch.
+    - The switches of a handle go one at a time, in the order they were asked for, and each is made when its turn
+      comes, from the state the answers before it left: a call made at the ask, while another switch waited for the
+      catalog, would name the state before that switch and undo it (Model, then Reasoning Effort during the list
+      sent the effort with the old model). A change that is no longer valid then (an effort the new model lacks,
+      or any effort on a listed model that names none: the Effort select offers none for it) is refused, and
+      nothing is sent. A switch never answered rejects at the handle's end with the end's words (closed, or
+      Copilot stopped), and so do the switches behind it. The tier of a session without a model (`options.update`,
+      above) is one of them, without the catalog wait.
+    - The tier a switch names while a live tier switch runs: main stores the new tier before it asks for the live
+      switch and puts its old one back only once a refusal returned (`switchTier`, context-tier.mjs), while a switch
+      queued behind the tier switch is made as soon as that answer came. So from the tier switch's ask until a
+      macrotask after it returned, a switch names the tier the session runs with (`liveTier`) instead of the store
+      (`#switchTier`). Without that, Context 1M on a model without it and then Model m-b at once sent m-b with 1M:
+      the session ran 1M while main's store said 200k.
+    - **A model the catalog does not have** answers `{ status: "cancelled", deferred: false, modelId: <the model
+      that runs>, modelState: { modelId: <it> } }`: no error, no message **[run]**. The backend refuses a
+      `cancelled` switch with "<model> is not available to this session (Copilot cancelled the switch)." (Copilot's
+      message instead when it gives one): `setConfigOption` throws it, so the window says "Could not change Model:
+      …" and puts the select back, instead of its own "not changed" line, which blames the context size;
+      `setContextTier` answers `{ refused }` with it; the resend at the idle and the carry to a recreate name it in
+      their notice. Nothing is carried, and nothing the backend knows changes: the answer's `modelState` names the
+      running model only (or nothing), so it is not read as a snapshot (it would drop the effort and set the default
+      window); the read after the refusal says what runs.
+    - Not measured: a session resumed in a fresh runtime **after** turns (a turn costs a premium request); the
+      backend treats it the same way (`startupAdmission` says whether it needs the list).
   - **`liveTier`** is the tier of the session as the runtime last reported it; `null` while nothing reported one.
     - A snapshot reports it by its `contextTier`: `model.getCurrent()`, the `modelState` of an applied
       `switchTo`, the data of `session.start` / `session.resume`. A snapshot without the key, or with `null`,
@@ -1002,6 +1053,14 @@ a `{ kind: "read" }` sent for one path outside the workspace could allow every r
 `canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
 not offered.
 
+**A read approval covers every read (measured 2026-12-04, live turns run 2).** Copilot asks for a read outside the
+working folder with a `read` tool prompt, not a `path` prompt, and offers the session option on it; once a
+`{ kind: "read" }` approval is given (here for a file in the folder), a later read outside the folder asks nothing
+and runs. So the option on a read card says what it does: "Allow all file reads this session" (`SESSION_NAME` in
+`sdk-permissions.mjs`; the owner's choice, 2026-12-04, over dropping the option for reads). The write and MCP
+cards keep "Allow for this session"; whether a write approval also covers writes outside the folder was not
+measured (backlog `2026-12-04-sdk-live-turns-deferred.md` A7).
+
 `answerPermission(reqId, null)` (the card was dismissed: a mid-turn switch, a dead session) answers `{ kind:
 "reject" }` unless the request is already settled **[owner]**. Today's answer is ACP's "cancelled". The SDK has a
 decision of that name and takes it from a client, but it does not end anything: the tool call fails with
@@ -1114,8 +1173,8 @@ description?, _meta?: { copilotUsage } }] }`: the renderer shows only `type: "se
 | `id` | `name`, `category` | Values | Current value | Set by |
 |---|---|---|---|---|
 | `mode` | "Mode", `mode` | `interactive` ("Agent"), `plan` ("Plan"), `autopilot` ("Autopilot") | `mode.get()`, `session.mode_changed.newMode` | `mode.set({ mode })` |
-| `model` | "Model", `model` | `client.listModels()` without the entries whose `policy.state` is set and not `enabled`: `value` = `id`, `name`, `description` = "<picker category> · <price category> cost" | see "The current model" below | `model.switchTo({ modelId, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5: without the tier the switch drops it) |
-| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5) |
+| `model` | "Model", `model` | `client.listModels()` without the entries whose `policy.state` is set and not `enabled`: `value` = `id`, `name`, `description` = "<picker category> · <price category> cost" | see "The current model" below | `model.switchTo({ modelId, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5: without the tier the switch drops it), once the session's model catalog is resolved (section 4.5: before it Copilot cancels every switch **[run]**) |
+| `reasoning_effort` | "Reasoning Effort", `thought_level` | the current model's `supportedReasoningEfforts` (`value` = `name`); present only when the model has any | `model.getCurrent().reasoningEffort ?? <the model's defaultReasoningEffort>` | `model.switchTo({ modelId: <current>, reasoningEffort, contextTier: <the session's tier>, requireAvailable: true })` (section 4.5), once the session's model catalog is resolved |
 | `agent` | "Agent", `_agent` | `""` ("Copilot", "Default Copilot agent") and `agent.list({ includeBuiltInAgents: false })` **[types]**: `value` = `name`, `name` = `displayName`, `description`; present only when the list is not empty | `agent.getCurrent().agent?.name ?? ""` | `agent.select({ name })`, `agent.deselect()` for `""` |
 | `allow_all` | "Permissions", `permissions` | `off` ("Manual"), `auto` ("Assisted"), `on` ("Allow All") | `permissions.getMode()` | `permissions.setMode({ mode })` with `manual`, `assisted`, `allow-all` |
 
@@ -1143,7 +1202,8 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   5.5 here; the model list's `is_chat_default` flag points at another model, so it cannot be computed from the
   list). Until the model is known the option has `currentValue: ""` and a first entry `{ value: "", name:
   "Default" }`, which goes away with the first `session.model_change` **[owner]**. Choosing a model before the
-  first turn works as always. The keeper and `usage.mjs` treat the `""` value like `auto`: any model (today they
+  first turn works as always, because the backend resolves the session's model catalog before the switch: without
+  it Copilot cancels every switch of such a session **[run]** (section 4.5). The keeper and `usage.mjs` treat the `""` value like `auto`: any model (today they
   know `undefined`, `null` and `"auto"`).
 - `providerId` is not passed to `switchTo` (no custom provider in the app). A `switchTo` answers `{ status:
   "applied", modelState: { modelId, reasoningEffort?, contextTier? } }` and `getCurrent()` then has the same
@@ -1161,7 +1221,9 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
 - **Set results.** `applied` → the rebuilt options. `confirmation_required` → the options unchanged. For the
   model, today's "not changed" notice (`configNotApplied`) then fires until task 4.1 adds the dialog; that notice
   knows only the model, so for a mode change that was not applied the handle emits a `notice` itself.
-  A result's `deprecationWarnings` and `persistenceError` are added to the notice.
+  A result's `deprecationWarnings` and `persistenceError` are added to the notice. `cancelled` (a model the
+  session's catalog does not have **[run]**) → the change is refused with the reason (section 4.5): that notice's
+  words about the context size would be wrong for it.
 - **A switch during a turn is deferred** **[run]**: the answer is `{ status: "applied", deferred: true, queueId,
   modelState: <the state before the switch> }`, `getCurrent()` does not change, and the change arrives as a root
   `session.model_change { source: "sdk" }` after the turn's last `assistant.turn_end` and before its
@@ -1241,11 +1303,38 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   answers `{ sessionId, name? }`; `cwd` in the result is the source session's (main passes it), `name` the one
   sent, `prefill` from history-cut. The runtime copies the files; the app writes nothing.
 - **Truncate:** `session.rpc.history.truncate({ eventId })` on the open session; `eventId: null` means nothing to
-  remove. `checkpointCleanupFailed` in the answer is logged, not shown. The handle then closes itself and answers
-  `reopen: true`, so the renderer reloads the view exactly as it does today; main runs its own clean-up of a
-  closed session (`closeEntry`) as for any close. Keeping the view open is task 4.3. The confirm text of a
-  truncate promises a backup file (`events.jsonl.bak`), which this path does not write: the text changes with
-  task 3.24.
+  remove (no call). `checkpointCleanupFailed` in the answer is logged, not shown. The session stays open (task
+  4.3): the runtime forgets the turns cut and a next prompt goes on after the messages kept, on the same session
+  **[run]** (the probe's live cut, and the `history` fixture: a turn after the cut answers from the kept history).
+  The handle then reads `plan.readSqlTodos()` once, bounded as a config read, and answers
+  `{ removedUserMessages, plan }`: `plan` is the to-do list as a plan update carries it (null when the read failed,
+  did not answer in time, or nothing was cut), and it becomes the last list shown, so the runtime's next signal
+  with the same rows shows nothing. The rows come in the answer, not as an update: an invoke answer can overtake
+  the updates sent before it, so the window could not tell which plans the cut removed. Whether the runtime cuts
+  its to-do rows with the history was not measured (backlog).
+  - Main answers the window `{ removedUserMessages, inPlace: true, plan, dropped }` and follows the cut as a reopen
+    would start: the usage meter forgets the live figures and reads the cut file, the keeper waits for the next
+    turn, the keeper's minimum context and the reply fallback's chain start over, the forwards waiting for approval
+    are dropped. The delegation requests whose cards the window cuts with their turns (it names every card not
+    answered yet, at most 100) are dropped, as the reload dropped every one: the model no longer knows it asked.
+    `dropped` lists the ids main really dropped; the window takes only those open cards away. A request whose Approve
+    is still starting the child is marked instead: a start that then fails ends it, since no card is left to answer
+    it. Reopen and link cards stay answerable: the broker holds those requests and asks them again at every
+    registration, so they came back after a reload too. A refusal before anything was cut (a turn, a target not found, a history not read whole, main's own
+    refusals) answers `{ refused }` while the session is open, and the window keeps its view (an edit keeps its
+    text). A cut call that failed or did not answer may have cut or not: the handle closes itself and throws, main
+    cleans up as for a close (`closeEntry`), and the window reloads the view from the history.
+  - The window takes what the cut removes before it asks for the cut (`ViewCut.cutStart` on the turn marks:
+    `beforeUser` from the message on, `beforeReply` after it, `afterReply` from the next message), without the
+    cards still waiting for an answer other than a delegation request's, so what arrives meanwhile stays. After
+    the answer the elements leave the log at its scroll position, with their panel entries, tools, groups
+    (`Activity.forget`) and text blocks (`StreamRuns.drop`), a date line left without messages, and a recalled
+    message; a line tells each delegation request dropped; the turn marks count on from
+    the last message kept (`ViewCut.turnAfterCut`); the follow-up, the fallback's sequence and the forwards are
+    cleared; the rows of the answer are shown when they differ from the last plan kept (`ViewCut.showPlan`). A view
+    without the message named (or closed meanwhile) is reloaded instead. An edit sends its text in the cut view.
+  - The ACP path keeps the close and the reload until task 3.33. The confirm text of a truncate promises a backup
+    file (`events.jsonl.bak`), which this path does not write: the text changes with task 3.24.
 - **After a compaction:** a cut before the compaction works and removes the compaction too **[run]**; no special
   case.
 - **Delete:** as today, main cancels a running turn (which settles open requests) and closes the handle (a
@@ -1263,7 +1352,12 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   and while the handle is `busy` with a turn the app did not start (section 3.5). Delete is not refused; it
   cancels. The handle's `truncate` checks again after it has read the history, just before the cut (a prompt, the
   keeper's ping or a cancel may have started during the read), and the keeper counts a session whose history is
-  being cut (main's `historyBusy`) as busy.
+  being cut (main's `historyBusy`) as busy. A truncate is also refused while a sub-agent runs (task 4.3): the
+  session stays open after the cut, and a sub-agent of a cut turn would go on, its events and its result reaching a
+  view and a model that no longer know its task. `busy` does not see it (the turn rules ignore sub-agent events,
+  and a background task's turn ends while it runs): the handle counts the live `subagent.started` without its
+  `subagent.completed` or `subagent.failed`, and a root `session.idle` (nothing runs in the background) clears
+  them. A `checkpoint: true` record counts for nothing, as for the config state.
 
 Files the app still reads (never writes) after the cut-over: `events.jsonl` for `usage.mjs`, `last-activity.mjs`,
 `messageTimes`, `countUserMessages`, content search and the reply fallback's tool lists;
@@ -1309,7 +1403,8 @@ holds before the first turn was not looked at (backlog).
 
 - **Backend tests** use the fake SDK module of Phase 2; the live smoke test (3.32, no model request) covers what a
   double cannot: create, list, options, disconnect, delete. The three session approvals of section 5 need a turn:
-  an opt-in live turns test on the cheapest model covers them.
+  an opt-in live turns test on the cheapest model covers them (`electron/test/sdk-backend-live-turns.test.mjs`,
+  `COPILOT_LIVE_TURNS=1`, five model requests on `claude-haiku-5.5`).
 
 ---
 
@@ -1346,7 +1441,7 @@ Found while writing this spec, not in the plan's list:
 | V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. A prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` (section 3.5). Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
-| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |
+| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none. Measured (live turns run 2): a read outside the folder comes as a `read` prompt, and a read approval covers it; the read card names the option "Allow all file reads this session" |
 
 The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
 rows are checks on the company account before the cut-over is released there; none of them changes a rule of this
@@ -1391,6 +1486,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
+| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit. Built (the owner's pick, 2026-12-04): Copilot's own queue (steering) as a Settings option, off by default (section 4.2) |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |

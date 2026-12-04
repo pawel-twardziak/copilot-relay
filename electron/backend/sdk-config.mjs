@@ -209,9 +209,11 @@ function switchBase(state) {
  * - `liveTier`: what observe/observeCurrent learned.
  * - `pending`: the switches still queued, { params, count }, kept with pendingAfter and pendingSeen; null when none.
  * - `targetEfforts`: for a model change, the target model's supportedReasoningEfforts, when the caller has them.
- * - `efforts`: the base model's supportedReasoningEfforts, when the caller has them (an effort not in it is refused).
+ * - `efforts`: the base model's supportedReasoningEfforts, when the caller has them (an effort not in it is refused;
+ *   an empty list, a listed model that names none, refuses every effort: the Effort select offers none for it).
  * Every switchTo names the tier, or the switch drops it (section 4.5), and requireAvailable, or an unknown id is
- * accepted and the next prompt fails.
+ * accepted and the next prompt fails. With it an unknown id answers `cancelled` (outcomeOf), and so does every id
+ * until the session's model catalog is resolved, which the backend sees to before it sends a switch ([run]).
  */
 export function setCall(id, value, state = {}) {
   const v = isString(value) ? value : String(value ?? "");
@@ -231,7 +233,8 @@ export function setCall(id, value, state = {}) {
       const { modelId, tier } = switchBase(state);
       if (modelId === DEFAULT_MODEL) return { refused: "The model of this session is not known yet: send a prompt first." };
       if (!v) return { refused: "Reasoning effort was not changed: no value was chosen." };
-      if (Array.isArray(state?.efforts) && !state.efforts.includes(v)) return { refused: `Reasoning effort was not changed: this model has no "${v}" effort.` };
+      if (Array.isArray(state?.efforts) && !state.efforts.includes(v))
+        return { refused: `Reasoning effort was not changed: ${state.efforts.length ? `this model has no "${v}" effort` : "this model has no reasoning effort levels"}.` };
       // with the tier, always: a switch that leaves it out puts back the tier of the moment of the call (spec6b.log)
       return { method: "model.switchTo", params: { modelId, reasoningEffort: v, ...(tier ? { contextTier: tier } : {}), requireAvailable: true } };
     }
@@ -316,8 +319,12 @@ export function pendingSeen(pending, event) {
 const LABEL = { model: "Model", reasoning_effort: "Reasoning effort", mode: "Mode", agent: "Agent", allow_all: "The permission setting", context_tier: "The context window" };
 const CONFIRMATION = "Copilot asks for a confirmation that this window cannot show yet.";
 
+/** The reason of a switchTo Copilot answered `cancelled` without a message: `modelId` is the model the switch named
+ *  (the answer's own `modelId` is the model that still runs). */
+export const cancelledText = (modelId) => `${isString(modelId) && modelId ? modelId : "The model"} is not available to this session (Copilot cancelled the switch).`;
+
 /**
- * What the answer of a set means: { status: "applied" | "deferred" | "not_applied", notice?, value? }.
+ * What the answer of a set means: { status: "applied" | "deferred" | "not_applied", notice?, refused?, value? }.
  * - applied: the backend rebuilds the options; `notice` carries what Copilot said with it for the user: its warning,
  *   its deprecation warnings, a persistence error.
  * - deferred (a switchTo during a turn: `deferred: true`, with status "applied" too): the switch is queued, not
@@ -325,11 +332,16 @@ const CONFIRMATION = "Copilot asks for a confirmation that this window cannot sh
  *   waits for the change; the result's modelState is the old state (observeResult skips it).
  * - not_applied: the options stay. For the model the window's own "not changed" line fires (configNotApplied knows
  *   only the model), so `notice` is left out there; every other option gets one.
+ * - not_applied with `refused` (the model, the effort, the tier): a switchTo answered `cancelled`. Copilot answers so,
+ *   with no message, for a model id the session's catalog does not have, and for every id while that catalog is not
+ *   resolved ([run] CLI 1.0.119; the backend resolves it before a switch). The backend refuses the change with
+ *   `refused` (Copilot's message when it gave one): the window's own line would blame the context size.
  * The status decides; a `confirmation` object counts only for a result without a status (the types fill it when
  * the status is confirmation_required).
  * `value`: the Permissions select's value Copilot reports after a permissions.setMode.
+ * `params`: the switchTo's parameters, for the words of `refused`.
  */
-export function outcomeOf(id, result) {
+export function outcomeOf(id, result, params = null) {
   const r = result && typeof result === "object" ? result : {};
   const notApplied = (why) => ({ status: "not_applied", ...(id === "model" ? {} : { notice: `${LABEL[id] ?? id} was not changed: ${why}` }) });
   const said = [
@@ -345,6 +357,7 @@ export function outcomeOf(id, result) {
     case "context_tier":
       if (r.deferred === true) return warned("deferred");
       if (confirmation) return notApplied(r.message || CONFIRMATION);
+      if (r.status === "cancelled") return { status: "not_applied", refused: (isString(r.message) && r.message) || cancelledText(params?.modelId) };
       if (r.status === undefined || r.status === "applied") return warned();
       return notApplied(r.message || r.warning || r.status);
     case "mode":
