@@ -1237,7 +1237,7 @@ test("a question's event names its tool call and owner for the request after it;
   assert.deepEqual(await later, { answer: "ok", wasFreeform: true });
 });
 
-test("Stop: an open question's card goes at once, before the clear; its answer, cancelled, goes right after the abort went out; a question during the gate gets no card and the same answer", async (t) => {
+test("Stop: an open question's card goes at once, before the clear; its answer, cancelled, waits for the abort; a question during the gate gets no card and the same answer", async (t) => {
   const s = setup(t);
   const { handle, session } = await created(t, s);
   const { told, ask } = asking(handle, session);
@@ -1257,7 +1257,7 @@ test("Stop: an open question's card goes at once, before the clear; its answer, 
   const during = ask({ question: "Now?", requestId: "q5" });
   during.then(() => s.rt.log.push("answered q5"));
   await tick();
-  assert.equal(await state(answer), "pending", "not before the abort");
+  assert.equal(await state(answer), "pending", "not before the abort (this pins the wait, not the order of the abort call and the answer: on the wire the abort comes first either way)");
   assert.equal(await state(during), "pending");
   clear.resolve();
   await until(() => s.rt.log.includes("abort"));

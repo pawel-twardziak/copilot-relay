@@ -1666,8 +1666,9 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
-    if (turnRunning(e) || e?.handle.pendingPermissions) {
+    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`), and so would
+    // a request or question still waiting after its turn (a subagent's card is kept then)
+    if (turnRunning(e) || e?.handle.pendingPermissions || e?.handle.pendingQuestions) {
       const cancelling = cancelTurn(sessionId, e);
       // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
       // runtime has queued): the cancel goes out first (design 7), bounded
@@ -1878,7 +1879,7 @@ const defaultBrokerRepo = () => {
 };
 
 handle("broker:status", async () => {
-  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions).length;
+  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions || e.handle.pendingQuestions).length;
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();

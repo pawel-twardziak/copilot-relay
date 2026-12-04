@@ -9,7 +9,7 @@ What was built:
   false }`).
 - `electron/backend/sdk-backend.mjs`: the handler `_userInput` (~259) at create, resume and recreate; the `question`
   and `questionDone` events; `answerQuestion` (~773), `pendingQuestions` (~349); a Stop takes the open questions at
-  once and answers them after its abort went out (`cancel` ~715, `#cancelQuestions` ~295, `#answerStopped` ~305);
+  once and answers them with its abort (`cancel` ~715, `#cancelQuestions` ~295, `#answerStopped` ~305);
   `user_input.requested` names a question's tool call and owner, `user_input.completed` ends an open question
   (`#questionEvent` ~317); the close and the runtime's end answer every open question as cancelled.
 - `electron/permission-route.mjs`: `routeQuestion`, `KEEPER_QUESTION_ANSWER`. `electron/main.mjs`: the `question`
@@ -37,7 +37,9 @@ What no run has shown:
 - what the runtime does with a question still waiting at `abort()` and at `interruptMainTurn()`: whether it ends the
   tool, whether it sends `user_input.completed` (the double sends `{ requestId }` without an answer), whether the
   abort waits for the answer, and what it does with an answer that comes after the abort;
-- what the model does with the cancel answer and with the keeper's refusal (A2).
+- what the model does with the cancel answer and with the keeper's refusal (A2);
+- whether the runtime takes `{ answer: "", wasFreeform: false }` at all: it is a "choice" that is not among the
+  choices, and a runtime that checks the choices when `allowFreeform` is false might reject it (A2).
 
 Proposal: one opt-in run of the live turns test the owner agreed to (2026-12-04), with a prompt that makes the
 model ask ("Use your tool that asks the user: ask me which of src/a.ts and src/b.ts to change, with both as
@@ -54,9 +56,19 @@ question". So a Stop, the close, the runtime's end, Copilot's own end and a dism
 wasFreeform: false }`. A model may read an empty answer as "the user answered nothing" and go on guessing, where
 ACP had no questions at all.
 
-Proposal: after A1 shows what the model does with it, either keep it, or answer the cases the user chose (a
-dismissed card, the Skip of B1) with words ("The user dismissed the question without an answer."), `wasFreeform:
-true`. A Stop needs no words: the turn ends.
+The SDK 2.0.1 types have no cancel or decline anywhere on this path: `UserInputRequest` carries only `requestId`
+besides the question, the responses are `{ answer, wasFreeform }`, and the handler gets no cancellation token. Two
+other ways exist:
+- throwing from the handler: the SDK answers the request with a JSON-RPC error (-32603), which the runtime probably
+  turns into a failed tool call (unmeasured);
+- the elicitation variant: `interaction.askUserVariant: "elicitation"` with `interaction.onElicitationRequest`, whose
+  result has `action: "accept" | "decline" | "cancel"` (`types.d.ts`): a real refusal, but another handler, another
+  card (a structured form) and another request.
+
+Proposal: `""` is fine for a Stop, the close and the end (the turn ends, nobody reads it). For a dismissed card (a
+mid-turn switch, the end of a turn that left a subagent's card, the Skip of B1) words are better ("The user dismissed
+the question without an answer.", `wasFreeform: true`); decide after A1 shows what the model does with each, and
+whether the elicitation variant is worth its card.
 
 ### A3. A question card is lost when the window reloads
 
@@ -96,8 +108,10 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
 - **C2. The keeper's refusal goes before the keeper's Stop.** main answers the question with
   `KEEPER_QUESTION_ANSWER` while the `question` event is emitted, then stops the keeper turn
   (`stopKeeperTurn`); the model may act on the words before the abort comes. A user's Stop does the opposite
-  (abort first). The task asked for a refusal at once with a fixed answer; to change the order, main would call
-  `stopKeeperTurn` first and the backend would answer the refusal after the abort, as for a Stop.
+  (abort first). In the `queue.clear` round trip of the keeper's Stop the model can act on the keeper's words, tools
+  that need no permission (reads) included. There is no double answer: the refusal removes the question before the
+  Stop's `#cancelQuestions` runs. The task asked for a refusal at once with a fixed answer; to change the order, main
+  would call `stopKeeperTurn` first and the backend would answer the refusal with the abort, as for a Stop.
 - **C3. A question Copilot drops without `user_input.completed`** stays open until a Stop, the close or the end:
   `pendingQuestions` keeps the keeper's "busy" on. Same as an open permission request. See A1.
 - **C4. `#asked` (sdk-backend.mjs, `ASKED_MAX` ~109)** keeps up to 32 `user_input.requested` events whose request
@@ -107,11 +121,9 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
   for that `requestId` then ends the first question, not the second. Only if the runtime reused ids.
 - **C6. Words are taken where the card offered none** (`answerFor`): the keeper's refusal needs it. Any caller of
   `question:answer` can therefore answer words to a question that offered only choices; the window never does.
-- **C7. A delete while a sub-agent's question waits after its turn** (`ToolCalls.keepCardAtTurnEnd` keeps the card):
-  main's delete cancels first only when `turnRunning(e) || e?.handle.pendingPermissions` (main.mjs ~1670); a
-  question alone is not in that condition, so the delete closes the session, whose end answers the question as
-  cancelled. Add `|| e?.handle.pendingQuestions` there if a cancel first matters (main-sdk-backend tests read that
-  line).
+- **C7. (fixed in the fix round)** A delete while a sub-agent's question waits after its turn now cancels first:
+  `sessions:delete` (main.mjs ~1670) and the `working` count of `broker:status` read `pendingQuestions` as they read
+  `pendingPermissions`.
 - **C8. `decisionContext` is not sent.** The RPC's type says an answer labelled as a person's interactive answer
   counts as the person's authority for assisted permissions. The app's permission answers are not labelled either;
   label both together if assisted mode needs it.
@@ -131,11 +143,17 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
      "Changed it" follows, and the record has `{ answer: "", wasFreeform: false }`.
   Pin the wording of B2 there.
 - **D2. No DOM test of the card.** The renderer has no DOM harness: the pure part is tested in
-  `question-card.test.mjs`, main's wiring and the window's subscriptions by text in `main-sdk-backend.test.mjs`. The
-  card itself (buttons, Enter, Send off while blank, the double click guard, `_dismiss` cancelling) waits for D1.
+  `question-card.test.mjs`, main's wiring and the window's subscriptions by text in `main-sdk-backend.test.mjs`, and
+  (since the fix round) the card's wiring in `app.js` by text in `question-card.test.mjs` (`_dismiss` cancels,
+  `questionDone()` takes the card away, `switchPoint` answers only permission cards as permissions, `toolBoundary`
+  passes `asking`, Esc, the focus). The card's behaviour in a window (buttons, Enter, Send off while blank, the
+  double click guard, the focus) waits for D1.
 - **D3. The double's guesses** (header of `scripted-runtime.mjs`, `{ ask }`): the tool `ask_user` and its
   arguments, "User answered: <answer>", "Failed to get user input: <why>" with code `failure`, `user_input.completed
   { requestId }` at a Stop and an interrupt, no ask tool without a handler. Replace them with A1's measurements.
+  The fake SDK sends `interaction` only when the options have it; the real SDK always sends it
+  (`requestUserInput: false` without a handler, client.js). Harmless: the scripted runtime reads only
+  `requestUserInput`.
 - **D4. Not run**: the Electron app (no UI check, D1), macOS and Linux; the tests ran on Windows 11 ARM64 only.
 - **D5. Reads of the double's record.** The scripted runtime replaces `scripted-runtime.json` with a rename; a test
   that reads it while the runtime writes can make the rename fail on Windows (EPERM, seen once in five runs before
@@ -146,3 +164,31 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
 - **D6. Housekeeping done here**: `session-channels.test.mjs` reads channel names in camel case
   (`session:questionDone`); `from-update.test.mjs` knows the `ask` step (`PLAYED`), which the ACP agent does not
   play (`question-scenario.mjs` is for the SDK double only).
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Nothing must-fix. Verified by the review: every path that ends a question (an answer, a Stop, Copilot's
+`user_input.completed`, the close, the runtime's end, a question during a Stop's gate, a held card answered before
+`start()`); no double answer (an answer removes the question before any other path can settle it); the card builds
+its text with `h()` only (no HTML from the model); `switchPoint` is unchanged for permission cards; the ACP backend is
+not affected (`question:answer` answers false, it emits no `question`); packaging (`backend/**` and `renderer/**`
+are in `build.files`, `question-card.js` is loaded before `app.js`). 14 of 18 seeded faults caught; the 4 missed are
+the three renderer seeds of fix 2 below and the order of the abort and the answer in `cancel()`.
+
+**Fixed in the fix round:**
+1. A delete and the broker's `working` count read `pendingQuestions` (C7), with text tests.
+2. The card's wiring in `app.js` is tested by text (`question-card.test.mjs`): `switchPoint` answering every card
+   as a permission, `_dismiss` no longer cancelling the question, and `questionDone()` doing nothing now fail it.
+3. Nothing queued goes out mid-turn while a question card is open: `MessageQueue.canDeliverMidTurn` (message-queue.js
+   ~220) takes `asking`, which `toolBoundary` (app.js) sets from the open question cards. Before, it relied on the
+   ask tool being in flight, and the request may come before its tool call (A1).
+4. The card takes the focus when it opens in the session shown, the composer is empty and has the focus (or nothing
+   has): its text box, else its first choice (`QuestionCard.takesFocus`); a draft, a dialog or the find bar keep it.
+   Esc on the card stops, as in the composer; when the card closes with the focus in it, the composer takes it back.
+5. The order of the abort and the answer: the comment of `cancel()` (~710 to 750) and design 5.1 now say what holds
+   (the answer waits for the abort, not before the `queue.clear` round trip; on the wire the abort comes first
+   whichever of the two lines runs first). No test pins the order of the two lines, and none can: it does not
+   change the wire.
+
+Left as is (above): C2's addition, A2's addition (other ways to cancel; the empty "choice"), A1's check that the
+runtime takes the cancel answer, the double's `interaction` (D3).

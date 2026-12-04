@@ -39,7 +39,7 @@ test("a delete cancels a running turn, also one the app did not start, closes th
   // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
   assert.match(
     del,
-    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
   );
   assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
   const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
@@ -159,8 +159,11 @@ test("a question of the agent (design 5.1): refused at once in a keeper turn and
   const answer = body('handle("question:answer"');
   assert.match(answer, /if \(typeof session\.answerQuestion !== "function"\) return false;/, "an ACP handle asks none");
   assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
-  // the keeper does not ping while a question waits for its answer
+  // the keeper does not ping while a question waits for its answer; a delete cancels first (a subagent's question
+  // outlives its turn: no queue.clear or abort would go out otherwise); the broker counts the session as working
   assert.match(body("function keeperFacts("), /\|\| e\.handle\.pendingQuestions > 0 \|\|/);
+  assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{/);
+  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| e\.handle\.pendingPermissions \|\| e\.handle\.pendingQuestions\)/);
   // the window: the card, and its end
   assert.match(appJs, /\napi\.onQuestion\(\(p\) => views\.get\(p\.sessionId\)\?\.question\(p\)\);\n/);
   assert.match(appJs, /\napi\.onQuestionDone\(\(p\) => views\.get\(p\.sessionId\)\?\.questionDone\(p\)\);\n/);

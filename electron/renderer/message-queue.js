@@ -217,8 +217,11 @@ function createFollowUp() {
   };
 }
 
+// `asking`: a question of the agent waits for its answer (design 5.1 of the SDK migration). Its tool is in flight
+// when the runtime shows one, but the request may come before it: the interrupt of a mid-turn delivery must not run
+// while Copilot waits for the answer.
 const canDeliverMidTurn = (s) =>
-  !!(s.enabled && !s.paused && s.prompting && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && s.inFlight === 0 && s.head && !s.head.command);
+  !!(s.enabled && !s.paused && s.prompting && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && !s.asking && s.inFlight === 0 && s.head && !s.head.command);
 
 const canDeliverIdle = (s) => !!(!s.busy && !s.paused && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && s.queued > 0);
 

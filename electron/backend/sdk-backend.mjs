@@ -254,7 +254,7 @@ class SdkSession extends EventEmitter {
    * the one answerQuestion() takes, or CANCELLED when a Stop, the close, the runtime's end or Copilot's own end of the
    * question comes first. The card is the `question` event, held like an event until start() has run; its id is the
    * request's `requestId` (a new one when the request has none). A question that comes while a Stop is under way gets
-   * no card and is answered as cancelled once the Stop's abort went out (at once after it, and after the end).
+   * no card and is answered as cancelled with the Stop's abort (at once after it, and after the end).
    */
   _userInput(request) {
     if (this.#gone) return Promise.resolve({ ...CANCELLED });
@@ -291,7 +291,7 @@ class SdkSession extends EventEmitter {
   }
 
   /** A Stop: every open question is no longer open, a card that was shown is told to go (`questionDone`), and the
-   *  answer, cancelled, goes when the Stop's abort went out (#answerStopped; at once when it went out already). */
+   *  answer, cancelled, goes with the Stop's abort (#answerStopped; at once when the abort went out already). */
   #cancelQuestions(reason) {
     for (const [reqId, open] of [...this.#questions]) {
       this.#questions.delete(reqId);
@@ -301,7 +301,7 @@ class SdkSession extends EventEmitter {
     }
   }
 
-  /** The questions a Stop took are answered as cancelled: its abort went out (or the gate ended without one). */
+  /** The questions a Stop took are answered as cancelled: with its abort (or when the gate ended without one). */
   #answerStopped() {
     const waiting = this.#stopping ?? [];
     this.#stopping = null;
@@ -709,9 +709,9 @@ class SdkSession extends EventEmitter {
 
   /** Stop: the gate of the turn rules' header, not a link of the chain. Open permission requests are cancelled by
    *  the runtime itself (V6); their entries go when permission.completed arrives. Open questions of the agent (design
-   *  5.1) are no longer open from here, their cards go at once, and their answer, cancelled, goes right after the
-   *  abort: an answer before it would let the model go on until the abort comes (whether the runtime ends a question
-   *  by itself at an abort was not run; the SDK has to have an answer all the same). Never rejects. */
+   *  5.1) are no longer open from here, their cards go at once, and their answer, cancelled, waits for the abort:
+   *  an answer before the clear's round trip would let the model go on until the abort comes (whether the runtime
+   *  ends a question by itself at an abort was not run; the SDK has to have an answer all the same). Never rejects. */
   cancel() {
     if (this.#gone) return Promise.resolve();
     this.#stops++; // a command invoked before this Stop sends no prompt after it (command())
@@ -737,7 +737,9 @@ class SdkSession extends EventEmitter {
         }
         if (this.#gone) return;
         try {
-          const aborting = this.#session.abort(); // its request is written before the answers below
+          // the answers with the abort, not before it. The SDK writes the abort's request when abort() is called and
+          // a handler's reply microtasks later, so the order of these two lines does not change the wire's
+          const aborting = this.#session.abort();
           this.#answerStopped();
           await aborting;
         } catch (e) {

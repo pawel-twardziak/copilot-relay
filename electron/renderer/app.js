@@ -2227,7 +2227,8 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, inFlight: this.chain.inFlight(), head: this.queue[0] };
+    const asking = [...this.openCards].some((c) => c._pending?.kind === "question");
+    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
 
@@ -2376,9 +2377,11 @@ class SessionView {
     let settled = false; // answered here, or taken away by main: nothing is left to cancel
     const finish = (label) => {
       settled = true;
+      const hadFocus = card.contains(document.activeElement); // its box or a button goes: the composer takes it back
       card.classList.add("done");
       opts.replaceChildren(h("span", {}, label));
       this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
     };
     card._dismiss = (label = "→ turn ended") => {
       if (!settled) api.answerQuestion(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
@@ -2406,8 +2409,9 @@ class SessionView {
     };
     const buttons = q.choices.map((c) => h("button", { class: "primary", onclick: () => send(QuestionCard.choiceAnswer(c)) }, c));
     let box = null;
+    let input = null;
     if (q.allowFreeform) {
-      const input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
+      input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
       const submit = () => {
         const answer = QuestionCard.textAnswer(input.value);
         if (answer) send(answer);
@@ -2423,9 +2427,19 @@ class SessionView {
     }
     const opts = h("div", { class: "opts" }, buttons, box);
     card.append(opts);
+    // Esc stops, as in the composer: the card may have the focus
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat || !this.busy) return;
+      ev.preventDefault();
+      this.cancel();
+    });
     this.append(card);
     this.openCard(card);
     this.statusEl.textContent = "Copilot asks you a question…";
+    // the answer belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    if (QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) (input ?? buttons[0])?.focus();
   }
 
   /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */

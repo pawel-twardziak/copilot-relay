@@ -939,9 +939,10 @@ permissions) exists, but the handler path is the one the SDK documents, so the b
   human-response record of the types says the answer is "empty when the person dismissed the question". What the
   model is told then was not measured.
 - **Stop**: every open question is no longer open at once, its card goes (`questionDone { reqId, reason:
-  "cancelled" }`), and its cancel answer is sent right after the Stop's abort went out (its request is written
-  first), so the model does not go on with an answer before the abort comes. A question that arrives while the
-  Stop's gate is shut gets no card and the same answer.
+  "cancelled" }`), and its cancel answer waits for the Stop's abort and goes with it, not before the `queue.clear`
+  round trip, so the model does not go on with an answer before the abort comes. On the wire the abort comes first
+  (the SDK writes its request when `abort()` is called, a handler's reply microtasks later). A question that
+  arrives while the Stop's gate is shut gets no card and the same answer.
 - **Copilot's end**: `user_input.completed` for a question still open (another client answered it, the runtime
   ended it) settles it with the cancel answer (the runtime has its answer already) and emits `questionDone { reqId,
   reason: "ended" }`.
@@ -961,7 +962,11 @@ choice and, when it takes words, a text box with Send (Enter sends; Send is off 
 is plain text. It shares the permission card's machinery (`_dismiss`, the tool call's group shows it is waiting, the
 Communication panel's corner names "a question of the agent"): a Stop or the end of the turn takes it away and
 cancels the question, a mid-turn switch does for a main agent's question, a dead session does. `session:questionDone`
-takes it away with "→ cancelled" or "→ no longer asked". An answered card shows "→ <answer>".
+takes it away with "→ cancelled" or "→ no longer asked". An answered card shows "→ <answer>". The card takes the
+focus (its text box, else its first choice) when it opens in the session shown and the composer is empty and has
+the focus or nothing has: an answer typed in the composer would wait in the queue. Esc on the card stops. While a
+question card is open nothing queued goes out mid-turn (`MessageQueue.canDeliverMidTurn` reads `asking`): its
+interrupt must not run while Copilot waits for the answer.
 
 **Not built**: the cards are not sent again when the window reloads or opens an open session again (nor are
 permission cards: main resends only reopen and link cards); no Skip button (the Stop is the way out);

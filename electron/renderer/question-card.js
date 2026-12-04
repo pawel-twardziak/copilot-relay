@@ -35,6 +35,13 @@ function doneLabel(reason) {
   return reason === "cancelled" ? "→ cancelled" : "→ no longer asked";
 }
 
-const QuestionCard = { view, choiceAnswer, textAnswer, answeredLabel, doneLabel };
+/** Whether a new card takes the focus (its text box, else its first choice): in the session shown, while the
+ *  composer is empty and has the focus or nothing has (`focused`: "composer", "none" or "other"). A draft, a dialog
+ *  or the find bar keep it. */
+function takesFocus({ active, draft, focused }) {
+  return Boolean(active) && !String(draft ?? "").trim() && (focused === "composer" || focused === "none");
+}
+
+const QuestionCard = { view, choiceAnswer, textAnswer, answeredLabel, doneLabel, takesFocus };
 globalThis.QuestionCard = QuestionCard;
 if (typeof module !== "undefined") module.exports = QuestionCard;
