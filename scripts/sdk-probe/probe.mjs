@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// SDK probe: can the Copilot SDK (@microsoft/copilot-sdk) replace `copilot --acp --stdio` in copilot-relay?
+// SDK probe: what the Copilot SDK (@microsoft/copilot-sdk) does for copilot-relay. Written to decide the migration
+// from ACP to the SDK; kept to check a new SDK or Copilot CLI version, and to record the app's test fixtures.
 //
 // Run it on the machine and in the repository the app is used with (see README.md):
 //   npm install && node probe.mjs --cwd C:\path\to\company\repo
@@ -21,7 +22,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 // discovery runs before the inventory, so the inventory session already uses the best discovery options
 // prettier-ignore
 const ORDER = [
-  "env", "acp-baseline", "runtime-variants", "discovery", "inventory", "sessions", "list-metadata", "rename", "models", "modes", "tier-persist",
+  "env", "runtime-variants", "discovery", "inventory", "sessions", "list-metadata", "rename", "models", "modes", "tier-persist",
   "turn", "tool-shapes", "agents", "prompts", "prompt-resume", "permissions", "permission-wait", "permission-abort", "mcp", "abort", "queue",
   "steering-tools", "resume", "history", "cut-positions", "compact", "slash-commands", "attachments", "attachments-limits", "subagents",
   "subagent-background", "ask-user", "plan-mode", "turn-error", "crash", "runtime-death", "two-runtimes", "delete", "model-overflow", "cleanup",

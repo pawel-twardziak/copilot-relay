@@ -2,7 +2,7 @@
   "name": "copilot-relay-sdk-probe",
   "private": true,
   "version": "0.0.0",
-  "description": "One-off probe: can the Copilot SDK replace `copilot --acp --stdio` in copilot-relay?",
+  "description": "Probe of what the Copilot SDK does for copilot-relay (written for the migration from ACP to the SDK).",
   "type": "module",
   "scripts": {
     "probe": "node probe.mjs"
