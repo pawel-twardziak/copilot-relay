@@ -119,10 +119,14 @@ export async function setup(t, { scenario, cancelWaitMs = 5000, wrap = {}, ...de
   const rt = createCopilotRuntime({ loadSdk: sdk, killGraceMs: 500 });
   const w = { raw: [], session: {}, ...wrap };
   const leases = [];
+  // one wrapped client per runtime client: the leases of one runtime share its client, as they do in the app (the
+  // backend tells a session held on the same runtime by its client, sdk-backend.mjs heldElsewhere)
+  const wrapped = new WeakMap();
   const runtime = {
     async acquire(c) {
       const l = await rt.acquire(c);
-      const lease = { ...l, client: wrapClient(l.client, w), released: false, release: () => ((lease.released = true), l.release()) };
+      if (!wrapped.has(l.client)) wrapped.set(l.client, wrapClient(l.client, w));
+      const lease = { ...l, client: wrapped.get(l.client), released: false, release: () => ((lease.released = true), l.release()) };
       leases.push(lease);
       return lease;
     },

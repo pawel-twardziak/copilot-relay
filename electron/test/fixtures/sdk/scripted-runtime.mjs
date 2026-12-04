@@ -81,6 +81,14 @@
 // refused, as on the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is
 // replaced by a new one, which keeps its name when the create names none ([run], on a stored session).
 //
+// A detach (an SDK session's disconnect) ends the session id on its connection, whichever SDK session object sent it
+// ([run] CLI 1.0.119, design 4.6): the runtime holds one session per id and connection, so after two resumes of an id
+// on one connection and the first one's disconnect, the second one's calls fail "Session not found for sessionId:
+// <id>" until a resume or create loads the id again; a resume of the id on that connection still under way when the
+// detach comes fails with code -32800 "session.resume was cancelled" (here only a resume that waits, the scenario's
+// load.delay; whether the real runtime words it with the JSON-RPC layer's prefix was not recorded). Another
+// connection's session of the id is not touched.
+//
 // What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
 // is a UUID, or $SCRIPTED_SESSION_ID) when the create names none, chosen by the runtime, not by the SDK; ephemeral
 // events are only the ones the app's backend reads; each tool call that follows no text gets its own announcing
@@ -143,6 +151,8 @@ const fail = (message) => new Error(message);
 /** An error that goes out as it is, with its code (method not found, the handshake). */
 const wireError = (message, code) => Object.assign(new Error(message), { code, wire: true });
 const notFound = (id) => fail(`Session not found: ${id}`); // the wording is a guess
+// a session call with an id the connection does not hold: never loaded, deleted, or detached ([run] CLI 1.0.119)
+const notLoaded = (id) => fail(`Session not found for sessionId: ${id}`);
 // the resume of a session without stored events, and its readPersistedEvents ([run] CLI 1.0.119, design 4.6)
 const notStored = (id) => fail(`Failed to load session events: Session not found: ${id}`);
 const noJournal = (id) => fail(`Persisted event journal is unavailable for session ${id}`);
@@ -292,6 +302,7 @@ function hold(record, events, conn, options) {
     requestPermission: Boolean(options.permissions?.request),
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    detachedBy: new Set(), // the connections whose detach ended this session for them (see the header)
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
   };
   live.set(s.id, s);
@@ -875,6 +886,9 @@ const sessionCalls = {
     // a disconnect only adds session.shutdown to the history (design 7, [run])
     emit(s, { type: "session.shutdown", data: { shutdownType: "routine" } });
     if (s.conn === conn) s.conn = null;
+    // the id is gone for this connection, whichever of its resumes the client meant; one still under way is cancelled
+    s.detachedBy.add(conn);
+    conn.detaches.set(s.id, (conn.detaches.get(s.id) ?? 0) + 1);
     return { success: true };
   },
   "model.getCurrent": (s) => modelState(s),
@@ -1140,7 +1154,9 @@ const serverCalls = {
     const stored = recordOf(id);
     // no events stored: a session that never was, and one without a turn (its folder kept or not) [run]
     if (!stored || !isStored(stored.record)) throw notStored(id);
+    const detaches = conn.detaches.get(id) ?? 0;
     if (load.delay) await sleep(load.delay);
+    if ((conn.detaches.get(id) ?? 0) !== detaches) throw wireError("session.resume was cancelled", -32800); // [run], see the header
     if (load.error) throw fail(String(load.error));
     // [run] spec2.log D, spec6.log G: the tier of the options is set; a resume without one keeps the session's tier,
     // where "default" is reported as no tier (getCurrent() then has no contextTier key)
@@ -1246,7 +1262,7 @@ async function call(method, params, conn) {
     const name = method.slice("session.".length);
     if (sessionCalls[name]) {
       const s = live.get(params?.sessionId);
-      if (!s) throw notFound(params?.sessionId);
+      if (!s || s.detachedBy.has(conn)) throw notLoaded(params?.sessionId);
       return sessionCalls[name](s, params ?? {}, conn);
     }
   }
@@ -1283,6 +1299,7 @@ const server = net.createServer((socket) => {
   idleWatch();
   const conn = {
     connected: false,
+    detaches: new Map(), // session id -> how many detaches of it this connection sent (a resume under way is cancelled)
     send: (msg) => {
       if (!socket.destroyed) socket.write(JSON.stringify(msg) + "\n");
     },

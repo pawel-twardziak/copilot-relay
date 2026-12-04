@@ -1984,7 +1984,9 @@ export const checks = [
   },
   {
     // closed while it resumes and opened again: the second view ends its replay (the first open's end must not
-    // take the second one's wait, nor end it early)
+    // take the second one's wait, nor end it early), and its session is the runtime's: main drops the first open's
+    // handle without a disconnect, which would end the second one's session on the same runtime (sdk-backend.mjs,
+    // close; the double cancels a resume under way, and fails later calls, after a detach of the id [run])
     name: "reopen-while-resuming",
     modes: ["off"],
     scenario: path.join(SCENARIOS, "slow-load-scenario.mjs"),
@@ -2003,6 +2005,12 @@ export const checks = [
       await app.idle();
       assert.equal(await app.ev(`views.get(${id}).statusEl.textContent === "Resuming session…"`), false);
       assert.deepStrictEqual(await app.dump(), readBaseline("replay"));
+      // a prompt after the reopen goes through (the scenario has no fourth reply: the turn ends without one)
+      await app.send("One more.");
+      await app.idle();
+      const after = await app.ev(`(() => { const v = views.get(${id}); return { dead: v.dead, busy: v.busy, errors: v.log.querySelectorAll(".msg.error").length, last: [...v.log.querySelectorAll(":scope > .msg.user")].at(-1)?.textContent.includes("One more.") }; })()`);
+      assert.deepStrictEqual(after, { dead: false, busy: false, errors: 0, last: true });
+      assert.equal(promptsOf(app, "scripted-work").at(-1), "One more.", "the runtime stored it");
     },
   },
   {

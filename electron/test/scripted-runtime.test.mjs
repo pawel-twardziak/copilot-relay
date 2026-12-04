@@ -254,6 +254,37 @@ test("a session before its first turn is not stored: not listed, no resume, no p
   assert.deepEqual((await again.getEvents()).map((e) => e.type), ["session.start", "session.shutdown", "session.resume"], "as the real runtime's [run]");
 });
 
+test("a detach ends the id on its connection: a second resume's calls fail after the first one's disconnect, a resume under way is cancelled, another connection keeps its session", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PROMPTS[1]], load: { delay: 400 } }) });
+  const client = await rt.connect();
+  const cwd = freshDir();
+  const named = await newSession(client, cwd, { name: "Twice" });
+  const id = named.session.sessionId;
+  await named.session.disconnect(); // named at its create: stored at its disconnect [run]
+  const notLoaded = new RegExp(`Session not found for sessionId: ${id}`);
+  // two resumes on one connection, the first one disconnected: the second one's calls fail [run]
+  const first = await client.resumeSession(id, { workingDirectory: cwd });
+  const second = await client.resumeSession(id, { workingDirectory: cwd });
+  await first.disconnect();
+  await assert.rejects(second.rpc.name.set({ name: "x" }), notLoaded);
+  await assert.rejects(second.rpc.model.getCurrent(), notLoaded);
+  // a resume loads it again
+  const third = await client.resumeSession(id, { workingDirectory: cwd });
+  assert.deepEqual(await third.rpc.name.get(), { name: "Twice" });
+  // a detach that comes while a resume of the id on the connection is under way cancels it [run]
+  const pending = client.resumeSession(id, { workingDirectory: cwd });
+  await sleep(100);
+  await third.disconnect();
+  await assert.rejects(pending, (e) => e.code === -32800 && e.message === "session.resume was cancelled");
+  // another connection's session of the id is not touched by this one's detach
+  const other = await rt.connect();
+  const elsewhere = await other.resumeSession(id, { workingDirectory: cwd });
+  const mine = await client.resumeSession(id, { workingDirectory: cwd });
+  await mine.disconnect();
+  assert.deepEqual(await elsewhere.rpc.name.get(), { name: "Twice" });
+  await elsewhere.disconnect();
+});
+
 test("a create with a sessionId takes it: a free id, one whose folder stayed, one that is open, a stored one (replaced, its name kept)", async (t) => {
   const rt = await startRuntime(t);
   const client = await rt.connect();

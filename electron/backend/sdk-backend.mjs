@@ -217,6 +217,11 @@ class SdkSession extends EventEmitter {
     this.#offExit = lease.onExit((end) => this.#ended(end));
   }
 
+  /** Internal to the backend: the client of the handle's lease (its runtime's connection), for heldElsewhere. */
+  get _client() {
+    return this.#lease.client;
+  }
+
   /** Internal to the backend: the SDK session, once create or resume answered. */
   _attach(session) {
     this.#session = session;
@@ -1103,13 +1108,24 @@ class SdkSession extends EventEmitter {
    * Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. A turnless
    * session (design 4.6) is deleted after the disconnect, on the same lease, bounded and never throwing, and the
    * backend remembers it for a recreate (dropTurnless). Never rejects.
+   *
+   * A disconnect detaches the session id on the connection, whichever SDK session object sends it: another resume of
+   * the id on the same client loses its session with it [run] (design 4.6). So when another handle, or an open under
+   * way, holds this session on the same runtime (main drops an open the window closed while it waited for its resume,
+   * and the window's next open of the session is under way or done), the lease is only given back: no disconnect, no
+   * delete, nothing remembered. The SDK session object is left as it is; the client hands the id's events to the newer one.
    */
   async close() {
     if (this.#gone) return;
-    const turnless = this.#turnless();
+    const heldElsewhere = this.#shared.heldElsewhere(this, this.sessionId, this.#lease.client);
+    const turnless = !heldElsewhere && this.#turnless();
     const session = this.#end(new Error(CLOSED_TEXT));
+    if (heldElsewhere) {
+      this.#lease.release();
+      return;
+    }
     const closing = (async () => {
-      if (session) await atMost(Promise.resolve().then(() => session.disconnect()), this.#shared.closeWaitMs);
+      if (session) await atMost(this.#shared.detach(this.sessionId, this.#lease.client, session), this.#shared.closeWaitMs);
       if (turnless && session) await this.#shared.dropTurnless(this.sessionId, this.#lease.client, this.#carry);
       this.#lease.release();
     })();
@@ -1282,6 +1298,37 @@ export function createSdkBackend({
     // id -> { carry: what the handle carried, deleting: its delete, settled true or false (never rejects) }
     turnless: new Map(),
     closings: new Set(), // the closes of turnless handles under way: a quit waits for them (stopAll)
+    // a disconnect detaches the session id on the connection, not the SDK session object that sends it [run] (design
+    // 4.6): the opens of a known id under way (handle -> session id; resume, recreate), and the disconnects under way
+    // (session id -> client -> its promise), so that a close leaves another holder alone and an open does not ask
+    // while a detach of its id on its runtime is still on the way
+    opening: new Map(),
+    detaching: new Map(),
+    /** Whether a handle other than `self`, or an open under way, holds `sessionId` on `client`. */
+    heldElsewhere(self, sessionId, client) {
+      if (!sessionId) return false;
+      for (const h of shared.handles) if (h !== self && !h.exited && h.sessionId === sessionId && h._client === client) return true;
+      for (const [h, id] of shared.opening) if (h !== self && id === sessionId && h._client === client) return true;
+      return false;
+    },
+    /** `session.disconnect()`, known while it is under way (detached). Rejects as the disconnect does. */
+    detach(sessionId, client, session) {
+      const done = Promise.resolve().then(() => session.disconnect());
+      let byClient = shared.detaching.get(sessionId);
+      if (!byClient) shared.detaching.set(sessionId, (byClient = new Map()));
+      byClient.set(client, done);
+      const forget = () => {
+        if (byClient.get(client) === done) byClient.delete(client);
+        if (!byClient.size && shared.detaching.get(sessionId) === byClient) shared.detaching.delete(sessionId);
+      };
+      done.then(forget, forget);
+      return done;
+    },
+    /** The end of a disconnect of `sessionId` on `client` under way, within closeWaitMs; at once when there is none. */
+    detached(sessionId, client) {
+      const done = shared.detaching.get(sessionId)?.get(client);
+      return done ? atMost(done, closeWaitMs) : Promise.resolve(true);
+    },
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
       shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
     },
@@ -1359,10 +1406,14 @@ export function createSdkBackend({
     }
   }
 
-  /** The create or resume call; a failure gives everything back, a lost connection is told. */
-  async function open(prepared, call) {
+  /** The create or resume call; a failure gives everything back, a lost connection is told. `sessionId`: the id a
+   *  resume or a recreate opens, known before the call: the open counts as a holder of it on its runtime while it is
+   *  under way, and it asks only once a disconnect of that id on the runtime has ended (heldElsewhere, detached). */
+  async function open(prepared, call, sessionId = null) {
     const { lease: held, handle, promptDir } = prepared;
+    if (sessionId) shared.opening.set(handle, sessionId);
     try {
+      if (sessionId) await shared.detached(sessionId, held.client);
       const session = await call();
       if (handle.exited) {
         // the runtime ended while the call was under way and it answered all the same: nobody will hold that session
@@ -1377,8 +1428,17 @@ export function createSdkBackend({
       shared.removeDir(promptDir);
       if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
       throw e;
+    } finally {
+      shared.opening.delete(handle);
     }
   }
+
+  /** The disconnect of a create or resume that answered after its bound (nobody holds it), unless another handle or
+   *  open holds its id on the same runtime: a disconnect would end theirs (close). */
+  const lateFor = (handle, client) => (s) => {
+    if (shared.heldElsewhere(handle, s?.sessionId, client)) return;
+    shared.detach(s.sessionId, client, s).catch(() => {});
+  };
 
   /**
    * An open of a session this backend closed (or saw end) before its first turn, in this run (design 4.6): Copilot
@@ -1416,8 +1476,7 @@ export function createSdkBackend({
       const { handle } = prepared;
       // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
       const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), create: true }), sessionId };
-      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
+      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, lateFor(handle, taken.client)), sessionId);
     } catch (e) {
       held?.release();
       if (!stored && !shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
@@ -1442,8 +1501,7 @@ export function createSdkBackend({
     // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
     // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
     // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
-    const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
+    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, lateFor(handle, held.client)), params.sessionId);
   }
 
   /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else

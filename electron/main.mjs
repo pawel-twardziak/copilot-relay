@@ -695,7 +695,9 @@ const opening = new Map();
 // closes the window asked for while opens of the session were in flight (id -> count, dropped with the last open). An
 // SDK open has no handle until Copilot answers its resume (sdk-backend.mjs, resume), so such a close finds no entry to
 // end: the open that started before it drops its handle when the answer comes, instead of attaching it (where it
-// would replay into the next open's view and its entry would be overwritten, its handle never closed)
+// would replay into the next open's view and its entry would be overwritten, its handle never closed). The drop is the
+// handle's close: while the window's next open of the session holds it on the same runtime (under way or done), that
+// close only gives the lease back, as a disconnect would end the next open's session too (sdk-backend.mjs, close)
 const closedWhileOpening = new Map();
 const deleting = new Set();
 const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
@@ -741,7 +743,7 @@ async function openSession(sessionId, cwd) {
   const closes = closedWhileOpening.get(sessionId) ?? 0;
   const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
   if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
-    stopHandle(handle); // not attached: no relay client, no entry
+    stopHandle(handle); // not attached: no relay client, no entry; the next open's session stays (see closedWhileOpening)
     throw new Error("The session was closed while it was opening.");
   }
   // start() replays the history as updates before it resolves

@@ -585,6 +585,70 @@ test("stopAll: prompts reject, prompt folders go, the runtime stops, no exit is 
 
 const folderOf = (s, id) => path.join(s.home, "session-state", id);
 
+/** A session of this file's scenario with one turn (stored), closed: what the tests of two opens resume. */
+async function storedSession(t, s) {
+  const { handle } = await created(t, s);
+  await handle.prompt([{ type: "text", text: "x" }]);
+  await handle.close();
+  return handle.sessionId;
+}
+
+test("two opens of one session on one runtime (main drops an open the window closed while it resumed): the dropped handle's close gives its lease back without a disconnect, the other one goes on, and its close disconnects", async (t) => {
+  // a disconnect detaches the id on the connection, not the SDK session object [run]: the double ends the other
+  // resume's session with it (Session not found for sessionId)
+  const s = await setup(t);
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  const first = s.leases.length;
+  const dropped = await s.backend.openSession(s.params({ sessionId: id }));
+  const kept = await s.backend.openSession(s.params({ sessionId: id }));
+  assert.equal(s.leases.length, first + 2);
+  const [droppedLease, keptLease] = s.leases.slice(first);
+  await dropped.close();
+  assert.deepEqual(detaches, [], "no disconnect: it would end the other one's session");
+  assert.equal(droppedLease.released, true, "the dropped handle's lease is given back");
+  assert.equal(keptLease.released, false);
+  const rec = record(kept);
+  await kept.start();
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await kept.close();
+  assert.deepEqual(detaches, [id], "the last holder's close disconnects");
+  assert.equal(keptLease.released, true);
+});
+
+test("an open whose resume is under way holds the session on its runtime: a close of another handle of it does not disconnect; an open asks only once a disconnect of its id there has ended", async (t) => {
+  // the double cancels a resume of the id under way on the connection when a detach of it comes (-32800) [run]
+  const s = await setup(t, { scenario: scenarioFile(`{ ...(${SCENARIO_SOURCE}), load: { delay: 1000 } }`) });
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => async () => {
+    detaches.push(target.sessionId);
+    await sleep(300); // the detach reaches the runtime while a resume that did not wait for it is still under way
+    return target.disconnect();
+  };
+  const dropped = await s.backend.openSession(s.params({ sessionId: id }));
+  const next = s.backend.openSession(s.params({ sessionId: id }));
+  await sleep(200); // its resume waits in the runtime
+  await dropped.close();
+  assert.deepEqual(detaches, [], "the open under way holds the session");
+  const kept = await next;
+  await kept.start();
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  // closed with nobody else holding it: the disconnect goes out, and an open started meanwhile asks after its end
+  const closing = kept.close();
+  const again = s.backend.openSession(s.params({ sessionId: id }));
+  await closing;
+  const reopened = await again;
+  const rec = record(reopened);
+  await reopened.start();
+  assert.equal(await reopened.prompt([{ type: "text", text: "z" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to z\.$/);
+  assert.deepEqual(detaches, [id]);
+  await reopened.close();
+});
+
 test("a close before the first turn deletes the session, folder included; one with a turn, or named at its create, is kept and listed", async (t) => {
   const s = await setup(t);
   const turnless = await created(t, s);

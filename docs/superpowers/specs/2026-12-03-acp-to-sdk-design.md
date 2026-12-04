@@ -759,6 +759,23 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 
 - `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released. A session before its
   first turn is deleted between the disconnect and the release (below).
+- **A disconnect ends the session id on the client**, not only the SDK session object that sends it: the runtime
+  holds one session per id and connection. After two resumes of one session on one client and the first one's
+  disconnect, the second one's calls fail "Session not found for sessionId: <id>"; a disconnect that comes while
+  another resume of the id on that client is under way cancels it (code -32800, "session.resume was cancelled")
+  **[run]** (CLI 1.0.119; the first pinned by the live smoke test). Two holders of one session on one runtime come
+  from a close the window sends while the view's open still waits for Copilot's resume (main has no handle before
+  the answer, 4.1), followed by a new open: main counts that close and drops the first open's handle when its answer
+  comes instead of attaching it (`closedWhileOpening`, `stopHandle`). So:
+  - the `close()` of a handle whose session another handle, or an open of a known id under way (a resume, a
+    recreate), holds on the same runtime (the same client) only gives the lease back: no disconnect, no delete of
+    a turnless session, nothing remembered for a recreate. The SDK session object is left as it is; the client
+    hands the id's events to the newer one. Otherwise the close disconnects as above;
+  - an open of a known id asks Copilot only once a disconnect of that id on its runtime that is still under way has
+    ended (within `closeWaitMs`), so a close just before it cannot cancel its resume;
+  - a create or resume that answers after its bound is disconnected under the same rule.
+  The scripted runtime does the same (a detach ends the id for its connection, a resume of it under way is
+  cancelled), so the UI check `reopen-while-resuming` (with a prompt after the reopen) fails without the rule.
 - **A session before its first turn** (owner's decision of 2026-12-04). Copilot (CLI 1.0.119) stores a session
   from its first turn on. Before it the session is not listed, also while it is open; `resumeSession` fails with
   "Failed to load session events: Session not found: <id>"; `readPersistedEvents` fails with "Persisted event
