@@ -6,12 +6,12 @@ import { test } from "node:test";
 const { restartQuestion, stepRow } = createRequire(import.meta.url)("../renderer/broker-restart.js");
 
 test("restartQuestion", () => {
-  assert.equal(restartQuestion({ working: 0, acpSessions: 0 }), null);
-  assert.equal(restartQuestion({ working: 1, acpSessions: 0 }),
+  assert.equal(restartQuestion({ working: 0, brokerSessions: 0 }), null);
+  assert.equal(restartQuestion({ working: 1, brokerSessions: 0 }),
     "1 session is working; its relay tools will not answer for a few seconds. Restart the broker now?");
-  assert.equal(restartQuestion({ working: 3, acpSessions: 2 }),
+  assert.equal(restartQuestion({ working: 3, brokerSessions: 2 }),
     "3 sessions are working; their relay tools will not answer for a few seconds. 2 sessions started from the broker's web page will end. Restart the broker now?");
-  assert.equal(restartQuestion({ working: 0, acpSessions: 1 }),
+  assert.equal(restartQuestion({ working: 0, brokerSessions: 1 }),
     "1 session started from the broker's web page will end. Restart the broker now?");
 });
 

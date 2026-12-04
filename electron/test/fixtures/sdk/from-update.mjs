@@ -227,7 +227,7 @@ export function configEvents(before, after) {
   return events;
 }
 
-/** The ACP Permissions select's values against the SDK's permission modes (design section 6). */
+/** The Permissions select's values against the SDK's permission modes (design section 6). */
 export const PERMISSION_MODES = { off: "manual", auto: "assisted", on: "allow-all" };
 
 /** subagent.selected (root, no agentId: fixture agent-discovered) or subagent.deselected for "" . */

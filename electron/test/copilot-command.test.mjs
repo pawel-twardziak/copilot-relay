@@ -1,7 +1,7 @@
 // Tests for electron/copilot-command.mjs: the Copilot command of a session as a line for the system shell.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { copilotEnv, isNotFoundExit, normalizeCommand, resolveCommand, shellLine, startFailureText } from "../copilot-command.mjs";
+import { copilotEnv, isNotFoundExit, normalizeCommand, resolveCommand, RUNTIME_ARGS, shellLine, startFailureText } from "../copilot-command.mjs";
 
 test("normalizeCommand trims and takes an empty command", () => {
   assert.deepEqual(normalizeCommand("  copilot --x  "), { command: "copilot --x" });
@@ -26,19 +26,19 @@ test("resolveCommand skips a stored value that is not a valid command", () => {
 });
 const posix = { platform: "linux", isFile: (p) => p === "/opt/my tools/copilot" || p === "/opt/it's/copilot" };
 test("shellLine (POSIX)", () => {
-  assert.equal(shellLine("copilot", ["--acp", "--stdio"], posix), "copilot --acp --stdio");
-  assert.equal(shellLine("FOO=1 copilot --x", ["--acp", "--stdio"], posix), "FOO=1 copilot --x --acp --stdio");
-  assert.equal(shellLine("/opt/my tools/copilot", ["--acp", "--stdio"], posix), "'/opt/my tools/copilot' --acp --stdio");
-  assert.equal(shellLine("/opt/it's/copilot", ["--acp"], posix), `'/opt/it'\\''s/copilot' --acp`);
-  assert.equal(shellLine("/opt/my tools/copilot --x", ["--acp"], posix), "/opt/my tools/copilot --x --acp"); // not a file: as written
-  assert.equal(shellLine("my tools/copilot", ["--acp"], { ...posix, isFile: () => true }), "my tools/copilot --acp"); // relative: never checked
+  assert.equal(shellLine("copilot", ["--headless", "--no-auto-update"], posix), "copilot --headless --no-auto-update");
+  assert.equal(shellLine("FOO=1 copilot --x", ["--headless", "--no-auto-update"], posix), "FOO=1 copilot --x --headless --no-auto-update");
+  assert.equal(shellLine("/opt/my tools/copilot", ["--headless", "--no-auto-update"], posix), "'/opt/my tools/copilot' --headless --no-auto-update");
+  assert.equal(shellLine("/opt/it's/copilot", ["--headless"], posix), `'/opt/it'\\''s/copilot' --headless`);
+  assert.equal(shellLine("/opt/my tools/copilot --x", ["--headless"], posix), "/opt/my tools/copilot --x --headless"); // not a file: as written
+  assert.equal(shellLine("my tools/copilot", ["--headless"], { ...posix, isFile: () => true }), "my tools/copilot --headless"); // relative: never checked
 });
 const win = { platform: "win32", pathext: ".COM;.EXE;.CMD", isFile: (p) => p === "C:\\Program Files\\GH\\copilot.EXE" || p === "C:\\Users\\me\\npm\\copilot.cmd" };
 test("shellLine (Windows)", () => {
-  assert.equal(shellLine("C:\\Users\\me\\npm\\copilot.cmd", ["--acp"], win), '"C:\\Users\\me\\npm\\copilot.cmd" --acp');
-  assert.equal(shellLine("C:\\Program Files\\GH\\copilot", ["--acp"], win), '"C:\\Program Files\\GH\\copilot" --acp'); // PATHEXT
-  assert.equal(shellLine('"C:\\Program Files\\GH\\copilot.exe" --x', ["--acp"], win), '"C:\\Program Files\\GH\\copilot.exe" --x --acp');
-  assert.equal(shellLine("copilot --x", ["--acp"], win), "copilot --x --acp");
+  assert.equal(shellLine("C:\\Users\\me\\npm\\copilot.cmd", ["--headless"], win), '"C:\\Users\\me\\npm\\copilot.cmd" --headless');
+  assert.equal(shellLine("C:\\Program Files\\GH\\copilot", ["--headless"], win), '"C:\\Program Files\\GH\\copilot" --headless'); // PATHEXT
+  assert.equal(shellLine('"C:\\Program Files\\GH\\copilot.exe" --x', ["--headless"], win), '"C:\\Program Files\\GH\\copilot.exe" --x --headless');
+  assert.equal(shellLine("copilot --x", ["--headless"], win), "copilot --x --headless");
 });
 test("shellLine refuses an argument of the app that is not a plain word", () => {
   assert.throws(() => shellLine("copilot", ["--context", "a b"], posix));
@@ -53,8 +53,8 @@ test("startFailureText names the command and where it is set", () => {
   assert.equal(startFailureText({ ...base, source: "settings", notFound: false, login: true }), 'Could not start "cop --x": copilot exited (127)\n\nLOGIN');
 });
 test("startFailureText for a Copilot that speaks another protocol version says to update, and where the command is set", () => {
-  const text = startFailureText({ command: "copilot", source: "settings", detail: "this Copilot speaks protocol version 3; the app needs version 4", notFound: false, login: false, loginHint: "LOGIN", generalHint: "GENERAL", protocol: true });
-  assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; the app needs version 4\n\n' +
+  const text = startFailureText({ command: "copilot", source: "settings", detail: "this Copilot speaks protocol version 3; version 4 is needed", notFound: false, login: false, loginHint: "LOGIN", generalHint: "GENERAL", protocol: true });
+  assert.equal(text, 'Could not start "copilot": this Copilot speaks protocol version 3; version 4 is needed\n\n' +
     "This version of GitHub Copilot CLI and this version of the app do not work together. Update Copilot CLI (`copilot update`), or the app. " +
     "This is the command from Settings. Change it there, or give the session its own Copilot command.");
   // the side that is behind names the remedy
@@ -95,4 +95,11 @@ test("a Copilot the app starts gets COPILOT_RELAY_MANAGED, so the copilot-relay 
   assert.equal(env.PATH, "/bin");
   assert.equal(env.COPILOT_HOME, "/h");
   assert.equal(base.COPILOT_RELAY_MANAGED, undefined); // the app's own environment is left alone
+});
+
+test("the runtime's arguments: headless on a port of the system's choosing", () => {
+  assert.deepEqual(RUNTIME_ARGS, ["--headless", "--no-auto-update", "--port", "0"]);
+  assert.ok(Object.isFrozen(RUNTIME_ARGS));
+  assert.equal(shellLine("FOO=1 copilot --x", RUNTIME_ARGS, posix), "FOO=1 copilot --x --headless --no-auto-update --port 0");
+  assert.equal(shellLine("C:\\Program Files\\GH\\copilot", RUNTIME_ARGS, win), '"C:\\Program Files\\GH\\copilot" --headless --no-auto-update --port 0');
 });

@@ -3,10 +3,10 @@
   const MARKS = { pending: "○", running: "…", done: "✓", failed: "✗", skipped: "–" };
 
   /** The question to ask before restarting, or null when nothing would be disturbed. */
-  function restartQuestion({ working, acpSessions }) {
+  function restartQuestion({ working, brokerSessions }) {
     const parts = [];
     if (working > 0) parts.push(working === 1 ? "1 session is working; its relay tools will not answer for a few seconds." : `${working} sessions are working; their relay tools will not answer for a few seconds.`);
-    if (acpSessions > 0) parts.push(acpSessions === 1 ? "1 session started from the broker's web page will end." : `${acpSessions} sessions started from the broker's web page will end.`);
+    if (brokerSessions > 0) parts.push(brokerSessions === 1 ? "1 session started from the broker's web page will end." : `${brokerSessions} sessions started from the broker's web page will end.`);
     return parts.length ? `${parts.join(" ")} Restart the broker now?` : null;
   }
 

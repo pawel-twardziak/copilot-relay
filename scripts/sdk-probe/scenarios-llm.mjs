@@ -2,7 +2,7 @@
 // resume, truncate, fork, attachments, sub-agents, questions to the user, crash recovery. Cleanup comes last.
 import fs from "node:fs";
 import path from "node:path";
-import { Acp, cleanText, errorInfo, rmrf, sanitize, sleep, solidPng, startMcpStub, summarizeConfigOptions, withTimeout } from "./lib.mjs";
+import { cleanText, errorInfo, rmrf, sanitize, sleep, solidPng, startMcpStub, withTimeout } from "./lib.mjs";
 import { G, Skip, cleanupTmp, close, getClient, idle, open, resumeOptions, sessionFiles, stopClient, turn, watcher, workspace } from "./core.mjs";
 
 const LONG_PROMPT = "Write the numbers from 1 to 250, one per line, and nothing else. Do not use any tools.";
@@ -406,7 +406,7 @@ export const llmScenarios = [
 
   {
     id: "resume",
-    title: "Resume: same runtime, after a runtime restart (app restart), and the same session through ACP",
+    title: "Resume: same runtime, and after a runtime restart (app restart)",
     llm: true,
     async run(s) {
       const dir = workspace("resume");
@@ -440,22 +440,6 @@ export const llmScenarios = [
         await close(cold);
       } finally {
         await stopClient(client2);
-      }
-      // the same session through ACP: old and new app versions could work on the same sessions
-      const acp = new Acp({ command: G.cli.command, cwd: dir });
-      try {
-        await withTimeout(acp.start(), 60_000, "ACP initialize");
-        await withTimeout(acp.request("session/load", { sessionId: id, cwd: dir, mcpServers: [] }), 90_000, "ACP session/load");
-        await sleep(500);
-        const kinds = {};
-        for (const n of acp.notifications) kinds[n.params?.update?.sessionUpdate ?? n.method] = (kinds[n.params?.update?.sessionUpdate ?? n.method] ?? 0) + 1;
-        s.data.acpLoad = kinds;
-        s.check("A session created through the SDK loads through ACP (mixed use is possible)", (kinds.user_message_chunk ?? 0) > 0 && (kinds.agent_message_chunk ?? 0) > 0, JSON.stringify(kinds));
-      } catch (e) {
-        s.data.acpLoad = { error: errorInfo(e) };
-        s.check("A session created through the SDK loads through ACP (mixed use is possible)", false, cleanText(e.message, 200));
-      } finally {
-        await acp.kill();
       }
     },
   },
@@ -630,14 +614,14 @@ export const llmScenarios = [
 
   {
     id: "model-overflow",
-    title: "Model switch when the conversation is bigger than the target model's window (ACP gives no way to answer)",
+    title: "Model switch when the conversation is bigger than the target model's window",
     llm: true,
     optIn: true,
     async run(s) {
       const client = await getClient();
       const dir = workspace("overflow");
       const opened = await open(client, { cwd: dir });
-      let session = opened.session; // replaced in step 7b, where the session moves to another runtime and back
+      let session = opened.session; // replaced in step 6b, where the session moves to another runtime and back
       const w = opened.w;
       const tokensNow = () => w.of("session.usage_info").at(-1)?.data?.currentTokens ?? 0;
       const current = async (sess = session) => (await sess.rpc.model.getCurrent().catch(() => null)) ?? {};
@@ -744,42 +728,14 @@ export const llmScenarios = [
         s.check("An unknown compactionDecision value", null, invalid.ok ? `accepted, status: ${invalid.r?.status}` : `rejected: ${invalid.error}`);
         if ((await current()).modelId === target.id) await switchTo(session, "back to the source model", { modelId: sourceId });
 
-        // 6. the same switch through ACP, on a copy of the session
+        // copies of the session, for the steps that must not change it
         const forkOf = async (name) => {
           const f = await client.rpc.sessions.fork({ sessionId: session.sessionId, name });
           G.sessions.add(f.sessionId);
           return f.sessionId;
         };
-        try {
-          const acpId = await forkOf("sdk-probe overflow acp");
-          const acp = new Acp({ command: G.cli.command, cwd: dir });
-          try {
-            await withTimeout(acp.start(), 60_000, "ACP initialize");
-            const loaded = await withTimeout(acp.request("session/load", { sessionId: acpId, cwd: dir, mcpServers: [] }), 120_000, "ACP session/load");
-            const modelOf = (options) => summarizeConfigOptions(options).find((o) => o.id === "model");
-            const before = modelOf(loaded?.configOptions);
-            const from = acp.notifications.length;
-            let answer;
-            let error = null;
-            try {
-              answer = await withTimeout(acp.request("session/set_config_option", { sessionId: acpId, configId: "model", value: target.id }), 120_000, "ACP session/set_config_option");
-            } catch (e) {
-              error = cleanText(e.message, 300);
-            }
-            await sleep(1500);
-            const after = modelOf(answer?.configOptions);
-            const later = acp.notifications.slice(from).map((n) => n.params?.update).filter((u) => u?.sessionUpdate === "config_option_update").map((u) => modelOf(u.configOptions)?.current);
-            s.data.acp = { before: before?.current, offersTarget: (before?.values ?? []).some((v) => v.value === target.id), answerKeys: Object.keys(answer ?? {}), after: after?.current, error, laterUpdates: later, otherUpdates: [...new Set(acp.notifications.slice(from).map((n) => n.params?.update?.sessionUpdate ?? n.method))] };
-            s.check("ACP session/set_config_option for the same switch", null, error ? `error: ${error}` : after?.current === target.id ? `switched to ${target.id} without asking` : `answered without an error, model stays ${after?.current ?? "?"}; nothing in the answer says why (keys: ${Object.keys(answer ?? {}).join(", ")})`);
-          } finally {
-            await acp.kill();
-          }
-        } catch (e) {
-          s.data.acp = { error: errorInfo(e) };
-          s.check("ACP session/set_config_option for the same switch", null, `could not run: ${cleanText(e.message, 200)}`);
-        }
 
-        // 7. long_context instead of compaction, on a copy; the copy also shows whether a resumed session still asks
+        // 6. long_context instead of compaction, on a copy; the copy also shows whether a resumed session still asks
         try {
           const id = await forkOf("sdk-probe overflow long-context");
           const wf = watcher();
@@ -809,7 +765,7 @@ export const llmScenarios = [
           s.check("Switch with contextTier long_context applies without compaction", null, `could not run: ${cleanText(e.message, 200)}`);
         }
 
-        // 7b. the session itself after a runtime restart (the app was restarted): is it asked before its first turn,
+        // 6b. the session itself after a runtime restart (the app was restarted): is it asked before its first turn,
         // and does runCompactionPreflight make the runtime ask
         let moved = false; // true once the session was disconnected from the first runtime
         try {
@@ -842,12 +798,12 @@ export const llmScenarios = [
           s.check("The session resumed in a new runtime (no turn since) is asked as well", null, `could not run: ${cleanText(e.message, 200)}`);
         }
         if (moved) {
-          // back in the first runtime; one turn, so that step 8 runs on a session that has had a turn since it was loaded
+          // back in the first runtime; one turn, so that step 7 runs on a session that has had a turn since it was loaded
           try {
             await close(session); // a disconnect that timed out above must not leave the watcher subscribed twice
             session = await withTimeout(client.resumeSession(session.sessionId, resumeOptions(w, { cwd: dir })), 180_000, "resumeSession (back in the first runtime)");
           } catch (e) {
-            // step 8 needs the session: without it there is nothing to decide on
+            // step 7 needs the session: without it there is nothing to decide on
             s.data.compact = { error: `the session did not reopen in the first runtime: ${cleanText(e.message, 300)}` };
             s.check('Decision "compact" compacts the conversation and applies the switch', null, `could not run: ${s.data.compact.error}`);
             s.saveEvents("model-overflow", w);
@@ -862,7 +818,7 @@ export const llmScenarios = [
           else if (afterTurn.r?.status === "confirmation_required") await switchTo(session, "cancel the open question", { modelId: target.id, compactionDecision: "cancel" });
         }
 
-        // 8. decision "compact" on the live session: compaction, then the switch, then one small turn
+        // 7. decision "compact" on the live session: compaction, then the switch, then one small turn
         const mark = w.mark();
         const tokensBefore = tokensNow();
         const guess = "compact"; // the two values the CLI's model picker sends are "compact" and "cancel" (CLI 1.0.118)
@@ -909,7 +865,6 @@ export const llmScenarios = [
         const left = (await client.listSessions().catch(() => [])).filter((m) => G.sessions.has(m.sessionId)).map((m) => m.sessionId);
         result.stillListed = left;
         s.data.result = result;
-        s.data.acpSessionDeleted = G.acp?.sessionId ? !sessionFiles(G.acp.sessionId).exists : null;
         s.check("deleteSession removes the session from disk and from the list", result.failed.length === 0 && result.leftOnDisk.length === 0 && left.length === 0, `${result.deleted} of ${G.sessions.size} deleted; left on disk: ${result.leftOnDisk.length}; still listed: ${left.length}`);
         // what the SDK could not remove is removed the way the app does it today, so the probe leaves nothing behind
         for (const id of result.leftOnDisk) rmrf(path.join(G.copilotHome, "session-state", id));

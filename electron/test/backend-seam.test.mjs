@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const main = readFileSync(path.join(ROOT, "main.mjs"), "utf8");
 
+// the writers of Copilot's files and the ACP tier helpers that history.mjs and context-tier.mjs had until task 3.33
+// deleted them with the ACP backend: the guard keeps their names out of main.mjs, should one come back
 const HISTORY_WRITERS = ["forkSession", "truncateSession", "deleteSession", "purgeDeleted", "forgetInStore"];
 const TIER_ACP_ONLY = ["tierArgs", "nativeContextOption", "nativeValueFor", "nativeTierOf", "followedTier"];
 
@@ -139,7 +141,10 @@ test("the guard leaves alone what main.mjs may do", () => {
 // start. main.mjs cannot be loaded in a test, so this reads its text: every refusal with that message asks turnRunning.
 test("every 'wait until Copilot finishes' refusal of main.mjs also reads the handle's busy", () => {
   assert.match(main, /const turnRunning = \(entry\) => Boolean\(entry\?\.prompting \|\| entry\?\.handle\?\.busy\);/);
-  const refusals = main.split(/\r?\n/).filter((l) => l.includes('"Wait until Copilot finishes this turn."'));
-  assert.equal(refusals.length, 3);
-  for (const l of refusals) assert.match(l, /if \(turnRunning\(/, l.trim());
+  // the words come from busyText (a compaction for a model switch has its own, task 4.1), and only from there
+  const lines = main.split(/\r?\n/);
+  assert.deepEqual(lines.filter((l) => l.includes('"Wait until Copilot finishes this turn."')).map((l) => l.trim().slice(0, 22)), ["const busyText = (entr"]);
+  const refusals = lines.filter((l) => l.includes("busyText(entry)") && !l.startsWith("const busyText"));
+  assert.equal(refusals.length, 4);
+  for (const l of refusals) assert.match(l, /if \(turnRunning\(entry\)\) (return busyText\(entry\);|throw new Error\(busyText\(entry\)\);)/, l.trim());
 });

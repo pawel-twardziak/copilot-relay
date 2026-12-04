@@ -60,6 +60,12 @@ test("the corner badges: held by kind and the cards that wait for an answer", ()
   assert.match(T.cornerOf(n)[0].title, /2 from sub-sessions, 1 from the parent/);
   assert.match(T.cornerOf(n)[1].title, /a permission question$/);
   assert.deepEqual(T.cornerOf(node("q")), []);
+  // a question of the agent (design 5.1) is named as such
+  const asked = node("c", "idle", { cards: [{ kind: "question", id: "r1" }, { kind: "permission", id: "p" }] });
+  assert.deepEqual(T.cornerOf(asked).map((p) => [p.kind, p.text]), [["asks", "?2"]]);
+  assert.match(T.cornerOf(asked)[0].title, /: a question of the agent, a permission question$/);
+  // and a plan-mode exit request (design 5.2)
+  assert.match(T.cornerOf(node("c", "idle", { cards: [{ kind: "planExit", id: "x1" }] }))[0].title, /: a plan to approve$/);
 });
 
 test("timers: a model with a timed live edge or a running keeper ticks", () => {

@@ -1,7 +1,8 @@
 // The session prompt editor: the parts from Settings folded and read-only, a template select, and the session's own
 // part in a text area. One component for every place that edits an own part (the new-session dialog, the child
-// approval card, a running session's prompt). pickTemplate is pure; createPromptEditor builds DOM with the app's h,
-// openPromptDialog fills the static #prompt-dialog.
+// approval card, a running session's prompt). pickTemplate and the Setup dialog's words and outcome (setupSaving,
+// setupOutcome) are pure; createPromptEditor builds DOM with the app's h, openPromptDialog fills the static
+// #prompt-dialog.
 // Loaded as a classic <script> (sets globalThis.PromptEditor) and via require() in tests.
 (function () {
   "use strict";
@@ -11,7 +12,7 @@
 
   /** The hint under a command field; on Windows (platform "win32") it also names the quoting rule. */
   function commandHint(platform) {
-    const hint = "Empty: the command from Settings. May carry arguments; the app adds --acp --stdio at the end.";
+    const hint = "Empty: the command from Settings. May carry arguments; the app adds --headless --no-auto-update --port 0 at the end.";
     return platform === "win32" ? `${hint} ${WINDOWS_QUOTES}` : hint;
   }
 
@@ -20,6 +21,44 @@
   function pickTemplate(state, template) {
     if (!state.text.trim() || state.text === state.lastTemplateText) return { text: template.text, lastTemplateText: template.text };
     return { ask: true };
+  }
+
+  // The Setup dialog of a running session: its own part and its Copilot command (design 4.5 of the ACP to SDK
+  // migration). A new prompt reaches the running Copilot at once; a new command restarts the session's Copilot in
+  // main, and the view keeps what it shows.
+  const SETUP_OK = "Save";
+  const SETUP_NOTE = "A new prompt applies at once. A new command restarts this session's Copilot; the conversation stays.";
+  const SETUP_LIVE = "Session prompt changed (no restart needed).";
+  const SETUP_RESTARTED = "Copilot restarted with the new setup. The conversation stays.";
+
+  /** The status line while a Setup save runs: it names a restart only for a new command. `stored`: the session's
+   *  command as main stored it ("" = Settings); `typed`: the command field (main trims it, as here). */
+  function setupSaving(stored, typed) {
+    return String(typed ?? "").trim() !== String(stored ?? "") ? "Restarting this session's Copilot with the new command…" : "Saving the setup…";
+  }
+
+  /**
+   * What a view does with main's answer to a Setup save (sessions:setPrompt). `dead`: the view had no Copilot when it
+   * saved (a Setup there starts it again). One of:
+   *   { refused }                         the dialog stays open and says why; nothing changed
+   *   { rebuild: true }                   the view is built again from the session's history: main had nothing open
+   *                                       to keep (a dead view; unchanged values reopen one too: the cause may have
+   *                                       been fixed elsewhere, in Settings)
+   *   { moved: true, configOptions, status }  main restarted the session's Copilot and it runs: the view stays as
+   *                                       it is, its header takes these options (null: it keeps its own)
+   *   { dead }                            main restarted it and could not open it again: the view stays, dead, with
+   *                                       this line (the new setup is saved)
+   *   { status }                          nothing was closed (unchanged, or the prompt applied live); null keeps
+   *                                       the status line
+   */
+  function setupOutcome(res, { dead = false } = {}) {
+    if (res?.refused) return { refused: String(res.refused) };
+    if (res?.reopen || (res?.unchanged && dead)) return { rebuild: true };
+    if (res?.moved) return { moved: true, configOptions: Array.isArray(res.configOptions) ? res.configOptions : null, status: SETUP_RESTARTED };
+    if (typeof res?.closed === "string") {
+      return { dead: `Could not resume this session with the new setup: ${res.closed}\nThe setup is saved. Change it in Setup, or click the session in the list to resume it again.` };
+    }
+    return { status: res?.applied ? SETUP_LIVE : null };
   }
 
   /** A folded, read-only part from Settings. h: the app's DOM helper. */
@@ -225,7 +264,7 @@
     });
   }
 
-  const PromptEditor = { pickTemplate, createPromptEditor, openPromptDialog, commandHint, WINDOWS_QUOTES };
+  const PromptEditor = { pickTemplate, createPromptEditor, openPromptDialog, commandHint, WINDOWS_QUOTES, SETUP_OK, SETUP_NOTE, setupSaving, setupOutcome };
   globalThis.PromptEditor = PromptEditor;
   if (typeof module !== "undefined") module.exports = PromptEditor;
 })();

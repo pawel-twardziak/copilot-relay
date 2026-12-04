@@ -43,13 +43,13 @@ test("forget removes cli: links, ignores non-cli keys, fires onChange", () => {
   const { routes, store, delegation } = setup();
   let changes = 0;
   delegation.onChange(() => changes++);
-  delegation.link("acp:x", "cli:parent");
-  assert.equal(routes["POST /api/links/forget"]({ keys: ["acp:x", "cli:child"] }).status, 204);
+  delegation.link("broker:x", "cli:parent");
+  assert.equal(routes["POST /api/links/forget"]({ keys: ["broker:x", "cli:child"] }).status, 204);
   assert.equal(store.linkOf("cli:child") ?? null, null);
-  assert.equal(store.parentOf("acp:x"), "cli:parent", "non-cli link survives forget");
+  assert.equal(store.parentOf("broker:x"), "cli:parent", "non-cli link survives forget");
   assert.ok(changes >= 1);
-  assert.equal(routes["POST /api/links/missing"]({ keys: ["acp:x"] }).status, 204);
-  assert.equal(store.parentOf("acp:x"), "cli:parent", "non-cli link survives missing");
+  assert.equal(routes["POST /api/links/missing"]({ keys: ["broker:x"] }).status, 204);
+  assert.equal(store.parentOf("broker:x"), "cli:parent", "non-cli link survives missing");
 });
 
 test("keys must be an array of strings", () => {
@@ -110,10 +110,10 @@ test("missing logs what it forgot; forget does not", () => {
   const { routes, logs } = setup();
   routes["POST /api/links/forget"]({ keys: [] });
   assert.deepEqual(logs, []);
-  routes["POST /api/links/missing"]({ keys: ["cli:child", "acp:x"] });
+  routes["POST /api/links/missing"]({ keys: ["cli:child", "broker:x"] });
   assert.equal(logs.length, 1);
   assert.match(logs[0], /cli:child/);
-  assert.doesNotMatch(logs[0], /acp:x/);
+  assert.doesNotMatch(logs[0], /broker:x/);
 });
 
 test("the client's answerReopen throws on a refused answer (with its status) and on an unreachable broker", async () => {

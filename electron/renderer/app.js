@@ -4,8 +4,7 @@
 // `api` is the global exposed by preload.cjs (window.api)
 const $ = (sel, el = document) => el.querySelector(sel);
 
-// under the prompt editor of a running session, and under the prompt fields of Settings
-const RESTART_NOTE = "Saving restarts this session's Copilot. The history stays.";
+// under the prompt fields of Settings (a running session's Setup dialog has its own: PromptEditor.SETUP_NOTE)
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
 const decodeURIComponentSafe = (x) => {
@@ -157,17 +156,15 @@ function bubble(cls, text, from) {
 }
 
 marked.use({ gfm: true, breaks: false });
-// Markdown images never become <img>: a local src must be read by the main process (see images:load), and every
-// image gets the same thumbnail + viewer. The placeholder is replaced by a thumbnail when the reply is finished.
-const attr = (x) => String(x ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-marked.use({ renderer: { image: ({ href, text }) => `<span class="img-ref" data-src="${attr(href)}" data-alt="${attr(text)}"></span>` } });
-// DOMPurify's default URI rules, plus file: for <a href> only. Links are opened by the main process on click, which
-// refuses network paths. An <img src="file://host/..."> would be fetched on render (on Windows an SMB connection that
-// leaks the NTLM hash), so file: stays forbidden everywhere else (and the CSP has no 'self' for images).
-DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-  if (node.nodeName === "A" && data.attrName === "href" && /^file:/i.test(data.attrValue)) data.forceKeepAttr = true;
-});
-const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), { ADD_ATTR: ["target"], ...options });
+// Markdown images never become <img> (model-html.js imageRef): the placeholder is replaced by a thumbnail when the
+// reply is finished. A task list's checkbox is a ☐ or ☑, not a form control.
+marked.use({ renderer: { image: ModelHtml.imageRef, checkbox: ModelHtml.checkbox } });
+// DOMPurify's default URI rules, plus file: for <a href> only (an <img src="file://host/..."> stays forbidden: an SMB
+// fetch on Windows); a class or a data attribute only where Markdown needs it (model-html.js attributeHook)
+DOMPurify.addHook("uponSanitizeAttribute", ModelHtml.attributeHook);
+// Every md() renders Markdown the app did not write (replies, plans, run details, files): what DOMPurify keeps by
+// default that could restyle the window, pose as its controls or fetch on render is forbidden (model-html.js).
+const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), ModelHtml.purifyOptions(options));
 // the DOM helpers schedules.js builds its page with (it loads before this file, so it reads them at call time)
 globalThis.AppUi = { h, md, copyBtn };
 
@@ -265,7 +262,7 @@ function ago(iso) {
 // ---------------------------------------------------------------------------
 // state
 
-let sessions = []; // from session/list: { sessionId, cwd, title, updatedAt } plus lastActivityAt (main)
+let sessions = []; // from Copilot's session list: { sessionId, cwd, title, updatedAt } plus lastActivityAt (main)
 let links = []; // the broker's sub-session links (api.getLinks / api.onLinks), keys "cli:<sessionId>"
 let tree = SessionTree.index(links); // parent/child index over `links` (bare session ids)
 let heldByKey = {}; // the broker's count of held messages per key "cli:<sessionId>" (for sessions not open here)
@@ -289,6 +286,10 @@ const HOLD_TITLES = {
 const views = new Map(); // sessionId -> SessionView
 let activeId = null;
 let queueMidTurn = false; // setting: deliver queued messages while a turn runs
+// setting: a message you type during a turn goes to Copilot's own queue at once (MessageQueue.canSteer); only where the
+// backend has that queue (steerAvailable: the SDK path), off by default
+let steerMidTurn = false;
+let steerAvailable = false;
 let activityPanel = "off"; // setting: where activity group details open (off | subagents | all)
 /** Text of a replayed user message as the user sees it: a queued message comes back wrapped, the app's continue
  *  prompt as its label, a prompt with the reply fallback's note without it. */
@@ -310,6 +311,8 @@ api
   .getSettings()
   .then((s) => {
     queueMidTurn = s.queueMidTurn === true;
+    steerAvailable = s.steerAvailable === true;
+    steerMidTurn = s.steerMidTurn === true && steerAvailable;
     activityPanel = s.activityPanel ?? "off";
     for (const v of views.values()) v.settingChanged(); // views opened before the settings arrived
   })
@@ -385,7 +388,7 @@ class SessionView {
 
     this.titleEl = h("b", { class: "renamable", onclick: () => this.renameSession() });
     this.selects = h("span", { class: "selects" });
-    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (saving restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
+    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (a new command restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
     this.relayChip = h("button", { class: "relay-chip", hidden: true, onclick: () => this.renameRelay() });
     this.usageFill = h("span", { class: "fill" });
     this.usageLabel = h("span", { class: "label" }, "context: —");
@@ -405,6 +408,36 @@ class SessionView {
     } });
     this.keeperLabel = h("label", { class: "keeper-switch-label", title: "Keep this session's prompt cache warm, then compact it, while it is idle" }, this.keeperSwitch, " Keep cache");
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
+    // the session's MCP servers (mcp_servers_update, SDK only): "MCP 4/5" beside the selects, a click lists them
+    this.mcpServers = [];
+    this.mcpReloading = false;
+    this.mcpChip = h("button", { class: "mcp-chip", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => this.toggleMcp() });
+    this.mcpRows = h("div", { class: "mcp-rows" });
+    this.mcpReloadBtn = h("button", { title: "Start or connect every MCP server of this session again", onclick: () => this.reloadMcp() }, "Reload");
+    // tabindex -1: the list takes the focus when it opens, and a click on its text keeps the focus inside it
+    this.mcpPop = h(
+      "div",
+      { class: "mcp-pop", role: "dialog", "aria-label": "MCP servers", tabindex: "-1", hidden: true },
+      h("div", { class: "mcp-pop-head" }, h("span", { class: "title" }, "MCP servers"), this.mcpReloadBtn),
+      this.mcpRows,
+    );
+    // hidden with no server: no empty slot in the header
+    this.mcpBox = h("div", { class: "mcp", hidden: true }, this.mcpChip, this.mcpPop);
+    this.mcpPop.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation(); // Esc here does not also stop the turn
+      this.toggleMcp(false);
+      this.mcpChip.focus();
+    });
+    // the focus leaving the list and its chip (Tab, a click elsewhere that takes focus) closes it, as the ⋯ menu's does
+    this.mcpPop.addEventListener("focusout", (e) => {
+      if (!this.mcpPop.hidden && e.relatedTarget && !this.mcpPop.contains(e.relatedTarget) && e.relatedTarget !== this.mcpChip) this.toggleMcp(false);
+    });
+    this.onMcpOutside = (e) => {
+      if (!this.mcpPop.contains(e.target) && !this.mcpChip.contains(e.target)) this.toggleMcp(false);
+    };
+    this.onMcpResize = () => this.placeMcp(); // while the list is open: it stays inside the window
     this.log = h("div", { class: "log" });
     // the activity panel beside the log: in a panel mode it holds the bodies of groups (place), each in an entry
     this.panelBody = h("div", { class: "panel-body" }); // the panel's scroller, zoomed with the chat
@@ -465,7 +498,7 @@ class SessionView {
       "Close all sub-sessions",
     );
     this.relationsEl = h("div", { class: "relations", hidden: true });
-    this.agentOption = undefined; // latest ACP "agent" config option
+    this.agentOption = undefined; // latest "agent" config option
     this.agentPicker = h("select", { class: "agent-picker", hidden: true });
     this.agentPicker.addEventListener("change", () => this.chooseAgent(this.agentPicker.value));
     this.commands = []; // Copilot's availableCommands
@@ -541,6 +574,7 @@ class SessionView {
         this.relayChip,
         this.usageChip,
         this.keeperChip,
+        this.mcpBox,
         this.selects,
         h(
           "div",
@@ -637,13 +671,17 @@ class SessionView {
     this.images ??= new Map();
     if (!this.images.has(src)) {
       const name = decodeURIComponentSafe(String(src).split(/[\\/]/).pop().replace(/[?#].*$/, "")) || "image";
-      const remote = /^https:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp)[;,]/i.test(src);
-      this.images.set(src, remote ? Promise.resolve({ dataUrl: src, name }) : api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
+      // a data: image is shown as it is; a web image is never fetched by the window (a reply's or a plan's image URL
+      // could carry data out, and the CSP allows data: images only): it opens in the browser on a click
+      const kind = UiState.imageSource(src);
+      const loaded = kind === "inline" ? Promise.resolve({ dataUrl: src, name }) : kind === "web" ? Promise.resolve({ web: true, name }) : null;
+      this.images.set(src, loaded ?? api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
     }
     return this.images.get(src);
   }
 
-  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip or an "unavailable" note. */
+  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip, an "open in the browser"
+   *  chip (a web image) or an "unavailable" note. */
   thumb(src, alt = "") {
     const slot = h("span", { class: "thumb-slot" });
     const show = (r) => {
@@ -660,6 +698,11 @@ class SessionView {
             .catch((e) => ({ problem: e.message, name: r.name }))
             .then(show);
         };
+        slot.replaceChildren(chip);
+      } else if (r.web) {
+        // the user's click opens it in the browser, which shows the address first; the window itself never loads it
+        const chip = h("button", { class: "img-chip", title: `${src}\nAn image on the web: the app does not load it. Click to open it in your browser.` }, `🖼 Open ${r.name} in the browser`);
+        chip.onclick = () => this.openLink(src.trim()); // imageSource read it trimmed; main's link test does not trim
         slot.replaceChildren(chip);
       } else slot.replaceChildren(h("span", { class: "img-chip off", title: r.problem ?? "" }, `🖼 ${r.name} unavailable`));
     };
@@ -1080,11 +1123,17 @@ class SessionView {
     return c.contains("group") && el._anchored !== false;
   }
 
-  /** Un-number a turn that Copilot did not record (a CLI command such as /context): strip its actions. */
-  dropTurn(userEl) {
-    if (userEl._turn !== this.turn) return;
-    for (const el of [userEl, this.turnReplyEl]) {
-      if (!el) continue;
+  /** Un-number a turn that Copilot did not record (a CLI command such as /context, a message Copilot never took): strip
+   *  its actions (ViewCut.dropTurn says what changes). The later bubbles' ordinals move down by one, so that they
+   *  keep naming their own messages of the history, and the view counts on from the latest turn left.
+   *  replyToPrevious: the output after the message is the turn before's (Copilot never took the message, task 4.7):
+   *  its first block becomes that turn's reply when it has none yet. */
+  dropTurn(userEl, { replyToPrevious = false } = {}) {
+    const children = [...this.log.children];
+    const index = children.indexOf(userEl);
+    const plan = index === -1 ? null : ViewCut.dropTurn(children.map((el) => ({ kind: el._kind, turn: el._turn })), index, { replyToPrevious });
+    if (!plan) return;
+    for (const el of plan.strip.map((k) => children[k])) {
       for (const bar of el.querySelectorAll(".acts")) {
         if (bar.tagName === "DIV") {
           const copy = [...bar.children].find((c) => c.classList.contains("copy"));
@@ -1095,9 +1144,17 @@ class SessionView {
       delete el._turn;
       delete el._kind;
     }
-    this.turn--;
-    this.turnReplied = true;
-    this.turnReplyEl = null;
+    if (plan.toPrevious !== -1) {
+      // its actions stay; they now name the turn before (historyAction reads _turn and _matchText when clicked)
+      const prev = children[plan.prev];
+      Object.assign(children[plan.toPrevious], { _turn: prev._turn, _matchText: prev._matchText ?? (() => "") });
+    }
+    for (const k of plan.renumber) children[k]._turn--;
+    const { marks } = plan;
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (children[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : children[marks.reply];
+    this.turnReplied = marks.reply !== -1;
   }
 
   /** "Fork" / "Delete" buttons next to the element's Copy button (in a tool card: in its summary line). */
@@ -1228,7 +1285,7 @@ class SessionView {
     const release = () => {
       if (this.historyOp !== op) return;
       this.historyOp = false;
-      // relay messages held by an edit or by this operation; a delete moved them to the rebuilt view instead
+      // relay messages held by an edit or by this operation; a delete that reloaded the view moved them to the new one
       if (views.get(this.sessionId) === this && !this.busy) this.pump();
     };
     try {
@@ -1278,24 +1335,135 @@ class SessionView {
           : "Delete this reply?"
         : `Delete this message${n > 1 ? ` and the ${n - 1} later message${n === 2 ? "" : "s"}` : ""}?`) +
         "\n\n" +
-        "This cannot be undone in the app (a backup is kept as events.jsonl.bak). Files changed by the agent are not reverted. " +
+        "This cannot be undone. Files changed by the agent are not reverted. " +
         "Don't use this while the session is open in a terminal Copilot CLI.",
     );
     if (!ok || this.busy || this.dead) return;
     const { sessionId } = this;
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
     this.setBusy(true);
     this.statusEl.textContent = "Deleting…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, target); // main closes the session first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });
     } catch (e) {
       failure = e;
       // it may have failed before or after main closed the session: close it for sure, the reopen replays it
       await api.closeSession(sessionId).catch(() => {});
     }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the view stays as it is
+      this.setBusy(false);
+      this.error(`Could not delete: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut
+      if (span && !this.dead) {
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.setBusy(false);
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
+    }
     // rebuild the view from the replay (not closeView: the session is already closed)
     // a failed cut leaves the history as it was: a task waiting to be continued still waits
     await reopenView(this, failure && `Could not delete: ${failure.message}`, { keepFollowUp: !!failure });
+  }
+
+  /** The log's elements a cut at `target` removes (ViewCut.cutStart), taken before the history is cut: what arrives
+   *  meanwhile stays, and so do the cards still waiting for an answer that main still waits for (permission, reopen and
+   *  link: the broker asks those again whatever the history holds). A delegation request's card goes with its turn:
+   *  main drops the request with the cut (cutRequests). null when the view has no such message: it is then reloaded
+   *  after the cut. */
+  cutSpan(target) {
+    const children = [...this.log.children];
+    const from = ViewCut.cutStart(children.map((el) => ({ kind: el._kind, turn: el._turn })), target);
+    if (from === -1) return null;
+    const span = children.slice(from).filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");
+    if (span.includes(this.planEl)) this.planEl = null; // a plan shown meanwhile goes into a block of its own
+    return span;
+  }
+
+  /** The delegation requests whose cards are in `span` (cutSpan) and not answered yet: a cut in place drops the open
+   *  ones in main, and marks one whose Approve is still starting the child, so that a failed start ends it. */
+  cutRequests(span) {
+    return (span ?? []).filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);
+  }
+
+  /**
+   * The history was cut and the session stayed open (the SDK, task 4.3): the elements of `span` (cutSpan) leave the
+   * log, which keeps its scroll position, and what tracks them or counts turns follows the cut, as a reload of the
+   * view would have it. `plan`: the to-do rows after the cut (null: not read), shown at the end when they differ from
+   * the last plan the view keeps.
+   */
+  cutInPlace(span, plan, dropped = []) {
+    this.flush();
+    const top = this.log.scrollTop;
+    // an open card goes only when main dropped its request (`dropped`, its ids): otherwise main still waits for it
+    const gone = new Set(dropped);
+    const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));
+    const groups = new Set([...removed].filter((el) => el._info));
+    const names = []; // of the delegation requests main dropped with the cut (cutRequests)
+    for (const el of removed) {
+      if (this.openCards.has(el)) {
+        this.closeCard(el);
+        names.push(el._pending?.name ?? "");
+      }
+      if (groups.has(el)) this.removeGroup(el); // and its entry in the panel
+      else el.remove();
+    }
+    // a date line goes when the cut took every message of its day (none with a time follows it)
+    let timedAfter = false;
+    for (const el of [...this.log.children].reverse()) {
+      if (el.classList.contains("day-sep")) {
+        if (!timedAfter) el.remove();
+      } else if (el._time != null) timedAfter = true;
+    }
+    // what the removed elements were tracked by
+    const goneTools = [];
+    for (const [id, t] of this.tools) {
+      if (!groups.has(t.group) && !removed.has(t.el)) continue;
+      this.tools.delete(id);
+      goneTools.push(id);
+    }
+    const goneGroups = [];
+    for (const [id, g] of this.groupEls) {
+      if (!groups.has(g)) continue;
+      this.groupEls.delete(id);
+      goneGroups.push(id);
+    }
+    this.activity.forget({ groups: goneGroups, tools: goneTools });
+    this.runs.drop((r) => removed.has(r.el));
+    if (this.planEl && !this.planEl.isConnected) this.planEl = null;
+    if (this.recallEl && removed.has(this.recallEl)) {
+      // the recalled message is gone: the box gets back what was typed before recalling it
+      this.setRecalled(null);
+      this.input.value = this.draft;
+      this.draft = "";
+      this.autosize();
+    }
+    // the turn marks count on from the last message kept (markTurn)
+    const kept = [...this.log.children];
+    const marks = ViewCut.turnAfterCut(kept.map((el) => ({ kind: el._kind, turn: el._turn })));
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (kept[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : kept[marks.reply];
+    this.turnReplied = marks.reply !== -1;
+    // as after a reload: a task waiting to be continued may be gone with the cut, main ended the reply fallback's
+    // chain and dropped the forwards waiting for approval (their replies may be gone)
+    this.followUp.drop();
+    this.fbSeq = null;
+    this.forwards = [];
+    this.renderForwards();
+    this.refreshBg();
+    for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
+    this.log.scrollTop = top; // where it was, or the end of a log that is shorter now
+    const shown = kept.findLast((el) => el.classList.contains("plan"))?._entries ?? null;
+    if (ViewCut.showPlan(shown, plan)) this.plan(plan);
+    if (!this.log.childElementCount) this.system("No messages yet.");
+    scheduleRefresh(); // the list's last activity is the cut history's
   }
 
   system(text) {
@@ -1329,7 +1497,8 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
+    this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
+    // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     renderList();
@@ -1347,9 +1516,9 @@ class SessionView {
     return this.queue.length + this.held.filter((item) => item.typed).length;
   }
 
-  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on). */
+  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on), or send it to Copilot's own queue (the steering setting, while a prompt of this view runs). */
   sendsWhileBusy() {
-    return queueMidTurn || this.holdsTyped();
+    return queueMidTurn || this.holdsTyped() || (steerMidTurn && this.prompting);
   }
 
   /** Your own message typed during a turn waits in the "user" list (switch on). */
@@ -1659,8 +1828,12 @@ class SessionView {
     // set by the broker for messages typed by a person in the relay GUI; a broker older than this app doesn't send it,
     // then the reserved-for-people name decides. It only re-opens the relay budget: relay text never attaches files.
     const human = m.human ?? m.from === "user";
+    // a slash command a person typed in the relay page waits for the end of the turn, as a typed one does: main runs
+    // it through commands.invoke (source human), which interrupts nothing, so a mid-turn delivery would leave the
+    // running task marked interrupted and its "continue" sent for nothing
+    const command = human && SlashCommands.isCommandPrompt(String(m.prompt ?? ""));
     // fromKey: the sender's peer key, where the reply fallback forwards the answer (none for the broker's own notices)
-    this.enqueue({ kind: "relay", text: m.text, prompt: m.prompt, from: m.from, fromKey: m.fromKey ?? null, human, fromCwd: m.fromCwd ?? null, deliveryId: m.deliveryId, command: false });
+    this.enqueue({ kind: "relay", text: m.text, prompt: m.prompt, from: m.from, fromKey: m.fromKey ?? null, human, fromCwd: m.fromCwd ?? null, deliveryId: m.deliveryId, command });
   }
 
   /** End of a turn: the head item starts a new one; while an interrupted task waits it goes as an answer prompt
@@ -1702,10 +1875,10 @@ class SessionView {
     for (const toolCallId of dropped) this.applyTool({ sessionUpdate: "tool_call_update", toolCallId, status: "interrupted" });
     // its permission question is gone with it (a card without a tool id was asked before the switch too); main still
     // holds the request open, so it is answered as cancelled. A subagent's question is not: the interruption is the
-    // main agent's, the subagent may still be waiting for the answer.
+    // main agent's, the subagent may still be waiting for the answer. A question card cancels its question itself.
     for (const card of [...this.openCards]) {
       if (!card._dismiss || card._agentId || (card._toolCallId != null && !dropped.has(card._toolCallId))) continue;
-      api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
+      if (card._pending?.kind === "permission") api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
       card._dismiss("→ interrupted");
     }
     delivery?.returned(); // its prompt has really started
@@ -2174,8 +2347,8 @@ class SessionView {
     const text = u.content?.type === "text" ? u.content.text : "";
     switch (u.sessionUpdate) {
       case "user_message_chunk":
-        // our own prompt is already shown; only replayed history (session/load) is rendered
-        if (!this.prompting) this.stream("user", text);
+        // our own prompt is already shown; only replayed history (an opened session's) is rendered
+        if (!this.prompting) this.stream("user", text, u.messageId);
         break;
       case "agent_message_chunk": {
         // the switch point of a mid-turn send is not shown (a Stop of yours still shows whatever Copilot sends)
@@ -2211,6 +2384,9 @@ class SessionView {
       case "available_commands_update":
         this.setCommands(u.availableCommands ?? []);
         break;
+      case "mcp_servers_update":
+        this.setMcp(u.servers ?? []);
+        break;
       default:
         break; // current_mode_update, usage_update…
     }
@@ -2223,7 +2399,10 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, inFlight: this.chain.inFlight(), head: this.queue[0] };
+    // a question or a plan-mode exit request waits for its answer (design 5.1, 5.2). A subagent's card kept from an
+    // earlier turn does not hold this turn's queue (a card without an owner counts as the main agent's: backlog B3)
+    const asking = [...this.openCards].some((c) => (c._pending?.kind === "question" || c._pending?.kind === "planExit") && !c._agentId);
+    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
 
@@ -2308,6 +2487,7 @@ class SessionView {
     if (this.planEl?.isConnected && !after) this.planEl.replaceChildren(h("b", {}, "Plan"), list);
     else this.planEl = this.append(h("div", { class: "plan" }, h("b", {}, "Plan"), list));
     this.planEl._md = asMd;
+    this.planEl._entries = entries; // what it shows: a cut in place compares the rows after it (cutInPlace)
   }
 
   permission({ reqId, toolCall, options }) {
@@ -2352,12 +2532,248 @@ class SessionView {
         ),
       ),
     );
+    // "Deny with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
+    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices. Every
+    // label uses the reject option's own name, so the card says one word for the one decision.
+    const why = ToolCalls.rejectWithFeedback(options, "");
+    const askWhy = () => {
+      const choices = [...opts.children]; // the buttons, for Back
+      const input = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "Why? Copilot reads this. Enter sends, Esc goes back", "aria-label": "Why the tool call is rejected" });
+      let sent = false;
+      const send = async () => {
+        if (sent) return; // one answer: Enter and the button may both come
+        sent = true;
+        const answer = ToolCalls.rejectWithFeedback(options, input.value);
+        await api.answerPermission(this.sessionId, reqId, answer.optionId, answer.feedback).catch((e) => this.error(e.message));
+        card.classList.add("done");
+        opts.replaceChildren(h("span", {}, `→ ${answer.label}`));
+        this.closeCard(card);
+      };
+      const back = () => {
+        opts.replaceChildren(...choices);
+        whyBtn.focus();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          send();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          back();
+        }
+      });
+      opts.replaceChildren(input, h("button", { onclick: send }, why.name), h("button", { onclick: back }, "Back"));
+      input.focus();
+    };
+    const whyBtn = why ? h("button", { class: "perm-why", onclick: askWhy }, `${why.name} with feedback…`) : null;
+    if (whyBtn) opts.append(whyBtn);
     card.append(opts);
     decoratePres(card);
     linkify(card);
     this.append(card);
     this.openCard(card);
     this.statusEl.textContent = "Waiting for your permission…";
+  }
+
+  /** A question of the agent (design 5.1): its choices as buttons, a text box when it takes words; the answer goes
+   *  back as Copilot's answer. It shares the permission card's ways out: a Stop or the end of the turn (a subagent's
+   *  question stays after a turn that was not stopped), a mid-turn switch, a dead session; one that goes unanswered
+   *  that way cancels the question. Main takes it away when Copilot no longer asks (questionDone). Model-written:
+   *  plain text only. */
+  question({ reqId, question, choices, allowFreeform, toolCall }) {
+    this.flush();
+    const q = QuestionCard.view({ question, choices, allowFreeform });
+    // focusable (not by Tab): a card without a text box takes the focus itself, never a choice a stray key would press
+    const card = h("div", { class: "perm question", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot asks: "), h("span", { class: "question-text" }, q.question)));
+    let settled = false; // answered here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      const hadFocus = card.contains(document.activeElement); // its box or a button goes: the composer takes it back
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerQuestion(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(QuestionCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "question", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (answer) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerQuestion(this.sessionId, reqId, answer);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? QuestionCard.doneLabel("ended") : QuestionCard.answeredLabel(answer));
+    };
+    const buttons = q.choices.map((c) => h("button", { class: "primary", onclick: () => send(QuestionCard.choiceAnswer(c)) }, c));
+    let box = null;
+    let input = null;
+    let sendBtn = null;
+    if (q.allowFreeform) {
+      input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
+      const submit = () => {
+        const answer = QuestionCard.textAnswer(input.value);
+        if (answer) send(answer);
+      };
+      sendBtn = h("button", { class: q.choices.length ? "" : "primary", disabled: true, onclick: submit }, "Send");
+      input.addEventListener("input", () => (sendBtn.disabled = !QuestionCard.textAnswer(input.value)));
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      box = h("div", { class: "question-free" }, input, sendBtn);
+    }
+    const opts = h("div", { class: "opts" }, buttons, box);
+    card.append(opts);
+    // Esc stops, as in the composer (the card may have the focus); in a box with words it clears them first
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      const act = QuestionCard.escapeAction({ boxText: ev.target === input ? input.value : "", composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        input.value = "";
+        sendBtn.disabled = true;
+      } else if (this.busy) this.cancel();
+    });
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks you a question…";
+    // the answer belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    // a log you scrolled up stays where it is
+    if (QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) (input ?? card).focus({ preventScroll: !this.follow });
+  }
+
+  /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  questionDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
+  }
+
+  /** A plan-mode exit request (design 5.2): the plan Copilot wants to implement, a button for each way out of plan
+   *  mode it offers, and "Keep planning with feedback…"; the decision goes back to Copilot. An approval changes the
+   *  session's mode: the Mode select follows Copilot's mode change (a config update). The card shares the question
+   *  card's ways out (a Stop, the end of the turn, a mid-turn switch, a dead session cancel the request: the plan is
+   *  kept), its focus and its Esc. The summary is plain text; the plan is Markdown, rendered as the agent's replies
+   *  are (md: sanitized). */
+  planExit({ reqId, summary, planContent, actions, recommendedAction, toolCall }) {
+    this.flush();
+    const v = PlanExitCard.view({ summary, planContent, actions, recommendedAction });
+    // focusable (not by Tab): the card takes the focus itself, never a button a stray key would press
+    const card = h("div", { class: "perm plan-exit", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot wants to leave plan mode"), v.summary.trim() ? h("div", { class: "plan-summary" }, v.summary) : null));
+    if (v.planContent.trim()) {
+      const plan = h("div", { class: "plan-md" });
+      plan.innerHTML = md(v.planContent);
+      decoratePres(plan);
+      linkify(plan, { codeOnly: true }); // marked already links plain URLs in Markdown text
+      card.append(plan);
+    }
+    let settled = false; // decided here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      const hadFocus = card.contains(document.activeElement); // its field or a button goes: the composer takes it back
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerPlanExit(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(PlanExitCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "planExit", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (decision, label) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerPlanExit(this.sessionId, reqId, decision);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? PlanExitCard.doneLabel("ended") : label);
+    };
+    const choices = v.buttons.map((b) => h("button", { class: b.recommended ? "primary" : "", title: b.title, onclick: () => send(PlanExitCard.approval(b.action), PlanExitCard.approvedLabel(b)) }, b.label));
+    // "Keep planning with feedback…" (as the permission card's "Deny with feedback…", task 4.6): the choices give way
+    // to a line for what should change, which Copilot's model reads; Enter sends it (a blank line keeps the plan
+    // without words), Back or Esc on an empty line goes back to the choices
+    let field = null;
+    const back = () => {
+      field = null;
+      opts.replaceChildren(...choices, keepBtn);
+      keepBtn.focus();
+    };
+    const askWhy = () => {
+      field = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "What should change? Copilot reads this. Enter sends, Esc goes back", "aria-label": "What should change in the plan" });
+      const submit = () => {
+        const keep = PlanExitCard.keepPlanning(field?.value);
+        send(keep.decision, keep.label);
+      };
+      field.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      opts.replaceChildren(field, h("button", { onclick: submit }, "Keep planning"), h("button", { onclick: back }, "Back"));
+      field.focus();
+    };
+    const keepBtn = h("button", { class: "perm-why", onclick: askWhy }, "Keep planning with feedback…");
+    const opts = h("div", { class: "opts" }, choices, keepBtn);
+    card.append(opts);
+    // Esc stops, as in the composer (the card may have the focus); in the feedback line it clears the words, then goes
+    // back to the choices
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat || settled) return;
+      const act = PlanExitCard.escapeAction({ feedbackOpen: Boolean(field), fieldText: field && ev.target === field ? field.value : "", composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        field.value = "";
+      } else if (act === "back") {
+        ev.stopPropagation();
+        back();
+      } else if (this.busy) this.cancel();
+    });
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks to leave plan mode…";
+    // the decision belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    // a log you scrolled up stays where it is
+    if (PlanExitCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) card.focus({ preventScroll: !this.follow });
+  }
+
+  /** Copilot no longer asks to leave plan mode with `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  planExitDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "planExit" && card._reqId === reqId) card._done?.(reason);
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
@@ -2423,8 +2839,9 @@ class SessionView {
       let result;
       try {
         const res = await api.answerDelegation(requestId, approved, own, childCommand, fields);
-        if (res?.outcome === "failed" && res.retry) {
-          // the child did not start: the request is still open in main, and so is the card
+        if (res?.outcome === "failed" && res.retry && card.isConnected) {
+          // the child did not start: the request is still open in main, and so is the card (a card a cut took away
+          // during the start is not opened again: main ended its request, delegation:answer)
           for (const c of frozen) c.disabled = false;
           // without the editor there is no command field to change: say so, as the text points at the card
           errorEl.textContent = editor ? res.text : `${res.text}\n\nThis card could not load its command field. Reject it and let the session ask again.`;
@@ -2476,6 +2893,13 @@ class SessionView {
       })
       .finally(() => (approveBtn.disabled = false));
     card._pending = { kind: "create", id: requestId, name };
+    // main dropped the request with the session's Copilot (it ended, or Setup restarted it): nothing is left to answer
+    // (the broker does not ask again, as it does for the reopen and link cards). Not _dismiss: a turn's end keeps it
+    card._gone = () => {
+      this.closeCard(card);
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, "This request is no longer open."));
+    };
     this.append(card);
     this.openCard(card);
   }
@@ -2659,9 +3083,11 @@ class SessionView {
     }
   }
 
-  /** A new context window: live when Copilot's own option takes it (main answers { configOptions }); otherwise it
-   *  needs a new Copilot process: main closes the session, the reopen replays it. */
-  async switchContext(sel, previous) {
+  /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
+   *  main closes the session and opens it again, and the reopen replays it. `live`: the select's
+   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on an open SDK
+   *  session), so the line after it speaks of no restart. */
+  async switchContext(sel, previous, live = false) {
     if (this.busy || this.dead || this.deleting) {
       sel.value = previous;
       sel._retitle?.();
@@ -2686,7 +3112,7 @@ class SessionView {
       if (res?.configOptions) {
         this.setConfig(res.configOptions);
         this.setBusy(false);
-        this.statusEl.textContent = "Context window changed (no restart needed).";
+        this.statusEl.textContent = live ? "Context window changed." : "Context window changed (no restart needed).";
         return;
       }
     } catch (e) {
@@ -2695,18 +3121,40 @@ class SessionView {
     await this.restarted(failure, "the context window");
   }
 
-  /** Main closed the session for a restart (a new context window or prompt), or failed while doing it: the reopen
-   *  replays it, with the failure as an error. */
+  /** Main closed the session for a restart (a new context window, a Setup save of a dead view), or failed while doing
+   *  it: the reopen replays it into a new view, with the failure as an error. */
   async restarted(failure, what) {
     if (failure) await api.closeSession(this.sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
-    await reopenView(this, failure && `Could not change ${what}: ${failure.message}`);
+    await reopenView(this, failure && `Could not change ${what}: ${failure.message}`, { restart: true }); // the user's restart
   }
 
-  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog; "Save and
-   *  restart" restarts Copilot with them (main closes the session, the reopen replays it). It also works on a dead
-   *  view (a broken command is repaired here): nothing is closed, the reopen starts it again. A refusal keeps the
-   *  dialog open with the text; unchanged values close it and restart nothing
-   *  (on a dead view they reopen it: the cause may have been fixed elsewhere, in Settings). */
+  /** Main restarted the session's Copilot for a new setup and it runs again (design 4.5): this view stays as it is,
+   *  with its messages, scroll position, to-do rows and meter, and nothing is replayed into it. What belonged to the
+   *  old connection ends here: its permission questions, its sub-agents, the delegation requests main dropped (the
+   *  broker asks the reopen and link cards again, with the ids the view knows). The header takes the new handle's
+   *  options; main's keeper starts afresh, so it hears again whether the queue or the box holds text. A view marked
+   *  dead meanwhile (its Copilot ended during the save) is alive again. */
+  moved(configOptions) {
+    if (this.dead) {
+      this.dead = false;
+      this.renderHeld(); // Approve and Send come back
+      this.renderForwards();
+    }
+    this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.();
+    this.settleGroups();
+    this.setConfig(configOptions);
+    this.keeperHeldSent = null;
+    this.reportKeeperHeld();
+  }
+
+  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog (design 4.5).
+   *  A new prompt reaches the running Copilot at once; a new command (or a prompt it could not take) restarts the
+   *  session's Copilot in main, and this view stays as it is (moved); when the restart cannot open the session again,
+   *  the view stays, dead, with the reason. It also works on a dead view (a broken command is repaired here): nothing
+   *  is closed, the view is built again from the history and the session started. A refusal keeps the dialog open
+   *  with the text; unchanged values close it and restart nothing (on a dead view they reopen it: the cause may have
+   *  been fixed elsewhere, in Settings). */
   async editPrompt() {
     if (this.busy || this.deleting || $("#prompt-dialog").open) return;
     let p, s;
@@ -2724,29 +3172,35 @@ class SessionView {
       command: { value: p.command, settings: p.settingsCommand, platform: s.platform },
       h,
     });
-    let restart = false;
+    let rebuild = false;
     let failure = null;
     const onOk = async (own, command) => {
       if (this.deleting || views.get(this.sessionId) !== this) return "This session is no longer open here. Open its setup again.";
       if (this.busy) return "Wait until Copilot finishes this turn.";
       const dead = this.dead; // a dead view has no Copilot to close and no turn to hold off
       if (!dead) {
-        this.setBusy(true); // nothing starts a turn while main closes the session
-        this.statusEl.textContent = "Restarting Copilot with the new setup…";
+        this.setBusy(true); // nothing starts a turn while main saves, and restarts the session for a new command
+        this.statusEl.textContent = PromptEditor.setupSaving(p.command, command);
       }
+      let res;
       try {
-        const res = await api.setPrompt(this.sessionId, own, command);
-        if (res?.reopen || (res?.unchanged && dead)) return void (restart = true); // a dead view reopens even unchanged
-        if (!dead) this.setBusy(false); // refused or unchanged: nothing was closed
-        return res?.refused || undefined;
+        res = await api.setPrompt(this.sessionId, own, command);
       } catch (e) {
-        failure = e; // main may have closed it: the reopen below shows the failure
-        restart = true;
+        failure = e; // main may have closed it: the view is built again below, with the failure
+        rebuild = true;
+        return;
       }
+      const next = PromptEditor.setupOutcome(res, { dead });
+      if (next.rebuild) return void (rebuild = true);
+      if (next.dead) return void this.goDead(next.dead);
+      if (next.moved) this.moved(next.configOptions);
+      if (!dead || next.moved) this.setBusy(false); // refused, unchanged, applied live, or running again
+      if (next.status) this.statusEl.textContent = next.status;
+      return next.refused;
     };
     const title = `Setup: ${this.titleEl.textContent || this.cwd}`;
-    await PromptEditor.openPromptDialog({ title, okLabel: "Save and restart", note: RESTART_NOTE, editor, onOk });
-    if (restart) await this.restarted(failure, "the setup");
+    await PromptEditor.openPromptDialog({ title, okLabel: PromptEditor.SETUP_OK, note: PromptEditor.SETUP_NOTE, editor, onOk });
+    if (rebuild) await this.restarted(failure, "the setup");
   }
 
   setConfig(configOptions) {
@@ -2774,11 +3228,17 @@ class SessionView {
           sel._retitle();
           sel.addEventListener("change", async () => {
             sel._retitle();
-            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue);
+            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue, c._meta?.liveSwitch === true);
             try {
               const requested = sel.value;
               const busy = this.busy;
               const updated = await api.setConfig(this.sessionId, c.id, requested);
+              // Copilot asks to confirm the switch (the SDK path, task 4.1): the options as they are (the Model select
+              // shows the old model), then the dialog; its answer says what changed
+              if (updated?.confirm) {
+                this.setConfig(updated.configOptions);
+                return this.confirmModelSwitch(updated.confirm);
+              }
               if (updated) this.setConfig(updated);
               // Copilot may answer without applying it (a model the context does not fit): say so, the select went back
               const notApplied = SlashCommands.configNotApplied({ option: c, requested, updated, busy });
@@ -2792,6 +3252,56 @@ class SessionView {
           return sel;
         }),
     );
+  }
+
+  /**
+   * A model switch Copilot asks to confirm (task 4.1, model-switch.js): the dialog, then its answer through main
+   * (sessions:confirmModelSwitch). The Model select shows the old model until an answer applied; it goes back on a
+   * cancel or a refusal. Esc and a closed view answer "cancel" (a dead view's handle answered it at its close). A
+   * compaction takes a while: the view is busy meanwhile, and Stop ends the wait (not the compaction).
+   */
+  async confirmModelSwitch(confirm) {
+    const dlg = $("#model-switch");
+    if (dlg.open || this.dead) {
+      // the dialog is modal: only a question that came while another one is shown (none known) gets here
+      api.confirmModelSwitch(this.sessionId, confirm.id, "cancel").catch(() => {});
+      if (!this.dead) this.error(`Copilot asked to confirm the switch to ${ModelSwitch.view(confirm).name} while another question was open: choose the model again.`);
+      return;
+    }
+    const v = ModelSwitch.view(confirm);
+    $("#ms-title").textContent = v.title;
+    $("#ms-text").textContent = v.text;
+    $("#ms-hint").textContent = v.hint;
+    const long = $("#ms-long");
+    long.hidden = !v.longLabel;
+    long.textContent = v.longLabel ?? "";
+    dlg.returnValue = ""; // Escape keeps the previous value: Esc is Cancel
+    this.modelQuestion = dlg; // goDead closes it
+    dlg.showModal();
+    const answer = await new Promise((resolve) => dlg.addEventListener("close", () => resolve(dlg.returnValue), { once: true }));
+    this.modelQuestion = null;
+    if (this.dead) return; // the handle is gone: its close answered the question "cancel"
+    const decision = ModelSwitch.decisionOf(answer, confirm);
+    const working = ModelSwitch.workingText(decision, confirm);
+    if (working) {
+      this.setBusy(true); // Stop ends the wait for a compaction
+      this.statusEl.textContent = working;
+    }
+    let res = null;
+    let failure = null;
+    try {
+      res = await api.confirmModelSwitch(this.sessionId, confirm.id, decision);
+    } catch (e) {
+      failure = e;
+    }
+    if (this.dead) return; // goDead said why
+    if (working) this.setBusy(false);
+    if (failure) return this.error(`Could not change Model: ${failure.message}`);
+    if (res?.configOptions) this.setConfig(res.configOptions);
+    const out = ModelSwitch.outcome(res, confirm, decision);
+    if (out.again) return this.confirmModelSwitch(out.again);
+    if (out.error) this.error(out.error);
+    else if (out.line) this.system(out.line);
   }
 
   setAgent(option) {
@@ -2920,12 +3430,118 @@ class SessionView {
     });
   }
 
+  // --- the header's MCP servers (mcp-status.js)
+
+  /** The servers of the last mcp_servers_update: the chip shows them, hidden when there is none. */
+  setMcp(servers) {
+    this.mcpServers = Array.isArray(servers) ? servers : [];
+    const sum = McpStatus.summary(this.mcpServers);
+    this.mcpBox.hidden = !sum;
+    if (!sum) return this.toggleMcp(false);
+    this.mcpChip.textContent = sum.label;
+    this.mcpChip.title = sum.title;
+    for (const level of McpStatus.LEVELS) this.mcpChip.classList.toggle(level, level === sum.level);
+    if (!this.mcpPop.hidden) {
+      this.renderMcp();
+      this.placeMcp(); // a long error widens the list
+    }
+  }
+
+  /** Whether Reload can be used now (mcp-status.js canReload). */
+  mcpCanReload() {
+    return McpStatus.canReload({ busy: this.busy, dead: this.dead, deleting: this.deleting, reloading: this.mcpReloading });
+  }
+
+  /** Reload on or off. A focused Reload that goes off (its own click, a turn that starts) hands the focus to the list,
+   *  so that Esc and Tab keep working there (a disabled button drops it to the page). */
+  setMcpReloadOff(off) {
+    if (off && document.activeElement === this.mcpReloadBtn) this.mcpPop.focus();
+    this.mcpReloadBtn.disabled = off;
+  }
+
+  /** Opens or closes the list; the focus goes into it (Esc, Tab out, or a press outside it and the chip close it). */
+  toggleMcp(open = this.mcpPop.hidden) {
+    if (open && this.mcpBox.hidden) open = false;
+    this.mcpPop.hidden = !open;
+    this.mcpChip.setAttribute("aria-expanded", String(open));
+    this.mcpChip.classList.toggle("open", open);
+    if (open) {
+      this.renderMcp();
+      this.placeMcp();
+      (this.mcpReloadBtn.disabled ? this.mcpPop : this.mcpReloadBtn).focus();
+      document.addEventListener("pointerdown", this.onMcpOutside, true);
+      window.addEventListener("resize", this.onMcpResize);
+    } else {
+      document.removeEventListener("pointerdown", this.onMcpOutside, true);
+      window.removeEventListener("resize", this.onMcpResize);
+    }
+  }
+
+  /** The list below its chip, kept inside the window (the page does not scroll: a list past its edge is cut off). */
+  placeMcp() {
+    this.mcpPop.style.left = "0px";
+    this.mcpPop.style.left = `${McpStatus.shiftInto(this.mcpPop.getBoundingClientRect(), document.documentElement.clientWidth)}px`;
+  }
+
+  /** One row per server: its name (the relay's marked as the app's own), status, tools, and the error of a failure. */
+  renderMcp() {
+    const note = McpStatus.note(this.mcpServers);
+    this.mcpRows.replaceChildren(
+      ...(note ? [h("div", { class: "mcp-note" }, note)] : []),
+      ...McpStatus.rows(this.mcpServers).map((r) =>
+        h(
+          "div",
+          { class: `mcp-row${r.warn ? " warn" : ""}` },
+          h(
+            "div",
+            { class: "mcp-line" },
+            h("span", { class: "mcp-name" }, r.name),
+            r.own ? h("span", { class: "mcp-own", title: "The app's own server: the relay tools and delegation need it" }, "app's own") : null,
+            h("span", { class: `mcp-status ${r.status}` }, r.statusText),
+            r.tools ? h("span", { class: "mcp-tools" }, r.tools) : null,
+          ),
+          r.error ? h("div", { class: "mcp-error" }, r.error) : null,
+        ),
+      ),
+    );
+    this.setMcpReloadOff(!this.mcpCanReload());
+  }
+
+  /** Reload: every server connects again (main refuses it during a turn); the list follows the events. */
+  async reloadMcp() {
+    if (!this.mcpCanReload()) {
+      if (this.busy && !this.mcpReloading) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
+      return;
+    }
+    this.mcpReloading = true;
+    this.setMcpReloadOff(true);
+    this.mcpReloadBtn.textContent = "Reloading…";
+    try {
+      await api.mcpReload(this.sessionId);
+    } catch (e) {
+      this.error(`Could not reload the MCP servers: ${e.message}`);
+    } finally {
+      this.mcpReloading = false;
+      this.mcpReloadBtn.textContent = "Reload";
+      this.renderMcp();
+    }
+  }
+
   send() {
     const text = this.input.value.trim();
     if (!text || this.dead || this.deleting) return;
     const cmd = this.agentAvailable() ? SlashCommands.parseAgentCommand(text) : null;
     const rename = SlashCommands.parseRenameCommand(text);
     if (this.busy) {
+      const command = SlashCommands.isCommandPrompt(text);
+      // the steering setting: plain text of yours goes to Copilot's own queue at once, past the app's queue and the
+      // hold of your messages; a command still waits as below
+      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.steerBlocked(), command: Boolean(cmd || rename || command) };
+      if (MessageQueue.canSteer({ ...steer, edit: this.edit, historyOp: this.historyOp, deleting: this.deleting, dead: this.dead })) {
+        this.takeInput();
+        this.runPrompt(text, this.userBubble(text), "app", null, { steer: true });
+        return;
+      }
       // agent changes, /rename and an edit are not queued or held; with the queue setting off and no held typed messages nothing is
       const holdIt = this.holdsTyped();
       if (cmd || rename || this.edit || this.historyOp || !(queueMidTurn || holdIt)) {
@@ -2934,10 +3550,11 @@ class SessionView {
         else if (this.historyOp && (queueMidTurn || holdIt)) {
           this.statusEl.textContent = this.historyOp.description === "edit" ? "Wait until the message has been replaced." : "Wait until the fork or delete of a message has finished.";
         }
+        // Send stays enabled with the steering setting on: a command, or a message after your Stop, waits for the turn's end
+        else if (steerMidTurn && this.prompting) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
         return;
       }
       this.takeInput();
-      const command = SlashCommands.isCommandPrompt(text);
       if (holdIt) this.holdTyped(text, command);
       else this.enqueue({ kind: "app", text, prompt: text, command });
       return;
@@ -2985,6 +3602,17 @@ class SessionView {
     return { recalled, typed };
   }
 
+  /** The small line under a message you sent to Copilot's own queue during a turn (the steering setting). */
+  steerNote(el, text) {
+    el.classList.add("steered");
+    let note = el.querySelector(":scope > .steer-note");
+    if (!note) {
+      note = h("div", { class: "steer-note" });
+      (el.querySelector(":scope > .thumbs") ?? el.querySelector(":scope > .body"))?.after(note);
+    }
+    note.textContent = text;
+  }
+
   /** The bubble of a prompt typed in the app: image thumbnails for its @mentions, clickable paths. */
   userBubble(text) {
     const el = bubble("user", text);
@@ -2993,8 +3621,9 @@ class SessionView {
     return el;
   }
 
-  /** Send in edit mode: cut the history before the edited message, rebuild the view from the files and send the
-   *  new text there. Relay messages wait until it has started; a failure keeps the text in the box. */
+  /** Send in edit mode: cut the history before the edited message and send the new text after the cut. The SDK keeps
+   *  the session open, and the view is cut in place; otherwise the view is rebuilt from the files and the text is sent
+   *  there. Relay messages wait until it has started; a failure keeps the text in the box. */
   async sendEdit(text) {
     const refusal = EditMessage.editRefusal(text, { agentAvailable: this.agentAvailable() });
     if (refusal) {
@@ -3006,15 +3635,42 @@ class SessionView {
     // without the reply fallback's note: the edited prompt gets a fresh one (runPrompt) when it still needs it
     const prefix = EditMessage.notesPrefix(Fallback.stripNote(MessageQueue.unwrap(matchText) ?? matchText), ownText);
     const { sessionId } = this;
-    this.historyOp = Symbol("edit"); // the view is replaced below, so the flag never needs releasing
+    const target = { ordinal, text: matchText, where: "beforeUser" };
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
+    const op = Symbol("edit");
+    this.historyOp = op; // released below when the view stays; a reload replaces the view
     this.setBusy(true);
     this.statusEl.textContent = "Replacing the message…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, { ordinal, text: matchText, where: "beforeUser" }); // main closes it first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });
     } catch (e) {
       failure = e;
       await api.closeSession(sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
+    }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the edit stays, with its text in the box
+      if (this.historyOp === op) this.historyOp = false;
+      this.setBusy(false);
+      this.error(`Could not replace the message: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut, nothing is sent
+      if (span && !this.dead) {
+        // the edited message goes out in the cut view as a plain prompt: no task is continued. Nothing is replayed,
+        // so nothing can arrive between the cut and the prompt (runPrompt is busy before its first await)
+        this.clearEdit();
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.historyOp = false;
+        this.input.value = draft; // what was typed before the edit
+        this.autosize();
+        if (prefix) this.pendingNotes.unshift(prefix); // the replaced message's notes come first, as they did then
+        await this.runPrompt(text, this.userBubble(text), "app");
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
     }
     // the edited message goes as a plain prompt, also after a failed cut (you have taken over): no task is continued
     const v = await reopenView(this, failure && `Could not replace the message: ${failure.message}`, { holdInbox: true, typed: failure ? text : draft, keepFollowUp: false });
@@ -3053,8 +3709,10 @@ class SessionView {
    *   turn). answer (default: midTurn): it goes out as an answer prompt (MessageQueue.wrap), more: other items are
    *   still queued behind it (the agent is told not to go back to its task yet). A command is never wrapped.
    *   item: the queue item sent (its sender is the reply fallback's origin).
+   *   steer: a message you typed while a prompt of this view runs, with the steering setting on (MessageQueue.canSteer):
+   *   it goes to Copilot's own queue at once, interrupts nothing and joins the turn's chain; its bubble says so.
    */
-  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null } = {}) {
+  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null, steer = false } = {}) {
     this.flush();
     // CLI commands (/context ...) are not recorded in events.jsonl; compare the recorded count to tell
     const isCmd = SlashCommands.isCommandPrompt(text);
@@ -3072,7 +3730,8 @@ class SessionView {
     let sent = wrapped(body);
     // the reply fallback: the chain's meta for main; its first prompt may get a note (asked below, once busy; never
     // with the default agent, whose prompts go out as before)
-    const fb = this.fallbackPrompt({ source, item, midTurn, answer, isCmd, isContinue });
+    // a steering message belongs to the turn it is sent in, as a mid-turn one does: it starts no chain of its own
+    const fb = this.fallbackPrompt({ source, item, midTurn: midTurn || steer, answer, isCmd, isContinue });
     if (sent !== text || fb.asksNote) {
       // history records what was sent, so fork/delete match that; the bubble and Left Shift+Up keep what you wrote.
       // Before append: markTurn hands _matchText on to the turn's reply. Read when asked: the note comes after the
@@ -3081,12 +3740,13 @@ class SessionView {
       bubble._ownText = own;
       bubble._matchText = () => (sent !== text ? sent : own());
     }
+    if (steer) this.steerNote(bubble, MessageQueue.STEER_NOTE);
     this.append(bubble);
     this.toBottom();
     this.panelToBottom();
     // a mid-turn prompt owns the turn's updates (and is acknowledged) only from its switch point on (the record
     // keeps its delivery until then)
-    const record = this.chain.start({ midTurn, delivery });
+    const record = this.chain.start({ midTurn, delivery, steer, command: isCmd });
     // a mid-turn send interrupts the task: it is continued after the answers (undone if the send never took over)
     const undoInterrupt = midTurn ? this.followUp.interrupted() : null;
     this.setBusy(true);
@@ -3113,25 +3773,35 @@ class SessionView {
       }
     }
     const before = isCmd ? await api.userMessages(this.sessionId).catch(() => null) : null;
-    if (!midTurn) this.delivery = delivery;
+    // the delivery of the prompt that runs stays the turn's: a mid-turn one takes over at its switch point, a steering
+    // one has none
+    if (!midTurn && !steer) this.delivery = delivery;
     let end = null;
     let failed = false; // the chain ended with this prompt's error
     try {
-      const stop = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined);
+      const outcome = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined, steer ? { steer: true } : undefined);
+      // "unread": a "cancelled" whose message Copilot never took (the Stop took it out of Copilot's queue, or it never
+      // went out): no turn of the history, so its bubble leaves the turn count (design 4.2)
+      const unread = outcome === "unread";
+      const stop = unread ? "cancelled" : outcome;
       delivery?.returned(); // (a mid-turn one whose marker never came is acknowledged here)
       this.flush();
       // a prompt interrupted by a queued one answers "cancelled": that is not a Stop of yours
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
+      if (unread) this.dropTurn(bubble, { replyToPrevious: true });
+      if (end.steerStopped) this.steerNote(bubble, unread ? MessageQueue.STEER_UNREAD : MessageQueue.STEER_STOPPED);
     } catch (e) {
       delivery?.failed(); // (nothing once acknowledged at the switch point)
+      let show = true;
       if (!end) {
-        end = this.chain.failed(record); // before its switch point: the prompts it was to interrupt run on
+        end = this.chain.failed(record, e.message); // before its switch point: the prompts it was to interrupt run on
         failed = true;
         if (end.beforeSwitch) undoInterrupt?.(); // the task was not interrupted
+        show = end.showError; // a steering prompt and the prompt it joined reject with the turn's one error
       }
-      this.error(e.message);
+      if (show) this.error(e.message);
     } finally {
       if (end?.ended) await this.chainEnded(before, bubble, end.dropped, end.stopped, failed || end.failed);
     }
@@ -3319,14 +3989,24 @@ class SessionView {
   }
 
   markDead({ code, signal, stderr }) {
+    this.goDead(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+  }
+
+  /** The session has no Copilot any more (its process ended, or a restart for a new setup could not open it again):
+   *  the view stays as it is, dead, with `text` as the reason. A click on the session in the list resumes it. */
+  goDead(text) {
     this.flush();
     this.dead = true;
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.(); // main dropped their requests with the session
+    if (this.modelQuestion?.open) this.modelQuestion.close("cancel"); // a model switch's question: the handle's close answered it
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
-    this.error(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+    this.error(text);
+    lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
+    this.setMcp([]);
     this.setBusy(false);
   }
 }
@@ -3376,7 +4056,10 @@ function activate(id, { keepSchedules = false } = {}) {
   activeId = id;
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
-    if (sid !== id) v.toggleMore(false); // a hidden view's ⋯ menu closes
+    if (sid !== id) {
+      v.toggleMore(false); // a hidden view's ⋯ menu closes, and its MCP list
+      v.toggleMcp(false);
+    }
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
   }
   $("#empty").style.display = id ? "none" : "";
@@ -3390,12 +4073,16 @@ let replaySeq = 0;
 const replayEnds = new Map(); // id of an open -> resolves its wait for main's session:replayed (sent after its last update)
 
 /** activate false: resumed in the background (a reopen the user approved in another session's view). */
-async function openSession(s, { activate: show = true } = {}) {
+/** `restart`: the user asked for this start (the reopen after a Setup save or a new context window, the reopen of a
+ *  dead view): main tries a failed start of the session's command again although the runtime module still holds it
+ *  (sessions:open). */
+async function openSession(s, { activate: show = true, restart = false } = {}) {
   const existing = views.get(s.sessionId);
   if (existing && !existing.dead) return show ? activate(s.sessionId) : undefined;
   if (existing) {
     existing.el.remove();
     existing.stopKeeper();
+    existing.toggleMcp(false); // its document listener goes with it
     existing.findBar.close();
     views.delete(s.sessionId);
     // resuming a dead view: what was waiting in it moves to the new one (unpaused: a new view), with the delivery
@@ -3404,6 +4091,7 @@ async function openSession(s, { activate: show = true } = {}) {
   }
   const v = new SessionView(s);
   views.set(s.sessionId, v);
+  closedIds.delete(s.sessionId); // its new handle's MCP list and notices are this view's
   if (existing?.queue.length) {
     v.queue.push(...existing.queue); // delivered when the resumed session is idle
     v.renderQueue();
@@ -3418,7 +4106,7 @@ async function openSession(s, { activate: show = true } = {}) {
   let opened;
   v.opening = new Promise((resolve) => (opened = resolve)); // settles when the replay is shown (or failed)
   try {
-    const res = await api.openSession(s.sessionId, s.cwd, replayId);
+    const res = await api.openSession(s.sessionId, s.cwd, replayId, restart);
     await replayed; // the answer may overtake the last replayed updates, the marker cannot
     const times = await api.messageTimes(s.sessionId).catch(() => null); // while still resuming: nothing takes the clock meanwhile
     v.resuming = false;
@@ -3491,9 +4179,12 @@ function dropView(id) {
   const v = views.get(id);
   v?.stopKeeper();
   v?.toggleMore(false); // its document listener goes with it
+  v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
+  closedIds.add(id); // until it is opened again
   lastCommands.delete(id);
+  lastMcp.delete(id);
   lastUsage.delete(id); // a re-opened session must not flash this stale snapshot
   early.delete(id);
   v?.el.remove();
@@ -3505,7 +4196,7 @@ function dropView(id) {
  *  that were waiting in the old view move to the new one, paused if they were (only ▶ or emptying the queue ends a
  *  pause). keepFollowUp: the history is unchanged, so a task waiting to be continued after the answers (paused by
  *  your Stop) still waits; false when the history was cut (the task may be gone with it). */
-async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true } = {}) {
+async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true, restart = false } = {}) {
   const { sessionId, cwd, title, queue, paused, parentSessionId, seenDeliveries, pendingNotes, held, discarded } = old;
   const followUpDue = keepFollowUp && old.followUp.answerDue();
   typed ??= old.recallEl ? old.draft : old.input.value; // what you typed (not a recalled earlier message)
@@ -3513,9 +4204,10 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.el.remove();
   old.stopKeeper();
   old.toggleMore(false);
+  old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
-  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded });
+  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }, { restart });
   const v = views.get(sessionId);
   if (!v) return;
   if (error) v.error(error);
@@ -3662,7 +4354,7 @@ function openRelative(id) {
   if (deleting.has(id)) return setStatus("This session is being deleted.", true);
   const s = sessions.find((x) => x.sessionId === id) ?? (v && { sessionId: id, cwd: v.cwd, title: v.title });
   if (!s) return setStatus("This session is not in Copilot's session list.", true);
-  return openSession(s); // a promise: a caller that needs the opened view awaits it
+  return openSession(s, { restart: Boolean(v?.dead) }); // a promise: a caller that needs the opened view awaits it
 }
 
 /** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
@@ -3681,7 +4373,8 @@ function item(s, v, { showProject = false, depth = 0 } = {}) {
         class: "item" + (s.sessionId === activeId ? " active" : ""),
         title: `${s.title ?? ""}\n${s.cwd}\n${s.sessionId}`,
         // opening it now would only make a dead view (main refuses); a failed delete reopens it itself
-        onclick: () => (deleting.has(s.sessionId) ? setStatus("This session is being deleted.", true) : openSession(s)),
+        // a click on a dead view's session is the user's restart of it
+        onclick: () => (deleting.has(s.sessionId) ? setStatus("This session is being deleted.", true) : openSession(s, { restart: Boolean(views.get(s.sessionId)?.dead) })),
       },
       h(
         "div",
@@ -3808,12 +4501,6 @@ async function deleteOne(s) {
       // nothing was touched: the session is still open (or still opening) as it was
       setDeleting(false);
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
-    }
-    if (res.stuck) {
-      // closed, but its Copilot process would not exit: main refuses to open it again until that process is gone
-      const lost = v && views.get(s.sessionId) === v ? v.unsentCount() : 0;
-      dropView(s.sessionId);
-      return { deleted: false, text: `Could not delete the session: ${res.stuck}${lost ? ` (${lost} queued message(s) were discarded)` : ""}`, isError: true };
     }
     deletedIds.add(s.sessionId);
     if (ui.pinned.delete(s.sessionId)) saveUi();
@@ -4402,13 +5089,16 @@ async function openSettings() {
   const example = s.platform === "win32" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\copilot.cmd" : "/opt/homebrew/bin/copilot";
   $("#set-hint").textContent =
     `Leave empty to use "copilot" from PATH (or $COPILOT_PATH). Currently used: ${s.effective}\n` +
-    `May carry arguments; the system shell runs it and the app adds --acp --stdio at the end.\n` +
+    `May carry arguments; the system shell runs it and the app adds --headless --no-auto-update --port 0 at the end.\n` +
     `Quote a path with spaces, or give the path alone, e.g. ${example}\n` +
     (s.platform === "win32" ? `${PromptEditor.WINDOWS_QUOTES}\n` : "") +
     `A session can have its own command in its Setup. Find Copilot with: ${s.platform === "win32" ? "where copilot" : "which copilot"}`;
   renderStorage();
   $("#set-relay").checked = s.relay;
   $("#set-queue").checked = s.queueMidTurn;
+  steerAvailable = s.steerAvailable === true;
+  $("#set-steer").checked = s.steerMidTurn === true;
+  $("#set-steer").disabled = !steerAvailable; // a backend without Copilot's own queue: the stored value is kept as it is
   $("#set-fallback").checked = s.approveFallback !== false;
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
   $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
@@ -4545,6 +5235,7 @@ $("#settings").addEventListener("close", async () => {
     relay: $("#set-relay").checked,
     contextTier: $("#set-context").value,
     queueMidTurn: $("#set-queue").checked,
+    steerMidTurn: $("#set-steer").checked, // main saves a missing one as off
     approveFallback: $("#set-fallback").checked, // main saves a missing one as on
     cacheKeeper: CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
     activityPanel: $("#set-activity").value,
@@ -4554,6 +5245,7 @@ $("#settings").addEventListener("close", async () => {
     promptTemplates: promptTemplatesOfForm(),
   });
   queueMidTurn = $("#set-queue").checked;
+  steerMidTurn = $("#set-steer").checked && steerAvailable;
   activityPanel = $("#set-activity").value;
   for (const v of views.values()) v.settingChanged();
   refresh();
@@ -4563,18 +5255,31 @@ $("#settings").addEventListener("close", async () => {
 // wiring
 
 const lastCommands = new Map(); // latest availableCommands per session (updates can precede the view)
+const lastMcp = new Map(); // latest MCP servers per session (a new session's arrive before its view)
+// the sessions whose view was closed in this run, until one is opened again: a late MCP list or notice of the closed
+// handle is not kept for a later view of the id (it would show the old servers, or an old line, there)
+const closedIds = new Set();
 api.onUpdate(({ sessionId, update }) => {
   if (update?.sessionUpdate === "available_commands_update") lastCommands.set(sessionId, update.availableCommands ?? []);
+  if (update?.sessionUpdate === "mcp_servers_update" && !closedIds.has(sessionId)) lastMcp.set(sessionId, update.servers ?? []);
   views.get(sessionId)?.onUpdate(update);
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
 api.onPermission((p) => views.get(p.sessionId)?.permission(p));
+api.onQuestion((p) => views.get(p.sessionId)?.question(p));
+api.onQuestionDone((p) => views.get(p.sessionId)?.questionDone(p));
+api.onPlanExit((p) => views.get(p.sessionId)?.planExit(p));
+api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
-api.onNotice((n) => views.get(n.sessionId)?.system(n.text));
+// a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
+// one for a view closed in this run is dropped
+api.onNotice((n) => {
+  if (!closedIds.has(n.sessionId)) forView(n.sessionId, (v) => v.system(n.text));
+});
 
-// relay events can arrive before the view exists (right after session/new) – keep them until it does
+// relay events can arrive before the view exists (right after a create) – keep them until it does
 const early = new Map();
 const forView = (sessionId, fn) => {
   const v = views.get(sessionId);
@@ -4586,6 +5291,7 @@ const forView = (sessionId, fn) => {
 function flushEarly(v) {
   if (lastUsage.has(v.sessionId)) v.usage(lastUsage.get(v.sessionId));
   if (lastCommands.has(v.sessionId)) v.setCommands(lastCommands.get(v.sessionId));
+  if (lastMcp.has(v.sessionId)) v.setMcp(lastMcp.get(v.sessionId));
   for (const fn of early.get(v.sessionId) ?? []) fn(v);
   early.delete(v.sessionId);
 }

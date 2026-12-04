@@ -11,8 +11,10 @@ const REFUSED_BREAK = "The command must be one line.";
 const REFUSED_LONG = `The command is longer than ${CHILD_COMMAND_MAX} characters.`;
 const REFUSED_EMPTY = "The command is empty.";
 
-// the app sets these itself (the context tier is the `context` parameter)
-const isAppFlag = (word) => word === "--acp" || word === "--stdio" || word === "--context" || word.startsWith("--context=");
+// the app sets these itself: the flags of the headless runtime a session runs in (RUNTIME_ARGS of copilot-command.mjs),
+// the ACP server's, as the app ran Copilot before the SDK (with them Copilot is no runtime), and the context tier (the `context` parameter)
+const APP_FLAGS = new Set(["--headless", "--no-auto-update", "--port", "--acp", "--stdio", "--context"]);
+const isAppFlag = (word) => APP_FLAGS.has(word.split("=")[0]);
 
 /** The arguments after `copilot`, or why the command is refused. */
 export function childCommandArgs(value) {

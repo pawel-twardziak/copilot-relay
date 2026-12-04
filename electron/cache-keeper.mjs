@@ -17,7 +17,8 @@ export const KEEPALIVE_MARKER = "[keep-alive]";
 
 const DEFAULTS = { enabled: false, pings: 6, minContext: 50_000 };
 // pings are real messages in the model's context: the last exchange to keep is the last one that is not a ping. The
-// instructions of a compaction: the backend sends them with Copilot's /compact (see backend/acp-backend.mjs).
+// instructions of a compaction: the SDK backend sends them as the customInstructions of history.compact
+// (backend/sdk-backend.mjs).
 const COMPACT_BASE =
   `Ignore the messages that start with ${KEEPALIVE_MARKER} and their one-dot replies. Quote verbatim the last other user message and your answer to it.`;
 const COMPACT_PARENT =
@@ -42,6 +43,12 @@ function wholeNumber(value, fallback) {
   if (value === undefined || value === null) return fallback;
   const n = Math.floor(Number(value));
   return Number.isFinite(n) ? Math.max(0, n) : 0;
+}
+
+/** The session's Mode select is on Autopilot: Copilot goes on working by itself after a turn, so the keeper does
+ *  not act (a ping could start work nobody watches). */
+export function autopilotOn(configOptions) {
+  return Array.isArray(configOptions) && configOptions.some((o) => o?.id === "mode" && o.currentValue === "autopilot");
 }
 
 export function normalizeKeeperSettings(raw) {
@@ -101,7 +108,7 @@ const COMPACT_REPLY = "Compacted conversation history";
 /** An agent message that is the reply to `/compact`. */
 export const isCompactReply = (text) => String(text ?? "").startsWith(COMPACT_REPLY);
 
-/** Filter for the updates `session/load` replays: keep-alive prompts, the turn content the session produced in answer to them, and
+/** Filter for the updates of a replay (an opened session's history): keep-alive prompts, the turn content the session produced in answer to them, and
  *  the `/compact` reply are not part of the chat the user sees. One filter per replay. */
 export function createReplayFilter() {
   let swallowing = false;

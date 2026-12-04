@@ -1,7 +1,7 @@
 {
   "name": "copilot-relay-desktop",
   "version": "0.1.0",
-  "description": "Desktop GUI for GitHub Copilot CLI sessions over ACP: resume existing sessions, start new ones in any folder",
+  "description": "Desktop GUI for GitHub Copilot CLI sessions through the Copilot SDK: resume existing sessions, start new ones in any folder",
   "main": "main.mjs",
   "type": "module",
   "private": true,
@@ -36,7 +36,6 @@
     ],
     "files": [
       "main.mjs",
-      "acp.mjs",
       "backend/**",
       "history.mjs",
       "content-search.mjs",
@@ -46,6 +45,7 @@
       "cache-keeper-runner.mjs",
       "usage.mjs",
       "paths.mjs",
+      "permission-route.mjs",
       "main-log.mjs",
       "file-access.mjs",
       "delegation.mjs",
@@ -60,7 +60,6 @@
       "repo-records.mjs",
       "repo-changes.mjs",
       "repo-track.mjs",
-      "session-list.mjs",
       "last-activity.mjs",
       "activity-panel.mjs",
       "comms-forward.mjs",

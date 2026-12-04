@@ -31,7 +31,8 @@ What is open:
    - Proposal: W1 as written, on Windows and on Linux, before task 6.2 is merged; if it fails, install
      everything (191 MB) and drop the flags.
 
-2. **The second fix round's rules were written, not played** (sections 5.3, 5.6, 5.7, 5.8): the Stop gate with
+2. **Done in `feat/broker-sdk-agent`** (the sequences of section 7 are `sdk-agent.test.mjs` and
+   `sdk-agent-orders.test.mjs`). **The second fix round's rules were written, not played** (sections 5.3, 5.6, 5.7, 5.8): the Stop gate with
    its `finally`, the prompt a Stop does not settle (reported cancelled by the agent after 5 s, a late settle
    ignored), no events after a close, the exit's reason emitted once.
    - The second review's harness (`harness.mjs`, a literal copy of the earlier pseudo-code against
@@ -71,7 +72,8 @@ What is open:
    keeps only the end of its stderr.
 3. How many sessions one runtime carries well was not measured.
 4. W5: a model given as a session option, where it was a `--model` argument; an unknown id was not tried.
-5. W6: whether a runtime process can outlive the broker on Windows, where the tree is killed by an asynchronous
+5. **Done in `feat/broker-sdk-agent`** for the scripted runtime on Windows: it did, and `killAllSync()` now
+   runs before the exit (`docs/superpowers/backlog/2026-12-03-broker-sdk-agent-deferred.md`, A2, for what is open). W6: whether a runtime process can outlive the broker on Windows, where the tree is killed by an asynchronous
    `taskkill` and `process.exit` follows.
 6. W7: a prompt sent at a turn's `assistant.idle` while background work holds that turn's `session.idle` back.
    The measured case had no background work.
@@ -85,12 +87,13 @@ What is open:
 
 ## D. Tests and housekeeping
 
-1. The broker test over HTTP needs the scripted runtime as `copilotCommand` with its scenario variable and the
+1. **Done in `feat/broker-sdk-agent`** (`broker-sessions.test.mjs`). The broker test over HTTP needs the scripted runtime as `copilotCommand` with its scenario variable and the
    fake SDK through `COPILOT_RELAY_SDK_MODULE`; the broker reads that variable without a guard (section 7 says
    why).
 2. The broker's tests are not all named `broker-*` (`comms-broker*`, `delegation-broker`).
 3. The orders of events and answers during a Stop are taken from the app's design; no run was made for the
    agent's own sequence (one prompt at a time, the agent's queue kept).
-4. Tasks 6.3 to 6.5 need the pure modules of Phase 3 and the translator's `start(toolCallId)`, which are on
+4. **Built in `feat/broker-sdk-agent`** on `feat/sdk-backend`, without the translator's `start(toolCallId)` (a
+   stand-in, `docs/superpowers/backlog/2026-12-03-broker-sdk-agent-deferred.md`, A3). Tasks 6.3 to 6.5 need the pure modules of Phase 3 and the translator's `start(toolCallId)`, which are on
    `feat/sdk-backend`, not on `main`.
 5. Nothing was run on Linux or macOS.

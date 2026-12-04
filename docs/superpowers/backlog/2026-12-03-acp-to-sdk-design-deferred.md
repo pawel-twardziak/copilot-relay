@@ -103,7 +103,8 @@ here blocks Phase 1 or 2.
    fixtures also have `fork`, `file_created` and `search_subagent_exploration_guidance`; which lines ACP showed
    besides the cancellation is not known.
 6. (review 2) The confirm text of a truncate promises `events.jsonl.bak` (`renderer/app.js`); the SDK path writes
-   no backup. The new wording is not written (task 3.24).
+   no backup. The new wording is not written (task 3.24). **Done in `feat/sdk-history`:** the confirm says "This
+   cannot be undone." (the README still names the backup: task 7.1).
 7. (review 3) The tooltips of the header selects: ACP gave every option and value a `description`; the texts
    were never captured (the probe report holds values only). Only the model entries and the "Copilot" agent
    entry have one on the SDK path (section 6).

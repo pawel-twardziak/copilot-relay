@@ -41,3 +41,12 @@ test("the window's own list of turn updates is the contract's turn content", () 
   const kinds = [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
   assert.deepEqual(kinds.sort(), [...TURN_CONTENT].sort());
 });
+
+test("the window gives a user chunk's messageId to its stream, so two messages stay two bubbles", () => {
+  // the bubble tests of sdk-events.test.mjs copy the window's logic; this reads the one line they rely on
+  const app = readFileSync(path.join(ROOT, "renderer", "app.js"), "utf8");
+  const at = app.indexOf('case "user_message_chunk":');
+  assert.ok(at > 0, "the user chunk branch of renderer/app.js was not found");
+  const branch = app.slice(at, app.indexOf("break;", at));
+  assert.match(branch, /this\.stream\("user", text, u\.messageId\)/);
+});

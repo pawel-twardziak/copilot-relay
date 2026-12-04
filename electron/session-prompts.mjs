@@ -1,6 +1,6 @@
 // The system prompt of a session: a default part (Settings), a child part (Settings, only for child sessions) and
-// the session's own part. Copilot reads it from a per-process instructions folder named by
-// COPILOT_CUSTOM_INSTRUCTIONS_DIRS, so nothing is written to ~/.copilot.
+// the session's own part. Copilot reads it from an instructions folder of the session's own, which the SDK backend
+// names in the session's options (instructions.directories), so nothing is written to ~/.copilot.
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -22,8 +22,6 @@ export const DEFAULT_PART = [
 
 export const CHILD_PART =
   "This session is the child of another session, its parent: it either started you with a task (the `[from …]` line of your first message) or the user linked you to it (`list_sessions` shows your parent). The parent cannot see this chat and waits for your report. When your work is done (the task you were given, or the work you were doing when you were linked), always finish with the `report_result` tool, exactly once: the result, or at least a short summary of what you did, or a note that the work is finished. If you could not finish, report that too, with what is missing. Use `send_message` only if you must ask the parent something before you can finish.";
-
-const INSTRUCTIONS_VAR = "COPILOT_CUSTOM_INSTRUCTIONS_DIRS";
 
 /** The non-empty (trimmed) parts joined by a blank line; the child part only for a child session. */
 export function composePrompt({ defaultPart, childPart, own, isChild } = {}) {
@@ -148,12 +146,4 @@ export function clearPromptDirs(root) {
       console.warn(`Could not remove the prompt folder ${path.join(runDir, n)}: ${e.message}`);
     }
   }
-}
-
-/** A copy of env whose instructions directories end with dir (the user's own ones are kept). */
-export function instructionsEnv(env, dir) {
-  if (dir == null) return { ...env };
-  if (dir.includes(",")) throw new Error(`The app's data folder contains a comma, so Copilot cannot be given this session's prompt: ${dir}`);
-  const user = env?.[INSTRUCTIONS_VAR];
-  return { ...env, [INSTRUCTIONS_VAR]: user ? `${user},${dir}` : dir };
 }

@@ -1,4 +1,4 @@
-// Tests for merging ACP tool call updates (electron/renderer/tool-calls.js).
+// Tests for merging tool call updates (electron/renderer/tool-calls.js).
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -44,4 +44,28 @@ test("a subagent's permission card outlives the turn; a Stop or the main agent's
   // Stop answers every open question as cancelled (main's cancelTurn)
   assert.equal(TC.keepCardAtTurnEnd({ agentId: "a-1", stopped: true }), false);
   assert.equal(TC.keepCardAtTurnEnd({ agentId: null, stopped: false }), false);
+});
+
+test("reject with feedback: the card's reject option carries the text, trimmed; a blank text is a plain reject", () => {
+  // the options of an SDK card (backend/sdk-permissions.mjs)
+  const options = [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+    { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" },
+    { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+  ];
+  // the card's own word for the reject in every label (review of 4.6: "Deny" and "Reject" on one card read as two)
+  assert.deepEqual(TC.rejectWithFeedback(options, "  Use a dry run first. "), { optionId: "reject_once", feedback: "Use a dry run first.", label: "Deny with feedback: Use a dry run first.", name: "Deny" });
+  for (const blank of ["", "  	 ", undefined, null, 7]) {
+    assert.deepEqual(TC.rejectWithFeedback(options, blank), { optionId: "reject_once", feedback: null, label: "Deny", name: "Deny" }, String(blank));
+  }
+  // the option's own id, whatever it is (a card names its options itself)
+  assert.equal(TC.rejectWithFeedback([{ optionId: "no", name: "No", kind: "reject_once" }], "x").optionId, "no");
+});
+
+test("reject with feedback: no choice on a card without a reject option", () => {
+  assert.equal(TC.rejectWithFeedback([{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }], "x"), null);
+  assert.equal(TC.rejectWithFeedback([{ optionId: "reject_always", name: "Never", kind: "reject_always" }], "x"), null);
+  assert.equal(TC.rejectWithFeedback([], ""), null);
+  assert.equal(TC.rejectWithFeedback(undefined, ""), null);
+  assert.equal(TC.rejectWithFeedback([null], ""), null);
 });

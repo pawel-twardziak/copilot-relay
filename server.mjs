@@ -4,8 +4,10 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { AcpAgent } from "./src/acp-agent.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { normalizeCommand } from "./electron/copilot-command.mjs";
+import { createCopilotRuntime } from "./electron/copilot-runtime.mjs";
+import { autoApproveNames, SdkAgent } from "./src/sdk-agent.mjs";
 import { isReservedName, Registry, sanitizeName } from "./src/registry.mjs";
 import { createMcpHandler } from "./src/mcp.mjs";
 import { Delegation } from "./src/delegation.mjs";
@@ -77,9 +79,44 @@ const config = JSON.parse(await readFile(configPath, "utf8").catch(() => "{}"));
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.COPILOT_RELAY_PORT ?? config.port ?? 7777);
 const SHUTDOWN_GRACE_MS = 2000; // POST /api/shutdown: the longest wait for the answer's connection to close
-// Tool titles approved without asking (relay tools only by default).
-const AUTO_APPROVE = config.autoApproveTools ?? ["send_message", "list_sessions"];
+// The longest wait for the Copilot runtime to stop when the broker exits (its own kill takes up to 3.5 s); whatever is
+// left then is killed synchronously. The variable is for tests.
+const SHUTDOWN_WAIT_MS = Number(process.env.COPILOT_RELAY_SHUTDOWN_WAIT_MS ?? 5000);
+// Relay tools approved without asking, by their bare name: a card of the broker's own relay server only.
+const AUTO_APPROVE = autoApproveNames(config.autoApproveTools ?? ["send_message", "list_sessions"]);
+for (const name of AUTO_APPROVE.notRelay)
+  console.warn(`autoApproveTools: "${name}" is not a relay tool, so it approves nothing; its cards wait for an answer on the page`);
 const DEFAULT_CWD = path.resolve(path.dirname(configPath), config.cwd ?? ".");
+
+// The Copilot runtime of the broker's own sessions: one process for all of them, the user's Copilot command started
+// through the system shell in headless mode, as the desktop app starts it. The SDK is the root package.json's (the
+// runtime module's own loader would find the app's copy in electron/node_modules first); COPILOT_RELAY_SDK_MODULE
+// names another file, for tests (the fake SDK of electron/test/fixtures/sdk).
+const COPILOT_COMMAND = (() => {
+  if (config.copilotCommand == null) return "copilot";
+  const { command, refused } = normalizeCommand(config.copilotCommand);
+  if (refused) console.warn(`copilotCommand: ${refused} "copilot" is used instead.`);
+  return command || "copilot";
+})();
+const loadSdk = () => {
+  const file = process.env.COPILOT_RELAY_SDK_MODULE;
+  return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
+};
+// The SDK, loaded once at the start: a checkout updated by `git pull` without `npm ci` has none (or a broken one: a
+// package without its files, a missing dependency), and a session would then fail as a failed start of the Copilot
+// command (spawned, killed, and its failure held). Without a loadable SDK every session is refused with this text
+// instead, and no command is started. It is read once: after an `npm ci` the broker must be restarted.
+let sdkProblem = null;
+try {
+  await loadSdk(); // a folder, a missing file or a module that throws on load fails here too
+} catch (e) {
+  sdkProblem = String(e?.message ?? e).split(/\r?\n/)[0].slice(0, 200) || String(e?.code ?? "unknown error");
+}
+const SDK_MISSING = sdkProblem
+  ? `The Copilot SDK is not installed: run \`npm ci --omit=optional --ignore-scripts\` in ${ROOT}, then restart the broker.`
+  : null;
+if (SDK_MISSING) console.warn(`[broker] ${SDK_MISSING} (${sdkProblem}) The broker's own sessions are refused until then.`);
+const runtime = createCopilotRuntime({ loadSdk });
 
 const registry = new Registry({
   maxAgentMessages: config.maxAgentMessagesPerUserTurn ?? 12,
@@ -163,10 +200,11 @@ function broadcast(type, data) {
 for (const t of ["peer_added", "peer_removed", "peer_renamed", "peer_updated", "message", "system"])
   registry.on(t, (d) => broadcast(t, d));
 
-// ---------- Broker-owned ACP sessions ----------
-/** @type {Map<string, AcpAgent>} key -> agent */
-const acpAgents = new Map();
+// ---------- The broker's own Copilot sessions (the web page's form, startupSessions) ----------
+/** @type {Map<string, SdkAgent>} key -> agent */
+const ownAgents = new Map();
 const STARTED_AT = Date.now();
+let shuttingDown = null; // the shutdown under way (see shutdown())
 
 function introPrompt(meta) {
   return (
@@ -181,57 +219,60 @@ function introPrompt(meta) {
 }
 
 /** `stableKey`: the key comes from the name alone (startupSessions), so the session keeps its name across broker restarts. */
-async function createAcpSession({ name, role = "", cwd, model }, { stableKey = false } = {}) {
+async function createOwnSession({ name, role = "", cwd, model }, { stableKey = false } = {}) {
+  if (shuttingDown) throw new HttpError(503, "The broker is stopping.");
+  if (SDK_MISSING) throw new HttpError(503, SDK_MISSING);
   if (!name) throw new HttpError(400, "A name is required.");
   const wanted = sanitizeName(name);
   if (isReservedName(wanted)) throw new HttpError(409, `Name "${wanted}" is reserved.`);
   const dir = cwd ? path.resolve(DEFAULT_CWD, cwd) : DEFAULT_CWD;
   if (!(await stat(dir).catch(() => null))?.isDirectory()) throw new HttpError(400, `Not a directory: ${dir}`);
+  const modelId = typeof model === "string" ? model.trim() : "";
 
   // POST /api/sessions may start several sessions with one name: each gets its own key (and so its own name suffix)
-  const key = stableKey ? `acp:${wanted}` : `acp:${wanted}:${Date.now().toString(36)}`;
+  const key = stableKey ? `broker:${wanted}` : `broker:${wanted}:${Date.now().toString(36)}`;
   if (registry.get(key)) throw new HttpError(409, `Session "${registry.get(key).name}" is already running.`);
   let agent = null;
   registry.upsert({
     key,
     name: wanted,
-    kind: "acp",
+    kind: "broker",
     cwd: dir,
     role,
-    model: model ?? "",
+    model: modelId,
     push: (m) => (agent ? agent.enqueue(m.prompt) : false),
   });
   const own = registry.get(key).name; // upsert made it unique: <wanted>-<suffix>
-  agent = new AcpAgent({
+  agent = new SdkAgent({
     name: own,
     role: introPrompt({ name: own, role }),
     cwd: dir,
-    args: model ? ["--model", model] : [],
-    // the copilot-relay extension (if installed) sees this and stays passive → no duplicate peer/tools
-    env: { ...process.env, COPILOT_RELAY_MANAGED: "1" },
-    mcpServers: [
-      { type: "http", name: "relay", url: `http://${HOST}:${PORT}/mcp?peer=${encodeURIComponent(key)}`, headers: [] },
-    ],
+    model: modelId || undefined,
+    relay: { url: `http://${HOST}:${PORT}/mcp?peer=${encodeURIComponent(key)}` },
+    runtime,
+    command: COPILOT_COMMAND,
   });
-  acpAgents.set(key, agent);
-  wireAcp(key, agent);
+  ownAgents.set(key, agent);
+  wireAgent(key, agent);
   try {
     await agent.start();
   } catch (e) {
-    closeAcpSession(key);
-    throw new HttpError(502, `Failed to start ${own}: ${e.message}`);
+    closeOwnSession(key);
+    throw new HttpError(502, `Failed to start ${own}: ${String(e?.message ?? e).slice(0, 500)}`);
   }
   return registry.describe(registry.get(key));
 }
 
-function closeAcpSession(key) {
-  const agent = acpAgents.get(key);
-  acpAgents.delete(key);
+/** `reason` "user": closed on the page (its column goes); "exited": the session ended by itself (its column stays,
+ *  greyed out, with the reason among its lines). */
+function closeOwnSession(key, reason = "user") {
+  const agent = ownAgents.get(key);
+  ownAgents.delete(key);
   agent?.stop();
-  return registry.remove(key, "user");
+  return registry.remove(key, reason);
 }
 
-function wireAcp(key, agent) {
+function wireAgent(key, agent) {
   const name = () => registry.get(key)?.name ?? agent.name;
   agent.on("update", (u) => {
     switch (u.sessionUpdate) {
@@ -251,25 +292,29 @@ function wireAcp(key, agent) {
   });
   agent.on("status", (st) => {
     broadcast("status", { key, agent: name(), ...st });
-    if (st.state === "exited" && acpAgents.get(key) === agent) closeAcpSession(key);
+    if (st.state === "exited" && ownAgents.get(key) === agent) closeOwnSession(key, "exited");
   });
   agent.on("queue", (n) => broadcast("queue", { key, agent: name(), n }));
   agent.on("turn_end", (r) => broadcast("turn_end", { key, agent: name(), stopReason: r }));
   agent.on("permission", (p) => {
-    const title = p.toolCall?.title ?? "";
-    if (AUTO_APPROVE.some((t) => title === t || title === `relay-${t}`)) {
-      const opt = p.options?.find((o) => o.kind === "allow_once") ?? p.options?.[0];
-      if (opt) return agent.answerPermission(p.reqId, opt.optionId);
+    // only a card of the session's own relay server (relay: true), for a tool the config names; a repository's own
+    // MCP server called "relay" gets the same titles and is never approved here
+    if (p.relay && AUTO_APPROVE.names.has(p.tool)) {
+      const opt = p.options?.find((o) => o.kind === "allow_once");
+      if (opt && agent.answerPermission(p.reqId, opt.optionId)) return;
     }
     broadcast("permission", { key, agent: name(), ...p });
   });
+  // a request that ended without an answer from the page (a Stop, a hook, the session's end): its card goes
+  agent.on("permission_done", ({ reqId }) => broadcast("permission_done", { key, agent: name(), reqId }));
+  agent.on("notice", (text) => broadcast("system", { key, agent: name(), text: `${name()}: ${text}` }));
   agent.on("error", (e) => broadcast("system", { key, agent: name(), text: `${name()}: ${e.message}` }));
   agent.on("log", (l) => process.env.RELAY_DEBUG && process.stderr.write(`[${name()}] ${l}`));
 }
 
-const acpByName = (n) => {
+const ownByName = (n) => {
   const p = registry.getByName(n);
-  return p && acpAgents.get(p.key);
+  return p && ownAgents.get(p.key);
 };
 
 // ---------- HTTP ----------
@@ -341,7 +386,8 @@ const server = http.createServer(async (req, res) => {
           pid: process.pid,
           startedAt: STARTED_AT,
           root: ROOT,
-          acpSessions: acpAgents.size,
+          brokerSessions: ownAgents.size,
+          acpSessions: ownAgents.size, // the old name, for an app of the previous release: remove after one release
         });
 
       // The desktop app's "Update and restart broker". The process must not exit under the answer: the request is
@@ -369,12 +415,12 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, registry.list());
 
       case "POST /api/sessions":
-        return json(res, 201, await createAcpSession((await readBody(req)) ?? {}));
+        return json(res, 201, await createOwnSession((await readBody(req)) ?? {}));
 
       case "DELETE /api/sessions": {
         const p = registry.getByName(q.get("name"));
         if (!p) return res.writeHead(404).end();
-        if (acpAgents.has(p.key)) closeAcpSession(p.key);
+        if (ownAgents.has(p.key)) closeOwnSession(p.key);
         else registry.remove(p.key, "user"); // terminal/MCP peers: just forget them (they re-register on reconnect)
         return res.writeHead(204).end();
       }
@@ -397,14 +443,15 @@ const server = http.createServer(async (req, res) => {
 
       case "POST /api/permission": {
         const { agent, reqId, optionId } = (await readBody(req)) ?? {};
-        const ok = acpByName(agent)?.answerPermission(reqId, optionId);
-        broadcast("permission_done", { agent, reqId, optionId });
+        // false: no such request, or an option its card did not offer; the request stays open and its card stays
+        const ok = ownByName(agent)?.answerPermission(reqId, optionId) === true;
+        if (ok) broadcast("permission_done", { agent, reqId, optionId });
         return res.writeHead(ok ? 204 : 404).end();
       }
 
       case "POST /api/cancel": {
         const { agent } = (await readBody(req)) ?? {};
-        acpByName(agent)?.cancel();
+        ownByName(agent)?.cancel(); // never rejects; not waited for
         return res.writeHead(204).end();
       }
 
@@ -559,17 +606,33 @@ server.listen(PORT, HOST, () => {
   console.log(`copilot-relay broker: http://${HOST}:${PORT}  (MCP: /mcp, default cwd: ${DEFAULT_CWD})`);
   console.info(`[broker] ${BUILD ?? "unknown build"} (pid ${process.pid}, Node ${process.version}, ${process.platform}); log: ${fileLog ? LOG_FILE : "none"}`);
   for (const s of config.startupSessions ?? []) {
-    createAcpSession(s, { stableKey: true }).then(
+    createOwnSession(s, { stableKey: true }).then(
       () => console.log(`  ✓ ${s.name}`),
       (e) => console.error(`  ✗ ${s.name}: ${e.message}`),
     );
   }
 });
 
-const shutdown = () => {
-  for (const a of acpAgents.values()) a.stop();
-  comms?.flush(); // a purge waiting in the rewrite debounce must not be lost
-  process.exit(0);
-};
+// Reached three ways (the close of /api/shutdown's answer, its timer, a signal), run once. The sessions are closed,
+// the runtime is given SHUTDOWN_WAIT_MS to stop; a process tree still alive then is killed synchronously, because an
+// asynchronous kill would die with the broker, and on Windows a runtime started through the shell outlives the
+// broker's exit (only the shell is killed with it) (W6).
+function shutdown() {
+  shuttingDown ??= (async () => {
+    try {
+      for (const a of ownAgents.values()) a.stop();
+      let timer;
+      await Promise.race([runtime.stopAll(), new Promise((r) => (timer = setTimeout(r, SHUTDOWN_WAIT_MS)))]);
+      clearTimeout(timer);
+      runtime.killAllSync();
+    } catch (e) {
+      console.error(`[broker] shutdown: ${e?.stack ?? e}`);
+    } finally {
+      comms?.flush(); // a purge waiting in the rewrite debounce must not be lost
+      process.exit(0);
+    }
+  })();
+  return shuttingDown;
+}
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

@@ -201,7 +201,8 @@ refusals. Gaps:
 1. The plan asked for a unit test of the refusal with a busy handle. The commit has a text check of `main.mjs`
    instead.
 2. `sessions:delete` cancels only when `prompting || pendingPermissions`, not for a busy handle. The design's
-   section 7 says a delete cancels a busy session too.
+   section 7 says a delete cancels a busy session too. **Done in `feat/sdk-history`:** it cancels on
+   `turnRunning(e) || pendingPermissions` (a text check in `main-sdk-backend.test.mjs`, no unit test).
 3. `keeperFacts.busy` and the `working` count of `broker:status` ignore `handle.busy`.
 
 Proposal: take these up in the task that wires the SDK backend's `busy` into main (the refusals, the delete and

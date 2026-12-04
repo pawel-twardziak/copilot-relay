@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   PING_LEAD_MS, LATE_MS, COUNTDOWN_LEAD_MS, COMPACT_LEAD_MS, CATCHUP_MS, KEEPALIVE_MARKER,
-  isKeepAlive, keepAliveText, createReplayFilter, compactText, normalizeKeeperSettings, initialState, reduce, next,
+  autopilotOn, isKeepAlive, keepAliveText, createReplayFilter, compactText, normalizeKeeperSettings, initialState, reduce, next,
 } from "../cache-keeper.mjs";
 
 const T = Date.parse("2026-11-25T10:00:00Z");
@@ -199,4 +199,12 @@ test("the replay filter lets session state through inside a ping span", () => {
   assert.equal(f.pass({ sessionUpdate: "plan", entries: [] }), false);
   assert.equal(f.pass({ sessionUpdate: "tool_call_update", toolCallId: "t" }), false);
   for (const u of state) assert.equal(f.pass(u), true);
+});
+
+test("autopilotOn: only a Mode select on autopilot (V23: the keeper does not act then)", () => {
+  const mode = (v) => [{ id: "model", currentValue: "autopilot" }, { id: "mode", type: "select", currentValue: v }];
+  assert.equal(autopilotOn(mode("autopilot")), true);
+  for (const v of ["interactive", "plan", "", undefined]) assert.equal(autopilotOn(mode(v)), false, String(v));
+  assert.equal(autopilotOn([{ id: "model", currentValue: "autopilot" }]), false);
+  for (const v of [null, undefined, {}, "autopilot"]) assert.equal(autopilotOn(v), false);
 });

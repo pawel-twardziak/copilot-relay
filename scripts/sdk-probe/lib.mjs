@@ -1,7 +1,6 @@
-// Helpers of the SDK probe: report sanitising, CLI lookup, a minimal ACP client, an MCP stub server, a PNG maker.
-import { spawn, spawnSync } from "node:child_process";
+// Helpers of the SDK probe: report sanitising, CLI lookup, an MCP stub server, a PNG maker.
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
-import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -31,6 +30,7 @@ const SECRET_TEXT = [
   /github_pat_[A-Za-z0-9_]{16,}/g,
   /Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
+  /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g, // user:password of a URL (a proxy URL in an error message)
 ];
 const HOME = os.homedir();
 
@@ -144,121 +144,6 @@ export function cliVersion(command) {
   const res = spawnSync(cmd, ["--version"], { encoding: "utf8", shell: isWin, windowsHide: true, timeout: 30_000 });
   if (res.error) return { error: res.error.message };
   return { status: res.status, text: cleanText(`${res.stdout ?? ""}${res.stderr ?? ""}`.trim(), 300) };
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Minimal ACP client: the baseline the SDK is compared with. It starts the CLI the same way the app does.
-
-export class Acp extends EventEmitter {
-  constructor({ command, cwd, args = [], env = process.env }) {
-    super();
-    Object.assign(this, { command, cwd, args, env });
-    this.nextId = 0;
-    this.pending = new Map();
-    this.notifications = [];
-    this.exited = false;
-    this.stderr = "";
-  }
-
-  async start() {
-    const cmd = isWin && /\s/.test(this.command) && !this.command.startsWith('"') ? `"${this.command}"` : this.command;
-    this.proc = spawn(cmd, ["--acp", "--stdio", ...this.args], {
-      cwd: this.cwd,
-      env: this.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: isWin,
-      windowsHide: true,
-    });
-    const spawned = new Promise((resolve, reject) => {
-      this.proc.once("spawn", resolve);
-      this.proc.once("error", reject);
-    });
-    const fail = (err) => {
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
-    };
-    this.proc.on("error", fail);
-    this.proc.on("exit", (code, signal) => {
-      this.exited = true;
-      fail(new Error(`copilot --acp exited (${code ?? signal}): ${cleanText(this.stderr.trim().slice(-400), 400)}`));
-    });
-    this.proc.stderr.on("data", (d) => (this.stderr = (this.stderr + d).slice(-4000)));
-    this.proc.stdin.on("error", () => {});
-    let buf = "";
-    this.proc.stdout.setEncoding("utf8");
-    this.proc.stdout.on("data", (chunk) => {
-      buf += chunk;
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line) continue;
-        try {
-          this.#onMessage(JSON.parse(line));
-        } catch {}
-      }
-    });
-    await spawned;
-    return this.request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: "copilot-relay-sdk-probe", version: "0.0.0" },
-    });
-  }
-
-  #onMessage(msg) {
-    if (msg.id != null && !msg.method) {
-      const p = this.pending.get(msg.id);
-      if (!p) return;
-      this.pending.delete(msg.id);
-      if (msg.error) p.reject(Object.assign(new Error(msg.error.message ?? JSON.stringify(msg.error)), { code: msg.error.code, data: msg.error.data }));
-      else p.resolve(msg.result);
-    } else if (msg.method && msg.id == null) {
-      this.notifications.push({ method: msg.method, params: msg.params });
-      this.emit("notification", msg.method, msg.params);
-    } else if (msg.method) {
-      // the baseline never lets the agent act: every permission request is cancelled
-      if (msg.method === "session/request_permission") this.#send({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "cancelled" } } });
-      else this.#send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Method not supported: ${msg.method}` } });
-    }
-  }
-
-  #send(obj) {
-    if (!this.exited) this.proc.stdin.write(`${JSON.stringify(obj)}\n`);
-  }
-
-  request(method, params) {
-    if (this.exited) return Promise.reject(new Error("copilot --acp is not running"));
-    const id = ++this.nextId;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.#send({ jsonrpc: "2.0", id, method, params });
-    });
-  }
-
-  async kill() {
-    if (!this.proc || this.exited) return;
-    const gone = new Promise((r) => this.proc.once("exit", r));
-    try {
-      this.proc.stdin.end();
-    } catch {}
-    if (isWin) spawn("taskkill", ["/pid", String(this.proc.pid), "/T", "/F"], { windowsHide: true }).on("error", () => {});
-    else this.proc.kill("SIGTERM");
-    await Promise.race([gone, sleep(4000)]);
-    if (!this.exited && !isWin) this.proc.kill("SIGKILL");
-  }
-}
-
-/** ACP `configOptions` as `{ id, name, category, current, values: [{ value, name }] }`. */
-export function summarizeConfigOptions(configOptions) {
-  return (Array.isArray(configOptions) ? configOptions : []).map((o) => {
-    const flat = [];
-    for (const x of o.options ?? []) {
-      if (Array.isArray(x?.options)) for (const y of x.options) flat.push({ value: y.value, name: y.name, group: x.name ?? x.group });
-      else flat.push({ value: x?.value, name: x?.name });
-    }
-    return { id: o.id, name: o.name, category: o.category, type: o.type, current: o.currentValue, values: flat };
-  });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

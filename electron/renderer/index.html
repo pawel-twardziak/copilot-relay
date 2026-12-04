@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data: https:; font-src 'self' data:"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src 'self' data:"
     />
     <title>Copilot Sessions</title>
     <link rel="stylesheet" href="../node_modules/@highlightjs/cdn-assets/styles/github-dark.min.css" />
@@ -65,6 +65,10 @@
                 <span><input id="set-queue" type="checkbox" /> Deliver queued messages during a turn</span>
               </label>
               <p class="hint">Messages for a working session are delivered after its current tool step. Off: they wait until the turn ends.</p>
+              <label class="check">
+                <span><input id="set-steer" type="checkbox" /> Send messages during a turn to Copilot at once (steering)</span>
+              </label>
+              <p class="hint">What you type while Copilot works goes to Copilot's own queue at once: it reads it at its next step, or answers it right after the turn. The app's queue (edit, reorder, delete before sending) is not used for it. Slash commands and messages from other sessions wait as before.</p>
               <label class="check">
                 <span><input id="set-fallback" type="checkbox" /> Approve forwarded replies of sessions without relay tools</span>
               </label>
@@ -162,6 +166,21 @@
       </form>
     </dialog>
 
+    <!-- a model switch Copilot asks to confirm (task 4.1, model-switch.js): Cancel first and focused, as in the
+         delete dialog; Esc is Cancel -->
+    <dialog id="model-switch">
+      <form method="dialog">
+        <h2 id="ms-title"></h2>
+        <p id="ms-text"></p>
+        <p class="hint" id="ms-hint"></p>
+        <div class="dialog-actions">
+          <button value="cancel" id="ms-cancel" autofocus>Cancel</button>
+          <button value="long_context" id="ms-long" hidden></button>
+          <button value="compact" id="ms-compact" class="primary">Compact and switch</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- the prompt editor (prompt-editor.js: openPromptDialog fills the title, the body, the note and the OK label) -->
     <dialog id="prompt-dialog">
       <form method="dialog">
@@ -236,6 +255,7 @@
 
     <script src="../node_modules/marked/lib/marked.umd.js"></script>
     <script src="../node_modules/dompurify/dist/purify.min.js"></script>
+    <script src="model-html.js"></script>
     <script src="commands.js"></script>
     <script src="file-links.js"></script>
     <script src="ui-state.js"></script>
@@ -245,6 +265,7 @@
     <script src="schedule-run.js"></script>
     <script src="schedules.js"></script>
     <script src="edit-message.js"></script>
+    <script src="view-cut.js"></script>
     <script src="message-times.js"></script>
     <script src="message-queue.js"></script>
     <script src="message-text.js"></script>
@@ -255,6 +276,9 @@
     <script src="scroll-follow.js"></script>
     <script src="stream-runs.js"></script>
     <script src="tool-calls.js"></script>
+    <script src="question-card.js"></script>
+    <script src="model-switch.js"></script>
+    <script src="plan-exit-card.js"></script>
     <script src="activity.js"></script>
     <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
     <script src="diff-view.js"></script>
@@ -268,6 +292,7 @@
     <script src="comms-layout.js"></script>
     <script src="comms-text.js"></script>
     <script src="comms-view.js"></script>
+    <script src="mcp-status.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

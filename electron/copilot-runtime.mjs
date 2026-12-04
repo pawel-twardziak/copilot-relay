@@ -7,12 +7,12 @@
 // - withClient: one account-level call (`client.rpc.account.getQuota({})`); the process may stop when idle.
 // - acquire: a lease, for sessions. A leased process is not stopped when idle; when it ends, every lease is told with
 //   the exit code, the signal and the end of its stderr. A lease holder that finds the client unusable says so with
-//   lost(), which stops the process (and so tells every lease).
+//   lost(), which stops the process (and so tells every lease) once a ping confirms that the client does not answer.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
-import { copilotEnv, shellLine } from "./copilot-command.mjs";
+import { copilotEnv, RUNTIME_ARGS, shellLine } from "./copilot-command.mjs";
 import { killTree as nodeKillTree } from "./kill-tree.mjs";
 
 /** The SDK module: @microsoft/copilot-sdk, or the file $COPILOT_RELAY_SDK_MODULE names (an absolute path; the fake
@@ -30,14 +30,15 @@ const PROTOCOL_RE = /protocol version mismatch/i;
 const SERVER_PROTOCOL_RE = /server reports version (\d+)/i;
 const SDK_PROTOCOLS_RE = /supports versions (\d+)-(\d+)/i;
 
-/** What a start that failed on the protocol version says: which version the CLI speaks and which the app needs;
- *  side: which of the two is behind ("cli-older", "cli-newer"), null when the message does not tell. */
+/** What a start that failed on the protocol version says: which version the CLI speaks and which one is needed (the
+ *  words name no reader: the app and the broker both show them); side: which of the two is behind ("cli-older",
+ *  "cli-newer"), null when the message does not tell. */
 function protocolFailure(message) {
   const server = SERVER_PROTOCOL_RE.exec(message)?.[1];
   const sdk = SDK_PROTOCOLS_RE.exec(message);
-  const needs = sdk ? (sdk[1] === sdk[2] ? `version ${sdk[1]}` : `versions ${sdk[1]} to ${sdk[2]}`) : "another version";
+  const needed = sdk ? (sdk[1] === sdk[2] ? `version ${sdk[1]} is needed` : `versions ${sdk[1]} to ${sdk[2]} are needed`) : "another version is needed";
   const side = server && sdk ? (Number(server) < Number(sdk[1]) ? "cli-older" : Number(server) > Number(sdk[2]) ? "cli-newer" : null) : null;
-  return { detail: `this Copilot speaks ${server ? `protocol version ${server}` : "no protocol version the app knows"}; the app needs ${needs}`, side };
+  return { detail: `this Copilot speaks ${server ? `protocol version ${server}` : "no known protocol version"}; ${needed}`, side };
 }
 // an RPC the runtime does not have (JSON-RPC "method not found"): an older runtime, not a broken one
 const isUnknownMethod = (e) => e?.code === -32601 || /unhandled method|method not found/i.test(String(e?.message ?? ""));
@@ -64,6 +65,7 @@ export function createCopilotRuntime({
   let sdkPromise = null;
   let stopping = 0; // stopAll() calls in progress: no start while any runs
   const beingStopped = new Set(); // entries a stop is working on: they have left `entries`, stopAll still owes them a kill
+  const unexited = new Set(); // entries whose stop gave up on the process (terminate's cap): killAllSync still kills them
 
   const timer = (fn, ms) => {
     const t = setTimer(fn, ms);
@@ -100,7 +102,13 @@ export function createCopilotRuntime({
   // One stop per entry: a second caller (a lease's lost(), a failed check, a deadline) gets the first one's promise.
   // stopAll never comes here twice (the entry has left `entries`); it cuts a stop in progress short itself.
   function stop(entry, options) {
-    return (entry.stopPromise ??= stopOnce(entry, options).finally(() => beingStopped.delete(entry)));
+    return (entry.stopPromise ??= stopOnce(entry, options).finally(() => {
+      beingStopped.delete(entry);
+      if (entry.proc && !entry.exited) {
+        unexited.add(entry);
+        entry.exitedPromise?.then(() => unexited.delete(entry));
+      }
+    }));
   }
 
   async function stopOnce(entry, { quick = false } = {}) {
@@ -150,7 +158,7 @@ export function createCopilotRuntime({
 
       let proc;
       try {
-        const line = shellLine(command, ["--headless", "--no-auto-update", "--port", "0"], { platform });
+        const line = shellLine(command, RUNTIME_ARGS, { platform });
         proc = spawn(line, {
           shell: true, detached: !isWin, windowsHide: true, cwd: homedir(),
           env: { ...copilotEnv(process.env), COPILOT_CONNECTION_TOKEN: token },
@@ -275,13 +283,14 @@ export function createCopilotRuntime({
     }
   }
 
-  // The entry of a command for a new call: none while stopAll runs, the held failure of a recent start, else the
-  // running one or a new one. The caller counts as in flight until it calls rest().
-  function claim(command) {
+  // The entry of a command for a new call: none while stopAll runs, the held failure of a recent start (unless the
+  // user asked for this start: `retry`), else the running one or a new one. The caller counts as in flight until it
+  // calls rest().
+  function claim(command, { retry = false } = {}) {
     if (stopping > 0) throw new Error("Copilot is stopping");
     let entry = entries.get(command);
     if (entry?.failedAt != null) {
-      if (now() - entry.failedAt < failureHoldMs) throw entry.error;
+      if (!retry && now() - entry.failedAt < failureHoldMs) throw entry.error;
       entries.delete(command);
       entry = undefined;
     }
@@ -357,7 +366,9 @@ export function createCopilotRuntime({
    * until the last lease is released (then the idle rule applies again). onExit(fn): fn({ code, signal, stderr })
    * once when the process ends for any reason, also when the app stops it; not after release(). It returns its own
    * remover. lost(): the holder found the client unusable (its calls fail with a lost connection while the process
-   * lives); the process is stopped, every lease hears the end, and the next acquire starts a new one.
+   * lives); a ping confirms it (a client that answers is left alone), then the process is stopped, every lease hears
+   * the end, and the next acquire starts a new one. It resolves true when the process is stopped (or had ended),
+   * false when the client answered and nothing was stopped (no end comes).
    * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
    * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
    * acquire and is not held as a failed start: after `copilot login` the next try works. When the question itself
@@ -365,9 +376,11 @@ export function createCopilotRuntime({
    * say; a real problem shows at the first session call); one that does not is unusable, its process is stopped and
    * the acquire rejects. lost() is for a lost connection only: a holder whose session call fails with an answer of
    * the CLI (signed out, a refused request) must not call it, or one such answer would end every session.
+   * `retry`: the user asked for this start (a Setup save, the reopen of a dead view): a failed start the module
+   * still holds (failureHoldMs) is dropped and the command started again; every other acquire keeps the hold.
    */
-  async function acquire(command) {
-    const entry = claim(command);
+  async function acquire(command, { retry = false } = {}) {
+    const entry = claim(command, { retry });
     entry.acquiring++;
     try {
       const client = await entry.starting;
@@ -412,7 +425,20 @@ export function createCopilotRuntime({
         },
         lost() {
           // not from a lease that was given back: its session is closed, and others may still work
-          return lease.released || entry.end ? Promise.resolve() : stop(entry).catch(() => {});
+          // resolves whether the process is stopped (or ended): false when the client still answers, and no end comes
+          if (lease.released || entry.end) return Promise.resolve(Boolean(entry.end));
+          // confirmed first (design 4.6: lost "after the lease confirms the client is unusable"): a client that still
+          // answers a ping is not stopped, so one session's failed call cannot end every session of the command.
+          // One check at a time per entry: a second caller joins it
+          entry.confirming ??= answers(entry)
+            .then((ok) => {
+              if (entry.end) return true;
+              if (ok) return false;
+              return stop(entry).then(() => true);
+            })
+            .catch(() => true)
+            .finally(() => (entry.confirming = null));
+          return entry.confirming;
         },
       };
     } finally {
@@ -435,10 +461,24 @@ export function createCopilotRuntime({
     }
   }
 
+  /**
+   * For a process that exits right after: every process tree still alive is killed now and synchronously (Windows:
+   * taskkill /T /F, waited for; POSIX: SIGKILL to the group). An asynchronous kill would die with its caller, and on
+   * Windows a process started through the shell outlives the caller's exit (only the shell is killed with it). Meant
+   * after a bounded wait for stopAll(); nothing is told to the leases.
+   */
+  function killAllSync() {
+    for (const entry of new Set([...entries.values(), ...beingStopped, ...unexited])) {
+      if (!entry.proc || entry.exited) continue;
+      try { killTree(entry.proc, "SIGKILL", true); } catch { /* already gone */ }
+    }
+  }
+
   return {
     withClient,
     acquire,
     stopAll,
+    killAllSync,
     size: () => [...entries.values()].filter((e) => e.failedAt == null).length,
   };
 }

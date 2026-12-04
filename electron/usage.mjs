@@ -185,7 +185,7 @@ function lastContext(lines, sessionId) {
 
 /**
  * Prompt-cache expiry from the session's last usage checkpoint that has a non-empty modelCacheState.
- * With a modelId only that model's entry counts; with none (or "auto") the entry that expires last wins.
+ * With a modelId only that model's entry counts; with none (or "auto", or "") the entry that expires last wins.
  * Null for an invalid id, a missing file, no such checkpoint, no matching entry or an unparsable date.
  */
 export async function readCacheExpiry(sessionId, { copilotHome, modelId } = {}) {
@@ -199,7 +199,7 @@ export async function readCacheExpiry(sessionId, { copilotHome, modelId } = {}) 
       : null,
   );
   if (!found) return null;
-  const any = modelId === undefined || modelId === null || modelId === "auto";
+  const any = modelId === undefined || modelId === null || modelId === "auto" || modelId === ""; // "": the SDK path's "not known yet"
   let best = null;
   for (const entry of found.hit.data.modelCacheState) {
     if (!entry || typeof entry !== "object") continue;

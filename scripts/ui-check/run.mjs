@@ -1,6 +1,9 @@
-// Runs the UI checks against the real app (the scripted agent; on Linux under xvfb, on Windows off the screen of the
-// user's desktop, see driver.mjs): node scripts/ui-check/run.mjs [name…] runs all checks or the named ones, each in
-// every mode it lists, one line per check; exit code 1 if any failed.
+// Runs the UI checks against the real app (on the SDK double: the fake SDK module and the scripted runtime; on Linux
+// under xvfb, on Windows off the screen of the user's desktop, see driver.mjs): node scripts/ui-check/run.mjs [name…]
+// runs all checks or the named ones, each in every mode it lists, one line per check; exit code 1 if any failed.
+// A check with `knownFailure: { item, match }` (the backlog item that explains it, and a RegExp of the failure it
+// explains) prints `known` when it fails with a message `match` finds and does not fail the run; any other failure
+// prints FAIL, and a pass prints `ok?`: both fail the run, so that the item is looked at again.
 // --record writes the baseline files (electron/test/fixtures/ui-baseline) from the code as it is, in mode "off".
 import { copyFileSync } from "node:fs";
 import path from "node:path";
@@ -26,6 +29,8 @@ if (unknown.length) {
 setRecording(record);
 
 const failures = [];
+const counts = { ok: 0, FAIL: 0, known: 0, "ok?": 0 };
+const runStarted = Date.now();
 // recording runs in mode "off" only, so only the checks that run in "off"
 const modesOf = (c) => c.modes ?? DEFAULT_MODES;
 for (const check of checks.filter((c) => (!names.length || names.includes(c.name)) && (!record || modesOf(c).includes("off")))) {
@@ -37,14 +42,31 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
       app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env });
       await app.setMode(mode);
       await check.run(app);
-      console.log(`ok    ${label}${record ? " (recorded)" : ""} ${Date.now() - started} ms`);
+      if (check.knownFailure && !record) {
+        counts["ok?"]++;
+        failures.push([label, new Error(`passed, but is listed as a known failure: ${check.knownFailure.item}`)]);
+        console.log(`ok?   ${label}: passed, but is listed as a known failure (${check.knownFailure.item}) ${Date.now() - started} ms`);
+      } else {
+        counts.ok++;
+        console.log(`ok    ${label}${record ? " (recorded)" : ""} ${Date.now() - started} ms`);
+      }
     } catch (e) {
-      failures.push([label, e]);
-      console.log(`FAIL  ${label}: ${String(e?.message ?? e).split("\n")[0]}`);
+      const message = String(e?.message ?? e);
+      const first = message.split("\n")[0];
+      const known = check.knownFailure;
+      if (known && known.match.test(message)) {
+        counts.known++;
+        console.log(`known ${label}: ${first} (${known.item})`);
+      } else {
+        counts.FAIL++;
+        failures.push([label, e]);
+        console.log(`FAIL  ${label}: ${first}${known ? ` (listed as a known failure, ${known.item}, but not this one)` : ""}`);
+      }
     } finally {
       await app?.close();
     }
   }
 }
 for (const [label, e] of failures) console.error(`\n--- ${label}\n${e?.stack ?? e}`);
+console.log(`\n${Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(", ")}; ${Math.round((Date.now() - runStarted) / 1000)} s`);
 process.exit(failures.length ? 1 : 0);

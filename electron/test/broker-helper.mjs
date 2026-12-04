@@ -1,6 +1,6 @@
 // Shared by the tests that run a real broker (server.mjs) as a child process on a free port with its own state files.
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -34,12 +34,16 @@ export async function until(pred, what, ms = 5000) {
 /**
  * A broker of its own (port, state files) for the test t, which stops it and every client when it ends.
  * `script` is the server file to run, `port` fixes the port (default: a free one), `env` adds environment variables
- * (and may replace the state file paths).
+ * (and may replace the state file paths), `config` is written as the broker's relay.config.json (in its own folder,
+ * which is then the default folder of the broker's own sessions). `stderr()` is what the broker wrote to stderr so
+ * far (it is also passed through).
  */
-export async function startBroker(t, { script = SERVER, port: wanted, env } = {}) {
+export async function startBroker(t, { script = SERVER, port: wanted, env, config } = {}) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "broker-test-"));
   const port = wanted ?? (await freePort());
-  const proc = spawn(process.execPath, [script, path.join(tmp, "no-config.json")], {
+  const configFile = path.join(tmp, config ? "relay.config.json" : "no-config.json");
+  if (config) writeFileSync(configFile, JSON.stringify(config));
+  const proc = spawn(process.execPath, [script, configFile], {
     env: {
       ...process.env,
       COPILOT_RELAY_NAMES_FILE: path.join(tmp, "names.json"),
@@ -49,8 +53,14 @@ export async function startBroker(t, { script = SERVER, port: wanted, env } = {}
       ...env, // may point a state file elsewhere (a test of an unreadable one)
       COPILOT_RELAY_PORT: String(port),
     },
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  let errText = "";
+  proc.stderr.on("data", (b) => {
+    errText += b.toString();
+    process.stderr.write(b);
+  });
+  const stderr = () => errText;
   const exited = new Promise((resolve) => proc.once("exit", resolve));
   const clients = [];
   t.after(async () => {
@@ -107,5 +117,5 @@ export async function startBroker(t, { script = SERVER, port: wanted, env } = {}
   const tools = (alias) => withMcp(alias, async (mcp) => (await mcp.listTools()).tools.map((x) => x.name));
   /** The tools (name and description) the MCP endpoint offers the session registered with `alias`. */
   const toolList = (alias) => withMcp(alias, async (mcp) => (await mcp.listTools()).tools.map((x) => ({ name: x.name, description: x.description })));
-  return { url, port, proc, exited, tmp, connect, disconnect, tool, tools, toolList };
+  return { url, port, proc, exited, tmp, stderr, connect, disconnect, tool, tools, toolList };
 }

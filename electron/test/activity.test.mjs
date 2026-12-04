@@ -1,4 +1,4 @@
-// Tests for routing ACP updates to the log, work and subagent groups (electron/renderer/activity.js).
+// Tests for routing session updates to the log, work and subagent groups (electron/renderer/activity.js).
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -298,4 +298,29 @@ test("inPanel: all takes both kinds, subagents only subagent groups, off none", 
   assert.deepEqual(["work", "subagent"].map((k) => Activity.inPanel("subagents", k)), [false, true]);
   assert.deepEqual(["work", "subagent"].map((k) => Activity.inPanel("off", k)), [false, false]);
   assert.equal(Activity.inPanel(undefined, "subagent"), false);
+});
+
+test("forget: groups a cut removed no longer run, own nothing and take no merge; a new group never gets an id given before", () => {
+  const a = Activity.create();
+  a.route(syncTask("t1", "One")); // g1
+  a.route(syncTask("t2", "Two")); // g2
+  a.route(chunk("agent_message_chunk", "sa", "alpha", "A")); // g3, standalone
+  a.route(chunk("agent_message_chunk", "sb", "beta", "B")); // g4, standalone
+  a.route(update("t2", { status: "completed", rawOutput: { content: "beta" } })); // g4 merged into g2
+  a.route(call("w1", { title: "ls" })); // the work group's
+  assert.deepEqual(a.running(), ["g3"]);
+  a.forget({ groups: ["g2"], tools: ["w1"] });
+  assert.equal(a.group("g2"), null);
+  assert.equal(a.group("g4"), null, "merged into a group that is gone: gone too");
+  // a new group gets an id never given before: by the count of the groups left (two) it would be g3 again
+  const r = a.route(syncTask("t3", "Three"));
+  assert.deepEqual(r.changes.map((c) => [c.type, c.groupId]), [["created", "g5"]]);
+  assert.equal(a.group("g3").agentId, "A", "the group kept is not overwritten");
+  // a forgotten tool call is unknown to the router: an update of it is a tool of its own
+  assert.equal(a.route(update("t2", { status: "completed" })).to, "work");
+  assert.equal(a.route(update("w1", { status: "completed" })).to, "work");
+  // B's group is gone: B's next message takes the one unlinked sync task, not a forgotten group
+  assert.notEqual(a.route(chunk("agent_message_chunk", "sb2", "more", "B")).groupId, "g2");
+  // the groups kept work as before
+  assert.equal(a.route(chunk("agent_message_chunk", "sa2", "more", "A")).groupId, "g3");
 });

@@ -4,7 +4,7 @@
 // Background subagents stream their answers into the parent session at the same time, each under its own
 // messageId: their chunks alternate. A run with a messageId therefore stays findable for the whole view, so every
 // chunk lands in its own message's block (one block per message and type, thinking apart from the answer). A chunk
-// without a messageId (replayed prompts) continues the current block of its type until something else is appended.
+// without a messageId continues the current block of its type until something else is appended.
 "use strict";
 
 function create() {
@@ -25,6 +25,12 @@ function create() {
     /** Something else was appended to the log: chunks without a messageId start a new block. */
     close() {
       current = null;
+    },
+    /** The blocks `test(run)` names left the view (a cut of the history): they are no longer found, and a chunk of
+     *  their message starts a new block. */
+    drop(test) {
+      for (const [k, run] of byId) if (test(run)) byId.delete(k);
+      if (current && test(current)) current = null;
     },
   };
 }

@@ -1,6 +1,7 @@
 // The scenario of the UI checks fallback-* (scripts/ui-check/checks.mjs): the reply fallback of a session whose agent
 // has no relay tools. The sessions have an agent option ("" = Copilot's default agent, or "limited", whose tools list
-// has no relay tools: setting it writes that subagent.selected to the session's history, see scripted-agent.mjs).
+// has no relay tools: setting it writes that subagent.selected to the session's history, see
+// ../sdk/scripted-runtime.mjs).
 // A prompt that names a relay tool ("create_session_json <json>", "send_message <to> <text>"…) calls it, as in
 // link-scenario.mjs. A delegated child's first prompt carries its task: TASK, or TASK_WAIT for a turn that first runs a
 // tool and waits for its permission (and a moment after it, so a message queued meanwhile is delivered mid-turn); the

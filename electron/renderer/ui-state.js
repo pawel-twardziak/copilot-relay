@@ -98,6 +98,19 @@ function imageMentions(text) {
   return out;
 }
 
+/**
+ * How the window shows an image source (a Markdown image of a reply or a plan): "inline" for a data: URL of a raster
+ * type (shown as it is: nothing is fetched); "web" for an http(s) URL, which the window never loads (the URL could
+ * carry data to its server, and the CSP allows data: images only): opened in the browser on a click; "file" for
+ * anything else (main reads it, or refuses it: images:load).
+ */
+function imageSource(src) {
+  const s = String(src ?? "").trim();
+  if (/^data:image\/(png|jpeg|gif|webp)[;,]/i.test(s)) return "inline";
+  if (/^https?:/i.test(s)) return "web";
+  return "file";
+}
+
 // Image viewer: the image is drawn at translate(x, y) scale(scale), origin top-left, in stage coordinates
 const VIEWER_ZOOM = { min: 0.1, max: 10 };
 /** Scale that fits the image into the stage, never above 100 %. */
@@ -176,6 +189,6 @@ function clampSplit(ratio, total, min = 120) {
   return Math.max(min / total, Math.min(1 - min / total, ratio));
 }
 
-const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, activityAt, CHAT_SCALE, stepScale, imageMentions, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, activityAt, CHAT_SCALE, stepScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;
