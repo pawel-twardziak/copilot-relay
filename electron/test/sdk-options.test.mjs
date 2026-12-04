@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { ConnectionError, ConnectionErrors, ErrorCodes, ResponseError } from "vscode-jsonrpc";
 import { CLIENT_NAME, cutName, isLostConnection, isUnknownMethod, NAME_MAX, sendOptions, sessionEntries, sessionOptions } from "../backend/sdk-options.mjs";
 
 const onEvent = () => {};
@@ -114,6 +115,19 @@ test("a lost connection is told from an answer of the runtime", () => {
   assert.equal(isLostConnection(new Error("Request session.send failed with message: Session not found: x")), false);
   assert.equal(isLostConnection(new Error("Plugin admission was canceled")), false);
   assert.equal(isLostConnection(undefined), false);
+});
+
+test("an RPC answer is never a lost connection, whatever its words; vscode-jsonrpc's own losses are", () => {
+  // an answer of the runtime: a proxy's reset behind it, MCP's own words (final review, 2026-12-04)
+  assert.equal(isLostConnection(new ResponseError(-32603, "Request session.model.list failed with message: socket hang up")), false);
+  assert.equal(isLostConnection(new ResponseError(-32603, "Request session.mcp.reload failed with message: Connection closed")), false);
+  assert.equal(isLostConnection(Object.assign(new Error("read ECONNRESET"), { code: -32603 })), false); // the fake SDK's shape
+  // the connection itself is gone
+  assert.equal(isLostConnection(new ResponseError(ErrorCodes.PendingResponseRejected, "Pending response rejected since connection got disposed")), true);
+  assert.equal(isLostConnection(new ResponseError(ErrorCodes.MessageWriteError, "write")), true);
+  assert.equal(isLostConnection(new ConnectionError(ConnectionErrors.Closed, "Connection is closed.")), true);
+  assert.equal(isLostConnection(new ConnectionError(ConnectionErrors.Disposed, "Connection is disposed.")), true);
+  assert.equal(isLostConnection(new ConnectionError(ConnectionErrors.AlreadyListening, "Connection is already listening")), false);
 });
 
 test("a call the runtime does not have is told from one that failed", () => {

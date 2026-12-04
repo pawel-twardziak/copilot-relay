@@ -96,9 +96,15 @@ export function sessionEntries(sessions) {
 }
 
 /** A failed call whose connection to the runtime is gone (the fake SDK's and vscode-jsonrpc's words): the lease is
- *  told with lost(). An answer of the runtime (a refusal, "Session not found") is not one. */
+ *  told with lost(). An answer of the runtime (a refusal, "Session not found") is not one, whatever its words: an
+ *  error with a numeric JSON-RPC `code` (vscode-jsonrpc's ResponseError) is an answer that came over the connection
+ *  ("Request model.list failed with message: socket hang up" is a proxy's reset behind the runtime, or MCP's
+ *  "Connection closed"), except vscode-jsonrpc's own codes for a connection it lost (-32099 write, -32098 read,
+ *  -32097 pending response rejected at dispose, -32096 inactive) and its ConnectionError (closed, disposed). */
 export function isLostConnection(error) {
   if (error?.code === "ECONNRESET" || error?.code === "EPIPE") return true;
+  if (error?.constructor?.name === "ConnectionError") return error.code === 1 || error.code === 2;
+  if (typeof error?.code === "number") return error.code >= -32099 && error.code <= -32096;
   return /connection is disposed|client not connected|connection (?:got )?(?:closed|lost)|socket hang up|ECONNRESET|EPIPE/i.test(String(error?.message ?? ""));
 }
 

@@ -710,7 +710,7 @@ test("a client that lost its connection gives no lease: the process is stopped a
 });
 
 test("lost() of one lease stops the process for all of them, and the next acquire starts a new one", async () => {
-  const h = harness();
+  const h = harness({ ping: () => { throw new Error("Connection is disposed."); } });
   const a = await leased(h);
   const b = await h.rt.acquire("copilot");
   const heard = [];
@@ -724,6 +724,32 @@ test("lost() of one lease stops the process for all of them, and the next acquir
   assert.equal(h.clients[0].stopped, 1);
   await leased(h);
   assert.equal(h.spawns.length, 2);
+});
+
+test("lost() of a client that still answers a ping stops nothing: one session's failed call does not end the others", async () => {
+  const h = harness();
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  let end = null;
+  b.onExit((e) => { end = e; });
+  await a.lost();
+  assert.equal(h.pings, 1, "the ping confirms");
+  assert.equal(end, null);
+  assert.equal(h.clients[0].stopped, 0);
+  assert.equal(h.kills.length, 0);
+  assert.equal(h.rt.size(), 1);
+});
+
+test("lost() of a client whose ping does not answer in time stops the process", async () => {
+  const h = harness({ ping: () => new Promise(() => {}) });
+  const a = await leased(h);
+  let end = null;
+  a.onExit((e) => { end = e; });
+  const lost = a.lost();
+  await h.advance(5_000);
+  await lost;
+  assert.ok(end, "the lease hears the end");
+  assert.equal(h.rt.size(), 0);
 });
 
 test("an acquire that is still asking when everything is stopped gets no lease", async () => {
@@ -884,7 +910,7 @@ test("lost() of a lease that was given back does not end the other sessions", as
 test("an acquire that is still asking when another lease reports the client lost gets no lease", async () => {
   let answer = null;
   let n = 0;
-  const h = harness({ killExits: false, auth: () => (++n === 1 ? { isAuthenticated: true } : new Promise((r) => { answer = r; })) });
+  const h = harness({ killExits: false, auth: () => (++n === 1 ? { isAuthenticated: true } : new Promise((r) => { answer = r; })), ping: () => { throw new Error("Connection is disposed."); } });
   const a = await leased(h);
   const caught = h.rt.acquire("copilot").catch((e) => e);
   await tick();
@@ -897,7 +923,7 @@ test("an acquire that is still asking when another lease reports the client lost
 });
 
 test("a second stop of the same process joins the first one", async () => {
-  const h = harness({ killExits: false });
+  const h = harness({ killExits: false, ping: () => { throw new Error("Connection is disposed."); } });
   const a = await leased(h);
   const b = await h.rt.acquire("copilot");
   const first = a.lost();
@@ -909,7 +935,7 @@ test("a second stop of the same process joins the first one", async () => {
 // --- leases: found by the second re-review
 
 test("stopAll kills a process that another caller is still stopping gently", async () => {
-  const h = harness({ killExits: false });
+  const h = harness({ killExits: false, ping: () => { throw new Error("Connection is disposed."); } });
   const lease = await leased(h);
   h.clients[0].stop = () => new Promise(() => {}); // the client never closes: the stop waits out its grace
   const lost = lease.lost();
