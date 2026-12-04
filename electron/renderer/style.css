@@ -418,6 +418,8 @@ dialog .set-card > h3 { margin: 0 0 2px; }
 .day-sep::before, .day-sep::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 /* the app's continue prompt after answers to queued messages: a system-style line, not a bubble */
 .msg.user.continue { align-self: flex-start; background: none; border: none; border-radius: 0; padding: 0 56px 0 0; color: var(--muted); font-size: 12.5px; font-style: italic; }
+/* a message sent to Copilot's own queue during a turn (Settings: "Send messages during a turn to Copilot at once") */
+.msg.user > .steer-note { margin-top: 4px; color: var(--muted); font-size: 11px; font-style: italic; white-space: normal; user-select: none; }
 .codewrap > pre { margin-top: 0; }
 .msg.agent .codewrap { margin: 0 0 1em; }
 .msg, .tool .body, .perm, .plan { user-select: text; }

@@ -289,6 +289,10 @@ const HOLD_TITLES = {
 const views = new Map(); // sessionId -> SessionView
 let activeId = null;
 let queueMidTurn = false; // setting: deliver queued messages while a turn runs
+// setting: a message you type during a turn goes to Copilot's own queue at once (MessageQueue.canSteer); only where the
+// backend has that queue (steerAvailable: the SDK path), off by default
+let steerMidTurn = false;
+let steerAvailable = false;
 let activityPanel = "off"; // setting: where activity group details open (off | subagents | all)
 /** Text of a replayed user message as the user sees it: a queued message comes back wrapped, the app's continue
  *  prompt as its label, a prompt with the reply fallback's note without it. */
@@ -310,6 +314,8 @@ api
   .getSettings()
   .then((s) => {
     queueMidTurn = s.queueMidTurn === true;
+    steerAvailable = s.steerAvailable === true;
+    steerMidTurn = s.steerMidTurn === true && steerAvailable;
     activityPanel = s.activityPanel ?? "off";
     for (const v of views.values()) v.settingChanged(); // views opened before the settings arrived
   })
@@ -1347,9 +1353,9 @@ class SessionView {
     return this.queue.length + this.held.filter((item) => item.typed).length;
   }
 
-  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on). */
+  /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on), or send it to Copilot's own queue (the steering setting, while a prompt of this view runs). */
   sendsWhileBusy() {
-    return queueMidTurn || this.holdsTyped();
+    return queueMidTurn || this.holdsTyped() || (steerMidTurn && this.prompting);
   }
 
   /** Your own message typed during a turn waits in the "user" list (switch on). */
@@ -2970,6 +2976,15 @@ class SessionView {
     const cmd = this.agentAvailable() ? SlashCommands.parseAgentCommand(text) : null;
     const rename = SlashCommands.parseRenameCommand(text);
     if (this.busy) {
+      const command = SlashCommands.isCommandPrompt(text);
+      // the steering setting: plain text of yours goes to Copilot's own queue at once, past the app's queue and the
+      // hold of your messages; a command still waits as below
+      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.midTurnBlocked(), command: Boolean(cmd || rename || command) };
+      if (MessageQueue.canSteer({ ...steer, edit: this.edit, historyOp: this.historyOp, deleting: this.deleting, dead: this.dead })) {
+        this.takeInput();
+        this.runPrompt(text, this.userBubble(text), "app", null, { steer: true });
+        return;
+      }
       // agent changes, /rename and an edit are not queued or held; with the queue setting off and no held typed messages nothing is
       const holdIt = this.holdsTyped();
       if (cmd || rename || this.edit || this.historyOp || !(queueMidTurn || holdIt)) {
@@ -2978,10 +2993,11 @@ class SessionView {
         else if (this.historyOp && (queueMidTurn || holdIt)) {
           this.statusEl.textContent = this.historyOp.description === "edit" ? "Wait until the message has been replaced." : "Wait until the fork or delete of a message has finished.";
         }
+        // Send stays enabled with the steering setting on: a command, or a message after your Stop, waits for the turn's end
+        else if (steerMidTurn && this.prompting) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
         return;
       }
       this.takeInput();
-      const command = SlashCommands.isCommandPrompt(text);
       if (holdIt) this.holdTyped(text, command);
       else this.enqueue({ kind: "app", text, prompt: text, command });
       return;
@@ -3027,6 +3043,17 @@ class SessionView {
     this.autosize();
     this.updatePopup(); // the restored draft may be a "/command"
     return { recalled, typed };
+  }
+
+  /** The small line under a message you sent to Copilot's own queue during a turn (the steering setting). */
+  steerNote(el, text) {
+    el.classList.add("steered");
+    let note = el.querySelector(":scope > .steer-note");
+    if (!note) {
+      note = h("div", { class: "steer-note" });
+      (el.querySelector(":scope > .thumbs") ?? el.querySelector(":scope > .body"))?.after(note);
+    }
+    note.textContent = text;
   }
 
   /** The bubble of a prompt typed in the app: image thumbnails for its @mentions, clickable paths. */
@@ -3097,8 +3124,10 @@ class SessionView {
    *   turn). answer (default: midTurn): it goes out as an answer prompt (MessageQueue.wrap), more: other items are
    *   still queued behind it (the agent is told not to go back to its task yet). A command is never wrapped.
    *   item: the queue item sent (its sender is the reply fallback's origin).
+   *   steer: a message you typed while a prompt of this view runs, with the steering setting on (MessageQueue.canSteer):
+   *   it goes to Copilot's own queue at once, interrupts nothing and joins the turn's chain; its bubble says so.
    */
-  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null } = {}) {
+  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null, steer = false } = {}) {
     this.flush();
     // CLI commands (/context ...) are not recorded in events.jsonl; compare the recorded count to tell
     const isCmd = SlashCommands.isCommandPrompt(text);
@@ -3116,7 +3145,8 @@ class SessionView {
     let sent = wrapped(body);
     // the reply fallback: the chain's meta for main; its first prompt may get a note (asked below, once busy; never
     // with the default agent, whose prompts go out as before)
-    const fb = this.fallbackPrompt({ source, item, midTurn, answer, isCmd, isContinue });
+    // a steering message belongs to the turn it is sent in, as a mid-turn one does: it starts no chain of its own
+    const fb = this.fallbackPrompt({ source, item, midTurn: midTurn || steer, answer, isCmd, isContinue });
     if (sent !== text || fb.asksNote) {
       // history records what was sent, so fork/delete match that; the bubble and Left Shift+Up keep what you wrote.
       // Before append: markTurn hands _matchText on to the turn's reply. Read when asked: the note comes after the
@@ -3125,12 +3155,13 @@ class SessionView {
       bubble._ownText = own;
       bubble._matchText = () => (sent !== text ? sent : own());
     }
+    if (steer) this.steerNote(bubble, MessageQueue.STEER_NOTE);
     this.append(bubble);
     this.toBottom();
     this.panelToBottom();
     // a mid-turn prompt owns the turn's updates (and is acknowledged) only from its switch point on (the record
     // keeps its delivery until then)
-    const record = this.chain.start({ midTurn, delivery });
+    const record = this.chain.start({ midTurn, delivery, steer });
     // a mid-turn send interrupts the task: it is continued after the answers (undone if the send never took over)
     const undoInterrupt = midTurn ? this.followUp.interrupted() : null;
     this.setBusy(true);
@@ -3157,17 +3188,21 @@ class SessionView {
       }
     }
     const before = isCmd ? await api.userMessages(this.sessionId).catch(() => null) : null;
-    if (!midTurn) this.delivery = delivery;
+    // the delivery of the prompt that runs stays the turn's: a mid-turn one takes over at its switch point, a steering
+    // one has none
+    if (!midTurn && !steer) this.delivery = delivery;
     let end = null;
     let failed = false; // the chain ended with this prompt's error
     try {
-      const stop = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined);
+      const stop = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined, steer ? { steer: true } : undefined);
       delivery?.returned(); // (a mid-turn one whose marker never came is acknowledged here)
       this.flush();
       // a prompt interrupted by a queued one answers "cancelled": that is not a Stop of yours
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
+      // whether Copilot had read it then is told by a line of the backend (a notice) when it had not
+      if (end.steerStopped) this.steerNote(bubble, MessageQueue.STEER_STOPPED);
     } catch (e) {
       delivery?.failed(); // (nothing once acknowledged at the switch point)
       if (!end) {
@@ -4453,6 +4488,9 @@ async function openSettings() {
   renderStorage();
   $("#set-relay").checked = s.relay;
   $("#set-queue").checked = s.queueMidTurn;
+  steerAvailable = s.steerAvailable === true;
+  $("#set-steer").checked = s.steerMidTurn === true;
+  $("#set-steer").disabled = !steerAvailable; // the ACP path has no such queue: the stored value is kept as it is
   $("#set-fallback").checked = s.approveFallback !== false;
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
   $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
@@ -4589,6 +4627,7 @@ $("#settings").addEventListener("close", async () => {
     relay: $("#set-relay").checked,
     contextTier: $("#set-context").value,
     queueMidTurn: $("#set-queue").checked,
+    steerMidTurn: $("#set-steer").checked, // main saves a missing one as off
     approveFallback: $("#set-fallback").checked, // main saves a missing one as on
     cacheKeeper: CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
     activityPanel: $("#set-activity").value,
@@ -4598,6 +4637,7 @@ $("#settings").addEventListener("close", async () => {
     promptTemplates: promptTemplatesOfForm(),
   });
   queueMidTurn = $("#set-queue").checked;
+  steerMidTurn = $("#set-steer").checked && steerAvailable;
   activityPanel = $("#set-activity").value;
   for (const v of views.values()) v.settingChanged();
   refresh();

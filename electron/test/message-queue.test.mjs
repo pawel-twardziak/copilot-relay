@@ -523,3 +523,89 @@ test("chain: a prompt that failed after its switch point marks the chain failed,
   assert.equal(c.failed(b).failed, false);
   assert.equal(c.returned(a, "end_turn").failed, false);
 });
+
+// ---- Copilot's own queue: a message you type during a turn (the steering setting, task 4.7) ----------------------
+
+test("canSteer: only with the setting on, while a prompt of the view runs, for plain text of yours, when nothing blocks it", () => {
+  const ok = { enabled: true, prompting: true, blocked: false, command: false, edit: null, historyOp: null, deleting: false, dead: false };
+  assert.equal(MQ.canSteer(ok), true);
+  // with the setting off nothing changes: the queue, the hold or the refusal of today
+  assert.equal(MQ.canSteer({ ...ok, enabled: false }), false);
+  for (const [k, v] of [["prompting", false], ["blocked", true], ["command", true], ["edit", { ordinal: 1 }], ["historyOp", Symbol("fork")], ["deleting", true], ["dead", true]]) {
+    assert.equal(MQ.canSteer({ ...ok, [k]: v }), false, k);
+  }
+  assert.equal(MQ.canSteer({}), false);
+});
+
+test("chain: a steering prompt interrupts nothing and has no switch point; it joins the chain, which ends with the last one", () => {
+  const c = MQ.createChain();
+  const a = c.start();
+  const s = c.start({ steer: true });
+  assert.equal(a.interrupted, false);
+  assert.deepEqual([s.steer, s.midTurn, s.interrupts], [true, false, []]);
+  assert.equal(c.midTurnBlocked(), false, "no switch pending");
+  assert.equal(c.marker(ABORT_TEXT), null, "a cancellation line is no switch point of it");
+  const first = c.returned(a, "end_turn");
+  assert.deepEqual([first.ended, first.showStopped, first.steerStopped], [false, false, false]);
+  assert.equal(c.active(), true);
+  const last = c.returned(s, "end_turn");
+  assert.deepEqual([last.ended, last.showStopped, last.steerStopped, last.failed], [true, false, false, false]);
+  // steer never makes a mid-turn record a steering one
+  assert.equal(c.start({ midTurn: true, steer: true }).steer, false);
+});
+
+test("chain: a Stop of a turn with a steering prompt shows one Stopped., in either return order; the steering one is marked", () => {
+  for (const steerFirst of [true, false]) {
+    const c = MQ.createChain();
+    const a = c.start();
+    const s = c.start({ steer: true });
+    c.stop();
+    const ends = steerFirst ? [c.returned(s, "cancelled"), c.returned(a, "cancelled")] : [c.returned(a, "cancelled"), c.returned(s, "cancelled")];
+    assert.deepEqual(ends.map((e) => e.showStopped), [true, false], `one Stopped. (steering first: ${steerFirst})`);
+    assert.deepEqual(ends.map((e) => e.steerStopped), steerFirst ? [true, false] : [false, true]);
+    assert.deepEqual([ends[1].ended, ends[1].stopped], [true, true]);
+    // the next chain shows its own
+    const b = c.start();
+    assert.equal(c.returned(b, "cancelled").showStopped, true);
+  }
+});
+
+test("chain: a steering prompt Copilot ran as its own turn shows Stopped. for a Stop of that turn", () => {
+  const c = MQ.createChain();
+  const a = c.start();
+  const s = c.start({ steer: true });
+  assert.equal(c.returned(a, "end_turn").showStopped, false);
+  c.stop();
+  const end = c.returned(s, "cancelled");
+  assert.deepEqual([end.showStopped, end.steerStopped, end.ended, end.stopped], [true, true, true, true]);
+});
+
+test("chain: a steering prompt that fails while the prompt it joined runs does not fail the chain; as the last one it does", () => {
+  const c = MQ.createChain();
+  const a = c.start();
+  const s = c.start({ steer: true });
+  const f = c.failed(s);
+  assert.deepEqual([f.ended, f.beforeSwitch], [false, false]);
+  const end = c.returned(a, "end_turn");
+  assert.deepEqual([end.ended, end.failed], [true, false], "the running prompt went on");
+  // Copilot ran it as its own turn, after the first ended: its failure ends the chain as failed
+  const a2 = c.start();
+  const s2 = c.start({ steer: true });
+  assert.equal(c.returned(a2, "end_turn").ended, false);
+  const last = c.failed(s2);
+  assert.deepEqual([last.ended, last.failed], [true, true]);
+});
+
+test("chain: with the setting off (no steering prompt) a Stop of a mid-turn send still shows one Stopped., for the mid-turn one", () => {
+  const c = MQ.createChain();
+  const a = c.start();
+  const b = c.start({ midTurn: true });
+  c.stop();
+  const ends = [c.returned(b, "cancelled"), c.returned(a, "cancelled")];
+  assert.deepEqual(ends.map((e) => [e.showStopped, e.steerStopped]), [[true, false], [false, false]]);
+});
+
+test("steering notes", () => {
+  assert.equal(MQ.STEER_NOTE, "sent during the turn");
+  assert.ok(MQ.STEER_STOPPED.startsWith(MQ.STEER_NOTE));
+});
