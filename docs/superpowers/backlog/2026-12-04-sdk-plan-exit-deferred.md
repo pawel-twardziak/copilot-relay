@@ -8,23 +8,23 @@ not leave plan mode by itself. The flow is design section 5.2 (`docs/superpowers
 
 What was built:
 - `electron/backend/sdk-plan-exit.mjs` (pure): `planExitCard`, `decisionFor`, `CANCELLED` (`{ approved: false }`).
-  Shared pure parts: `feedbackText` (`sdk-permissions.mjs` ~86, also used by `resultFor`), `askToolCall` and `texts`
+  Shared pure parts: `feedbackText` (`sdk-permissions.mjs` ~97, also used by `resultFor`), `askToolCall` and `texts`
   (`sdk-questions.mjs` ~20 to ~28, also used by `questionCard`).
 - `electron/backend/sdk-backend.mjs`: the questions' machinery of task 4.4 is now one machinery for what the agent
-  asks (`ASKS` ~119, `ASK_EVENTS` ~124, `#asks`, `#ask` ~289, `#showAsk`, `#settleAsk`, `#cancelAsks` ~325,
-  `#answerStopped`, `#askEvent` ~352, `#answerAsk`, `#pending`); `_exitPlanMode` (~277), `answerPlanExit` (~851),
-  `pendingPlanExits` (~414), the events `planExit` and `planExitDone`; `handleCalls` (~1439) gives the handlers at
+  asks (`ASKS` ~120, `ASK_EVENTS` ~125, `#asks`, `#ask` ~293, `#showAsk`, `#settleAsk`, `#cancelAsks` ~329,
+  `#answerStopped`, `#askEvent` ~356, `#answerAsk`, `#pending`); `_exitPlanMode` (~281), `answerPlanExit` (~856),
+  `pendingPlanExits` (~418), the events `planExit` and `planExitDone`; `handleCalls` (~1481) gives the handlers at
   every create, resume and recreate. A root `exit_plan_mode.completed` with `approved: true` reads the config options
   again (`#askEvent`).
 - `electron/backend/sdk-options.mjs` (`sessionOptions` ~24): `onExitPlanMode` becomes
   `interaction.onExitPlanModeRequest`. `electron/backend/sdk-events.mjs`: the `planExit` signal of
   `exit_plan_mode.requested` and `.completed`, also a sub-agent's (`ANYONE` ~64).
 - `electron/permission-route.mjs`: `routePlanExit`, `KEEPER_PLAN_EXIT_ANSWER` (~15). `electron/main.mjs`:
-  `waitsForUser` (~428, read by `keeperFacts`, the delete and `broker:status`), the `planExit` and `planExitDone`
-  handlers in `attach` (~597), `planExit:answer` (~1873). `electron/preload.cjs`: `answerPlanExit`, `onPlanExit`,
+  `waitsForUser` (~432, read by `keeperFacts`, the delete and `broker:status`), the `planExit` and `planExitDone`
+  handlers in `attach` (~601), `planExit:answer` (~1926). `electron/preload.cjs`: `answerPlanExit`, `onPlanExit`,
   `onPlanExitDone`.
-- `electron/renderer/plan-exit-card.js` (pure) and `planExit()` / `planExitDone()` in `renderer/app.js` (~2504,
-  ~2602); `asking` in `toolBoundary` (~2232) counts a plan card; `comms-text.js` names "a plan to approve"; styles in
+- `electron/renderer/plan-exit-card.js` (pure) and `planExit()` / `planExitDone()` in `renderer/app.js` (~2616,
+  ~2714); `asking` in `toolBoundary` (~2343) counts a plan card; `comms-text.js` names "a plan to approve"; styles in
   `style.css` (`.perm.plan-exit`).
 - The double: the fake SDK answers `exitPlanMode.request` (client.js's checks and words, `{ approved: true }` without
   a handler) and sends `interaction.requestExitPlanMode`; the scripted runtime's `{ planExit }` step (`exitPlan`
@@ -124,7 +124,7 @@ after an approval.
   main agent's: a turn end that is not a Stop dismisses it with `{ approved: false }` (A2) while the sub-agent
   waits. Depends on A1. The case the review found, a request and its event that both came while the handle held
   its events (before `start()`, during an open's replay), is fixed: the held event gives its tool call and owner to
-  the held card (`#askEvent`, sdk-backend.mjs ~362; both kinds). Left: the request live before its event.
+  the held card (`#askEvent`, sdk-backend.mjs ~366; both kinds). Left: the request live before its event.
 - **B7. Switching to a session with an open plan card** puts the focus in the composer (the questions' B6).
 
 ## C. Small behaviour
@@ -136,7 +136,7 @@ after an approval.
   on the words in the `queue.clear` round trip.
 - **C3. A request Copilot drops without `exit_plan_mode.completed`** stays open until a Stop, the close or the end;
   `pendingPlanExits` keeps the keeper's "busy" on. Same as a question and a permission request.
-- **C4. `#asked`** (sdk-backend.mjs, `ASKED_MAX` ~112) now keeps up to 32 `.requested` events of both kinds whose
+- **C4. `#asked`** (sdk-backend.mjs, `ASKED_MAX` ~113) now keeps up to 32 `.requested` events of both kinds whose
   request never came; they go at the end only. A `user_input.completed` cannot end a plan exit of the same id, nor
   the other way round (`#askEvent` checks the kind).
 - **C5. `decisionContext` is not sent** (the questions' C8): label permissions, questions and plan reviews together
