@@ -433,6 +433,18 @@ test("close during getEvents(): start() rejects closed, nothing is replayed", as
   assert.deepEqual(seen, []);
 });
 
+test("close during a getEvents() that never answers: start() rejects closed, it does not wait for ever", async (t) => {
+  const s = setup(t);
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = () => new Promise(() => {})), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  await handle.close();
+  assert.match(String((await Promise.race([starting.then(() => "resolved", (e) => e.message), sleep(1000).then(() => "pending")]))), /The session was closed/);
+  assert.deepEqual(seen, []);
+});
+
 test("start() after close rejects closed", async (t) => {
   const s = setup(t);
   const handle = await s.backend.createSession(s.params());

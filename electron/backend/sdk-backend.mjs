@@ -684,7 +684,8 @@ class SdkSession extends EventEmitter {
     let state;
     let commands;
     try {
-      [stored, , state, commands] = await Promise.all([this.#session.getEvents(), this.#refresh(), this.#readState(), this.#listCommands()]);
+      // through #untilEnd: a close (or the runtime's end) rejects a getEvents() that never answers
+      [stored, , state, commands] = await Promise.all([this.#untilEnd(() => this.#session.getEvents()), this.#refresh(), this.#readState(), this.#listCommands()]);
     } catch (e) {
       this.#lostIf(e);
       throw e;
