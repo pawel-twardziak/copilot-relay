@@ -195,6 +195,22 @@ test("prints its port line, refuses a wrong token, and writes the argv, env and 
   assert.deepEqual(JSON.parse(readFileSync(path.join(pidDir, `${rt.proc.pid}.json`), "utf8")), { pid: rt.proc.pid, cwd: process.cwd() });
 });
 
+test("a runtime whose launch folder is gone (the UI-check driver removed it while the runtime started) ends and makes no folder", async (t) => {
+  const launch = path.join(tmp, `gone-${++dirs}`); // never made: as after the driver's close()
+  const proc = spawn(process.execPath, [RUNTIME, ...HEADLESS], {
+    env: { ...process.env, COPILOT_CONNECTION_TOKEN: TOKEN, SCRIPTED_SCENARIO: SCENARIO, SCRIPTED_PID_DIR: path.join(launch, "runtime-pids") },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = new Promise((resolve) => proc.once("exit", (code) => resolve(code)));
+  t.after(async () => {
+    proc.kill();
+    await exited;
+  });
+  const code = await Promise.race([exited, sleep(10_000).then(() => "still running")]);
+  assert.equal(code, 0);
+  assert.equal(existsSync(launch), false, "the launch folder was not made again");
+});
+
 test("a protocol version the SDK does not speak fails the start in the real SDK's words", async (t) => {
   const rt = await startRuntime(t, { args: ["--protocol-version", "3"] });
   await assert.rejects(rt.connect(), /SDK protocol version mismatch: SDK supports versions 4-4, but server reports version 3/);

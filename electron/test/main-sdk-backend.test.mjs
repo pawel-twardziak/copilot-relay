@@ -352,7 +352,7 @@ test("the keeper and the meter follow a turn the app did not start (the handle's
   const on = attach.slice(attach.indexOf('handle.on("busy"'));
   assert.ok(on.length > 0, "attach listens to busy");
   assert.match(on, /if \(open\.get\(sessionId\) !== entry\) return;/);
-  assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+keeper\.turnEnded\(sessionId\);/);
+  assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(!entry\.afterKeeper && keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+if \(!entry\.afterKeeper\) keeper\.turnEnded\(sessionId\);/);
 });
 
 test("a question of the agent (design 5.1): refused at once in a keeper turn and the turn stopped, else a card; the answer goes to the handle", () => {
@@ -672,4 +672,55 @@ test("images a session's model does not take: the notice names the model (the ha
   assert.match(blocks, /if \(files\.size && !imagesSupported\) \{\n\s+notes\.push\("The model of this session does not take images; image mentions were sent as text only\."\);\n\s+return \{ blocks, notes \};/);
   assert.doesNotMatch(blocks, /\bACP\b|Copilot CLI does not/);
   assert.match(main, /imagesSupported: session\.capabilities\.images,/);
+});
+
+test("V23: the keeper does not act in Autopilot, and work that follows a keeper turn starts no new pause", () => {
+  assert.match(body("function keeperFacts("), /\n\s+busy: [^\n]*\|\| autopilotOn\(e\.configOptions\) \|\|[^\n]*,\n/);
+  // set before the keeper's request goes out, cleared only by a prompt of the window or the relay
+  const run = body("async function keeperRun(");
+  assert.ok(run.indexOf("entry.afterKeeper = true;") !== -1 && run.indexOf("entry.afterKeeper = true;") < run.indexOf("entry.handle.prompt("));
+  const prompt = body('handle("sessions:prompt"');
+  assert.ok(prompt.indexOf("entry.afterKeeper = false;") !== -1 && prompt.indexOf("entry.afterKeeper = false;") < prompt.indexOf("if (beginPrompt(entry))"));
+  assert.equal(main.split("entry.afterKeeper = false;").length, 2, "cleared in one place only");
+  const busy = body("function attach(").split('handle.on("busy"')[1].split("handle.on(")[0];
+  assert.match(busy, /if \(!entry\.afterKeeper && keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);/);
+  assert.match(busy, /if \(!entry\.afterKeeper\) keeper\.turnEnded\(sessionId\);/);
+  assert.equal(busy.split("keeper.turnEnded(").length, 2, "no other turnEnded in the busy handler");
+});
+
+// Rules of main that no other test held (final review, 2026-12-04): each assertion fails when its rule is taken out.
+test("pinned rules: images only for the app, a keeper turn's stops, the refusals of fork, resume and delete", () => {
+  // a relay message must never make the app read local image files
+  assert.match(body('handle("sessions:prompt"'), /await promptBlocks\(text, cwd, \{\n\s+attachImages: source === "app",\n/);
+  assert.match(body("async function promptBlocks("), /\n  if \(!attachImages\) return \{ blocks, notes \};\n/);
+  // a tool call in a keeper turn stops it; the keeper's flag reaches the permission route
+  const attach = body("function attach(");
+  const keeping = attach.slice(attach.indexOf("if (turn) {"), attach.indexOf("return;", attach.indexOf("if (turn) {")));
+  assert.ok(keeping.includes('\n      if (u?.sessionUpdate === "tool_call") stopKeeperTurn(sessionId, entry, turn);\n'), "a tool call stops a keeper turn");
+  assert.match(attach, /routePermission\(\{ keeping: Boolean\(entry\.keeping\), relayOn: Boolean\(entry\.relay\), card \}\)/);
+  // a close during a ping or compaction cancels it before the close
+  const close = body('handle("sessions:close"');
+  assert.match(close, /\n  if \(e\?\.keeping\) cancelTurn\(sessionId, e\);/);
+  assert.ok(close.indexOf("cancelTurn(sessionId, e)") < close.indexOf("await closeEntry(sessionId)"));
+  // the keeper's compaction counts as failed unless Copilot confirmed it
+  assert.match(body("async function keeperRun("), /\n  if \(!error && kind === "compact" && !compacted\?\.success\) error = /);
+  // a fork waits for no turn: it is refused during one, and during a delete
+  const fork = body('handle("sessions:fork"');
+  assert.match(fork, /\n  await refuseWhilePrompting\(sessionId\);\n  refuseWhileDeleting\(sessionId\);\n/);
+  assert.ok(fork.indexOf("refuseWhileDeleting(sessionId)") < fork.indexOf("await backend.fork("));
+  // a resume of a session being deleted is refused before it opens
+  const resume = body("async function resumeSession(");
+  assert.match(resume, /\n  refuseWhileDeleting\(sessionId\);\n/);
+  assert.ok(resume.indexOf("refuseWhileDeleting(sessionId);") < resume.indexOf("opening.set(sessionId"));
+  // a delete while the session opens is refused, before anything is closed
+  const del = body('handle("sessions:delete"');
+  assert.match(del, /\n  if \(opening\.has\(sessionId\)\) return \{ refused: "This session is still opening\. Try again when it has loaded\." \};\n/);
+  assert.ok(del.indexOf("opening.has(sessionId)") < del.indexOf("deleting.add(sessionId)"));
+});
+
+test("pinned rules: the window's page is sandboxed and never navigates away", () => {
+  const make = body("function createWindow(");
+  assert.match(make, /webPreferences: \{\n\s+preload: [^\n]*\n\s+contextIsolation: true,\n\s+sandbox: true,\n\s+nodeIntegration: false,\n/);
+  assert.match(make, /win\.webContents\.on\("will-navigate", \(e, url\) => \{\n\s+if \(url !== win\.webContents\.getURL\(\)\) \{\n\s+e\.preventDefault\(\);\n\s+openWeb\(url\);/);
+  assert.match(make, /win\.webContents\.setWindowOpenHandler\(\(\{ url \}\) => \{\n\s+openWeb\(url\);\n\s+return \{ action: "deny" \};/);
 });

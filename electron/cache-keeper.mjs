@@ -45,6 +45,12 @@ function wholeNumber(value, fallback) {
   return Number.isFinite(n) ? Math.max(0, n) : 0;
 }
 
+/** The session's Mode select is on Autopilot: Copilot goes on working by itself after a turn, so the keeper does
+ *  not act (a ping could start work nobody watches). */
+export function autopilotOn(configOptions) {
+  return Array.isArray(configOptions) && configOptions.some((o) => o?.id === "mode" && o.currentValue === "autopilot");
+}
+
 export function normalizeKeeperSettings(raw) {
   const r = raw && typeof raw === "object" ? raw : {};
   const mc = Math.floor(Number(r.minContext));

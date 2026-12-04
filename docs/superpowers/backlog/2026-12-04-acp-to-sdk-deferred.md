@@ -84,9 +84,10 @@ V1, V3, V4, V5, V11, V12 and V15 are answered. The rest:
 | V20 | Replay against live: the thoughts differ (measured only). | C9 |
 | V21 | The model of a new session is unknown until its first turn (O9); no source for the usage label. | B3, A2 |
 | V22 | A `send()` answered after its `user.message`: not measured. | A3 |
-| V23 | An autopilot run was never observed. | A3 |
+| V23 | An autopilot run was never observed. The keeper does not act in Autopilot (final review F3). | A3, F3 |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo`. | A3 |
 | V25 | Measured: a read approval covers reads outside the folder. Writes not measured. | A5 |
+| V26 | Measured on Windows: the runtime listens on loopback only and refuses a client without the token. Linux and macOS not run. | final review, "Measured, not open" |
 
 ## A. Worth doing first
 
@@ -390,8 +391,11 @@ sources' estimates.
    to B8 (`broker-design` A4); an opened session starts no MCP server until its first prompt, so a relay failure shows
    only then (`mcp-status` A1). The money decision of A11 is in A.
 2. **Cards that outlive or miss their request.**
-   - Lost on a window reload: plan exit, questions and permission cards; the turn waits until Stop and the keeper
-     sees the session busy (`plan-exit` A3, `user-input` A3; `main.mjs` `resumeSession`, the already-open branch).
+   - Lost on a window reload: plan exit, questions and permission cards. The turn waiting on one is not stoppable:
+     the view is idle (`configOptions: null`), Stop is disabled and no card is shown; only typing a message interrupts
+     it. `broker:status` reports `working: 1` and the keeper sees the session busy meanwhile. The same as before the
+     migration (`plan-exit` A3, `user-input` A3; `main.mjs` `resumeSession`, the already-open branch; wording
+     corrected by the final review).
    - `session` A2: a permission completed elsewhere keeps its card (`permission.completed` only deletes the entry).
    - No owner when the live request comes before its event (`plan-exit` B6, `user-input` B3; the held case is fixed).
    - A request dropped without `completed` keeps the keeper busy (`plan-exit` C3, `user-input` C3). Up to 32 orphan
@@ -619,6 +623,113 @@ What it left:
    real runtime; the window's look of the new option names (the UI checks pass, none reads the name).
 3. **No UI check for the slash popup.** None of `scripts/ui-check/checks.mjs` opens it; the refused built-ins are
    tested in `sdk-commands.test.mjs` and `sdk-backend-commands.test.mjs` only.
+
+## Final review (Fable 5.2, medium, 2026-12-04): app, broker, CI
+
+The final whole-branch review's findings on main, the window, the broker, CI and the docs, after the fix branch
+`fix/final-review-app` (from `feat/sdk-backend` `25c0567`). Fixed there, each with a test that fails without it:
+the keeper and Autopilot (V23 in part, below), the pins of main's and the broker's rules, the broker without the SDK,
+the CI timeout, the README's Phase 4 features, the UI checks `question-card`, `plan-exit-card` and `md-sanitize`, and
+the driver's leftover launch folder. What is left:
+
+### A. Worth doing first
+
+#### F1. The cut-over gate: nothing of the migration has run on CI
+
+- Where: `.github/workflows/test.yml` (both jobs: `ubuntu-latest`, `windows-latest`), `.github/workflows/desktop.yml`.
+- Analysis: `origin/main` is v0.39.3; local `main` and `feat/sdk-backend` are not pushed, so no commit of the
+  migration has run on CI. The POSIX tests are skipped on Windows and were never run (see "Not verified"). Pushing a
+  `v*` tag starts the release job, which needs only `build`: a red Test job does not stop a release.
+- Proposal: before any tag, push the branch, read both Test jobs to the end (also the new 20-minute bound), and run
+  "Desktop app" by "Run workflow" (no tag); install that build (A1, task 0.4).
+
+#### F2. The broker's GUI sessions never ran a real turn
+
+- Where: `server.mjs` `createOwnSession`, `src/sdk-agent.mjs`; `broker-agent` A1 and B1 understate it.
+- Analysis: the broker's own sessions ran on the scripted runtime only (`broker-sessions.test.mjs`); no real Copilot
+  turn, permission card or relay tool call ran under `SdkAgent`, and the web page was never opened in a browser.
+- Proposal: before the tag, the manual run of the broker design's section 7
+  (`2026-12-03-broker-sdk-agent-design.md`): a few prompts on the page, a permission answered there, a relay tool
+  approved by the config, Stop, a close.
+
+#### F3. The keeper and Autopilot: the guard is built, the run is not seen (V23)
+
+- Where: `main.mjs` `keeperFacts` (`autopilotOn(e.configOptions)` counts as busy), `keeperRun` (`entry.afterKeeper =
+  true`), `attach` `handle.on("busy")`, `sessions:prompt` (`entry.afterKeeper = false`); `cache-keeper.mjs`
+  `autopilotOn`.
+- Fixed: the keeper does not act while the Mode select is on Autopilot, and work Copilot does by itself after a
+  keeper turn starts no new pause (no turnStarted, no turnEnded) until a prompt of the window or the relay runs. So
+  "ping, autonomous work, ping again" cannot repeat.
+- Known limits: (1) an autonomous run that follows a ping is not stopped: its tool calls run (only the keeper's own
+  turn stops at a tool call); with the Mode guard a ping in Autopilot does not happen, but a mode the runtime changes
+  by itself between the ping's start and its end is not watched. (2) After a keeper turn, any turn the app did not start
+  starts no pause until the app prompts again: a turn of another client (a terminal on the same session), and also
+  Copilot's own background-completion turns after a ping, in any mode. Fewer pings, never more. (3)
+  Leaving Autopilot starts nothing: the next pause comes with the next turn. (4) A Mode changed by Copilot itself
+  (a plan approval to Autopilot) is seen through the config options; whether the runtime always sends
+  `session.mode_changed` for it is a guess of the double (`plan-exit` A4).
+- A11 (the keeper pings after another client's turn) is not fixed by this guard except after a keeper turn: the owner
+  decision of A11 stays.
+- Not verified: no Autopilot run was observed (V23). The fix has text pins only (`main-sdk-backend.test.mjs` "V23")
+  and a unit test of `autopilotOn` (`cache-keeper.test.mjs`): no behavioural test sends a `busy` event after a keeper
+  turn, and no UI check runs a keeper ping in Autopilot (the double has no autonomous continuation).
+
+### B. Window and wording
+
+1. **C2's wording was wrong** (corrected in C2 above): after a window reload, a turn waiting on a card the reload lost
+   is not stoppable. The view is idle (`resumeSession`'s already-open branch answers `configOptions: null`), Stop is
+   disabled, no card is shown; only typing a message interrupts the turn. `broker:status` reports `working: 1`
+   meanwhile. The same as before the migration (permission cards under ACP).
+2. **The release notes** of the cut-over must carry V16's warning: close the old release before a session is opened
+   in the new one (A1).
+3. The broker's refusal without the SDK names `npm ci --omit=optional --ignore-scripts` (the app's broker update uses
+   the same; the root README's install step says `npm install` with the same flags): one wording for both.
+
+### C. Small behaviour
+
+1. **Slash commands from the relay page** (source `human`) trust the broker's flag that a person typed them:
+   `sessions:prompt` runs a `/<name>` of the session's command list for `app` and `human`. The permission and schedule
+   built-ins are refused by the backend's own change (wt-fa, same review); the rest of the runtime's commands (a
+   skill, `/compact`, `/model`) still run from a message the broker marks `human`. Whoever reaches the broker's page
+   can run them.
+2. **The broker loads the SDK once, at its start** (`server.mjs` `SDK_MISSING`, a real `import()`): an `npm ci` after
+   the start is seen only after a broker restart, which the refusal and the start warning say. A
+   `COPILOT_RELAY_SDK_MODULE` that names a missing file, a folder or a module that fails to load is refused with the
+   same words (the tests use it); the real package's broken-install case is covered only by the same code path.
+3. **The UI-check runtime ends by itself when its launch folder is gone** (`scripted-runtime.mjs`, `SCRIPTED_PID_DIR`
+   written without `recursive`): the driver's `close()` is unchanged. A runtime that starts while `close()` runs and
+   was not seen by `runtimesOf` exits once it finds the folder gone; one started after the folder check and before its
+   own write may still hold a handle for a moment (no folder is made).
+
+### D. Tests and housekeeping
+
+1. **`packaging.test.mjs` gaps**: `new URL("./search-worker.mjs", import.meta.url)` and
+   `createRequire(...)("./renderer/find-text.js")` are not followed into the packaged file list; bare imports are not
+   checked against `dependencies`; the renderer's `../node_modules/…` script tags are not checked; no test opens a
+   built asar. `koffi` and `@koromix/*` are packaged but unused on the TCP path (about 3 MB).
+2. **Flakes under load** (seen while the whole suite ran beside other work): `job-runner.test.mjs` ~112 ("took 2102
+   ms" against 1500), "timeout kills the whole tree", and "the relay's failure is a notice once…". Not fixed: bounds
+   to widen or a slower path to wait for.
+3. **The README has no test**: `electron/README.md`'s new lines (model switch dialog, permission cards and Deny with
+   feedback, questions, leaving plan mode, MCP servers, steering, web image chips) were checked against the code by
+   reading only.
+4. **The new UI checks** run in mode `off` only. `md-sanitize` checks one hostile reply (an `<img>` with `onerror`, a
+   `<style>`, a borrowed class, `style`, `id` and `data-path`, a Markdown web image); `model-html.test.mjs` holds the
+   lists. `plan-exit-card` reads the Mode select's change after an approval from the double's guess (`plan-exit` A4). `question-card` expects the
+   cancel's empty answer (`""`) for the stopped question, as the code does today (`user-input` A2): a decision
+   there changes the check. Their "nothing of the stopped turn played" step looks after a fixed 300 ms: a chunk that
+   comes later could make it pass falsely.
+5. **The new pin tests are brittle by design**: they read main's and the broker's text with exact indentation, and
+   `createWindow`'s pin depends on the order of the `webPreferences` keys. A reformat fails them (none can hang: the
+   backtracking regex found while seeding was replaced by a text slice).
+
+### Measured, not open
+
+- **The runtime's TCP listener** (V26 in the design's section 9): measured 2026-12-04 on Windows 11 ARM64, CLI
+  1.0.119, no session and no model request. `copilot --headless --no-auto-update --port 0` with
+  `COPILOT_CONNECTION_TOKEN` refuses an SDK client with no token and with a wrong token (`AUTHENTICATION_FAILED`),
+  accepts the right one (`sessions.list` answered), and a TCP connect to the machine's LAN IPv4 address on that port
+  gets `ECONNREFUSED` (bound to loopback only). Linux and macOS not run.
 
 ## Not verified
 
