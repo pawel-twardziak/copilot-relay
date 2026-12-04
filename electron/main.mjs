@@ -720,8 +720,9 @@ const historyBusy = new Set(); // a truncate is closing the session and rewritin
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
 // failed load.
-// restart: the user asked for this start (Save and restart, the reopen of a dead view): a failed start of the
-// session's command that the runtime module still holds is tried again (copilot-runtime.mjs acquire, `retry`)
+// restart: the user asked for this start (a Setup save or a new context window that reopens the view, the reopen of a
+// dead view): a failed start of the session's command that the runtime module still holds is tried again
+// (copilot-runtime.mjs acquire, `retry`; a Setup save of an open session restarts it in main, reopenInPlace)
 handle("sessions:open", async (sessionId, cwd, replayId, restart = false) => {
   try {
     return await resumeSession(sessionId, cwd, { retry: restart === true });
@@ -1856,10 +1857,12 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
  *  awaited between the close and this; while the close ran, historyBusy refused any other open). It opens as
  *  sessions:open opens it: on the command now stored, a resume, or the create again of a session without a turn
  *  (design 4.6). But the window keeps its view, so none of the replay's turns reach it (openSession, `inPlace`).
- *  Resolves the options for the view's header; a failure is worded for the window, and the session stays closed. */
+ *  The save is the user's restart: a failed start of the new command that the runtime module still holds is tried
+ *  again (`retry`, as sessions:open `restart`). Resolves the options for the view's header; a failure is worded for
+ *  the window, and the session stays closed. */
 async function reopenInPlace(sessionId, cwd) {
   try {
-    return (await resumeSession(sessionId, cwd, { inPlace: true })).configOptions;
+    return (await resumeSession(sessionId, cwd, { inPlace: true, retry: true })).configOptions;
   } catch (e) {
     throw new Error(friendly(e));
   }

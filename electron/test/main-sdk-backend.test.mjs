@@ -131,7 +131,7 @@ test("Setup's restart of an open session opens it again in main for the view the
   // only an open session: one that is not open (a dead view) is opened by the window, which builds its view again
   assert.match(set, /const reopen = entry \? \(\) => reopenInPlace\(sessionId, entry\.cwd\) : null;/);
   const again = body("async function reopenInPlace(");
-  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards");
+  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true, retry: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards; the save is the user's restart (a held failed start is tried again)");
   assert.match(again, /throw new Error\(friendly\(e\)\);/, "a failure in the window's words (the login hint)");
   assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace, retry \}\);/);
   assert.match(body("async function openSession("), /entry\.replayFilter = inPlace \? STATE_ONLY : createReplayFilter\(\);/);
