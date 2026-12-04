@@ -20,7 +20,7 @@ import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
 import { createQuotaService, createUsagePusher, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
-import { createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
+import { autopilotOn, createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
 import { TURN_CONTENT } from "./session-updates.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
@@ -448,7 +448,8 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || historyBusy.has(sessionId),
+    // Autopilot goes on working by itself after a turn: a ping would start autonomous work nobody watches (V23)
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || autopilotOn(e.configOptions) || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -474,6 +475,9 @@ async function keeperRun(sessionId, text, kind) {
   if (!entry) return { text: "", toolCalled: false, error: "The session is not open." };
   const turn = { kind, text: "", toolCalled: false, stopped: false };
   entry.keeping = turn;
+  // work Copilot does by itself after this turn (the handle's `busy`) is nobody's turn: it starts no new pause
+  // (see attach) until a prompt of the window or the relay runs
+  entry.afterKeeper = true;
   if (beginPrompt(entry)) entry.relay?.state(true);
   let error = null;
   let compacted = null;
@@ -561,12 +565,14 @@ function attach(sessionId, handle, cwd, relay, link) {
   // reads the session's figures again
   handle.on("busy", ({ busy }) => {
     if (open.get(sessionId) !== entry) return;
+    // except work that follows a keeper turn by itself (Autopilot going on after a ping): its end starts no new
+    // pause, or ping, autonomous work and ping again would repeat while the session is open (V23)
     if (busy) {
       keeper.activity(sessionId);
-      if (keeperOn(sessionId)) keeper.turnStarted(sessionId);
+      if (!entry.afterKeeper && keeperOn(sessionId)) keeper.turnStarted(sessionId);
     } else {
       usage.refresh(sessionId);
-      keeper.turnEnded(sessionId);
+      if (!entry.afterKeeper) keeper.turnEnded(sessionId);
     }
   });
   // a line for the session's log from the backend
@@ -1048,6 +1054,7 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
   const chainN = chainPrompt(entry, meta);
+  entry.afterKeeper = false; // a turn of the window or the relay: the keeper follows the turns after it again
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
