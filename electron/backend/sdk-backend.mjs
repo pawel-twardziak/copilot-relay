@@ -9,7 +9,8 @@
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30). Every
-// model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5).
+// model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5), and the switches of
+// a session go one at a time, each made from the state the one before it left (#switch).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 // A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
@@ -159,6 +160,7 @@ class SdkSession extends EventEmitter {
   #shown = null; // the options and the live tier the window was last given, as JSON
   #resending = false; // the switch still pending at an idle is being sent again
   #catalog = null; // the resolve of the session's model catalog (#catalogReady): shared while it runs, kept once done
+  #switches = Promise.resolve(); // the last model switch asked for (#switch): the next one goes out after it
   #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
   #knownTier; // the effective tier as this handle last learned it: the create or resume option, a set, a `tier` event
   #refresh = coalesced(async () => {
@@ -835,26 +837,44 @@ class SdkSession extends EventEmitter {
     }
   }
 
-  /** A model.switchTo and what its answer means for `pending` and the tracked state, once the session's catalog is
-   *  resolved (a failure there sends nothing: `pending` stays). A switch that throws ends `pending` (it named
-   *  everything the app wants), and its error goes on. */
-  async #switch(call) {
-    await this.#catalogReady();
-    if (this.#gone) throw new Error(CLOSED_TEXT);
-    const c = this.#cfg;
-    let result;
-    try {
-      result = await this.#rpcCall(call);
-    } catch (e) {
-      c.pending = null;
-      this.#lostIf(e);
-      throw e;
-    }
-    c.pending = pendingAfter(c.pending, call, result);
-    c.tracked = observeResult(c.tracked, result);
-    // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
-    if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
-    return result;
+  /**
+   * A model.switchTo and what its answer means for `pending` and the tracked state. The switches of a handle go one at
+   * a time, in the order they were asked for: one goes out once the ones before it are answered and the session's
+   * catalog is resolved (#catalogReady; a failure there sends nothing: `pending` stays), and `build()` makes it then,
+   * from the state those answers left (setCall / tierCall on #switchState). A call made at the ask, while another
+   * switch waited for the catalog, would name the state before that switch and undo it (an effort change after a
+   * model change named the old model). Resolves { call, result }, or { call } when `build()` gives no switch then
+   * (unchanged, refused, a reopen). A switch that throws ends `pending` (it named everything the app wants), and its
+   * error goes on. A `cancelled` answer changes nothing known: its modelState names the running model only, or
+   * nothing ([run]), and would drop the effort and the tier. `resend`: the queued switch sent again at the idle
+   * (#resendPending), whose answer alone says what stays queued.
+   */
+  #switch(build, resend = false) {
+    if (this.#gone) return Promise.reject(new Error(CLOSED_TEXT));
+    const before = this.#switches;
+    const run = Promise.all([this.#untilEnd(() => before), this.#catalogReady()]).then(async () => {
+      if (this.#gone) throw new Error(CLOSED_TEXT);
+      const call = build();
+      if (call?.method !== "model.switchTo") return { call };
+      const c = this.#cfg;
+      let result;
+      try {
+        result = await this.#rpcCall(call);
+      } catch (e) {
+        c.pending = null;
+        this.#lostIf(e);
+        throw e;
+      }
+      c.pending = pendingAfter(resend ? null : c.pending, call, result);
+      if (result?.status !== "cancelled") {
+        c.tracked = observeResult(c.tracked, result);
+        // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
+        if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
+      }
+      return { call, result };
+    });
+    this.#switches = run.catch(() => {});
+    return run;
   }
 
   /**
@@ -866,18 +886,23 @@ class SdkSession extends EventEmitter {
    */
   async setConfigOption(id, value) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
-    const call = setCall(id, value, this.#switchState(id === "model" ? value : null));
+    const build = () => setCall(id, value, this.#switchState(id === "model" ? value : null));
+    let call = build();
     if (call.unchanged) return this.configOptions;
     if (call.refused) throw new Error(call.refused);
     let result;
     try {
-      result = call.method === "model.switchTo" ? await this.#switch(call) : await this.#rpcCall(call);
+      // a switch is made again in its turn, from the state the switches before it left (#switch)
+      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build));
+      else result = await this.#rpcCall(call);
     } catch (e) {
       if (call.method !== "model.switchTo") this.#lostIf(e);
       await this.#refresh(); // the header shows what runs (a failed switch ended what was queued)
       throw e;
     }
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (call.unchanged) return this.configOptions;
+    if (call.refused) throw new Error(call.refused);
     const outcome = outcomeOf(id, result, call.params);
     if (outcome.refused) {
       // a switch Copilot cancelled: the window says why and puts the select back (its own line would blame the context)
@@ -904,18 +929,21 @@ class SdkSession extends EventEmitter {
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
-    const call = tierCall(tier, this.#switchState());
+    const build = () => tierCall(tier, this.#switchState());
+    let call = build();
     if (call.reopen) return { reopen: true };
     if (call.refused) return { refused: call.refused };
     let result;
     try {
-      result = await this.#switch(call);
+      ({ call, result } = await this.#switch(build)); // made again in its turn (#switch)
     } catch (e) {
       if (this.#gone) throw new Error(CLOSED_TEXT);
       await this.#refresh();
       return { refused: e?.message ?? String(e) };
     }
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (call.reopen) return { reopen: true };
+    if (call.refused) return { refused: call.refused };
     const outcome = outcomeOf("context_tier", result, call.params);
     if (outcome.status === "not_applied") {
       await this.#refresh();
@@ -939,26 +967,25 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     if (this.#resending || !c.pending || this.#gone) return;
     this.#resending = true;
-    const call = { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } };
+    let asked = c.pending.params; // what a notice names: what was queued, or what was sent
     let why = null;
     try {
-      await this.#catalogReady(); // a failure sends nothing and ends the switch, with its reason
-      const result = await this.#rpcCall(call);
-      // null when it applied or failed; tracked again when a new turn deferred it once more
-      c.pending = pendingAfter(null, call, result);
-      c.tracked = observeResult(c.tracked, result);
-      if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
-      const outcome = outcomeOf("model", result, call.params);
-      if (outcome.status === "not_applied") why = outcome.refused ?? notAppliedReason(result);
-      else if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+      // made in its turn (#switch): a switch asked for before it may have ended the queue, then nothing is sent. Its
+      // answer alone says what stays queued: null when it applied or failed, tracked again when a new turn deferred it
+      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true);
+      if (result) {
+        asked = call.params;
+        const outcome = outcomeOf("model", result, call.params);
+        if (outcome.status === "not_applied") why = outcome.refused ?? notAppliedReason(result);
+        else if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+      }
     } catch (e) {
-      c.pending = null;
-      this.#lostIf(e);
+      c.pending = null; // a catalog that failed sent nothing: the switch ends, with its reason (#switch told a lost connection)
       why = e?.message ?? String(e);
     } finally {
       this.#resending = false;
     }
-    if (why) this.#emit("notice", { text: `The switch to ${switchText(call.params)} asked for during the turn was not applied: ${why}` });
+    if (why) this.#emit("notice", { text: `The switch to ${switchText(asked)} asked for during the turn was not applied: ${why}` });
     await this.#refresh();
   }
 
