@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MODEL,
   buildConfigOptions,
+  cancelledText,
   currentModelId,
   observe,
   observeCurrent,
@@ -325,12 +326,14 @@ describe("a set becomes an SDK call", () => {
     assert.ok(setCall("reasoning_effort", "high", { modelId: DEFAULT_MODEL }).refused);
   });
 
-  test("reasoning effort: an empty value, or one the model does not list, is refused", () => {
+  test("reasoning effort: an empty value, or one the model does not list, is refused; any, on a model that lists none", () => {
     assert.match(setCall("reasoning_effort", "", { modelId: "claude-haiku-5.5", tier: "default" }).refused, /no value/);
     assert.match(setCall("reasoning_effort", undefined, { modelId: "claude-haiku-5.5" }).refused, /no value/);
     const efforts = MODELS[2].supportedReasoningEfforts;
     assert.match(setCall("reasoning_effort", "xhigh", { modelId: "claude-haiku-5.5", efforts }).refused, /no "xhigh" effort/);
     assert.equal(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", efforts }).method, "model.switchTo");
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "m-x", efforts: [] }).refused, "Reasoning effort was not changed: this model has no reasoning effort levels.");
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "m-x" }).method, "model.switchTo", "a model without a list is not checked");
   });
 
   test("mode, agent, permissions", () => {
@@ -535,6 +538,21 @@ describe("what a set's answer means", () => {
     // an answer without a status: the call succeeded, the rebuild shows the truth
     assert.deepEqual(outcomeOf("model", {}), { status: "applied" });
     assert.deepEqual(outcomeOf("model", undefined), { status: "applied" });
+  });
+
+  test("switchTo cancelled (a model the session's catalog does not have, or no catalog yet): refused with words for the window", () => {
+    // [run] CLI 1.0.119: no message; the answer's modelId is the model that still runs, so the words name the requested one
+    const cancelled = { status: "cancelled", deferred: false, modelId: "claude-haiku-5.5", modelState: { modelId: "claude-haiku-5.5" } };
+    const refused = "gpt-6-luna is not available to this session (Copilot cancelled the switch).";
+    assert.deepEqual(outcomeOf("model", cancelled, { modelId: "gpt-6-luna", requireAvailable: true }), { status: "not_applied", refused });
+    assert.deepEqual(outcomeOf("reasoning_effort", cancelled, { modelId: "gpt-6-luna", reasoningEffort: "high" }), { status: "not_applied", refused });
+    assert.deepEqual(outcomeOf("context_tier", { status: "cancelled", deferred: false, modelState: {} }, { modelId: "gpt-6-luna" }), { status: "not_applied", refused });
+    // Copilot's own words win; without the parameters the words still read
+    assert.deepEqual(outcomeOf("model", { status: "cancelled", message: "Not today." }), { status: "not_applied", refused: "Not today." });
+    assert.deepEqual(outcomeOf("model", { status: "cancelled" }), { status: "not_applied", refused: "The model is not available to this session (Copilot cancelled the switch)." });
+    assert.equal(cancelledText("m-b"), "m-b is not available to this session (Copilot cancelled the switch).");
+    // other options know no cancelled switch
+    assert.deepEqual(outcomeOf("mode", { status: "cancelled", modeApplied: true }), { status: "applied" });
   });
 
   test("the status decides: a confirmation object with another status, and the status without the object", () => {

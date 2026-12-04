@@ -23,8 +23,9 @@
 //   the prompt settles "cancelled" then, and the late answer is never handed to sent() (the runtime's late
 //   user.message is then another client's turn: busy).
 // - A runtime that does not repeat clientTurnId is repaired by message id (see otherClient and claim). A steering
-//   message without the echo that arrives before send() answers is neither matched nor remembered: the parity
-//   backend never steers.
+//   message without the echo that arrives before send() answers is neither matched nor remembered: the backend
+//   steers only behind the owner's option (design 4.2, task 4.7), and the runtime echoes a steering message too
+//   ([types]; not run, backlog).
 
 const CLOSED_TEXT = "The session was closed.";
 const NOT_RUN_TEXT = "Copilot did not run this message.";
@@ -130,6 +131,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
     run.prompts.push(rec);
     rec.run = run;
     rec.state = "running";
+    rec.ran = true;
     if (rec.error) keep(run, rec.error);
     rec.error = null;
   }
@@ -272,7 +274,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
       reject = rej;
     });
     result.catch(() => {}); // the backend returns it; a test that only watches onSettle must not see it unhandled
-    const rec = { state: "queued", answered: false, cancelOnFail: false, messageId: null, run: null, error: null, interrupts: null, midTurn: false, resolve, reject };
+    const rec = { state: "queued", answered: false, cancelOnFail: false, messageId: null, run: null, error: null, interrupts: null, midTurn: false, ran: false, resolve, reject };
     rec.token = {
       clientTurnId: clientTurnId ?? null,
       get messageId() {
@@ -281,9 +283,15 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
       get state() {
         return rec.state;
       },
-      /** A prompt of the backend was running when this one was sent: the backend sends with mode "enqueue". */
+      /** A prompt of the backend was running when this one was sent: the backend sends with mode "enqueue" (or
+       *  "immediate" for a steering one, design 4.2). */
       get midTurn() {
         return rec.midTurn;
+      },
+      /** The runtime took the message (its user.message came, or send()'s answer named a turn it had begun): Copilot
+       *  read it. False for a prompt that settled before that (a Stop took it out of the queue, a failed send()). */
+      get ran() {
+        return rec.ran;
       },
       result,
     };
@@ -328,6 +336,7 @@ export function createTurns({ onSettle = () => {}, onNotice = () => {}, onBusy =
   /** A message taken for another client's was this prompt's (a runtime without the echo). */
   function claim(rec, f) {
     noEcho();
+    rec.ran = true;
     if (!f.ended && f === foreign) {
       foreign = null;
       rec.state = "running";

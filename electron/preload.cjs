@@ -23,7 +23,9 @@ contextBridge.exposeInMainWorld("api", {
   openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
   // meta: { seq, first, origin } for a prompt of a reply-fallback chain (see fallbackNote), else omitted
-  prompt: (sessionId, text, source = "relay", meta) => call("sessions:prompt", sessionId, text, source, meta),
+  // options: { steer: true } for a message typed during a turn, to Copilot's own queue (Settings option, task 4.7).
+  // Answers "end_turn", "cancelled", another stop reason, or "unread" (cancelled before Copilot took the message)
+  prompt: (sessionId, text, source = "relay", meta, options) => call("sessions:prompt", sessionId, text, source, meta, options),
   relayRename: (sessionId, name) => call("relay:rename", sessionId, name),
   // the Copilot session's title (Copilot's /rename), not the relay name
   renameSession: (sessionId, name) => call("sessions:rename", sessionId, name),
@@ -37,10 +39,13 @@ contextBridge.exposeInMainWorld("api", {
   // target: { ordinal, text, where } – the message to cut at, see electron/history.mjs
   countFrom: (sessionId, target) => call("sessions:countFrom", sessionId, target),
   forkSession: (sessionId, target) => call("sessions:fork", sessionId, target),
-  truncateSession: (sessionId, target) => call("sessions:truncate", sessionId, target),
+  // opts: { requests } – the delegation requests of the turns the cut removes (an SDK session cut in place drops them)
+  truncateSession: (sessionId, target, opts) => call("sessions:truncate", sessionId, target, opts),
   // removes the whole session from disk (closes it first)
   deleteSession: (sessionId) => call("sessions:delete", sessionId),
   setConfig: (sessionId, configId, value) => call("sessions:setConfig", sessionId, configId, value),
+  // the session's MCP servers connect again (SDK sessions; refused during a turn): the list follows mcp_servers_update
+  mcpReload: (sessionId) => call("sessions:mcpReload", sessionId),
   // closes the session for a restart with the new context window; the caller reopens it
   setContextTier: (sessionId, value) => call("sessions:setContextTier", sessionId, value),
   // { own, defaultPart, childPart, isChild, command, settingsCommand }: the parts of the session's prompt, its own

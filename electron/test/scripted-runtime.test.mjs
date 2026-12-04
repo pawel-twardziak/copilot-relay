@@ -587,7 +587,10 @@ test("a send during a turn is queued and runs when the turn ends, with no idle b
   await rec.waitFor(isType("assistant.message_delta"), from);
   const second = await session.send({ prompt: "second", clientTurnId: "c2", mode: "immediate" });
   const third = await session.send({ prompt: "third", clientTurnId: "c3", mode: "enqueue" });
-  assert.deepEqual((await session.rpc.queue.pendingItems()).items.map((i) => i.messageId), [second, third]);
+  // the one sent immediate waits in the steering lane (rpc.d.ts QueuePendingItemsResult.steeringMessages, task 4.7)
+  const pending = await session.rpc.queue.pendingItems();
+  assert.deepEqual(pending.items.map((i) => i.messageId), [third]);
+  assert.deepEqual(pending.steeringMessages, ["second"]);
   await rec.waitFor(isType("session.idle"), from);
   assert.deepEqual(rec.types(from), [
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
@@ -610,6 +613,95 @@ test("queue.clear drops the queued prompts", async (t) => {
   assert.deepEqual((await session.rpc.queue.pendingItems()).items, []);
   await rec.waitFor(isType("session.idle"));
   assert.equal(rec.events.filter(isType("user.message")).length, 1);
+});
+
+// ---- mode "immediate": the steering lane (task 4.7) --------------------------------------------------------------
+
+// a turn with a tool round, then a model call: the call after the tool takes what waits in the steering lane.
+// Measured (fixture steering-immediate): where the message is taken and its delivery. The double's guesses, asserted
+// here as the double's behaviour, not the runtime's: the clientTurnId echo on a steering message (the probe sent none),
+// where its steps play, and that queue.clear() empties the lane (backlog 2026-12-04-sdk-native-queue-deferred.md, A1).
+const TOOL_TURN = [{ u: call }, { wait: 400 }, { u: done }, { u: text("m1", "after the tool") }, { end: "end_turn" }];
+
+test("immediate during a turn with a tool round: injected at the next model call as delivery steering; its steps play inside that turn; one idle", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, [{ u: text("m2", "noted") }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first", clientTurnId: "c1" });
+  await rec.waitFor(isType("tool.execution_start"), from);
+  const second = await session.send({ prompt: "steer", clientTurnId: "c2", mode: "immediate" });
+  const pending = await session.rpc.queue.pendingItems();
+  assert.deepEqual([pending.items, pending.steeringMessages], [[], ["steer"]], "it waits in the steering lane, not in the queue");
+  await rec.waitFor(isType("session.idle"), from);
+  // fixture steering-immediate 29-36: the tool's end, the next model call's turn, then the steering message
+  assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "tool.execution_start", "tool.execution_complete", "assistant.turn_end",
+    "assistant.turn_start", "user.message", "assistant.message", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "steering"]]);
+  assert.equal(users[1].data.turnId, "1", "a user message of the model call that took it");
+  const lane = rec.events.findIndex((e, i) => i > rec.events.indexOf(users[0]) && e.type === "pending_messages.modified" && i < rec.events.indexOf(users[1]));
+  assert.ok(lane > 0, "the lane's change before the steering message");
+  // the running prompt's text, then the steered one's steps, all in the first prompt's chain of turns
+  const answers = rec.events.slice(from).filter((e) => e.type === "assistant.message" && e.data.content);
+  assert.deepEqual(answers.map((e) => [e.data.content, e.data.originatingMessageId]), [["after the tool", first], ["noted", first]]);
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, []);
+  assert.equal(readHistory(rt.home, session.sessionId).filter((e) => e.type === "user.message" && e.data.delivery === "steering").length, 1, "stored as the runtime stores it");
+});
+
+test("two immediate messages during one tool round: the next model call takes both, in the order sent; their steps play in that order", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, [{ u: text("m2", "one") }], [{ u: text("m3", "two") }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first" });
+  await rec.waitFor(isType("tool.execution_start"), from);
+  const one = await session.send({ prompt: "steer one", mode: "immediate" });
+  const two = await session.send({ prompt: "steer two", mode: "immediate" });
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, ["steer one", "steer two"]);
+  await rec.waitFor(isType("session.idle"), from);
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.delivery]), [[first, "idle"], [one, "steering"], [two, "steering"]]);
+  const answers = rec.events.slice(from).filter((e) => e.type === "assistant.message" && e.data.content).map((e) => e.data.content);
+  assert.deepEqual(answers, ["after the tool", "one", "two"]);
+  assert.equal(rec.events.slice(from).filter(isType("assistant.idle")).length, 1, "one turn");
+});
+
+test("immediate in a turn without a model call after it (text only): runs as a queued prompt of its own after the turn, ahead of the queue", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1"), QUICK("q2")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  const queued = await session.send({ prompt: "queued", mode: "enqueue" });
+  const steer = await session.send({ prompt: "steer", mode: "immediate" });
+  await rec.waitFor(isType("session.idle"), from);
+  // fixture queue: the immediate one (sent after the enqueued one) ran first, delivered as queued
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.delivery]), [[first, "idle"], [steer, "queued"], [queued, "queued"]]);
+  assert.equal(rec.events.slice(from).filter(isType("assistant.idle")).length, 1, "no idle between the turns");
+});
+
+test("queue.clear empties the steering lane: a message still waiting there never comes", async (t) => {
+  // the double's guess (the types say "all pending queued items"; no run had a steering message waiting): A1
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, QUICK("q1")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  await session.send({ prompt: "first" });
+  await rec.waitFor(isType("tool.execution_start"));
+  await session.send({ prompt: "steer", mode: "immediate" });
+  await session.rpc.queue.clear();
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, []);
+  await rec.waitFor(isType("session.idle"));
+  assert.equal(rec.events.filter(isType("user.message")).length, 1);
+  assert.ok(!rec.events.some((e) => e.type === "assistant.message" && e.data.content === "q1"));
+});
+
+test("immediate while the session is idle is a plain send (delivery idle)", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [QUICK("q1")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const id = await session.send({ prompt: "alone", mode: "immediate" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(rec.events.filter(isType("user.message")).map((e) => [e.data.messageId, e.data.delivery]), [[id, "idle"]]);
 });
 
 test("a send() still being admitted is cut off by queue.clear() and by abort(), in the runtime's words", async (t) => {
@@ -731,6 +823,8 @@ test("config options: the model list, model switches as the runtime reports them
   const rpc = session.rpc;
   assert.equal(rec.events[0].data.selectedModel, "m-a");
   assert.deepEqual(await rpc.model.getCurrent(), { modelId: "m-a" });
+  // the session's model catalog first (design 4.5, [run]): a switch with requireAvailable needs it
+  await rpc.model.list({});
 
   // [run] spec2.log A: the event carries what was passed; an effort-only switch keeps the tier; a model-only switch
   // drops it (contextTier: null)
@@ -751,7 +845,10 @@ test("config options: the model list, model switches as the runtime reports them
   await rpc.model.switchTo({ modelId: "m-a", contextTier: "long_context" });
   await rpc.model.switchTo({ modelId: "m-a", contextTier: "long_context", reasoningEffort: "low" });
   assert.deepEqual(rec.events.slice(from).map((e) => e.data.contextTier === undefined ? "no key" : e.data.contextTier), ["long_context", "no key"]);
-  await assert.rejects(rpc.model.switchTo({ modelId: "nope", requireAvailable: true }), /Request session\.model\.switchTo failed with message: Model "nope" is not available\./);
+  // [run] CLI 1.0.119: a model the catalog does not have is cancelled, not thrown; the answer names the model that runs
+  from = rec.events.length;
+  assert.deepEqual(await rpc.model.switchTo({ modelId: "nope", requireAvailable: true }), { status: "cancelled", deferred: false, modelId: "m-a", modelState: { modelId: "m-a", reasoningEffort: "low", contextTier: "long_context" } });
+  assert.equal(rec.events.length, from, "a cancelled switch sends no event");
   await assert.rejects(rpc.model.switchTo({ contextTier: "default" }), /missing string parameter 'modelId'/);
   from = rec.events.length;
   const refused = await rpc.model.switchTo({ modelId: "small", requireAvailable: true });
@@ -885,6 +982,50 @@ test("startupModel: a session on no named model learns it at its first prompt, b
   await session.send({ prompt: "again" });
   await rec.waitFor(isType("session.idle"), from);
   assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
+});
+
+test("the session's model catalog: none until model.list or a turn, a switch with requireAvailable cancelled before; a resume in a new runtime has none again; catalogReady keeps it", async (t) => {
+  // [run] CLI 1.0.119 (design 4.5): the answers measured on a new session and on a session resumed in a fresh runtime
+  const home = freshDir("home");
+  const cwd = freshDir();
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const sc = scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn] });
+  const NOT_READY = { catalogReady: false, requiresEnablement: false, claimedEnablement: false };
+  const a = await startRuntime(t, { home, scenario: sc });
+  const client = await a.connect();
+  const { session, rec } = await newSession(client, cwd, { name: "stored at its disconnect" });
+  const rpc = session.rpc;
+  assert.deepEqual(await rpc.model.startupAdmission({}), NOT_READY);
+  const from = rec.events.length;
+  assert.deepEqual(await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true }), { status: "cancelled", deferred: false, modelState: {} });
+  assert.equal(rec.events.length, from, "nothing changed: no event");
+  await client.listModels();
+  assert.deepEqual(await rpc.model.startupAdmission({}), NOT_READY, "the account's list does not resolve the session's catalog");
+  const list = await rpc.model.list({});
+  assert.deepEqual(Object.keys(list), ["list", "modelPriceCategories", "quotaSnapshots", "resolvedAuthLogin", "auto", "providers"], "the keys of the real answer");
+  assert.deepEqual(list.list.map((m) => m.id), ["m-a", "m-b"]);
+  assert.deepEqual(await rpc.model.startupAdmission({}), { ...NOT_READY, catalogReady: true });
+  const applied = await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true });
+  assert.deepEqual([applied.status, applied.deferred, applied.modelState], ["applied", false, { modelId: "m-a" }]);
+  assert.deepEqual(await rpc.model.startupAdmission({}), { selectedModel: "m-a", ...NOT_READY, catalogReady: true });
+  await session.disconnect();
+  await a.stop();
+
+  // a new runtime: the resumed session holds its model, not its catalog; a turn resolves it
+  const b = await startRuntime(t, { home, scenario: sc });
+  const resumed = recorder();
+  const again = await (await b.connect()).resumeSession(session.sessionId, { workingDirectory: cwd, permissions: { onRequest: noResult }, events: { onEvent: resumed.onEvent } });
+  assert.deepEqual(await again.rpc.model.startupAdmission({}), { selectedModel: "m-a", ...NOT_READY });
+  assert.deepEqual(await again.rpc.model.switchTo({ modelId: "m-b", requireAvailable: true }), { status: "cancelled", deferred: false, modelId: "m-a", modelState: { modelId: "m-a" } });
+  assert.deepEqual(await again.rpc.model.switchTo({ modelId: "m-b" }).then((r) => r.status), "applied", "without requireAvailable any id applies");
+  await again.send({ prompt: "go" });
+  await resumed.waitFor(isType("session.idle"));
+  assert.equal((await again.rpc.model.startupAdmission({})).catalogReady, true, "a turn resolves it");
+
+  const c = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], catalogReady: true }) });
+  const ready = await newSession(await c.connect(), freshDir());
+  assert.equal((await ready.session.rpc.model.startupAdmission({})).catalogReady, true, "the scenario's catalogReady");
+  assert.equal((await ready.session.rpc.model.switchTo({ modelId: "m-b", requireAvailable: true })).status, "applied");
 });
 
 test("options.update with inference.contextTier sets the tier: getCurrent() reports it, no event; the first turn's startup change carries it", async (t) => {
@@ -1356,6 +1497,113 @@ test("a relay step calls the relay tool the real way: an MCP tool start, its per
   await rec.waitFor(isType("session.idle"), from);
   assert.equal(rec.events.slice(j).find(isType("tool.execution_complete")).data.success, false);
   assert.equal(relay.calls.length, 1);
+});
+
+const isMcp = (e) => e.type.startsWith("session.mcp_");
+/** An MCP event as [type, server, status or tool count, its other data fields by name]. */
+const mcpBrief = (e) => {
+  const { serverName, status, toolCount, servers, ...rest } = e.data;
+  if (servers) return [e.type, servers];
+  return [e.type, serverName, status ?? toolCount, ...Object.keys(rest).sort().map((k) => `${k}=${rest[k]}`)];
+};
+
+test("the mcp option: the servers load at the first mcp.list(), never at the create, their events before its answer; a prompt's summary; a { mcp } step; reload", async (t) => {
+  const rt = await startRuntime(t, {
+    scenario: scenarioFile({
+      mcp: {
+        servers: [
+          { name: "github-mcp-server", source: "builtin", displayName: "GitHub MCP Server", tools: 6 },
+          { name: "files", status: "failed", error: "spawn files ENOENT", source: "workspace", reload: { status: "connected" } },
+        ],
+      },
+      prompts: [[{ mcp: { name: "relay", status: "failed", error: "connection refused" } }, { u: text("m1", "one") }, { end: "end_turn" }]],
+    }),
+  });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  await sleep(100);
+  assert.deepEqual(rec.events.filter(isMcp), [], "nothing at the create ([run])");
+  // what is configured, without a load: not_configured before it ([run])
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), {
+    servers: [
+      { name: "relay", enabled: true, live: { status: "not_configured" } },
+      { name: "github-mcp-server", enabled: true, source: "builtin", displayName: "GitHub MCP Server", live: { status: "not_configured" } },
+      { name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } },
+    ],
+  });
+  await sleep(50);
+  assert.deepEqual(rec.events.filter(isMcp), [], "listConfigured starts nothing");
+
+  let from = rec.events.length;
+  const list = await session.rpc.mcp.list();
+  const load = rec.events.slice(from).filter(isMcp);
+  assert.ok(load.every((e) => e.ephemeral === true));
+  assert.deepEqual(load.map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "relay", "connected", "configSource=user"],
+    ["session.mcp_server_tools_loaded", "relay", 1],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "files", "failed", "configSource=workspace", "error=spawn files ENOENT", "errorClassification=unclassified"],
+  ], "the load's events came before the answer");
+  const summaries = [
+    { name: "relay", status: "connected" },
+    { name: "github-mcp-server", status: "connected", source: "builtin", displayName: "GitHub MCP Server" },
+    { name: "files", status: "failed", source: "workspace", error: "spawn files ENOENT" },
+  ];
+  assert.deepEqual(list, { servers: summaries });
+  // after the load, each server's live status
+  assert.deepEqual((await session.rpc.mcp.listConfigured()).servers.map((x) => [x.name, x.live]), [
+    ["relay", { status: "connected", toolsLoaded: true }],
+    ["github-mcp-server", { status: "connected", toolsLoaded: true }],
+    ["files", { status: "failed", toolsLoaded: false, error: "spawn files ENOENT" }],
+  ]);
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: summaries });
+  await sleep(50);
+  assert.deepEqual(rec.events.slice(from).filter(isMcp), [], "loaded once");
+
+  // a prompt: the summary before its user.message; the step's change
+  from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const turn = rec.events.slice(from);
+  const at = turn.findIndex(isType("session.mcp_servers_loaded"));
+  assert.ok(at >= 0 && at < turn.findIndex(isType("user.message")), "the summary comes before the user message");
+  assert.deepEqual(turn[at].data, { servers: summaries });
+  assert.deepEqual(turn.filter(isMcp).slice(1).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+  ]);
+  assert.equal((await session.rpc.mcp.list()).servers[0].status, "failed");
+
+  // a reload: every server pending first, then each one's status; files is connected after it, the relay stays failed
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  assert.deepEqual(rec.events.slice(from).filter(isMcp).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "connected", "configSource=workspace"],
+    ["session.mcp_server_tools_loaded", "files", 1],
+  ]);
+  assert.deepEqual((await session.rpc.mcp.list()).servers.map((s) => [s.name, s.status]), [["relay", "failed"], ["github-mcp-server", "connected"], ["files", "connected"]]);
+  // every MCP event is ephemeral: none is stored
+  assert.ok(!readHistory(rt.home, session.sessionId).some(isMcp));
+});
+
+test("without the mcp option there are no MCP servers: mcp.list answers none, mcp.reload {}, a prompt sends no MCP event", async (t) => {
+  const rt = await startRuntime(t);
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(rec.events.filter(isMcp), []);
 });
 
 test("a checkpoint step stores the usage checkpoint, so the history file has it after the prompt's user message", async (t) => {

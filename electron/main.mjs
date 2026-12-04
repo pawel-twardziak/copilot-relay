@@ -57,6 +57,10 @@ let win = null;
 let scheduler = null;
 const open = new Map(); // sessionId -> { handle, cwd, relay, configOptions (the handle's), chain, parentSessionId?, reported?, adopted?, replaying? }
 const pendingRequests = new PendingRequests(); // delegated-session requests waiting for the user's answer
+// requests whose Approve is starting the child (delegation:answer): requestId -> { parentSessionId, cut }. A cut in
+// place that removes such a card marks it (followCut): a start that then fails ends the request instead of opening
+// it again, since no card is left to answer it and the model no longer knows it asked
+const answering = new Map();
 // reopen cards shown and not answered yet (requestId -> the reopen:request payload): the broker asks again only when
 // the sender registers anew, so after a window reload main shows them again (see sessions:open)
 const reopenCards = new Map();
@@ -514,6 +518,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
     if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
     if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
+    if (u?.sessionUpdate === "mcp_servers_update") entry.mcp = u; // sent again to a window that reloaded (resumeSession)
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -715,7 +720,7 @@ const opening = new Map();
 // close only gives the lease back, as a disconnect would end the next open's session too (sdk-backend.mjs, close)
 const closedWhileOpening = new Map();
 const deleting = new Set();
-const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
+const historyBusy = new Set(); // a truncate runs: ACP closes the session and rewrites its files, the SDK cuts it open
 
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
@@ -739,6 +744,9 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
+    // the MCP servers come only when they change: the new view gets the last list (design 3.7)
+    const mcp = open.get(sessionId).mcp;
+    if (mcp) send("session:update", { sessionId, update: mcp });
     return { sessionId, cwd, configOptions: null, alreadyOpen: true };
   }
   refuseWhileDeleting(sessionId);
@@ -977,11 +985,15 @@ async function promptBlocks(text, cwd, { attachImages, imagesSupported }) {
   return { blocks, notes };
 }
 
-handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null) => {
+handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null, options = null) => {
   // source: "app"   – typed in this app: re-opens the relay budget and attaches mentioned images
   //         "human" – typed by a person in the relay web GUI: re-opens the budget only
   //         "relay" – sent by another session: neither
   // meta: { seq, first, origin } when the prompt belongs to a chain of the reply fallback (see chainPrompt)
+  // options: { steer: true } for a message the owner typed during a turn of the window with the Settings option
+  // "send messages during a turn to Copilot at once" on (design 4.2, task 4.7); the window decides when to ask
+  // Answers the handle's "end_turn" or "cancelled", or "unread": cancelled, and Copilot never took the message (a Stop
+  // took it out of Copilot's queue, or it never went out): the window takes its bubble out of the turn count
   // Images are only ever attached for "app": the broker can't prove who is behind a relay message, and reading
   // local files must never be triggered from outside this window.
   await keeper.whenIdle(sessionId); // a running ping or compaction finishes first (Goal 10 of the cache keeper)
@@ -1000,6 +1012,9 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
         imagesSupported: session.capabilities.images,
       });
   for (const note of notes) send("session:notice", { sessionId, text: note });
+  // Copilot's own queue (steering): only for text the owner typed here, never a command, and only on a handle that has
+  // it (the ACP path ignores the option)
+  const steer = options?.steer === true && source === "app" && !cmd && session.capabilities.steering === true;
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
@@ -1007,9 +1022,13 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null)
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks);
+    let unread = false;
+    const onUnread = () => {
+      unread = true;
+    };
+    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks, { steer, onUnread });
     if (chainN) entry.chain.stopped(stop, chainN);
-    return stop;
+    return unread ? "unread" : stop;
   } catch (e) {
     if (chainN) entry.chain.stopped("failed", chainN);
     throw e;
@@ -1363,8 +1382,18 @@ handle("delegation:answer", async (requestId, approved, own, command, fields) =>
   const reloadsBefore = windowReloads;
   const parent = open.get(req.parentSessionId);
   const card = answerFields(fields, { parentCwd: parent?.cwd, parentTier: parent ? sessionTier(req.parentSessionId) : "default" });
-  const result = await createChild(req, String(own ?? ""), typeof command === "string" ? command : undefined, card);
+  const starting = { parentSessionId: req.parentSessionId, cut: false };
+  answering.set(req.requestId, starting);
+  let result;
+  try {
+    result = await createChild(req, String(own ?? ""), typeof command === "string" ? command : undefined, card);
+  } finally {
+    answering.delete(req.requestId);
+  }
   if (!result.retry) return result;
+  // a cut in place took the card away during the start (followCut): nobody can answer again, and the parent's model
+  // no longer knows it asked, so the request ends without a word to it
+  if (starting.cut) return { ...result, retry: false };
   // the start failed: the request is open again, for Approve or Reject
   if (windowReloads === reloadsBefore) {
     pendingRequests.add(req);
@@ -1647,33 +1676,72 @@ handle("sessions:fork", async (sessionId, target) => {
   return res;
 });
 
-// cut the history in place; the session is closed first and the renderer reopens it via sessions:open
-handle("sessions:truncate", async (sessionId, target) => {
+// cut the history. ACP: the session is closed first and the renderer reopens it via sessions:open. SDK: the open
+// session cuts its own history and stays open, and the renderer cuts its view in place (`inPlace`, task 4.3); a
+// refusal or a failure before the cut leaves it open and untouched ({ refused }, as sessions:delete answers), so the
+// window keeps its view. `requests`: the delegation requests whose cards are in the part of the view the cut removes;
+// a cut in place drops them (ACP's close drops every request of the session)
+handle("sessions:truncate", async (sessionId, target, opts) => {
   target = cutTarget(target);
-  await refuseWhilePrompting(sessionId);
-  return historyOp(sessionId, async () => {
-    const entry = open.get(sessionId);
-    if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
-    // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
-    if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
-    await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
-    await closeAndWait(sessionId);
-    const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
-    pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
-  });
+  const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];
+  try {
+    await refuseWhilePrompting(sessionId);
+    return await historyOp(sessionId, async () => {
+      const entry = open.get(sessionId);
+      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);
+      // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
+      if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
+      await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
+      await closeAndWait(sessionId);
+      const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
+      pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
+      return { removedUserMessages };
+    });
+  } catch (err) {
+    // an SDK handle that is still open did not cut (a cut call that failed closes it: truncateOpen)
+    const e = open.get(sessionId);
+    if (e?.handle.capabilities?.nativeHistory && !e.handle.exited) return { refused: friendly(err) };
+    throw err;
+  }
 });
 
-/** The SDK's truncate (design 7): the open session cuts its own history and closes itself (`reopen`: the renderer
- *  reloads it via sessions:open); main then cleans up as for any close. A handle still open threw before it cut. */
-async function truncateOpen(sessionId, entry, target) {
+/** The SDK's truncate (design 7, task 4.3): the open session cuts its own history and stays open; main's state of
+ *  its turns follows the cut (followCut) and the renderer cuts its view in place (`inPlace`). A cut call that failed
+ *  closed the handle (the history may be cut or not): main cleans up as for any close, and the renderer reloads the
+ *  view via sessions:open, which shows what is stored. A handle still open threw before it cut. */
+async function truncateOpen(sessionId, entry, target, requests = []) {
   try {
-    const { removedUserMessages } = await entry.handle.truncate(target);
+    const { removedUserMessages, plan = null } = await entry.handle.truncate(target);
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
+    const inPlace = open.get(sessionId) === entry && !entry.handle.exited;
+    const dropped = inPlace ? followCut(sessionId, entry, requests) : [];
+    return { removedUserMessages, inPlace, plan, dropped };
   } finally {
     if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
   }
+}
+
+/** What main keeps of an open session's turns after a cut that left it open, as a reopen would start it: the meter
+ *  reads the cut history from the file again (forget drops the last turn's live figures), the keeper's minimum
+ *  context waits for the next turn's figures, the keeper's pause ends until the next turn (it was planned on the cache
+ *  of the history before the cut), and the reply fallback's chain is over (its reply may be gone with the cut). The
+ *  delegation requests of the cut turns are dropped, as a reload dropped them: the model no longer knows it asked, and
+ *  an approval would tell it the outcome of a request it forgot. Reopen and link cards stay: the broker holds those
+ *  requests and asks them again at every registration, so they came back after a reload too. */
+function followCut(sessionId, entry, requests = []) {
+  entry.contextUsed = undefined;
+  entry.chain.start();
+  usage.forget(sessionId);
+  usage.refresh(sessionId);
+  keeper.activity(sessionId);
+  // a request whose Approve is still starting the child: its card goes too, so a failed start must not open it again
+  for (const id of requests) {
+    const starting = answering.get(id);
+    if (starting?.parentSessionId === sessionId) starting.cut = true;
+  }
+  // the ids really dropped: the window takes only those cards away (historyOp re-plans the keeper: an open card kept it
+  // from acting)
+  return pendingRequests.dropIds(sessionId, requests);
 }
 
 /** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than
@@ -1738,6 +1806,17 @@ handle("sessions:delete", async (sessionId) => {
   } finally {
     deleting.delete(sessionId);
   }
+});
+
+// the session's MCP servers connect again (design 3.7; the SDK handle's reloadMcp): not during a turn, whose tools may
+// be using a connection; a running ping or compaction of the keeper finishes first (the window shows the session as
+// idle). The window's list follows the update the reload's events give.
+handle("sessions:mcpReload", async (sessionId) => {
+  await keeper.whenIdle(sessionId);
+  const entry = getOpen(sessionId);
+  if (typeof entry.handle.reloadMcp !== "function") throw new Error("This session cannot reload its MCP servers.");
+  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
+  await entry.handle.reloadMcp();
 });
 
 handle("sessions:setConfig", async (sessionId, configId, value) => {
@@ -1902,6 +1981,10 @@ handle("settings:get", async () => ({
   relayUrl: relayConfig().url,
   contextTier: normalizeTier(loadSettings().contextTier) ?? "default",
   queueMidTurn: loadSettings().queueMidTurn === true,
+  // Copilot's own queue for messages typed during a turn (design 4.2, task 4.7): off unless saved on, also in a file
+  // from before the option; steerAvailable: the backend has it (the ACP one has not: the window then ignores it)
+  steerMidTurn: loadSettings().steerMidTurn === true,
+  steerAvailable: backend.steering === true,
   approveFallback: loadSettings().approveFallback !== false,
   activityPanel: normalizePanelMode(loadSettings().activityPanel),
   brokerRepo: loadSettings().brokerRepo ?? "",
@@ -1919,6 +2002,7 @@ handle("settings:set", async (s) => {
   const typed = normalizeCommand(s.copilotCommand ?? "");
   if (typed.refused) console.warn(`[settings] the Copilot command was not saved: ${typed.refused}`);
   const next = { ...loadSettings(), ...(typed.refused ? {} : { copilotCommand: typed.command }), relay: s.relay !== false, contextTier: normalizeTier(s.contextTier) ?? "default", queueMidTurn: s.queueMidTurn === true, approveFallback: s.approveFallback !== false, activityPanel: normalizePanelMode(s.activityPanel), brokerRepo: String(s.brokerRepo ?? "").trim() };
+  next.steerMidTurn = s.steerMidTurn === true; // Copilot's own queue (task 4.7): on only when the form says so
   // the keeper's settings only when sent, as the prompt parts
   if (s.cacheKeeper !== undefined) next.cacheKeeper = normalizeKeeperSettings(s.cacheKeeper);
   // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text

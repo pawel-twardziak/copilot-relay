@@ -709,6 +709,34 @@ describe("3.4 session state", () => {
   });
 });
 
+describe("3.7 MCP servers", () => {
+  test("mcp: every MCP event of the load is an `mcp` signal carrying it, and no update (the backend keeps the servers)", () => {
+    const events = load("mcp");
+    const { updates, signals } = run(events);
+    const mcp = signals.filter((s) => s.type === "mcp").map((s) => [s.event.type, events.indexOf(s.event) + 1]);
+    assert.deepEqual(mcp, [
+      ["session.mcp_server_status_changed", 7],
+      ["session.mcp_server_status_changed", 8],
+      ["session.mcp_server_tools_loaded", 9],
+      ["session.mcp_server_status_changed", 16],
+      ["session.mcp_servers_loaded", 17],
+      ["session.mcp_server_status_changed", 18],
+      ["session.mcp_server_tools_loaded", 19],
+    ]);
+    const fromMcp = new Set(signals.filter((s) => s.type === "mcp").map((s) => s.event));
+    assert.deepEqual(run([...fromMcp]).updates, []);
+    assert.ok(updates.length > 0);
+  });
+
+  test("the removed and needs-reconnect events are signals too; a sub-agent's and a replayed one are not", () => {
+    const removed = { type: "session.mcp_server_removed", data: { serverName: "a" }, ephemeral: true };
+    const reconnect = { type: "session.mcp_server_needs_reconnect", data: { serverName: "a" }, ephemeral: true };
+    assert.deepEqual(run([removed, reconnect]).signals.map((s) => [s.type, s.event]), [["mcp", removed], ["mcp", reconnect]]);
+    assert.deepEqual(run([{ ...removed, agentId: "a1" }]).signals, []);
+    assert.deepEqual(run([removed, reconnect], { replay: true }).signals, []);
+  });
+});
+
 test("an event that makes the translator throw becomes an error signal, and the next event is translated as usual", () => {
   const t = createTranslator();
   const bad = {

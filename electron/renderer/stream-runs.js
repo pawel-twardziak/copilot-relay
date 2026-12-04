@@ -26,6 +26,12 @@ function create() {
     close() {
       current = null;
     },
+    /** The blocks `test(run)` names left the view (a cut of the history): they are no longer found, and a chunk of
+     *  their message starts a new block. */
+    drop(test) {
+      for (const [k, run] of byId) if (test(run)) byId.delete(k);
+      if (current && test(current)) current = null;
+    },
   };
 }
 

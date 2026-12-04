@@ -55,3 +55,17 @@ test("a chunk without a messageId never joins a block that has one, and vice ver
   open(runs2, "agent");
   assert.equal(runs2.find("agent", "m-a"), null);
 });
+
+test("drop: blocks that left the view are no longer found; the current one is closed only when it is among them", () => {
+  const runs = SR.create();
+  const a = open(runs, "agent", "m-a");
+  const b = open(runs, "agent", "m-b");
+  const plain = open(runs, "user", undefined); // the current block: a chunk without a messageId continues it
+  runs.drop((r) => r === a);
+  assert.equal(runs.find("agent", "m-a"), null, "a chunk of its message starts a new block");
+  assert.equal(runs.find("agent", "m-b"), b);
+  assert.equal(runs.find("user", undefined), plain);
+  runs.drop((r) => r === plain);
+  assert.equal(runs.find("user", undefined), null);
+  assert.equal(runs.find("agent", "m-b"), b);
+});

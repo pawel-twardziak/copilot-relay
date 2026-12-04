@@ -71,18 +71,159 @@ test("a fork, a delete and a count of a session that is not open run on its own 
   assert.ok(del.indexOf("await backend.delete(") < del.indexOf("commands.delete(sessionId)"));
 });
 
-test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
+test("a truncate of an open SDK session runs on its handle and leaves it open; a cut call that failed closes it, main cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
   // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
-  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);");
-  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return historyOp(sessionId"));
+  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);");
+  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return await historyOp(sessionId"));
   assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
   assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
   assert.match(cut, /if \(!backend\.truncate\) throw new Error\("This session is not open\./, "a session that is not open is refused before anything changes");
   const open = body("async function truncateOpen(");
-  assert.match(open, /await entry\.handle\.truncate\(target\)/);
+  assert.match(open, /const \{ removedUserMessages, plan = null \} = await entry\.handle\.truncate\(target\);/);
   assert.match(open, /pendingForwards\.drop\(sessionId\)/);
-  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up also after a failed cut that closed the handle");
+  assert.doesNotMatch(open.slice(0, open.indexOf("} finally {")), /closeEntry/, "a cut that worked leaves the session open (task 4.3)");
+  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up after a failed cut that closed the handle");
+});
+
+test("a truncate that leaves the SDK session open: the window cuts its view in place, and main's state of its turns follows the cut (4.3)", () => {
+  const open = body("async function truncateOpen(");
+  // in place only while the entry is still the one cut and its handle is open; the window gets the rows after the cut
+  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+const dropped = inPlace \? followCut\(sessionId, entry, requests\) : \[\];\n\s+return \{ removedUserMessages, inPlace, plan, dropped \};/);
+  const follow = body("function followCut(");
+  // as a reopen starts it: the meter reads the cut file (forget first, or the last turn's live figures stay), the
+  // keeper waits for the next turn, the reply fallback's chain is over
+  for (const call of ["entry.contextUsed = undefined;", "entry.chain.start();", "keeper.activity(sessionId);"]) assert.ok(follow.includes(call), call);
+  assert.ok(follow.indexOf("usage.forget(sessionId);") !== -1 && follow.indexOf("usage.forget(sessionId);") < follow.indexOf("usage.refresh(sessionId);"), "forget, then refresh");
+});
+
+test("a cut in place drops the delegation requests whose cards the window cuts with their turns, as a reload dropped them (4.3)", () => {
+  // the window names them (preload passes them on); main keeps at most 100 strings, and drops them once the cut stands
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /truncateSession: \(sessionId, target, opts\) => call\("sessions:truncate", sessionId, target, opts\)/);
+  const cut = body('handle("sessions:truncate"');
+  assert.match(cut, /^handle\("sessions:truncate", async \(sessionId, target, opts\) => \{/);
+  assert.ok(cut.includes('const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];'));
+  assert.ok(cut.includes("return truncateOpen(sessionId, entry, target, requests);"));
+  assert.match(body("async function truncateOpen("), /^async function truncateOpen\(sessionId, entry, target, requests = \[\]\)/);
+  const follow = body("function followCut(");
+  assert.match(follow, /^function followCut\(sessionId, entry, requests = \[\]\)/);
+  // the answer names the ids really dropped: the window takes only those cards away
+  assert.match(follow, /\n\s+return pendingRequests\.dropIds\(sessionId, requests\);$/);
+  // the window: both flows name the requests of the span; the span takes a delegation card along
+  for (const flow of [method("  async deleteFrom("), method("  async sendEdit(")]) {
+    assert.ok(flow.includes("await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });"));
+  }
+  assert.ok(method("  cutSpan(").includes('.filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");'), "only a delegation card of the cut turns goes");
+  // every card not answered yet: an open one is dropped, one whose Approve is starting the child is marked
+  assert.ok(method("  cutRequests(").includes('.filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);'));
+  const inPlace = method("  cutInPlace(");
+  assert.match(inPlace, /^  cutInPlace\(span, plan, dropped = \[\]\) \{/);
+  // an open card main still holds (past the bound, answered meanwhile) stays in the view, answerable
+  assert.ok(inPlace.includes("const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));"));
+  assert.match(inPlace, /if \(this\.openCards\.has\(el\)\) \{\n\s+this\.closeCard\(el\);\n\s+names\.push\(el\._pending\?\.name \?\? ""\);\n\s+\}/);
+  // the line comes after the removal (it is appended to the log the cut left): a text check of the order, until the
+  // hidden-window harness of the backlog (A1) can show it
+  const loop = inPlace.indexOf("for (const el of removed) {");
+  const line = inPlace.indexOf('for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);');
+  assert.ok(loop !== -1 && line > loop, "the line after the removal");
+});
+
+test("a delegation card a cut takes away while its Approve starts the child: a failed start ends the request, the card is not opened again (4.3)", () => {
+  // main: the request being answered is known while the child starts; a cut in place marks it (followCut)
+  const answer = body('handle("delegation:answer"');
+  let at = 0;
+  for (const step of [
+    "answering.set(req.requestId, starting);",
+    "result = await createChild(",
+    "} finally {\n    answering.delete(req.requestId);\n  }",
+    "if (!result.retry) return result;",
+    "if (starting.cut) return { ...result, retry: false };",
+    "pendingRequests.add(req);",
+  ]) {
+    const next = answer.indexOf(step, at);
+    assert.ok(next >= at, `in order: ${step}`);
+    at = next;
+  }
+  assert.match(body("function followCut("), /for \(const id of requests\) \{\n\s+const starting = answering\.get\(id\);\n\s+if \(starting\?\.parentSessionId === sessionId\) starting\.cut = true;\n\s+\}/);
+  // the window: a card no longer in the log is not opened again (it would stay counted as waiting, out of sight)
+  assert.ok(method("  delegationCard(").includes('if (res?.outcome === "failed" && res.retry && card.isConnected) {'));
+});
+
+test("nothing of the view changes before the cut's answer: a refusal leaves it as it was (4.3)", () => {
+  // a text check until the hidden-window harness (backlog A1): nothing before the refusal check removes or closes
+  for (const [name, flow] of [["deleteFrom", method("  async deleteFrom(")], ["sendEdit", method("  async sendEdit(")]]) {
+    const at = flow.indexOf("if (res?.refused) {");
+    assert.ok(at > 0, name);
+    const before = flow.slice(0, at);
+    for (const change of ["closeCard(", ".remove(", "cutInPlace(", "removeGroup("]) assert.ok(!before.includes(change), `${name}: ${change}`);
+  }
+  for (const start of ["  cutSpan(", "  cutRequests("]) {
+    for (const change of ["closeCard(", ".remove(", "removeGroup("]) assert.ok(!method(start).includes(change), `${start}: ${change}`);
+  }
+});
+
+test("a truncate an SDK session refused or failed before its cut answers { refused }: the session is open and untouched, the window keeps its view", () => {
+  const cut = body('handle("sessions:truncate"');
+  // every refusal: the prompt refusal, historyOp's, the handle's (a turn, a target not found, a history not read whole)
+  assert.ok(cut.indexOf("try {") < cut.indexOf("await refuseWhilePrompting(sessionId);"));
+  assert.match(cut, /\} catch \(err\) \{\n(\s+\/\/.*\n)*\s+const e = open\.get\(sessionId\);\n\s+if \(e\?\.handle\.capabilities\?\.nativeHistory && !e\.handle\.exited\) return \{ refused: friendly\(err\) \};\n\s+throw err;\n\s+\}/);
+});
+
+test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (ACP, a view that does not match, a failed cut)", () => {
+  for (const [name, flow, error] of [["deleteFrom", method("  async deleteFrom("), "Could not delete"], ["sendEdit", method("  async sendEdit("), "Could not replace the message"]]) {
+    // what the cut removes is taken before the history is cut: what arrives meanwhile stays
+    assert.ok(flow.indexOf("const span = this.cutSpan(") !== -1 && flow.indexOf("const span = this.cutSpan(") < flow.indexOf("await api.truncateSession("), name);
+    // a refusal keeps the view (and an edit its text); nothing is reopened
+    assert.match(flow, new RegExp(`if \\(res\\?\\.refused\\) \\{\\n(\\s+//.*\\n)*[^]*?this\\.setBusy\\(false\\);\\n\\s+this\\.error\\(\`${error}: \\$\\{res\\.refused\\}\`\\);\\n\\s+return;\\n\\s+\\}`), name);
+    // in place: the cut view stays; a view that does not match is closed and reloaded from the history
+    const inPlace = flow.indexOf("if (res?.inPlace) {");
+    assert.ok(inPlace !== -1 && inPlace < flow.indexOf("reopenView("), name);
+    assert.match(flow, /if \(span && !this\.dead\) \{\n(\s+\/\/.*\n)*[^]*?this\.cutInPlace\(span, res\.plan, res\.dropped\);/, name);
+    assert.match(flow, /await api\.closeSession\(sessionId\)\.catch\(\(\) => \{\}\); \/\/ the view does not match the history: it is reloaded\n\s+\}/, name);
+  }
+  // the edited text goes out in the cut view, after the edit mode and the lock are released
+  const edit = method("  async sendEdit(");
+  let at = edit.indexOf("if (span && !this.dead) {");
+  for (const step of ["this.clearEdit();", "this.cutInPlace(span, res.plan, res.dropped);", "this.historyOp = false;", "await this.runPrompt(text, this.userBubble(text), \"app\");"]) {
+    const next = edit.indexOf(step, at);
+    assert.ok(at !== -1 && next > at, `in order: ${step}`);
+    at = next;
+  }
+  // cutInPlace: the span leaves the log at its scroll position; what tracks it and counts turns follows the cut
+  const cut = method("  cutInPlace(");
+  for (const call of [
+    "if (groups.has(el)) this.removeGroup(el);",
+    "this.activity.forget({ groups: goneGroups, tools: goneTools });",
+    "this.runs.drop((r) => removed.has(r.el));",
+    "ViewCut.turnAfterCut(",
+    "this.followUp.drop();",
+    "this.fbSeq = null;",
+    "this.forwards = [];",
+    "this.refreshBg();",
+    "this.log.scrollTop = top;",
+    "if (ViewCut.showPlan(shown, plan)) this.plan(plan);",
+  ]) {
+    assert.ok(cut.includes(call), call);
+  }
+  assert.ok(cut.indexOf("const top = this.log.scrollTop;") < cut.indexOf("el.remove()"), "the position is read before anything leaves");
+  assert.match(method("  cutSpan("), /\.filter\(\(el\) => !this\.openCards\.has\(el\) \|\|/, "a card still waiting for an answer stays");
+});
+
+test("cutInPlace: what tracks the removed elements follows them; cutSpan: a plan block of the span takes no update (4.3)", () => {
+  const cut = method("  cutInPlace(");
+  // a date line goes with the last message of its day: walked from the end, it stays only before a timed element
+  assert.match(cut, /for \(const el of \[\.\.\.this\.log\.children\]\.reverse\(\)\) \{\n\s+if \(el\.classList\.contains\("day-sep"\)\) \{\n\s+if \(!timedAfter\) el\.remove\(\);\n\s+\} else if \(el\._time != null\) timedAfter = true;\n\s+\}/);
+  // the tools of a removed group or a removed element, and the removed groups, leave the maps (activity.forget gets them)
+  assert.match(cut, /for \(const \[id, t\] of this\.tools\) \{\n\s+if \(!groups\.has\(t\.group\) && !removed\.has\(t\.el\)\) continue;\n\s+this\.tools\.delete\(id\);\n\s+goneTools\.push\(id\);\n\s+\}/);
+  assert.match(cut, /for \(const \[id, g\] of this\.groupEls\) \{\n\s+if \(!groups\.has\(g\)\) continue;\n\s+this\.groupEls\.delete\(id\);\n\s+goneGroups\.push\(id\);\n\s+\}/);
+  // a recalled message that was cut: the box gets back what was typed before it was recalled
+  assert.match(cut, /if \(this\.recallEl && removed\.has\(this\.recallEl\)\) \{\n(\s+\/\/.*\n)*\s+this\.setRecalled\(null\);\n\s+this\.input\.value = this\.draft;\n\s+this\.draft = "";\n\s+this\.autosize\(\);\n\s+\}/);
+  assert.ok(cut.includes("if (this.planEl && !this.planEl.isConnected) this.planEl = null;"));
+  // the sidebar's last activity is the cut history's
+  assert.match(cut, /\n\s+scheduleRefresh\(\);[^\n]*$/, "the last step");
+  // a plan update during the cut must not go into a block the cut removes
+  assert.ok(method("  cutSpan(").includes("if (span.includes(this.planEl)) this.planEl = null;"));
 });
 
 test("a fork is named after the title the window shows, and gets the source's folder", () => {
@@ -173,7 +314,7 @@ test("a slash command of the session's list that the owner typed runs as Copilot
   // which text is a command is sdk-commands.mjs commandCall's (tested there): the owner's sources, the session's names
   const prompt = body('handle("sessions:prompt"');
   assert.match(prompt, /const cmd = session\.capabilities\.commands \? commandCall\(\{ source, text, names: entry\.commandNames \}\) : null;/);
-  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks\);/);
+  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks, \{ steer, onUnread \}\);/);
   // a command takes no images and makes no notes about them
   assert.match(prompt, /cmd\n\s+\? \{ blocks: \[\], notes: \[\] \}\n\s+: await promptBlocks\(text, cwd,/);
   // the command and the prompt share the rest: whenIdle, the keeper's turn, beginPrompt, the reply fallback's chain
@@ -288,6 +429,81 @@ test("a close while the session's open waits for Copilot's resume drops that ope
   // the count lives as long as an open of the session is in flight
   const resume = body("async function resumeSession(");
   assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
+});
+
+test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn and on a handle without it", () => {
+  assert.match(body("function attach("), /\n\s+if \(u\?\.sessionUpdate === "mcp_servers_update"\) entry\.mcp = u;/);
+  // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
+  const resume = body("async function resumeSession(");
+  const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
+  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
+  const reload = body('handle("sessions:mcpReload"');
+  const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", 'typeof entry.handle.reloadMcp !== "function"', "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
+});
+
+test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
+  assert.match(appJs, /case "mcp_servers_update":\n\s+this\.setMcp\(u\.servers \?\? \[\]\);\n\s+break;/);
+  assert.match(appJs, /function flushEarly\(v\) \{[^}]*\n  if \(lastMcp\.has\(v\.sessionId\)\) v\.setMcp\(lastMcp\.get\(v\.sessionId\)\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /lastMcp\.delete\(id\);/);
+  assert.match(drop, /v\?\.toggleMcp\(false\);/, "its document listener goes");
+  // a death (the process ended, or a restart for a new setup could not open it again: goDead) clears the chip
+  assert.match(method("  goDead(text) {"), /this\.error\(text\);\n\s+lastMcp\.delete\(this\.sessionId\);[^\n]*\n\s+this\.setMcp\(\[\]\);/);
+  // the relay's line may come before a new session's view: kept for it as the relay's messages are
+  assert.match(appJs, /api\.onNotice\(\(n\) => \{\n\s+if \(!closedIds\.has\(n\.sessionId\)\) forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\);\n\}\);/);
+  // the chip sits beside the selects, in a box hidden without servers (no empty slot over ACP); mcp-status.js is
+  // loaded before app.js
+  assert.match(appJs, /this\.mcpBox = h\("div", \{ class: "mcp", hidden: true \}, this\.mcpChip, this\.mcpPop\);/);
+  assert.match(appJs, /\n\s+this\.mcpBox,\n\s+this\.selects,/);
+  const setMcp = method("  setMcp(");
+  assert.match(setMcp, /this\.mcpBox\.hidden = !sum;/);
+  // the chip's look: every level summary gives (mcp-status.test.mjs), the others off
+  assert.match(setMcp, /for \(const level of McpStatus\.LEVELS\) this\.mcpChip\.classList\.toggle\(level, level === sum\.level\);/);
+  // an open list follows the new servers, and is placed again (a long error widens it)
+  assert.match(setMcp, /if \(!this\.mcpPop\.hidden\) \{\n\s+this\.renderMcp\(\);\n\s+this\.placeMcp\(\);[^\n]*\n\s+\}/);
+  // the list's note (why some are not started) above its rows
+  assert.match(method("  renderMcp("), /const note = McpStatus\.note\(this\.mcpServers\);\n\s+this\.mcpRows\.replaceChildren\(\n\s+\.\.\.\(note \? \[h\("div", \{ class: "mcp-note" \}, note\)\] : \[\]\),\n\s+\.\.\.McpStatus\.rows\(/);
+  const html =readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
+  assert.ok(html.indexOf('<script src="mcp-status.js">') > 0 && html.indexOf('<script src="mcp-status.js">') < html.indexOf('<script src="app.js">'));
+});
+
+test("a view closed in this run: a late MCP list or notice of its old handle is not kept for a later view of the id", () => {
+  assert.match(appJs, /if \(update\?\.sessionUpdate === "mcp_servers_update" && !closedIds\.has\(sessionId\)\) lastMcp\.set\(sessionId, update\.servers \?\? \[\]\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /closedIds\.add\(id\);/);
+  // opened again: its new handle's list and lines are the new view's
+  const open = appJs.slice(appJs.indexOf("async function openSession("), appJs.indexOf("\n}\n", appJs.indexOf("async function openSession(")));
+  assert.match(open, /views\.set\(s\.sessionId, v\);\n\s+closedIds\.delete\(s\.sessionId\);/);
+});
+
+test("Reload of the MCP list: not during a turn, in a dead or deleting view, or while one runs (canReload, mcp-status.js), in each place", () => {
+  assert.match(method("  mcpCanReload("), /McpStatus\.canReload\(\{ busy: this\.busy, dead: this\.dead, deleting: this\.deleting, reloading: this\.mcpReloading \}\)/);
+  assert.match(method("  setBusy("), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.match(method("  renderMcp("), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.equal(appJs.match(/this\.mcpReloadBtn\.disabled = /g).length, 1, "only setMcpReloadOff turns Reload on or off");
+  const reload = method("  async reloadMcp(");
+  const guard = reload.indexOf("if (!this.mcpCanReload()) {");
+  assert.ok(guard !== -1 && guard < reload.indexOf("api.mcpReload("), "the guard comes before the call");
+  assert.ok(reload.indexOf("this.setMcpReloadOff(true);") > guard && reload.indexOf("this.setMcpReloadOff(true);") < reload.indexOf("api.mcpReload("));
+  assert.match(reload, /if \(!this\.mcpCanReload\(\)\) \{\n\s+if \(this\.busy && !this\.mcpReloading\) this\.statusEl\.textContent = "Wait until Copilot finishes this turn\.";\n\s+return;\n\s+\}/);
+});
+
+test("the MCP list and the keyboard: the focus goes into it on open, leaves it closed on Esc, Tab out or a click elsewhere; it stays inside the window", () => {
+  const toggle = method("  toggleMcp(");
+  assert.match(toggle, /this\.placeMcp\(\);\n\s+\(this\.mcpReloadBtn\.disabled \? this\.mcpPop : this\.mcpReloadBtn\)\.focus\(\);/);
+  assert.match(appJs, /"aria-label": "MCP servers", tabindex: "-1", hidden: true/);
+  assert.match(appJs, /this\.mcpPop\.addEventListener\("focusout", \(e\) => \{\n\s+if \(!this\.mcpPop\.hidden && e\.relatedTarget && !this\.mcpPop\.contains\(e\.relatedTarget\) && e\.relatedTarget !== this\.mcpChip\) this\.toggleMcp\(false\);/);
+  assert.match(method("  placeMcp("), /McpStatus\.shiftInto\(this\.mcpPop\.getBoundingClientRect\(\), document\.documentElement\.clientWidth\)/);
+  // a focused Reload that goes off (its click, a turn that starts) hands the focus to the list first: a disabled
+  // button drops it to the page, where Esc no longer closes the list
+  assert.match(method("  setMcpReloadOff("), /if \(off && document\.activeElement === this\.mcpReloadBtn\) this\.mcpPop\.focus\(\);\n\s+this\.mcpReloadBtn\.disabled = off;/);
+  // placed again while open when the window is resized; the listener goes with the list
+  assert.match(appJs, /this\.onMcpResize = \(\) => this\.placeMcp\(\);/);
+  assert.match(toggle, /document\.addEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.addEventListener\("resize", this\.onMcpResize\);/);
+  assert.match(toggle, /\} else \{\n\s+document\.removeEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.removeEventListener\("resize", this\.onMcpResize\);\n\s+\}/);
 });
 
 test("reject with feedback (task 4.6): the window's text reaches the handle; main's own answers carry none", () => {
