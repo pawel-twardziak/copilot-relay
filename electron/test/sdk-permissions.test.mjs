@@ -71,6 +71,27 @@ describe("the card's options and their decisions", () => {
     assert.equal(resultFor(null, "allow_session"), null);
     assert.equal(resultFor({}, 42), null);
   });
+
+  test("reject with feedback (task 4.6): the reject carries the text, trimmed; a blank or missing text is a plain reject", () => {
+    const decided = decide(only("permission-shell", "shell")[0].event, {});
+    assert.deepEqual(resultFor(decided, REJECT_ONCE, "Use the test folder, not the root."), { kind: "reject", feedback: "Use the test folder, not the root." });
+    assert.deepEqual(resultFor(decided, REJECT_ONCE, "  \n not now \t"), { kind: "reject", feedback: "not now" });
+    for (const blank of ["", "   ", "\n\t", undefined, null, 42, {}, ["x"]]) {
+      const result = resultFor(decided, REJECT_ONCE, blank);
+      assert.deepEqual(result, { kind: "reject" }, JSON.stringify(blank));
+      assert.equal(Object.hasOwn(result, "feedback"), false, "no feedback key at all");
+    }
+  });
+
+  test("only the user's reject carries feedback: approvals and a dismissal send none, an option not offered is still no answer", () => {
+    const decided = decide(only("permission-shell", "shell")[0].event, {});
+    assert.deepEqual(resultFor(decided, ALLOW_ONCE, "why"), { kind: "approve-once" });
+    assert.deepEqual(resultFor(decided, ALLOW_SESSION, "why"), { kind: "approve-for-session", approval: { kind: "commands", commandIdentifiers: ["node"] } });
+    for (const dismissed of [null, undefined, ""]) assert.deepEqual(resultFor(decided, dismissed, "why"), { kind: "reject" }, String(dismissed));
+    const shell = decide(handWritten({ kind: "shell", fullCommandText: "x", intention: "", commands: [], canOfferSessionApproval: false }), {});
+    assert.equal(resultFor(shell, ALLOW_SESSION, "why"), null);
+    assert.equal(resultFor(shell, "reject_with_feedback", "why"), null);
+  });
 });
 
 describe("request kinds from the fixtures", () => {

@@ -77,7 +77,7 @@ function fakeSession(id, options, log, noJournal = new Set()) {
         },
       },
       permissions: {
-        handlePendingPermissionRequest: async () => ({ success: true }),
+        handlePendingPermissionRequest: call("permissions.handlePendingPermissionRequest", { success: true }),
         getMode: call("permissions.getMode", { mode: "manual" }),
         getCapabilities: call("permissions.getCapabilities", { assistedApproval: false }),
         setMode: call("permissions.setMode", { success: true }),
@@ -785,6 +785,45 @@ test("a request a hook of Copilot answered shows no card, and the next event is 
   assert.deepEqual(seen.filter(([k]) => k === "permission"), []);
   assert.equal(handle.pendingPermissions, 0);
   assert.equal(handle.answerPermission("r1", "allow_once"), false);
+});
+
+test("reject with feedback (task 4.6): the RPC carries the text with the reject; a blank text, an approval and a dismissal carry none", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  const ask = (requestId) =>
+    session.emit({
+      id: `p-${requestId}`,
+      type: "permission.requested",
+      data: {
+        requestId,
+        permissionRequest: { kind: "shell", toolCallId: `c-${requestId}`, fullCommandText: "rm -rf build", intention: "Clean", commands: [{ identifier: "rm", readOnly: false }], canOfferSessionApproval: true },
+        promptRequest: { kind: "commands", commandIdentifiers: ["rm"] },
+      },
+    });
+  const answers = [
+    ["r1", "reject_once", "  Keep the build folder; delete dist instead.  "],
+    ["r2", "reject_once", "   "],
+    ["r3", "allow_once", "ignored"],
+    ["r4", "allow_session", "ignored"],
+    ["r5", null, "ignored"],
+  ];
+  for (const [requestId] of answers) ask(requestId);
+  await tick();
+  assert.deepEqual(seen.filter(([k]) => k === "permission").map(([, p]) => p.reqId), answers.map(([r]) => r), "a card each");
+  for (const [requestId, optionId, feedback] of answers) assert.equal(handle.answerPermission(requestId, optionId, feedback), true, requestId);
+  await until(() => session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").length === answers.length);
+  assert.deepEqual(session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").map(([, params]) => params), [
+    { requestId: "r1", result: { kind: "reject", feedback: "Keep the build folder; delete dist instead." } },
+    { requestId: "r2", result: { kind: "reject" } },
+    { requestId: "r3", result: { kind: "approve-once" } },
+    { requestId: "r4", result: { kind: "approve-for-session", approval: { kind: "commands", commandIdentifiers: ["rm"] } } },
+    { requestId: "r5", result: { kind: "reject" } },
+  ]);
+  assert.equal(handle.pendingPermissions, 0);
+  // an answer with feedback to a request that is no longer open sends nothing
+  assert.equal(handle.answerPermission("r1", "reject_once", "again"), false);
+  await tick();
+  assert.equal(session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").length, answers.length);
 });
 
 test("a closed and an ended handle leave the backend", async (t) => {

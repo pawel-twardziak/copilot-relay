@@ -25,6 +25,18 @@ function keepCardAtTurnEnd({ agentId, stopped }) {
   return !!agentId && !stopped;
 }
 
-const ToolCalls = { merge, agentOf, keepCardAtTurnEnd };
+/** "Reject with feedback" on a permission card (task 4.6): the answer for the text typed. It is sent with the card's
+ *  reject option (kind reject_once), and the rejection carries the text, trimmed, to Copilot's model. A blank text
+ *  is a plain reject under the option's own name. null when the card has no reject option: then it offers no such
+ *  choice. `label` is what the answered card says. */
+function rejectWithFeedback(options, text) {
+  const reject = (Array.isArray(options) ? options : []).find((o) => o?.kind === "reject_once");
+  if (!reject) return null;
+  const feedback = typeof text === "string" ? text.trim() : "";
+  if (!feedback) return { optionId: reject.optionId, feedback: null, label: reject.name ?? "Reject" };
+  return { optionId: reject.optionId, feedback, label: `Rejected with feedback: ${feedback}` };
+}
+
+const ToolCalls = { merge, agentOf, keepCardAtTurnEnd, rejectWithFeedback };
 globalThis.ToolCalls = ToolCalls;
 if (typeof module !== "undefined") module.exports = ToolCalls;

@@ -1793,8 +1793,10 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live });
 });
 
-handle("permission:answer", async (sessionId, reqId, optionId) => {
-  return getOpen(sessionId).handle.answerPermission(reqId, optionId || null); // the window's falsy answer: cancelled
+// `feedback`: the text of the card's "Reject with feedback"; the handle sends it only with a reject (sdk-permissions
+// resultFor), so a dismissal or an approval never carries one
+handle("permission:answer", async (sessionId, reqId, optionId, feedback) => {
+  return getOpen(sessionId).handle.answerPermission(reqId, optionId || null, feedback); // the window's falsy answer: cancelled
 });
 
 handle("relay:rename", async (sessionId, name) => {

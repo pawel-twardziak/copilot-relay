@@ -639,11 +639,13 @@ class SdkSession extends EventEmitter {
     return this.#gate;
   }
 
-  /** false when the request is not (or no longer) open, or the option was not offered; null dismisses: reject. */
-  answerPermission(reqId, optionId) {
+  /** false when the request is not (or no longer) open, or the option was not offered; null dismisses: reject.
+   *  `feedback`: the text of the card's "Reject with feedback", sent with a reject for Copilot's model to read (a
+   *  blank one, or one with another option, sends none: resultFor). */
+  answerPermission(reqId, optionId, feedback) {
     const decided = this.#perms.get(reqId);
     if (!decided || this.#gone) return false;
-    const result = resultFor(decided, optionId);
+    const result = resultFor(decided, optionId, feedback);
     if (!result) return false;
     this.#perms.delete(reqId);
     Promise.resolve()

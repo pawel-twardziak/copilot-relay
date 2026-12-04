@@ -79,11 +79,17 @@ export function isRelayRequest(request, start) {
 /** The decision for the option the user chose on a card: `decided` is what `decide` returned for it. `optionId`
  *  null or "" (the card was dismissed: a mid-turn switch, a dead session) rejects, as ACP took a falsy id for
  *  cancelled. An option the card did not offer is
- *  not an answer: null, so the backend answers false and the request stays open. */
-export function resultFor(decided, optionId) {
+ *  not an answer: null, so the backend answers false and the request stays open.
+ *  `feedback`: the card's "Reject with feedback" (task 4.6). With the reject option, a text that is not blank goes
+ *  with the rejection, trimmed, and Copilot's model reads it; a blank one is a plain reject. Every other answer,
+ *  a dismissal included, carries none: only the user's reject says why. */
+export function resultFor(decided, optionId, feedback) {
   if (optionId == null || optionId === "") return { kind: "reject" };
   if (optionId === ALLOW_ONCE) return { kind: "approve-once" };
-  if (optionId === REJECT_ONCE) return { kind: "reject" };
+  if (optionId === REJECT_ONCE) {
+    const why = typeof feedback === "string" ? feedback.trim() : "";
+    return why ? { kind: "reject", feedback: why } : { kind: "reject" };
+  }
   if (optionId === ALLOW_SESSION && decided?.approval) return { kind: "approve-for-session", approval: decided.approval };
   return null;
 }

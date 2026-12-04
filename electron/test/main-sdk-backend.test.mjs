@@ -179,3 +179,23 @@ test("a delegated child discarded before its task prompt is deleted once its han
   assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
   assert.doesNotMatch(del, /\bthrow\b/);
 });
+
+test("reject with feedback (task 4.6): the window's text reaches the handle; main's own answers carry none", () => {
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(preload, /\n  answerPermission: \(sessionId, reqId, optionId, feedback\) => call\("permission:answer", sessionId, reqId, optionId, feedback\),\n/);
+  // the handle decides what the text goes with (resultFor: a reject only), so main hands it on as it came
+  assert.match(main, /\nhandle\("permission:answer", async \(sessionId, reqId, optionId, feedback\) => \{\n  return getOpen\(sessionId\)\.handle\.answerPermission\(reqId, optionId \|\| null, feedback\);/);
+  // the keeper's refusal and the relay's approval are main's answers, never the user's: no feedback
+  const permission = main.slice(main.indexOf('handle.on("permission", (card) => {'), main.indexOf('handle.on("exit"'));
+  assert.match(permission, /handle\.answerPermission\(reqId, null\);/);
+  assert.match(permission, /handle\.answerPermission\(reqId, route\.optionId\)/);
+  assert.equal((permission.match(/answerPermission\(/g) ?? []).length, 2);
+  // the card: the choice sends the card's reject option with the text; Enter sends, Escape goes back to the choices
+  const card = appJs.slice(appJs.indexOf("  permission({ reqId, toolCall, options }) {"), appJs.indexOf("  /** This session asks for a new session."));
+  assert.match(card, /const answer = ToolCalls\.rejectWithFeedback\(options, input\.value\);\n\s+await api\.answerPermission\(this\.sessionId, reqId, answer\.optionId, answer\.feedback\)/);
+  assert.match(card, /if \(e\.key === "Enter"\) \{\n\s+e\.preventDefault\(\);\n\s+send\(\);\n\s+\} else if \(e\.key === "Escape"\) \{\n\s+e\.preventDefault\(\);\n\s+e\.stopPropagation\(\);\n\s+back\(\);/);
+  assert.match(card, /const back = \(\) => \{\n\s+opts\.replaceChildren\(\.\.\.choices\);/);
+  assert.match(card, /const whyBtn = ToolCalls\.rejectWithFeedback\(options, ""\) \? h\("button", \{ class: "perm-why", onclick: askWhy \}, "Reject with feedback…"\) : null;/);
+  // the other choices answer as before: their option, no text
+  assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
+});

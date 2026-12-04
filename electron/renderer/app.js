@@ -2356,6 +2356,41 @@ class SessionView {
         ),
       ),
     );
+    // "Reject with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
+    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices.
+    const askWhy = () => {
+      const choices = [...opts.children]; // the buttons, for Back
+      const input = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "Why? Copilot reads this. Enter sends, Esc goes back", "aria-label": "Why the tool call is rejected" });
+      let sent = false;
+      const send = async () => {
+        if (sent) return; // one answer: Enter and the button may both come
+        sent = true;
+        const answer = ToolCalls.rejectWithFeedback(options, input.value);
+        await api.answerPermission(this.sessionId, reqId, answer.optionId, answer.feedback).catch((e) => this.error(e.message));
+        card.classList.add("done");
+        opts.replaceChildren(h("span", {}, `→ ${answer.label}`));
+        this.closeCard(card);
+      };
+      const back = () => {
+        opts.replaceChildren(...choices);
+        whyBtn.focus();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          send();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          back();
+        }
+      });
+      opts.replaceChildren(input, h("button", { onclick: send }, "Reject"), h("button", { onclick: back }, "Back"));
+      input.focus();
+    };
+    const whyBtn = ToolCalls.rejectWithFeedback(options, "") ? h("button", { class: "perm-why", onclick: askWhy }, "Reject with feedback…") : null;
+    if (whyBtn) opts.append(whyBtn);
     card.append(opts);
     decoratePres(card);
     linkify(card);
