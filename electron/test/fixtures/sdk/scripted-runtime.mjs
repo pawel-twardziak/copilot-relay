@@ -47,6 +47,21 @@
 //   { relay: "prompt" }  the relay tool the prompt names, the real way (fixture mcp): an MCP tool of the server
 //                        "relay" of the session options, its permission request, the call after an approval, its
 //                        completion, then the tool's text as the agent's message
+//   { ask: question }    the model asks the user ({ question, choices?, allowFreeform?, toolCallId?, requestId?,
+//                        wait? }; design 5.1):
+//                        the root tool ask_user starts, user_input.requested (ephemeral), then the request
+//                        userInput.request { sessionId, requestId, question, choices?, allowFreeform? } goes to the
+//                        session's connection; the next step waits for its answer: user_input.completed { requestId,
+//                        answer, wasFreeform } (ephemeral) and the tool's completion with "User answered: <answer>"
+//                        (a client's error fails the tool). A Stop or an interrupt meanwhile ends the question with
+//                        user_input.completed { requestId } and nothing more plays. Every answer that comes, also after
+//                        a Stop, is recorded in scripted-runtime.json `answers` ({ requestId, question, result } or
+//                        { requestId, question, error }). A session whose SDK gave no handler (interaction
+//                        .requestUserInput) has no ask_user tool: the step plays nothing. `requestId` fixes the
+//                        question's id (a scenario's { e } can then name it, as user_input.completed when Copilot
+//                        ends the question itself); `wait: false` plays the next step at once: the answer is only
+//                        recorded, and neither the question nor the tool ends unless a step says so. No run had a
+//                        question: the tool's arguments and result, and the end on a Stop, are guesses from the types
 // A prompt is user.message { messageId of send(), clientTurnId, delivery }, a root system.message, then
 // assistant.turn_start, its steps, assistant.turn_end, then assistant.idle and session.idle { mode } (fixture turn).
 // A send() during a turn is queued (delivery "queued") and runs when the turn ends, with no idle between (fixture
@@ -281,8 +296,10 @@ function hold(record, events, conn, options) {
     view: events.filter((e) => !BOOKKEEPING.has(e.type)), // getEvents(): the stored events without bookkeeping, and the live-only ones
     // whether the SDK answers permission requests (create: a handler was given; resume: always, design 5)
     requestPermission: Boolean(options.permissions?.request),
+    // whether the SDK answers questions of the agent (its user-input handler; design 5.1): only then is ask_user offered
+    requestUserInput: Boolean(options.interaction?.requestUserInput),
     mcpServers: options.mcp?.servers ?? {},
-    queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
   };
   live.set(s.id, s);
@@ -468,6 +485,16 @@ function cancelPermissions(s) {
   }
 }
 
+/** Every open question of the agent ends: user_input.completed without an answer (a Stop or an interrupt; a guess,
+ *  no run had one). Its request stays with the client: an answer that comes later is recorded and changes nothing. */
+function endQuestions(s) {
+  for (const [requestId, q] of s.questions) {
+    s.questions.delete(requestId);
+    emit(s, { type: "user_input.completed", data: { requestId }, ephemeral: true });
+    q.end();
+  }
+}
+
 /** send() calls still being admitted: a clear or an abort cuts them off (design 3.5, [run] spec4). */
 function cutAdmissions(s) {
   for (const cut of s.admitting) cut();
@@ -479,6 +506,7 @@ function cutAdmissions(s) {
  *  streamed is not stored. */
 function stopTurn(s) {
   cancelPermissions(s);
+  endQuestions(s);
   emit(s, { type: "abort", data: { reason: "user_initiated" } });
   emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
   s.converter.discard();
@@ -589,6 +617,10 @@ function createPlayer(s, steps, text) {
         await ask(step.perm);
       } else if ("relay" in step) {
         await relay();
+      } else if ("ask" in step) {
+        await turn();
+        if (stopped) return;
+        await askUser(step.ask ?? {});
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("switch" in step) {
@@ -655,6 +687,49 @@ function createPlayer(s, steps, text) {
     emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: reply, contents: [{ type: "text", text: reply }] } } });
     s.turn.toolRound = true;
     say(reply);
+  }
+  /** { ask }: the model asks the user (see the header). The next step waits for the answer, a Stop or an interrupt. */
+  async function askUser(q) {
+    emitAll(s, s.converter.flush());
+    const conn = s.conn;
+    if (!s.requestUserInput || !conn) return; // no handler: the runtime offers no ask_user tool (a guess)
+    nextModelCall(s);
+    const toolCallId = q.toolCallId ?? `call_ask_${randomUUID().slice(0, 8)}`;
+    const requestId = q.requestId ?? randomUUID();
+    const question = String(q.question ?? "");
+    const offered = { ...(q.choices ? { choices: q.choices } : {}), ...(q.allowFreeform !== undefined ? { allowFreeform: q.allowFreeform } : {}) };
+    emitAll(s, s.converter.startTool(toolCallId, { toolName: "ask_user", arguments: { question, ...offered } }));
+    emit(s, { type: "user_input.requested", data: { requestId, question, ...offered, toolCallId }, ephemeral: true });
+    let end;
+    const ended = new Promise((r) => (end = r));
+    if (q.wait !== false) s.questions.set(requestId, { end: () => end(null) });
+    const answered = conn.request("userInput.request", { sessionId: s.id, requestId, question, ...offered }).then(
+      (result) => ({ result }),
+      (e) => ({ error: e?.message ?? String(e) }),
+    );
+    // every answer is recorded, also one that comes after a Stop (see the header)
+    answered.then((outcome) => {
+      (s.record.answers ??= []).push({ requestId, question, ...outcome });
+      try {
+        save(s);
+      } catch (e) {
+        process.stderr.write(`scripted runtime: the answer's record: ${e?.message ?? e}\n`);
+      }
+    });
+    if (q.wait === false) return;
+    const outcome = await Promise.race([answered, ended, cancelled.then(() => null)]);
+    s.questions.delete(requestId);
+    if (stopped || !outcome) return;
+    const answer = outcome.result?.answer;
+    emit(s, { type: "user_input.completed", data: { requestId, ...(outcome.error ? {} : { answer, wasFreeform: outcome.result?.wasFreeform }) }, ephemeral: true });
+    if (outcome.error) {
+      // the words of a failed question are a guess
+      emit(s, { type: "tool.execution_complete", data: { toolCallId, success: false, error: { message: `Failed to get user input: ${outcome.error}`, code: "failure" } } });
+    } else {
+      const reply = `User answered: ${answer ?? ""}`;
+      emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: reply, contents: [{ type: "text", text: reply }] } } });
+    }
+    s.turn.toolRound = true;
   }
   function say(reply) {
     if (!reply) return;
@@ -846,6 +921,7 @@ const sessionCalls = {
       if (!s.turn) return;
       stopPlayers(s, [s.turn.owner]);
       cancelPermissions(s);
+      endQuestions(s);
       s.converter.discard();
       emit(s, { type: "agent.interrupted", data: { activity: "model_call", turn: s.turn.turnId, cancelPhase: "mid_stream" }, ephemeral: true });
       emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
@@ -1277,12 +1353,26 @@ const server = net.createServer((socket) => {
     send: (msg) => {
       if (!socket.destroyed) socket.write(JSON.stringify(msg) + "\n");
     },
+    // the runtime's own requests to the client (userInput.request): id -> { resolve, reject }
+    pending: new Map(),
+    nextId: 0,
+    /** A request to the client; its answer's result, or an Error with the client's message. */
+    request(method, params) {
+      if (socket.destroyed) return Promise.reject(new Error("Connection closed"));
+      const id = `runtime-${++conn.nextId}`;
+      return new Promise((resolve, reject) => {
+        conn.pending.set(id, { resolve, reject });
+        conn.send({ jsonrpc: "2.0", id, method, params });
+      });
+    },
   };
   socket.on("error", () => {}); // a client that went away
   socket.on("close", () => {
     connections--;
     idleWatch();
     for (const s of live.values()) if (s.conn === conn) s.conn = null;
+    for (const { reject } of conn.pending.values()) reject(new Error("Connection closed"));
+    conn.pending.clear();
   });
   createInterface({ input: socket }).on("error", () => {}).on("line", (line) => {
     let msg;
@@ -1292,6 +1382,14 @@ const server = net.createServer((socket) => {
       return;
     }
     logRead(msg);
+    if (!msg.method && msg.id != null && conn.pending.has(msg.id)) {
+      // the client's answer to a request of the runtime
+      const { resolve, reject } = conn.pending.get(msg.id);
+      conn.pending.delete(msg.id);
+      if (msg.error) reject(Object.assign(new Error(msg.error.message ?? "error"), { code: msg.error.code }));
+      else resolve(msg.result ?? null);
+      return;
+    }
     if (msg.id == null || !msg.method) return;
     Promise.resolve()
       .then(() => call(msg.method, msg.params, conn))

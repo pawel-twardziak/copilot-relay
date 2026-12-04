@@ -48,7 +48,7 @@ test("a delete cancels a running turn, also one the app did not start, closes th
   // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
   assert.match(
     del,
-    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
   );
   assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
   const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
@@ -212,6 +212,32 @@ test("the keeper and the meter follow a turn the app did not start (the handle's
   assert.ok(on.length > 0, "attach listens to busy");
   assert.match(on, /if \(open\.get\(sessionId\) !== entry\) return;/);
   assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+keeper\.turnEnded\(sessionId\);/);
+});
+
+test("a question of the agent (design 5.1): refused at once in a keeper turn and the turn stopped, else a card; the answer goes to the handle", () => {
+  const attach = body("function attach(");
+  const from = attach.indexOf('handle.on("question"');
+  assert.notEqual(from, -1, "attach listens to question");
+  const on = attach.slice(from, attach.indexOf("\n  });", from));
+  assert.match(
+    on,
+    /const route = routeQuestion\(\{ keeping: Boolean\(entry\.keeping\) \}\);\n\s+if \(route\.action === "refuse"\) \{\n\s+handle\.answerQuestion\(card\.reqId, route\.answer\);\n\s+return stopKeeperTurn\(sessionId, entry, entry\.keeping\);\n\s+\}/,
+  );
+  // nothing reaches the window, the keeper or a notification before the keeper's refusal
+  for (const later of ['send("session:question"', "keeper.activity(sessionId)", "notifyIfUnfocused("]) assert.ok(on.indexOf("routeQuestion(") < on.indexOf(later), later);
+  assert.match(on, /\n\s+send\("session:question", \{ sessionId, \.\.\.card \}\);$/);
+  assert.match(attach, /handle\.on\("questionDone", \(\{ reqId, reason \}\) => send\("session:questionDone", \{ sessionId, reqId, reason \}\)\);/);
+  const answer = body('handle("question:answer"');
+  assert.match(answer, /if \(typeof session\.answerQuestion !== "function"\) return false;/, "an ACP handle asks none");
+  assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
+  // the keeper does not ping while a question waits for its answer; a delete cancels first (a subagent's question
+  // outlives its turn: no queue.clear or abort would go out otherwise); the broker counts the session as working
+  assert.match(body("function keeperFacts("), /\|\| e\.handle\.pendingQuestions > 0 \|\|/);
+  assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{/);
+  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| e\.handle\.pendingPermissions \|\| e\.handle\.pendingQuestions\)/);
+  // the window: the card, and its end
+  assert.match(appJs, /\napi\.onQuestion\(\(p\) => views\.get\(p\.sessionId\)\?\.question\(p\)\);\n/);
+  assert.match(appJs, /\napi\.onQuestionDone\(\(p\) => views\.get\(p\.sessionId\)\?\.questionDone\(p\)\);\n/);
 });
 
 test("a slash command a person types in the relay page waits for the end of the turn, as a typed one does", () => {

@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
-import { routePermission } from "./permission-route.mjs";
+import { routePermission, routeQuestion } from "./permission-route.mjs";
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
@@ -430,7 +430,7 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card || historyBusy.has(sessionId),
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || e.handle.pendingQuestions > 0 || card || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -439,7 +439,7 @@ function keeperFacts(sessionId) {
   };
 }
 
-/** A stray tool call (or permission request) in a keeper turn: the turn is stopped, the user is away. */
+/** A stray tool call (or permission request, or question) in a keeper turn: the turn is stopped, the user is away. */
 function stopKeeperTurn(sessionId, entry, turn) {
   turn.toolCalled = true;
   if (turn.stopped) return;
@@ -571,6 +571,21 @@ function attach(sessionId, handle, cwd, relay, link) {
     if (entry.parentSessionId) notifyIfUnfocused("A delegated session needs permission", "Open Copilot Sessions to answer.");
     send("session:permission", { sessionId, reqId, toolCall, options });
   });
+  // a question of the agent (design 5.1; an SDK handle only): a card in the session's view, whose answer goes back as
+  // Copilot's answer. In a keeper turn it is answered at once with fixed words, no card and no notification, and the
+  // turn is stopped, as for a permission request
+  handle.on("question", (card) => {
+    const route = routeQuestion({ keeping: Boolean(entry.keeping) });
+    if (route.action === "refuse") {
+      handle.answerQuestion(card.reqId, route.answer);
+      return stopKeeperTurn(sessionId, entry, entry.keeping);
+    }
+    keeper.activity(sessionId);
+    if (entry.parentSessionId) notifyIfUnfocused("A delegated session asks a question", "Open Copilot Sessions to answer.");
+    send("session:question", { sessionId, ...card });
+  });
+  // a question shown is no longer asked (a Stop cancelled it, Copilot ended it): its card goes
+  handle.on("questionDone", ({ reqId, reason }) => send("session:questionDone", { sessionId, reqId, reason }));
   handle.on("exit", ({ code, signal, stderr }) => {
     tracker.closed(sessionId); // every exit, also of a session the app closed
     // a session closed by the app is no longer in `open` here: only an exit while it is still open is a death
@@ -1661,8 +1676,9 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
-    if (turnRunning(e) || e?.handle.pendingPermissions) {
+    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`), and so would
+    // a request or question still waiting after its turn (a subagent's card is kept then)
+    if (turnRunning(e) || e?.handle.pendingPermissions || e?.handle.pendingQuestions) {
       const cancelling = cancelTurn(sessionId, e);
       // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
       // runtime has queued): the cancel goes out first (design 7), bounded
@@ -1825,6 +1841,14 @@ handle("permission:answer", async (sessionId, reqId, optionId, feedback) => {
   return getOpen(sessionId).handle.answerPermission(reqId, optionId || null, feedback); // the window's falsy answer: cancelled
 });
 
+// the window's answer to a question of the agent (design 5.1): { answer, wasFreeform }, or null to cancel it. false:
+// the question is no longer open (or the answer is none it takes); the ACP backend asks none
+handle("question:answer", async (sessionId, reqId, answer) => {
+  const { handle: session } = getOpen(sessionId);
+  if (typeof session.answerQuestion !== "function") return false;
+  return session.answerQuestion(String(reqId), answer ?? null);
+});
+
 handle("relay:rename", async (sessionId, name) => {
   const { relay } = getOpen(sessionId);
   if (!relay) throw new Error("This session is not connected to copilot-relay.");
@@ -1883,7 +1907,7 @@ const defaultBrokerRepo = () => {
 };
 
 handle("broker:status", async () => {
-  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions).length;
+  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions || e.handle.pendingQuestions).length;
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();

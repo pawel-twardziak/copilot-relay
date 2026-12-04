@@ -117,7 +117,9 @@ Rules that are part of the contract:
 
 The other session channels keep their payloads; only the prefix changes in task 1.2: `session:replayed
 { replayId }`, `session:permission { sessionId, reqId, toolCall, options }` (section 5), `session:exit { sessionId,
-code, signal, stderr }`, `session:notice { sessionId, text }`.
+code, signal, stderr }`, `session:notice { sessionId, text }`. Two channels are new with task 4.4 (section 5.1):
+`session:question { sessionId, reqId, question, choices, allowFreeform, toolCall }` and `session:questionDone
+{ sessionId, reqId, reason }`.
 
 ---
 
@@ -149,16 +151,20 @@ sketch in section 4 of the master plan.
 | `start()` | promise | **A handle emits nothing before `start()`.** Main subscribes, then calls it. For an opened session the promise resolves when the whole history has been emitted; for a new one, when the events held during creation have been. |
 | event `update` | a session update | |
 | event `permission` | `{ reqId, toolCall, options }` | section 5 |
+| event `question` | `{ reqId, question, choices, allowFreeform, toolCall }` | SDK handle only: a question of the agent (section 5.1) |
+| event `questionDone` | `{ reqId, reason }` | SDK handle only: a question shown is no longer asked; `reason` is `"cancelled"` (a Stop) or `"ended"` (Copilot ended it) |
 | event `notice` | `{ text }` | a line for the session's log |
 | event `tier` | `{ tier }` | Copilot changed the context tier by itself; main stores it as `followNativeTier` does today |
 | event `exit` | `{ code, signal, stderr }` | only for an end the app did not ask for |
 | `pendingPermissions` | number | open requests with a card; main's "busy" facts read it |
+| `pendingQuestions` | number | SDK handle only: questions of the agent not answered; main's "busy" facts read it (section 5.1) |
 | `busy` | boolean | Copilot is working on the session although no prompt of the app is in flight (section 3.5); main's refusals read `prompting || busy` |
 | `liveTier` | `"default"`, `"long_context"` or `null` | what the Context select shows when it differs from the stored tier |
 | `prompt(blocks)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
+| `answerQuestion(reqId, answer)` | boolean | SDK handle only: `answer` is `{ answer, wasFreeform }`, or `null` to cancel; false when the question is not open or the answer is none it takes (section 5.1) |
 | `setConfigOption(id, value)` | `configOptions` or `null` | |
 | `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | the SDK handle never answers `reopen` (section 4.5, task 4.2) |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
@@ -558,6 +564,8 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   ask the user (`exit_plan_mode` was never called without a handler **[run]**), and the SDK itself answers "no" to
   a request to switch models after a rate limit **[types]**. That is what ACP sessions do today. Questions from
   the agent, the plan-exit card and the automatic model switch are tasks 4.4, 4.5 and a new candidate in 4.7.
+  Task 4.4 registers the user-input handler (`interaction.onUserInputRequest`) at every create, resume and
+  recreate (section 5.1); the other two handlers are still not registered.
 - `createSession`: `client.createSession(options)`, bounded by the start timeout (ACP's `session/new` had no
   bound). Events that arrive before it resolves are held (A10) and emitted by `start()`.
 - `openSession`: `client.rpc.sessions.checkInUse({ sessionIds: [id] })` first; when the session is in use the
@@ -973,6 +981,72 @@ false`) **[run]**.
   `2026-12-04-sdk-reject-feedback-deferred.md`). The double records every answer it gets (`answers` in its
   `scripted-runtime.json`), so a UI check can read the text the runtime got.
 
+### 5.1 Questions from the agent (task 4.4)
+
+No run had a question: everything below is from the SDK's types and code **[types]**, and checked on the double.
+
+**The request.** With `interaction.onUserInputRequest` in the session options, the SDK sends
+`interaction: { requestUserInput: true }` at create and resume, and the runtime offers the model its tool that asks
+the user. When the model calls it, the runtime sends the client the JSON-RPC request `userInput.request { sessionId,
+requestId, question, choices?, allowFreeform? }`; the SDK checks it and calls the handler with `{ question, choices,
+allowFreeform, requestId }` (`allowFreeform` defaults to true) and `{ sessionId }`. The handler's answer
+`{ answer, wasFreeform }` is the request's result. The runtime also sends `user_input.requested { requestId,
+question, choices?, allowFreeform?, toolCallId? }` and `user_input.completed { requestId, answer?, wasFreeform? }`,
+both ephemeral. The SDK passes no cancellation to the handler. `ui.handlePendingUserInput` (an answer by RPC, as for
+permissions) exists, but the handler path is the one the SDK documents, so the backend uses it.
+
+**The handle** (`backend/sdk-questions.mjs` is the pure part):
+
+- The handler (`_userInput`) keeps the question open and emits `question { reqId, question, choices, allowFreeform,
+  toolCall }`, held like an event until `start()` has run. `reqId` is the request's `requestId` (a new id when it
+  has none or it is in use). `choices` are the texts that are not blank, each once; `allowFreeform` is true also
+  when there are no choices (nothing else could answer). `toolCall` is `{ toolCallId, _meta? }`: the tool call and
+  its owner from the question's `user_input.requested`, when that event came before the request (which names
+  neither); else `{ toolCallId: null }`. The window treats the card like a permission card of that tool call.
+- `answerQuestion(reqId, answer)` sends `{ answer, wasFreeform: false }` for one of the card's choices, or
+  `{ answer, wasFreeform: true }` for words that are not blank (also where the card offered no text box: the
+  keeper's refusal is words). `null` cancels.
+- **The cancel answer** is `{ answer: "", wasFreeform: false }`: the legacy answer type has no cancel, and the
+  human-response record of the types says the answer is "empty when the person dismissed the question". What the
+  model is told then was not measured.
+- **Stop**: every open question is no longer open at once, its card goes (`questionDone { reqId, reason:
+  "cancelled" }`), and its cancel answer waits for the Stop's abort and goes with it, not before the `queue.clear`
+  round trip, so the model does not go on with an answer before the abort comes. On the wire the abort comes first
+  (the SDK writes its request when `abort()` is called, a handler's reply microtasks later). A question that
+  arrives while the Stop's gate is shut gets no card and the same answer.
+- **Copilot's end**: `user_input.completed` for a question still open (another client answered it, the runtime
+  ended it) settles it with the cancel answer (the runtime has its answer already) and emits `questionDone { reqId,
+  reason: "ended" }`.
+- **Close and the runtime's end** answer every open question with the cancel answer; a question after them gets it
+  at once. No `questionDone`: the view goes with the session.
+- `pendingQuestions` counts the open questions; main's keeper "busy" facts read it, as `pendingPermissions`.
+
+**Main**: the `question` event goes through `routeQuestion` (`permission-route.mjs`). In a keeper turn the question is
+answered at once with fixed words (`KEEPER_QUESTION_ANSWER`, `wasFreeform: true`: nobody is there, end the turn),
+no card and no notification, and the keeper turn is stopped, as for a permission request. Otherwise the keeper
+hears the activity, a delegated session's question notifies when the window is not focused, and the window gets
+`session:question`. `question:answer` (the preload's `answerQuestion`) calls `answerQuestion`; an ACP handle has
+none and answers false. `questionDone` becomes `session:questionDone`.
+
+**The window** (`renderer/question-card.js` is the pure part): a card "Copilot asks: <question>" with a button per
+choice and, when it takes words, a text box with Send (Enter sends; Send is off while the box is blank). The question
+is plain text. It shares the permission card's machinery (`_dismiss`, the tool call's group shows it is waiting, the
+Communication panel's corner names "a question of the agent"): a Stop or the end of the turn takes it away and
+cancels the question, a mid-turn switch does for a main agent's question, a dead session does. `session:questionDone`
+takes it away with "→ cancelled" or "→ no longer asked". An answered card shows "→ <answer>". The card takes the
+focus when it opens in the session shown and the composer is empty and has the focus or nothing has (an answer
+typed in the composer would wait in the queue): its text box, else the card itself (`tabindex="-1"`), never a
+choice a stray Space or Enter would press; a log scrolled up is not scrolled (`preventScroll` unless it follows).
+Esc in an answer box with words clears them; else Esc on the card stops, as in the composer. While a main agent's
+question card is open nothing queued goes out mid-turn (`MessageQueue.canDeliverMidTurn` reads `asking`): its
+interrupt must not run while Copilot waits for the answer. A subagent's card kept from an earlier turn does not
+count.
+
+**Not built**: the cards are not sent again when the window reloads or opens an open session again (nor are
+permission cards: main resends only reopen and link cards); no Skip button (the Stop is the way out);
+`decisionContext` is not sent. The backlog `2026-12-04-sdk-user-input-deferred.md` lists these and what a paid run
+has to measure.
+
 ---
 
 ## 6. Config options (tasks 3.12, 3.13)
@@ -1278,7 +1352,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | O5 | A model switch asked during a turn is shown as done at once and corrected by the event (section 6). | Show the old model until the switch happens, with a notice. |
 | O6 | A name over 100 characters is cut, not refused (section 4.4). | Refuse with Copilot's message; or lower main's limit from 200 to 100 in the rename box. |
 | O7 | Turns the app did not start show their updates without a "working" state (section 3.5). | Add a busy state for them now; it changes the renderer, so it was left for Phase 4. |
-| O8 | No questions from the agent, no plan-exit card, no automatic model switch until Phase 4 (section 4.1). | Pull task 4.4 or 4.5 into Phase 3. |
+| O8 | No questions from the agent, no plan-exit card, no automatic model switch until Phase 4 (section 4.1). Task 4.4 built the questions (section 5.1). | Pull task 4.4 or 4.5 into Phase 3. |
 | O9 | The Model select of a new session shows "Default" until the first turn names the model (section 6). | Create every session with an explicit model (the one the user chose last), so the select is right from the start; it changes which model a new session uses. |
 
 ## Left to the builder

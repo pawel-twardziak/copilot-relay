@@ -84,11 +84,12 @@ test("the tracker ignores subagent tools", () => {
   assert.deepEqual(t.drop(), []);
 });
 
-const mid = { enabled: true, paused: false, prompting: true, edit: null, historyOp: false, holdInbox: false, deleting: false, dead: false, inFlight: 0, head: { command: false } };
+const mid = { enabled: true, paused: false, prompting: true, edit: null, historyOp: false, holdInbox: false, deleting: false, dead: false, asking: false, inFlight: 0, head: { command: false } };
 
 test("canDeliverMidTurn", () => {
   assert.equal(canDeliverMidTurn(mid), true);
-  for (const patch of [{ enabled: false }, { paused: true }, { prompting: false }, { inFlight: 1 }, { head: { command: true } }, { head: undefined }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }]) {
+  // asking: a question of the agent waits for its answer, also when no tool of it is in flight
+  for (const patch of [{ enabled: false }, { paused: true }, { prompting: false }, { inFlight: 1 }, { head: { command: true } }, { head: undefined }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }, { asking: true }]) {
     assert.equal(canDeliverMidTurn({ ...mid, ...patch }), false, JSON.stringify(patch));
   }
 });

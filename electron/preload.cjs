@@ -50,6 +50,8 @@ contextBridge.exposeInMainWorld("api", {
   setPrompt: (sessionId, own, command = "") => call("sessions:setPrompt", sessionId, own, command),
   // feedback: the text of "Reject with feedback" (sent with the reject option only); absent for every other answer
   answerPermission: (sessionId, reqId, optionId, feedback) => call("permission:answer", sessionId, reqId, optionId, feedback),
+  // a question of the agent: answer { answer, wasFreeform }, or null to cancel it; false when it is no longer open
+  answerQuestion: (sessionId, reqId, answer) => call("question:answer", sessionId, reqId, answer),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
@@ -148,6 +150,10 @@ contextBridge.exposeInMainWorld("api", {
   onUpdate: on("session:update"),
   onReplayed: on("session:replayed"),
   onPermission: on("session:permission"),
+  // a question of the agent { sessionId, reqId, question, choices, allowFreeform, toolCall }, and its end
+  // { sessionId, reqId, reason } ("cancelled" by a Stop, "ended" by Copilot)
+  onQuestion: on("session:question"),
+  onQuestionDone: on("session:questionDone"),
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),
