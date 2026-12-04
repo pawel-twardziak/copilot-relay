@@ -53,7 +53,8 @@ It runs on Windows, macOS and Linux.
   double-click switches between fit and 100 %, `+` / `-` / `0`, `F` or ⛶ for full screen, `←` / `→` for the other
   images of the message, `Esc` closes. Local images in the session folder or the paste folder load by themselves;
   any other local file shows **Click to load** and is read only when you click it (a path in a relay message or an
-  answer must not make the app read files on its own). Network paths and SVG are never shown.
+  answer must not make the app read files on its own). Network paths and SVG are never shown. A web image in an
+  answer is never loaded by the app: it shows as a chip that opens it in your browser.
 - **Text size**: **Left Ctrl + mouse wheel** or **Left Ctrl + `+` / `-`** makes the chat text bigger or smaller
   (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered.
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
@@ -86,6 +87,25 @@ It runs on Windows, macOS and Linux.
   Delete, don't edit a session that is also open in a terminal Copilot CLI.
 - Switch mode (Agent / Plan / Autopilot), model, reasoning effort and approval settings per session.
   The choices come from the CLI.
+- **Model switch**: when the conversation does not fit the new model's context window, Copilot asks first and a
+  dialog shows the sizes. **Cancel** (the default: it has the focus, and `Esc` is Cancel) keeps the current model.
+  **Compact and switch** first has Copilot summarize the earlier messages: a model request that replaces them with the
+  summary, takes a while and cannot be undone (Stop ends the wait). **Use the long context window** is there only when
+  Copilot offers it for the new model; it may count more per request.
+- **Permission cards** offer **Allow once**, **Allow for this session** and **Deny**, plus **Deny with feedback…**: a
+  line for the reason, which Copilot reads with the rejection (`Enter` sends, an empty line is a plain Deny, `Esc` goes
+  back). For a file read the session option is **Allow all file reads this session**: it covers reads anywhere, not
+  only in the session folder.
+- **Questions**: when Copilot asks you something, a card shows the question with its choices as buttons and, when it
+  takes your own words, a text box. Your answer goes back to Copilot and the turn goes on. Stop (or `Esc`) cancels the
+  question. The question is shown as plain text.
+- **Leaving plan mode**: in Plan mode Copilot may ask to leave it. A card shows its summary and the plan, a button for
+  each way out it offers (**Implement in Agent mode**, **Implement on Autopilot**, **Leave plan mode only**, …), and
+  **Keep planning with feedback…** (a line Copilot reads; empty, the plan is kept without words). An approval changes
+  the session's mode. Stop cancels the request, and Copilot keeps planning.
+- **MCP servers**: the header shows `MCP n/m` (servers connected, of those not turned off), marked when one failed
+  or needs a sign-in. Click it for the list with each server's status and **Reload** (not during a turn). The servers
+  of a session you opened start with its first prompt, or with Reload.
 - The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session; hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
 - Several sessions can be open at once. Sessions with the same Copilot command share one headless `copilot`
   process; each session has its own folder as working directory, so the repo's `.github` agents, skills and MCP
@@ -118,6 +138,10 @@ these run without a permission prompt.
   strip shows them: ✕ removes one, click edits your own, ▶ resumes. Up in the first line of the message box takes
   all your queued messages back into it, one per line in front of what you typed (relay messages stay queued).
   Stop pauses a non-empty queue.
+- Steering: off by default (**⚙ Settings → Send messages during a turn to Copilot at once (steering)**). When on, what
+  you type while the session works goes to Copilot's own queue at once: Copilot reads it at its next step, or answers
+  it right after the turn. The app's queue (edit, reorder, remove before sending) is not used for it; slash commands
+  and messages from other sessions wait as before.
 - Your own prompts reset the relay's agent-to-agent message budget, as in a terminal.
 - Broker address and autostart are read from the installed extension's `config.json` (`npm run install-extension`).
   Without that file the app uses `http://127.0.0.1:7777`, or `COPILOT_RELAY_URL` / `COPILOT_RELAY_PORT` if set,
