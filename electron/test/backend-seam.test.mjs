@@ -140,6 +140,6 @@ test("the guard leaves alone what main.mjs may do", () => {
 test("every 'wait until Copilot finishes' refusal of main.mjs also reads the handle's busy", () => {
   assert.match(main, /const turnRunning = \(entry\) => Boolean\(entry\?\.prompting \|\| entry\?\.handle\?\.busy\);/);
   const refusals = main.split(/\r?\n/).filter((l) => l.includes('"Wait until Copilot finishes this turn."'));
-  assert.equal(refusals.length, 3);
+  assert.equal(refusals.length, 4);
   for (const l of refusals) assert.match(l, /if \(turnRunning\(/, l.trim());
 });

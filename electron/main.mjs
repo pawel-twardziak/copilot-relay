@@ -510,6 +510,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
     if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
     if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
+    if (u?.sessionUpdate === "mcp_servers_update") entry.mcp = u; // sent again to a window that reloaded (resumeSession)
     if (u?.sessionUpdate === "usage_update") {
       entry.contextUsed = u.used; // for the cache keeper's minimum context
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
@@ -708,6 +709,9 @@ async function resumeSession(sessionId, cwd) {
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
+    // the MCP servers come only when they change: the new view gets the last list (design 3.7)
+    const mcp = open.get(sessionId).mcp;
+    if (mcp) send("session:update", { sessionId, update: mcp });
     return { sessionId, cwd, configOptions: null, alreadyOpen: true };
   }
   refuseWhileDeleting(sessionId);
@@ -1681,6 +1685,17 @@ handle("sessions:delete", async (sessionId) => {
   } finally {
     deleting.delete(sessionId);
   }
+});
+
+// the session's MCP servers connect again (design 3.7; the SDK handle's reloadMcp): not during a turn, whose tools may
+// be using a connection; a running ping or compaction of the keeper finishes first (the window shows the session as
+// idle). The window's list follows the update the reload's events give.
+handle("sessions:mcpReload", async (sessionId) => {
+  await keeper.whenIdle(sessionId);
+  const entry = getOpen(sessionId);
+  if (typeof entry.handle.reloadMcp !== "function") throw new Error("This session cannot reload its MCP servers.");
+  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
+  await entry.handle.reloadMcp();
 });
 
 handle("sessions:setConfig", async (sessionId, configId, value) => {

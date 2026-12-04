@@ -405,6 +405,28 @@ class SessionView {
     } });
     this.keeperLabel = h("label", { class: "keeper-switch-label", title: "Keep this session's prompt cache warm, then compact it, while it is idle" }, this.keeperSwitch, " Keep cache");
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
+    // the session's MCP servers (mcp_servers_update, SDK only): "MCP 4/5" beside the selects, a click lists them
+    this.mcpServers = [];
+    this.mcpReloading = false;
+    this.mcpChip = h("button", { class: "mcp-chip", hidden: true, "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => this.toggleMcp() });
+    this.mcpRows = h("div", { class: "mcp-rows" });
+    this.mcpReloadBtn = h("button", { title: "Connect every MCP server of this session again", onclick: () => this.reloadMcp() }, "Reload");
+    this.mcpPop = h(
+      "div",
+      { class: "mcp-pop", role: "dialog", "aria-label": "MCP servers", hidden: true },
+      h("div", { class: "mcp-pop-head" }, h("span", { class: "title" }, "MCP servers"), this.mcpReloadBtn),
+      this.mcpRows,
+    );
+    this.mcpPop.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation(); // Esc here does not also stop the turn
+      this.toggleMcp(false);
+      this.mcpChip.focus();
+    });
+    this.onMcpOutside = (e) => {
+      if (!this.mcpPop.contains(e.target) && !this.mcpChip.contains(e.target)) this.toggleMcp(false);
+    };
     this.log = h("div", { class: "log" });
     // the activity panel beside the log: in a panel mode it holds the bodies of groups (place), each in an entry
     this.panelBody = h("div", { class: "panel-body" }); // the panel's scroller, zoomed with the chat
@@ -541,6 +563,7 @@ class SessionView {
         this.relayChip,
         this.usageChip,
         this.keeperChip,
+        h("div", { class: "mcp" }, this.mcpChip, this.mcpPop),
         this.selects,
         h(
           "div",
@@ -1329,6 +1352,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
+    this.mcpReloadBtn.disabled = off || this.mcpReloading; // a reload drops the connections a turn's tools use
     // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
@@ -2215,6 +2239,9 @@ class SessionView {
       case "available_commands_update":
         this.setCommands(u.availableCommands ?? []);
         break;
+      case "mcp_servers_update":
+        this.setMcp(u.servers ?? []);
+        break;
       default:
         break; // current_mode_update, usage_update…
     }
@@ -2925,6 +2952,72 @@ class SessionView {
     });
   }
 
+  // --- the header's MCP servers (mcp-status.js)
+
+  /** The servers of the last mcp_servers_update: the chip shows them, hidden when there is none (always over ACP). */
+  setMcp(servers) {
+    this.mcpServers = Array.isArray(servers) ? servers : [];
+    const sum = McpStatus.summary(this.mcpServers);
+    this.mcpChip.hidden = !sum;
+    if (!sum) return this.toggleMcp(false);
+    this.mcpChip.textContent = sum.label;
+    this.mcpChip.title = sum.title;
+    for (const level of ["ok", "warn", "busy"]) this.mcpChip.classList.toggle(level, level === sum.level);
+    if (!this.mcpPop.hidden) this.renderMcp();
+  }
+
+  /** Opens or closes the list; a press outside it and the chip closes it, as Esc does. */
+  toggleMcp(open = this.mcpPop.hidden) {
+    if (open && this.mcpChip.hidden) open = false;
+    this.mcpPop.hidden = !open;
+    this.mcpChip.setAttribute("aria-expanded", String(open));
+    this.mcpChip.classList.toggle("open", open);
+    if (open) {
+      this.renderMcp();
+      document.addEventListener("pointerdown", this.onMcpOutside, true);
+    } else document.removeEventListener("pointerdown", this.onMcpOutside, true);
+  }
+
+  /** One row per server: its name (the relay's marked as the app's own), status, tools, and the error of a failure. */
+  renderMcp() {
+    this.mcpRows.replaceChildren(
+      ...McpStatus.rows(this.mcpServers).map((r) =>
+        h(
+          "div",
+          { class: `mcp-row${r.warn ? " warn" : ""}` },
+          h(
+            "div",
+            { class: "mcp-line" },
+            h("span", { class: "mcp-name" }, r.name),
+            r.own ? h("span", { class: "mcp-own", title: "The app's own server: the relay tools and delegation need it" }, "app's own") : null,
+            h("span", { class: `mcp-status ${r.status}` }, r.statusText),
+            r.tools ? h("span", { class: "mcp-tools" }, r.tools) : null,
+          ),
+          r.error ? h("div", { class: "mcp-error" }, r.error) : null,
+        ),
+      ),
+    );
+    this.mcpReloadBtn.disabled = this.mcpReloading || this.busy || this.dead || this.deleting;
+  }
+
+  /** Reload: every server connects again (main refuses it during a turn); the list follows the events. */
+  async reloadMcp() {
+    if (this.mcpReloading) return;
+    if (this.busy) return void (this.statusEl.textContent = "Wait until Copilot finishes this turn.");
+    this.mcpReloading = true;
+    this.mcpReloadBtn.disabled = true;
+    this.mcpReloadBtn.textContent = "Reloading…";
+    try {
+      await api.mcpReload(this.sessionId);
+    } catch (e) {
+      this.error(`Could not reload the MCP servers: ${e.message}`);
+    } finally {
+      this.mcpReloading = false;
+      this.mcpReloadBtn.textContent = "Reload";
+      this.renderMcp();
+    }
+  }
+
   send() {
     const text = this.input.value.trim();
     if (!text || this.dead || this.deleting) return;
@@ -3332,6 +3425,8 @@ class SessionView {
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
     this.error(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+    lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
+    this.setMcp([]);
     this.setBusy(false);
   }
 }
@@ -3381,7 +3476,10 @@ function activate(id, { keepSchedules = false } = {}) {
   activeId = id;
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
-    if (sid !== id) v.toggleMore(false); // a hidden view's ⋯ menu closes
+    if (sid !== id) {
+      v.toggleMore(false); // a hidden view's ⋯ menu closes, and its MCP list
+      v.toggleMcp(false);
+    }
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
   }
   $("#empty").style.display = id ? "none" : "";
@@ -3401,6 +3499,7 @@ async function openSession(s, { activate: show = true } = {}) {
   if (existing) {
     existing.el.remove();
     existing.stopKeeper();
+    existing.toggleMcp(false); // its document listener goes with it
     existing.findBar.close();
     views.delete(s.sessionId);
     // resuming a dead view: what was waiting in it moves to the new one (unpaused: a new view), with the delivery
@@ -3496,9 +3595,11 @@ function dropView(id) {
   const v = views.get(id);
   v?.stopKeeper();
   v?.toggleMore(false); // its document listener goes with it
+  v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
   lastCommands.delete(id);
+  lastMcp.delete(id);
   lastUsage.delete(id); // a re-opened session must not flash this stale snapshot
   early.delete(id);
   v?.el.remove();
@@ -3518,6 +3619,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.el.remove();
   old.stopKeeper();
   old.toggleMore(false);
+  old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
   await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded });
@@ -4568,8 +4670,10 @@ $("#settings").addEventListener("close", async () => {
 // wiring
 
 const lastCommands = new Map(); // latest availableCommands per session (updates can precede the view)
+const lastMcp = new Map(); // latest MCP servers per session (a new session's arrive before its view)
 api.onUpdate(({ sessionId, update }) => {
   if (update?.sessionUpdate === "available_commands_update") lastCommands.set(sessionId, update.availableCommands ?? []);
+  if (update?.sessionUpdate === "mcp_servers_update") lastMcp.set(sessionId, update.servers ?? []);
   views.get(sessionId)?.onUpdate(update);
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
@@ -4577,7 +4681,8 @@ api.onPermission((p) => views.get(p.sessionId)?.permission(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
-api.onNotice((n) => views.get(n.sessionId)?.system(n.text));
+// a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it
+api.onNotice((n) => forView(n.sessionId, (v) => v.system(n.text)));
 
 // relay events can arrive before the view exists (right after session/new) – keep them until it does
 const early = new Map();
@@ -4591,6 +4696,7 @@ const forView = (sessionId, fn) => {
 function flushEarly(v) {
   if (lastUsage.has(v.sessionId)) v.usage(lastUsage.get(v.sessionId));
   if (lastCommands.has(v.sessionId)) v.setCommands(lastCommands.get(v.sessionId));
+  if (lastMcp.has(v.sessionId)) v.setMcp(lastMcp.get(v.sessionId));
   for (const fn of early.get(v.sessionId) ?? []) fn(v);
   early.delete(v.sessionId);
 }

@@ -179,3 +179,35 @@ test("a delegated child discarded before its task prompt is deleted once its han
   assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
   assert.doesNotMatch(del, /\bthrow\b/);
 });
+
+test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn and on a handle without it", () => {
+  assert.match(body("function attach("), /\n\s+if \(u\?\.sessionUpdate === "mcp_servers_update"\) entry\.mcp = u;/);
+  // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
+  const resume = body("async function resumeSession(");
+  const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
+  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
+  const reload = body('handle("sessions:mcpReload"');
+  const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", 'typeof entry.handle.reloadMcp !== "function"', "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
+});
+
+test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
+  assert.match(appJs, /case "mcp_servers_update":\n\s+this\.setMcp\(u\.servers \?\? \[\]\);\n\s+break;/);
+  assert.match(appJs, /if \(update\?\.sessionUpdate === "mcp_servers_update"\) lastMcp\.set\(sessionId, update\.servers \?\? \[\]\);/);
+  assert.match(appJs, /function flushEarly\(v\) \{[^}]*\n  if \(lastMcp\.has\(v\.sessionId\)\) v\.setMcp\(lastMcp\.get\(v\.sessionId\)\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /lastMcp\.delete\(id\);/);
+  assert.match(drop, /v\?\.toggleMcp\(false\);/, "its document listener goes");
+  const dead = appJs.slice(appJs.indexOf("  markDead({"), appJs.indexOf("\n  }\n", appJs.indexOf("  markDead({")));
+  assert.match(dead, /lastMcp\.delete\(this\.sessionId\);[^\n]*\n\s+this\.setMcp\(\[\]\);/);
+  // the relay's line may come before a new session's view: kept for it as the relay's messages are
+  assert.match(appJs, /api\.onNotice\(\(n\) => forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\)\);/);
+  // the chip sits beside the selects; mcp-status.js is loaded before app.js
+  assert.match(appJs, /h\("div", \{ class: "mcp" \}, this\.mcpChip, this\.mcpPop\),\n\s+this\.selects,/);
+  const html = readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
+  assert.ok(html.indexOf('<script src="mcp-status.js">') > 0 && html.indexOf('<script src="mcp-status.js">') < html.indexOf('<script src="app.js">'));
+  // a reload is not offered during a turn
+  assert.match(appJs, /this\.mcpReloadBtn\.disabled = off \|\| this\.mcpReloading;/);
+});
