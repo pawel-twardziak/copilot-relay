@@ -24,6 +24,12 @@
 // - permission.requested calls options.permissions.onRequest(request, { sessionId, promptRequest }) as the real
 //   session does; a result other than { kind: "no-result" } is sent with permissions.handlePendingPermissionRequest,
 //   a handler that throws answers user-not-available.
+// - A request of the runtime (a line with `method` and `id`, not session.event) is answered with { id, result } or
+//   { id, error }, as vscode-jsonrpc answers one: a handler that throws gives code -32603 and "Request <method> failed
+//   with message: <why>", a method the client has not -32601 "Unhandled method <name>". The one it has is
+//   userInput.request (client.js handleUserInputRequest): options.interaction.onUserInputRequest(request, { sessionId })
+//   with { question, choices, allowFreeform, requestId }, its answer as the result; no handler fails with the real
+//   words. create and resume send interaction.requestUserInput as the real SDK does (only when `interaction` is given).
 // What it does not have: the other runtime connections (stdio, in-process), tools, hooks, canvases, sendAndWait,
 // workflows, lifecycle events (onLifecycle registers nothing: no run saw one for a lost runtime), a session id made
 // by the SDK (the runtime picks it: scripted-<folder>; a create's own `sessionId` goes to the runtime, which takes it,
@@ -67,20 +73,24 @@ function wireOptions(options, { resume }) {
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, asFlags(v)]));
     return value;
   };
-  const { permissions, events, ...rest } = options;
+  const { permissions, events, interaction, ...rest } = options;
   return {
     ...asFlags(rest),
     permissions: asFlags({ request: resume ? true : Boolean(permissions?.onRequest), sandbox: permissions?.sandbox, mode: permissions?.mode }),
     events: asFlags({ streaming: events?.streaming, includeSubAgentStreamingEvents: events?.includeSubAgentStreamingEvents ?? true }),
+    // the real SDK names the user-input handler requestUserInput (client.js, create and resume)
+    ...(interaction ? { interaction: asFlags({ ...withoutKey(interaction, "onUserInputRequest"), requestUserInput: Boolean(interaction.onUserInputRequest) }) } : {}),
   };
 }
+const withoutKey = (o, key) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== key));
 
 class Connection {
-  constructor(socket, onEvent, onClose) {
+  constructor(socket, onEvent, onClose, onRequest = null) {
     this.socket = socket;
     this.pending = new Map();
     this.nextId = 0;
     this.closed = false;
+    this.onRequest = onRequest; // (method, params) => result: the requests of the runtime (see the header)
     const lines = [];
     let draining = false;
     const drain = () => {
@@ -116,11 +126,27 @@ class Connection {
       return;
     }
     if (msg.method === "session.event") return onEvent(msg.params);
+    if (msg.method && msg.id != null) return this.serve(msg);
     const waiting = this.pending.get(msg.id);
     if (!waiting) return;
     this.pending.delete(msg.id);
     if (msg.error) waiting.reject(Object.assign(new Error(msg.error.message), { code: msg.error.code, data: msg.error.data }));
     else waiting.resolve(msg.result);
+  }
+  /** A request of the runtime, answered as vscode-jsonrpc answers one (see the header); the answer may come late. */
+  serve(msg) {
+    const reply = (answer) => {
+      if (!this.closed) this.socket.write(JSON.stringify({ id: msg.id, ...answer }) + "\n");
+    };
+    Promise.resolve()
+      .then(() => {
+        if (!this.onRequest) throw Object.assign(new Error(`Unhandled method ${msg.method}`), { code: -32601 });
+        return this.onRequest(msg.method, msg.params);
+      })
+      .then(
+        (result) => reply({ result: result ?? null }),
+        (e) => reply({ error: e?.code === -32601 ? { code: -32601, message: e.message } : { code: -32603, message: `Request ${msg.method} failed with message: ${e?.message ?? e}` } }),
+      );
   }
   request(method, params) {
     if (this.closed) return Promise.reject(new Error("Connection is disposed."));
@@ -143,15 +169,17 @@ export class CopilotSession {
   #typed = new Map();
   #all = new Set();
   #permissionHandler;
+  #userInputHandler;
   #disconnected = false;
   #rpc = null;
 
   /** @internal made by CopilotClient */
-  constructor(sessionId, call, { onRequest, onEvent, forget }) {
+  constructor(sessionId, call, { onRequest, onEvent, forget, onUserInputRequest }) {
     this.#id = sessionId;
     this.#call = call;
     this.#forget = forget;
     this.#permissionHandler = onRequest;
+    this.#userInputHandler = onUserInputRequest;
     if (onEvent) this.on(onEvent);
   }
 
@@ -226,6 +254,12 @@ export class CopilotSession {
       } catch {}
     }
   }
+  /** @internal the runtime's userInput.request for this session (session.js _handleUserInputRequest) */
+  async _handleUserInputRequest(request) {
+    if (this.#disconnected) throw new Error("Session is disconnected");
+    if (!this.#userInputHandler) throw new Error("User input requested but no handler registered");
+    return this.#userInputHandler(request, { sessionId: this.#id });
+  }
   async #askHandler({ requestId, permissionRequest, promptRequest }) {
     const answer = (result) => this.rpc.permissions.handlePendingPermissionRequest({ requestId, result });
     try {
@@ -279,9 +313,14 @@ export class CopilotClient {
       socket.once("connect", resolve);
       socket.once("error", reject);
     });
-    const conn = new Connection(socket, (p) => this.#event(p), () => {
-      if (this.#conn === conn) this.#conn = null;
-    });
+    const conn = new Connection(
+      socket,
+      (p) => this.#event(p),
+      () => {
+        if (this.#conn === conn) this.#conn = null;
+      },
+      (method, params) => this.#serve(method, params),
+    );
     let result;
     try {
       result = await conn.request("connect", { token: runtime.connectionToken, supportedTaskKinds: ["agent", "client", "shell"] });
@@ -318,6 +357,15 @@ export class CopilotClient {
     if (!this.#conn) await this.start();
   }
 
+  /** A request of the runtime (see the header): userInput.request as client.js handleUserInputRequest checks it. */
+  async #serve(method, params) {
+    if (method !== "userInput.request") throw Object.assign(new Error(`Unhandled method ${method}`), { code: -32601 });
+    if (!params || typeof params.sessionId !== "string" || typeof params.question !== "string") throw new Error("Invalid user input request payload");
+    const session = this.#sessions.get(params.sessionId);
+    if (!session) throw new Error(`Session not found: ${params.sessionId}`);
+    return session._handleUserInputRequest({ question: params.question, choices: params.choices, allowFreeform: params.allowFreeform, requestId: params.requestId });
+  }
+
   #event({ sessionId, event }) {
     const session = this.#sessions.get(sessionId);
     if (session) return session._dispatch(event);
@@ -334,6 +382,7 @@ export class CopilotClient {
   #session(id, options) {
     const session = new CopilotSession(id, (m, p) => this.#call(m, p), {
       onRequest: options.permissions?.onRequest,
+      onUserInputRequest: options.interaction?.onUserInputRequest,
       onEvent: options.events?.onEvent,
       forget: () => {
         if (this.#sessions.get(id) === session) this.#sessions.delete(id);

@@ -36,7 +36,8 @@ contextBridge.exposeInMainWorld("api", {
   // target: { ordinal, text, where } – the message to cut at, see electron/history.mjs
   countFrom: (sessionId, target) => call("sessions:countFrom", sessionId, target),
   forkSession: (sessionId, target) => call("sessions:fork", sessionId, target),
-  truncateSession: (sessionId, target) => call("sessions:truncate", sessionId, target),
+  // opts: { requests } – the delegation requests of the turns the cut removes (an SDK session cut in place drops them)
+  truncateSession: (sessionId, target, opts) => call("sessions:truncate", sessionId, target, opts),
   // removes the whole session from disk (closes it first)
   deleteSession: (sessionId) => call("sessions:delete", sessionId),
   setConfig: (sessionId, configId, value) => call("sessions:setConfig", sessionId, configId, value),
@@ -50,7 +51,10 @@ contextBridge.exposeInMainWorld("api", {
   // a new own part and Copilot command ("" = the Settings command):
   // { refused } | { unchanged: true } | { reopen: true } (closed for the restart; the caller reopens it)
   setPrompt: (sessionId, own, command = "") => call("sessions:setPrompt", sessionId, own, command),
-  answerPermission: (sessionId, reqId, optionId) => call("permission:answer", sessionId, reqId, optionId),
+  // feedback: the text of "Reject with feedback" (sent with the reject option only); absent for every other answer
+  answerPermission: (sessionId, reqId, optionId, feedback) => call("permission:answer", sessionId, reqId, optionId, feedback),
+  // a question of the agent: answer { answer, wasFreeform }, or null to cancel it; false when it is no longer open
+  answerQuestion: (sessionId, reqId, answer) => call("question:answer", sessionId, reqId, answer),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
@@ -149,6 +153,10 @@ contextBridge.exposeInMainWorld("api", {
   onUpdate: on("session:update"),
   onReplayed: on("session:replayed"),
   onPermission: on("session:permission"),
+  // a question of the agent { sessionId, reqId, question, choices, allowFreeform, toolCall }, and its end
+  // { sessionId, reqId, reason } ("cancelled" by a Stop, "ended" by Copilot)
+  onQuestion: on("session:question"),
+  onQuestionDone: on("session:questionDone"),
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),

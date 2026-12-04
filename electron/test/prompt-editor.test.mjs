@@ -1,9 +1,10 @@
-// Tests for the pure part of electron/renderer/prompt-editor.js: what picking a template does to the own part.
+// Tests for the pure part of electron/renderer/prompt-editor.js: what picking a template does to the own part, and the
+// Setup dialog's words and what a view does with main's answer to a save.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 
-const { pickTemplate, createPromptEditor, commandHint, WINDOWS_QUOTES } = createRequire(import.meta.url)("../renderer/prompt-editor.js");
+const { pickTemplate, createPromptEditor, commandHint, WINDOWS_QUOTES, SETUP_OK, SETUP_NOTE, setupSaving, setupOutcome } = createRequire(import.meta.url)("../renderer/prompt-editor.js");
 
 const rev = { text: "Review only." };
 
@@ -92,4 +93,40 @@ test("without command there is no field", () => {
   const e = createPromptEditor(base);
   assert.equal(e.el.querySelector(".pe-command"), null);
   assert.equal(e.command(), "");
+});
+
+// ---- the Setup dialog of a running session (design 4.5) ----
+
+test("the Setup dialog promises no restart for a prompt: Save, and a note that names what restarts", () => {
+  assert.equal(SETUP_OK, "Save");
+  assert.equal(SETUP_NOTE, "A new prompt applies at once. A new command restarts this session's Copilot; the conversation stays.");
+});
+
+test("the status while a Setup save runs names a restart only for a new command (main trims the field)", () => {
+  const RESTART = "Restarting this session's Copilot with the new command…";
+  const SAVING = "Saving the setup…";
+  assert.equal(setupSaving("", "copilot --x"), RESTART);
+  assert.equal(setupSaving("copilot --x", ""), RESTART, "back to the Settings command");
+  assert.equal(setupSaving("copilot --x", "copilot --y"), RESTART);
+  assert.equal(setupSaving("copilot --x", "  copilot --x  "), SAVING);
+  assert.equal(setupSaving("", "   "), SAVING);
+  assert.equal(setupSaving(undefined, undefined), SAVING);
+});
+
+test("main's answer to a Setup save: what the view does", () => {
+  const options = [{ id: "model", currentValue: "m" }];
+  for (const dead of [false, true]) assert.deepEqual(setupOutcome({ refused: "Wait until Copilot finishes this turn." }, { dead }), { refused: "Wait until Copilot finishes this turn." });
+  // main had nothing open to keep: the view is built again from the history
+  assert.deepEqual(setupOutcome({ reopen: true }, { dead: true }), { rebuild: true });
+  assert.deepEqual(setupOutcome({ reopen: true }, { dead: false }), { rebuild: true }, "the session had ended before the view knew");
+  assert.deepEqual(setupOutcome({ unchanged: true }, { dead: true }), { rebuild: true }, "a dead view reopens even unchanged");
+  // nothing was closed
+  assert.deepEqual(setupOutcome({ unchanged: true }, { dead: false }), { status: null });
+  assert.deepEqual(setupOutcome({ applied: true }), { status: "Session prompt changed (no restart needed)." });
+  // main restarted it: the view stays
+  assert.deepEqual(setupOutcome({ moved: true, configOptions: options }), { moved: true, configOptions: options, status: "Copilot restarted with the new setup. The conversation stays." });
+  assert.equal(setupOutcome({ moved: true, configOptions: null }).configOptions, null, "no options: the header keeps its own");
+  assert.deepEqual(setupOutcome({ closed: "spawn nope ENOENT" }), {
+    dead: "Could not resume this session with the new setup: spawn nope ENOENT\nThe setup is saved. Change it in Setup, or click the session in the list to resume it again.",
+  });
 });

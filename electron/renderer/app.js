@@ -4,8 +4,7 @@
 // `api` is the global exposed by preload.cjs (window.api)
 const $ = (sel, el = document) => el.querySelector(sel);
 
-// under the prompt editor of a running session, and under the prompt fields of Settings
-const RESTART_NOTE = "Saving restarts this session's Copilot. The history stays.";
+// under the prompt fields of Settings (a running session's Setup dialog has its own: PromptEditor.SETUP_NOTE)
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
 const decodeURIComponentSafe = (x) => {
@@ -1259,7 +1258,7 @@ class SessionView {
     const release = () => {
       if (this.historyOp !== op) return;
       this.historyOp = false;
-      // relay messages held by an edit or by this operation; a delete moved them to the rebuilt view instead
+      // relay messages held by an edit or by this operation; a delete that reloaded the view moved them to the new one
       if (views.get(this.sessionId) === this && !this.busy) this.pump();
     };
     try {
@@ -1314,19 +1313,130 @@ class SessionView {
     );
     if (!ok || this.busy || this.dead) return;
     const { sessionId } = this;
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
     this.setBusy(true);
     this.statusEl.textContent = "Deleting…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, target); // main closes the session first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes the session first
     } catch (e) {
       failure = e;
       // it may have failed before or after main closed the session: close it for sure, the reopen replays it
       await api.closeSession(sessionId).catch(() => {});
     }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the view stays as it is
+      this.setBusy(false);
+      this.error(`Could not delete: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut
+      if (span && !this.dead) {
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.setBusy(false);
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
+    }
     // rebuild the view from the replay (not closeView: the session is already closed)
     // a failed cut leaves the history as it was: a task waiting to be continued still waits
     await reopenView(this, failure && `Could not delete: ${failure.message}`, { keepFollowUp: !!failure });
+  }
+
+  /** The log's elements a cut at `target` removes (ViewCut.cutStart), taken before the history is cut: what arrives
+   *  meanwhile stays, and so do the cards still waiting for an answer that main still waits for (permission, reopen and
+   *  link: the broker asks those again whatever the history holds). A delegation request's card goes with its turn:
+   *  main drops the request with the cut (cutRequests). null when the view has no such message: it is then reloaded
+   *  after the cut. */
+  cutSpan(target) {
+    const children = [...this.log.children];
+    const from = ViewCut.cutStart(children.map((el) => ({ kind: el._kind, turn: el._turn })), target);
+    if (from === -1) return null;
+    const span = children.slice(from).filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");
+    if (span.includes(this.planEl)) this.planEl = null; // a plan shown meanwhile goes into a block of its own
+    return span;
+  }
+
+  /** The delegation requests whose cards are in `span` (cutSpan) and not answered yet: a cut in place drops the open
+   *  ones in main, and marks one whose Approve is still starting the child, so that a failed start ends it. */
+  cutRequests(span) {
+    return (span ?? []).filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);
+  }
+
+  /**
+   * The history was cut and the session stayed open (the SDK, task 4.3): the elements of `span` (cutSpan) leave the
+   * log, which keeps its scroll position, and what tracks them or counts turns follows the cut, as a reload of the
+   * view would have it. `plan`: the to-do rows after the cut (null: not read), shown at the end when they differ from
+   * the last plan the view keeps.
+   */
+  cutInPlace(span, plan, dropped = []) {
+    this.flush();
+    const top = this.log.scrollTop;
+    // an open card goes only when main dropped its request (`dropped`, its ids): otherwise main still waits for it
+    const gone = new Set(dropped);
+    const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));
+    const groups = new Set([...removed].filter((el) => el._info));
+    const names = []; // of the delegation requests main dropped with the cut (cutRequests)
+    for (const el of removed) {
+      if (this.openCards.has(el)) {
+        this.closeCard(el);
+        names.push(el._pending?.name ?? "");
+      }
+      if (groups.has(el)) this.removeGroup(el); // and its entry in the panel
+      else el.remove();
+    }
+    // a date line goes when the cut took every message of its day (none with a time follows it)
+    let timedAfter = false;
+    for (const el of [...this.log.children].reverse()) {
+      if (el.classList.contains("day-sep")) {
+        if (!timedAfter) el.remove();
+      } else if (el._time != null) timedAfter = true;
+    }
+    // what the removed elements were tracked by
+    const goneTools = [];
+    for (const [id, t] of this.tools) {
+      if (!groups.has(t.group) && !removed.has(t.el)) continue;
+      this.tools.delete(id);
+      goneTools.push(id);
+    }
+    const goneGroups = [];
+    for (const [id, g] of this.groupEls) {
+      if (!groups.has(g)) continue;
+      this.groupEls.delete(id);
+      goneGroups.push(id);
+    }
+    this.activity.forget({ groups: goneGroups, tools: goneTools });
+    this.runs.drop((r) => removed.has(r.el));
+    if (this.planEl && !this.planEl.isConnected) this.planEl = null;
+    if (this.recallEl && removed.has(this.recallEl)) {
+      // the recalled message is gone: the box gets back what was typed before recalling it
+      this.setRecalled(null);
+      this.input.value = this.draft;
+      this.draft = "";
+      this.autosize();
+    }
+    // the turn marks count on from the last message kept (markTurn)
+    const kept = [...this.log.children];
+    const marks = ViewCut.turnAfterCut(kept.map((el) => ({ kind: el._kind, turn: el._turn })));
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (kept[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : kept[marks.reply];
+    this.turnReplied = marks.reply !== -1;
+    // as after a reload: a task waiting to be continued may be gone with the cut, main ended the reply fallback's
+    // chain and dropped the forwards waiting for approval (their replies may be gone)
+    this.followUp.drop();
+    this.fbSeq = null;
+    this.forwards = [];
+    this.renderForwards();
+    this.refreshBg();
+    for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
+    this.log.scrollTop = top; // where it was, or the end of a log that is shorter now
+    const shown = kept.findLast((el) => el.classList.contains("plan"))?._entries ?? null;
+    if (ViewCut.showPlan(shown, plan)) this.plan(plan);
+    if (!this.log.childElementCount) this.system("No messages yet.");
+    scheduleRefresh(); // the list's last activity is the cut history's
   }
 
   system(text) {
@@ -1361,7 +1471,7 @@ class SessionView {
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
     this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
-    // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
+    // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     renderList();
@@ -1738,10 +1848,10 @@ class SessionView {
     for (const toolCallId of dropped) this.applyTool({ sessionUpdate: "tool_call_update", toolCallId, status: "interrupted" });
     // its permission question is gone with it (a card without a tool id was asked before the switch too); main still
     // holds the request open, so it is answered as cancelled. A subagent's question is not: the interruption is the
-    // main agent's, the subagent may still be waiting for the answer.
+    // main agent's, the subagent may still be waiting for the answer. A question card cancels its question itself.
     for (const card of [...this.openCards]) {
       if (!card._dismiss || card._agentId || (card._toolCallId != null && !dropped.has(card._toolCallId))) continue;
-      api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
+      if (card._pending?.kind === "permission") api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
       card._dismiss("→ interrupted");
     }
     delivery?.returned(); // its prompt has really started
@@ -2262,7 +2372,10 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, inFlight: this.chain.inFlight(), head: this.queue[0] };
+    // a subagent's card kept from an earlier turn does not hold this turn's queue (a card without an owner counts as
+    // the main agent's: backlog B3)
+    const asking = [...this.openCards].some((c) => c._pending?.kind === "question" && !c._agentId);
+    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
 
@@ -2347,6 +2460,7 @@ class SessionView {
     if (this.planEl?.isConnected && !after) this.planEl.replaceChildren(h("b", {}, "Plan"), list);
     else this.planEl = this.append(h("div", { class: "plan" }, h("b", {}, "Plan"), list));
     this.planEl._md = asMd;
+    this.planEl._entries = entries; // what it shows: a cut in place compares the rows after it (cutInPlace)
   }
 
   permission({ reqId, toolCall, options }) {
@@ -2391,12 +2505,140 @@ class SessionView {
         ),
       ),
     );
+    // "Deny with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
+    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices. Every
+    // label uses the reject option's own name, so the card says one word for the one decision.
+    const why = ToolCalls.rejectWithFeedback(options, "");
+    const askWhy = () => {
+      const choices = [...opts.children]; // the buttons, for Back
+      const input = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "Why? Copilot reads this. Enter sends, Esc goes back", "aria-label": "Why the tool call is rejected" });
+      let sent = false;
+      const send = async () => {
+        if (sent) return; // one answer: Enter and the button may both come
+        sent = true;
+        const answer = ToolCalls.rejectWithFeedback(options, input.value);
+        await api.answerPermission(this.sessionId, reqId, answer.optionId, answer.feedback).catch((e) => this.error(e.message));
+        card.classList.add("done");
+        opts.replaceChildren(h("span", {}, `→ ${answer.label}`));
+        this.closeCard(card);
+      };
+      const back = () => {
+        opts.replaceChildren(...choices);
+        whyBtn.focus();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          send();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          back();
+        }
+      });
+      opts.replaceChildren(input, h("button", { onclick: send }, why.name), h("button", { onclick: back }, "Back"));
+      input.focus();
+    };
+    const whyBtn = why ? h("button", { class: "perm-why", onclick: askWhy }, `${why.name} with feedback…`) : null;
+    if (whyBtn) opts.append(whyBtn);
     card.append(opts);
     decoratePres(card);
     linkify(card);
     this.append(card);
     this.openCard(card);
     this.statusEl.textContent = "Waiting for your permission…";
+  }
+
+  /** A question of the agent (design 5.1): its choices as buttons, a text box when it takes words; the answer goes
+   *  back as Copilot's answer. It shares the permission card's ways out: a Stop or the end of the turn (a subagent's
+   *  question stays after a turn that was not stopped), a mid-turn switch, a dead session; one that goes unanswered
+   *  that way cancels the question. Main takes it away when Copilot no longer asks (questionDone). Model-written:
+   *  plain text only. */
+  question({ reqId, question, choices, allowFreeform, toolCall }) {
+    this.flush();
+    const q = QuestionCard.view({ question, choices, allowFreeform });
+    // focusable (not by Tab): a card without a text box takes the focus itself, never a choice a stray key would press
+    const card = h("div", { class: "perm question", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot asks: "), h("span", { class: "question-text" }, q.question)));
+    let settled = false; // answered here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      const hadFocus = card.contains(document.activeElement); // its box or a button goes: the composer takes it back
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerQuestion(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(QuestionCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "question", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (answer) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerQuestion(this.sessionId, reqId, answer);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? QuestionCard.doneLabel("ended") : QuestionCard.answeredLabel(answer));
+    };
+    const buttons = q.choices.map((c) => h("button", { class: "primary", onclick: () => send(QuestionCard.choiceAnswer(c)) }, c));
+    let box = null;
+    let input = null;
+    let sendBtn = null;
+    if (q.allowFreeform) {
+      input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
+      const submit = () => {
+        const answer = QuestionCard.textAnswer(input.value);
+        if (answer) send(answer);
+      };
+      sendBtn = h("button", { class: q.choices.length ? "" : "primary", disabled: true, onclick: submit }, "Send");
+      input.addEventListener("input", () => (sendBtn.disabled = !QuestionCard.textAnswer(input.value)));
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      box = h("div", { class: "question-free" }, input, sendBtn);
+    }
+    const opts = h("div", { class: "opts" }, buttons, box);
+    card.append(opts);
+    // Esc stops, as in the composer (the card may have the focus); in a box with words it clears them first
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      const act = QuestionCard.escapeAction({ boxText: ev.target === input ? input.value : "", composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        input.value = "";
+        sendBtn.disabled = true;
+      } else if (this.busy) this.cancel();
+    });
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks you a question…";
+    // the answer belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    // a log you scrolled up stays where it is
+    if (QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) (input ?? card).focus({ preventScroll: !this.follow });
+  }
+
+  /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  questionDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
@@ -2462,8 +2704,9 @@ class SessionView {
       let result;
       try {
         const res = await api.answerDelegation(requestId, approved, own, childCommand, fields);
-        if (res?.outcome === "failed" && res.retry) {
-          // the child did not start: the request is still open in main, and so is the card
+        if (res?.outcome === "failed" && res.retry && card.isConnected) {
+          // the child did not start: the request is still open in main, and so is the card (a card a cut took away
+          // during the start is not opened again: main ended its request, delegation:answer)
           for (const c of frozen) c.disabled = false;
           // without the editor there is no command field to change: say so, as the text points at the card
           errorEl.textContent = editor ? res.text : `${res.text}\n\nThis card could not load its command field. Reject it and let the session ask again.`;
@@ -2515,6 +2758,13 @@ class SessionView {
       })
       .finally(() => (approveBtn.disabled = false));
     card._pending = { kind: "create", id: requestId, name };
+    // main dropped the request with the session's Copilot (it ended, or Setup restarted it): nothing is left to answer
+    // (the broker does not ask again, as it does for the reopen and link cards). Not _dismiss: a turn's end keeps it
+    card._gone = () => {
+      this.closeCard(card);
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, "This request is no longer open."));
+    };
     this.append(card);
     this.openCard(card);
   }
@@ -2698,9 +2948,11 @@ class SessionView {
     }
   }
 
-  /** A new context window: live when Copilot's own option takes it (main answers { configOptions }); otherwise it
-   *  needs a new Copilot process: main closes the session, the reopen replays it. */
-  async switchContext(sel, previous) {
+  /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
+   *  it needs a new Copilot process: main closes the session, the reopen replays it. `live`: the select's
+   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on the SDK path; over
+   *  ACP while Copilot's own context option is there), so the line after it speaks of no restart. */
+  async switchContext(sel, previous, live = false) {
     if (this.busy || this.dead || this.deleting) {
       sel.value = previous;
       sel._retitle?.();
@@ -2725,7 +2977,7 @@ class SessionView {
       if (res?.configOptions) {
         this.setConfig(res.configOptions);
         this.setBusy(false);
-        this.statusEl.textContent = "Context window changed (no restart needed).";
+        this.statusEl.textContent = live ? "Context window changed." : "Context window changed (no restart needed).";
         return;
       }
     } catch (e) {
@@ -2734,18 +2986,40 @@ class SessionView {
     await this.restarted(failure, "the context window");
   }
 
-  /** Main closed the session for a restart (a new context window or prompt), or failed while doing it: the reopen
-   *  replays it, with the failure as an error. */
+  /** Main closed the session for a restart (a new context window, a Setup save of a dead view), or failed while doing
+   *  it: the reopen replays it into a new view, with the failure as an error. */
   async restarted(failure, what) {
     if (failure) await api.closeSession(this.sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
     await reopenView(this, failure && `Could not change ${what}: ${failure.message}`);
   }
 
-  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog; "Save and
-   *  restart" restarts Copilot with them (main closes the session, the reopen replays it). It also works on a dead
-   *  view (a broken command is repaired here): nothing is closed, the reopen starts it again. A refusal keeps the
-   *  dialog open with the text; unchanged values close it and restart nothing
-   *  (on a dead view they reopen it: the cause may have been fixed elsewhere, in Settings). */
+  /** Main restarted the session's Copilot for a new setup and it runs again (design 4.5): this view stays as it is,
+   *  with its messages, scroll position, to-do rows and meter, and nothing is replayed into it. What belonged to the
+   *  old connection ends here: its permission questions, its sub-agents, the delegation requests main dropped (the
+   *  broker asks the reopen and link cards again, with the ids the view knows). The header takes the new handle's
+   *  options; main's keeper starts afresh, so it hears again whether the queue or the box holds text. A view marked
+   *  dead meanwhile (its Copilot ended during the save) is alive again. */
+  moved(configOptions) {
+    if (this.dead) {
+      this.dead = false;
+      this.renderHeld(); // Approve and Send come back
+      this.renderForwards();
+    }
+    this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.();
+    this.settleGroups();
+    this.setConfig(configOptions);
+    this.keeperHeldSent = null;
+    this.reportKeeperHeld();
+  }
+
+  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog (design 4.5).
+   *  A new prompt reaches the running Copilot at once; a new command (or a prompt it could not take) restarts the
+   *  session's Copilot in main, and this view stays as it is (moved); when the restart cannot open the session again,
+   *  the view stays, dead, with the reason. It also works on a dead view (a broken command is repaired here): nothing
+   *  is closed, the view is built again from the history and the session started. A refusal keeps the dialog open
+   *  with the text; unchanged values close it and restart nothing (on a dead view they reopen it: the cause may have
+   *  been fixed elsewhere, in Settings). */
   async editPrompt() {
     if (this.busy || this.deleting || $("#prompt-dialog").open) return;
     let p, s;
@@ -2763,30 +3037,35 @@ class SessionView {
       command: { value: p.command, settings: p.settingsCommand, platform: s.platform },
       h,
     });
-    let restart = false;
+    let rebuild = false;
     let failure = null;
     const onOk = async (own, command) => {
       if (this.deleting || views.get(this.sessionId) !== this) return "This session is no longer open here. Open its setup again.";
       if (this.busy) return "Wait until Copilot finishes this turn.";
       const dead = this.dead; // a dead view has no Copilot to close and no turn to hold off
       if (!dead) {
-        this.setBusy(true); // nothing starts a turn while main closes the session
-        this.statusEl.textContent = "Restarting Copilot with the new setup…";
+        this.setBusy(true); // nothing starts a turn while main saves, and restarts the session for a new command
+        this.statusEl.textContent = PromptEditor.setupSaving(p.command, command);
       }
+      let res;
       try {
-        const res = await api.setPrompt(this.sessionId, own, command);
-        if (res?.reopen || (res?.unchanged && dead)) return void (restart = true); // a dead view reopens even unchanged
-        if (!dead) this.setBusy(false); // refused, unchanged or applied live: nothing was closed
-        if (res?.applied) this.statusEl.textContent = "Session prompt changed (no restart needed).";
-        return res?.refused || undefined;
+        res = await api.setPrompt(this.sessionId, own, command);
       } catch (e) {
-        failure = e; // main may have closed it: the reopen below shows the failure
-        restart = true;
+        failure = e; // main may have closed it: the view is built again below, with the failure
+        rebuild = true;
+        return;
       }
+      const next = PromptEditor.setupOutcome(res, { dead });
+      if (next.rebuild) return void (rebuild = true);
+      if (next.dead) return void this.goDead(next.dead);
+      if (next.moved) this.moved(next.configOptions);
+      if (!dead || next.moved) this.setBusy(false); // refused, unchanged, applied live, or running again
+      if (next.status) this.statusEl.textContent = next.status;
+      return next.refused;
     };
     const title = `Setup: ${this.titleEl.textContent || this.cwd}`;
-    await PromptEditor.openPromptDialog({ title, okLabel: "Save and restart", note: RESTART_NOTE, editor, onOk });
-    if (restart) await this.restarted(failure, "the setup");
+    await PromptEditor.openPromptDialog({ title, okLabel: PromptEditor.SETUP_OK, note: PromptEditor.SETUP_NOTE, editor, onOk });
+    if (rebuild) await this.restarted(failure, "the setup");
   }
 
   setConfig(configOptions) {
@@ -2814,7 +3093,7 @@ class SessionView {
           sel._retitle();
           sel.addEventListener("change", async () => {
             sel._retitle();
-            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue);
+            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue, c._meta?.liveSwitch === true);
             try {
               const requested = sel.value;
               const busy = this.busy;
@@ -3130,8 +3409,9 @@ class SessionView {
     return el;
   }
 
-  /** Send in edit mode: cut the history before the edited message, rebuild the view from the files and send the
-   *  new text there. Relay messages wait until it has started; a failure keeps the text in the box. */
+  /** Send in edit mode: cut the history before the edited message and send the new text after the cut. The SDK keeps
+   *  the session open, and the view is cut in place; otherwise the view is rebuilt from the files and the text is sent
+   *  there. Relay messages wait until it has started; a failure keeps the text in the box. */
   async sendEdit(text) {
     const refusal = EditMessage.editRefusal(text, { agentAvailable: this.agentAvailable() });
     if (refusal) {
@@ -3143,15 +3423,42 @@ class SessionView {
     // without the reply fallback's note: the edited prompt gets a fresh one (runPrompt) when it still needs it
     const prefix = EditMessage.notesPrefix(Fallback.stripNote(MessageQueue.unwrap(matchText) ?? matchText), ownText);
     const { sessionId } = this;
-    this.historyOp = Symbol("edit"); // the view is replaced below, so the flag never needs releasing
+    const target = { ordinal, text: matchText, where: "beforeUser" };
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
+    const op = Symbol("edit");
+    this.historyOp = op; // released below when the view stays; a reload replaces the view
     this.setBusy(true);
     this.statusEl.textContent = "Replacing the message…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, { ordinal, text: matchText, where: "beforeUser" }); // main closes it first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes it first
     } catch (e) {
       failure = e;
       await api.closeSession(sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
+    }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the edit stays, with its text in the box
+      if (this.historyOp === op) this.historyOp = false;
+      this.setBusy(false);
+      this.error(`Could not replace the message: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut, nothing is sent
+      if (span && !this.dead) {
+        // the edited message goes out in the cut view as a plain prompt: no task is continued. Nothing is replayed,
+        // so nothing can arrive between the cut and the prompt (runPrompt is busy before its first await)
+        this.clearEdit();
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.historyOp = false;
+        this.input.value = draft; // what was typed before the edit
+        this.autosize();
+        if (prefix) this.pendingNotes.unshift(prefix); // the replaced message's notes come first, as they did then
+        await this.runPrompt(text, this.userBubble(text), "app");
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
     }
     // the edited message goes as a plain prompt, also after a failed cut (you have taken over): no task is continued
     const v = await reopenView(this, failure && `Could not replace the message: ${failure.message}`, { holdInbox: true, typed: failure ? text : draft, keepFollowUp: false });
@@ -3456,14 +3763,21 @@ class SessionView {
   }
 
   markDead({ code, signal, stderr }) {
+    this.goDead(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+  }
+
+  /** The session has no Copilot any more (its process ended, or a restart for a new setup could not open it again):
+   *  the view stays as it is, dead, with `text` as the reason. A click on the session in the list resumes it. */
+  goDead(text) {
     this.flush();
     this.dead = true;
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.(); // main dropped their requests with the session
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
-    this.error(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+    this.error(text);
     lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
     this.setMcp([]);
     this.setBusy(false);
@@ -4722,6 +5036,8 @@ api.onUpdate(({ sessionId, update }) => {
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
 api.onPermission((p) => views.get(p.sessionId)?.permission(p));
+api.onQuestion((p) => views.get(p.sessionId)?.question(p));
+api.onQuestionDone((p) => views.get(p.sessionId)?.questionDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));

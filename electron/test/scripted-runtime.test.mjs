@@ -378,6 +378,27 @@ test("a perm step: the handler is asked, answers no-result, the decision by RPC 
   assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "reject" } }), { success: false });
 });
 
+test("the runtime records every permission answer it got (scripted-runtime.json `answers`), a reject's feedback and a late one included", async (t) => {
+  const home = freshDir("home");
+  const rt = await startRuntime(t, { home, scenario: scenarioFile({ prompts: [PROMPTS[1]] }) });
+  const rec = recorder();
+  const session = await (await rt.connect()).createSession({ workingDirectory: freshDir(), permissions: { onRequest: () => ({ kind: "no-result" }) }, events: { onEvent: rec.onEvent } });
+  const file = path.join(home, "session-state", session.sessionId, "scripted-runtime.json");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).answers, undefined, "no answer yet, no key");
+  await session.send({ prompt: "go" });
+  const { requestId } = rec.events[await rec.waitFor(isType("permission.requested"))].data;
+  const feedback = { kind: "reject", feedback: "Not in this folder." };
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: feedback }), { success: true });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "approve-once" } }), { success: false });
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).answers, [
+    { requestId, result: feedback, settled: true },
+    { requestId, result: { kind: "approve-once" }, settled: false },
+  ]);
+  // the completion carries the feedback as the runtime words it (from-update.mjs completedResult)
+  assert.deepEqual(rec.events.find(isType("permission.completed")).data.result, { kind: "denied-interactively-by-user", feedback: "Not in this folder." });
+});
+
 test("permissions.request as the SDK sends it: no handler at create, no request; a resume always asks, and nobody answers", async (t) => {
   const home = freshDir("home");
   const scenario = scenarioFile({ prompts: [PROMPTS[1], PROMPTS[1]] });
@@ -424,6 +445,86 @@ test("Stop during a permission request: cancelled request, abort, cancellation i
   assert.deepEqual(at("session.idle"), { aborted: true, mode: "interactive" });
   await sleep(200);
   assert.ok(!rec.events.some(isType("tool.execution_complete")), "a step after the abort was played");
+});
+
+const ASK = { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, toolCallId: "q1" };
+const ASKING = [{ ask: ASK }, { u: text("m9", "thanks") }, { end: "end_turn" }];
+const answersOf = (home, id) => JSON.parse(readFileSync(path.join(home, "session-state", id, "scripted-runtime.json"), "utf8")).answers;
+
+test("an ask step: ask_user, user_input.requested, the handler gets the request as the SDK gives it; its answer completes the question and the tool, and is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING] }) });
+  const asked = [];
+  const answer = (request, invocation) => (asked.push({ request, invocation }), { answer: "b.ts", wasFreeform: false });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onUserInputRequest: answer } });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("session.idle"));
+  // the tool's request is the model's message (as for the relay tool)
+  assert.deepEqual(rec.types(0, i + 1).slice(-12), [
+    "assistant.turn_start", "assistant.message", "tool.execution_start", "user_input.requested", "user_input.completed", "tool.execution_complete",
+    "assistant.turn_end", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const at = (type) => rec.events.find(isType(type));
+  assert.deepEqual(at("tool.execution_start").data, { toolCallId: "q1", toolName: "ask_user", arguments: { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true }, turnId: "0" });
+  const requested = at("user_input.requested");
+  assert.equal(requested.ephemeral, true);
+  const { requestId } = requested.data;
+  assert.deepEqual(requested.data, { requestId, question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, toolCallId: "q1" });
+  assert.deepEqual(asked, [{ request: { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, requestId }, invocation: { sessionId: session.sessionId } }]);
+  assert.deepEqual(at("user_input.completed").data, { requestId, answer: "b.ts", wasFreeform: false });
+  assert.equal(at("user_input.completed").ephemeral, true);
+  const done = at("tool.execution_complete").data;
+  assert.equal(done.success, true);
+  assert.equal(done.result.content, "User answered: b.ts");
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, question: "Which file?", result: { answer: "b.ts", wasFreeform: false } }]);
+  const starts = JSON.parse(readFileSync(path.join(rt.home, "session-state", session.sessionId, "scripted-runtime.json"), "utf8")).starts;
+  assert.deepEqual(starts[0].options.interaction, { requestUserInput: true });
+});
+
+test("Stop during a question: user_input.completed without an answer, then the abort as for a permission; nothing more plays, a late answer is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING] }) });
+  let answer;
+  const waiting = new Promise((r) => (answer = r));
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onUserInputRequest: () => waiting } });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("user_input.requested"));
+  const { requestId } = rec.events[i].data;
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "the step after ask came before the answer");
+  await session.abort();
+  await rec.waitFor(isType("session.idle"), i);
+  assert.deepEqual(rec.types(i), [
+    "user_input.requested", "user_input.completed", "abort", "session.info", "agent.interrupted", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.deepEqual(rec.events.slice(i).find(isType("user_input.completed")).data, { requestId });
+  answer({ answer: "", wasFreeform: false });
+  for (const end = Date.now() + 5000; answersOf(rt.home, session.sessionId)?.length !== 1 && Date.now() < end; ) await sleep(20);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, question: "Which file?", result: { answer: "", wasFreeform: false } }]);
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("tool.execution_complete")), "the answer after the Stop completed the tool");
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "a step after the abort was played");
+});
+
+test("an ask step for a session without a user-input handler plays nothing; a handler that throws fails the tool", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING, ASKING] }) });
+  const client = await rt.connect();
+  const bare = await newSession(client, freshDir());
+  await bare.session.send({ prompt: "go" });
+  await bare.rec.waitFor(isType("session.idle"));
+  assert.ok(!bare.rec.events.some((e) => e.type.startsWith("user_input.") || e.type.startsWith("tool.")), bare.rec.types().join(", "));
+  assert.ok(bare.rec.events.some(isType("assistant.message")));
+  const starts = JSON.parse(readFileSync(path.join(rt.home, "session-state", bare.session.sessionId, "scripted-runtime.json"), "utf8")).starts;
+  assert.equal(starts[0].options.interaction, undefined);
+
+  const failing = await newSession(client, freshDir(), { interaction: { onUserInputRequest: () => { throw new Error("nope"); } } });
+  await failing.session.send({ prompt: "go" });
+  await failing.rec.waitFor(isType("session.idle"));
+  const completed = failing.rec.events.find(isType("user_input.completed")).data;
+  assert.deepEqual(Object.keys(completed), ["requestId"]);
+  const tool = failing.rec.events.find(isType("tool.execution_complete")).data;
+  assert.equal(tool.success, false);
+  assert.match(tool.error.message, /Request userInput\.request failed with message: nope/);
+  const [recorded] = answersOf(rt.home, failing.session.sessionId);
+  assert.match(recorded.error, /Request userInput\.request failed with message: nope/);
 });
 
 test("Stop during a message stores no partial message (fixture abort 45-61)", async (t) => {
@@ -749,6 +850,26 @@ test("startupModel: a session on no named model learns it at its first prompt, b
   await session.send({ prompt: "again" });
   await rec.waitFor(isType("session.idle"), from);
   assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
+});
+
+test("options.update with inference.contextTier sets the tier: getCurrent() reports it, no event; the first turn's startup change carries it", async (t) => {
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { inference: { contextTier: "default" } });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "default" });
+  const from = rec.events.length;
+  // [run] CLI 1.0.119, a session without a turn: { success: true }, then getCurrent() has the tier, and no event comes
+  assert.deepEqual(await session.rpc.options.update({ inference: { contextTier: "long_context" } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  // an update without the tier leaves it (the double's; not measured on the real runtime)
+  assert.deepEqual(await session.rpc.options.update({ instructions: { directories: [] } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  assert.deepEqual(rec.events.slice(from), [], "no event: answers and events leave in order, so one would have come by now");
+  // the first turn starts on it (a guess: it needs a turn to measure)
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.find(isType("session.model_change")).data, { previousModel: null, newModel: "m-b", source: "startup", contextTier: "long_context" });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", contextTier: "long_context" });
 });
 
 test("a switch step: Copilot changes the model state by itself, one root model_change with the source and what changed", async (t) => {

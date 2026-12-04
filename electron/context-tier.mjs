@@ -76,32 +76,36 @@ export function nativeValueFor(option, tier) {
   return match.length === 1 ? match[0].value : null;
 }
 
-export function contextOption(override, globalDefault) {
+/** The Context select. `liveSwitch`: the session's handle switches the tier without a restart now (its
+ *  `capabilities.liveContextTier`; always on the SDK path, task 4.2): the description says nothing of a restart, and
+ *  `_meta.liveSwitch` tells the window so (its line after a change). Without it, the restart wording of the ACP path. */
+export function contextOption(override, globalDefault, liveSwitch = false) {
   return {
     id: CONTEXT_OPTION_ID,
     name: "Context",
     category: "_context",
     type: "select",
     description:
-      "Context window for this session. 1M needs a model with a long-context tier (e.g. Claude Sonnet 5.5) and may cost more. " +
-      "Changing it restarts this session's Copilot, unless Copilot can switch it for the current model.",
+      "Context window for this session. 1M needs a model with a long-context tier (e.g. Claude Sonnet 5.5) and may cost more." +
+      (liveSwitch ? "" : " Changing it restarts this session's Copilot, unless Copilot can switch it for the current model."),
     currentValue: normalizeTier(override) ?? INHERIT,
     options: [
       { value: INHERIT, name: `Default (${LABEL[effectiveTier(null, globalDefault)]})` },
       { value: "default", name: LABEL.default },
       { value: "long_context", name: LABEL.long_context },
     ],
+    ...(liveSwitch ? { _meta: { liveSwitch: true } } : {}),
   };
 }
 
 /** Copilot's config options plus the Context select (an earlier copy of it is replaced); Copilot's own context option
  *  is left out, so the window has one. `liveTier`: the tier the session's handle says Copilot runs with (the SDK
  *  handle's `liveTier`), for options that carry no context option of Copilot's own; that option wins when there is
- *  one (ACP). */
-export function withContextOption(configOptions, override, globalDefault, liveTier = null) {
+ *  one (ACP). `liveSwitch`: as for contextOption. */
+export function withContextOption(configOptions, override, globalDefault, liveTier = null, liveSwitch = false) {
   const native = nativeContextOption(configOptions);
   const own = Array.isArray(configOptions) ? configOptions.filter((o) => o?.id !== CONTEXT_OPTION_ID && o !== native) : [];
-  const ours = contextOption(override, globalDefault);
+  const ours = contextOption(override, globalDefault, liveSwitch);
   // Copilot's live tier wins when it differs (a model change or Copilot itself reset it): the select shows the truth,
   // and picking the other tier again repairs it
   const live = nativeTierOf(native) ?? normalizeTier(liveTier);

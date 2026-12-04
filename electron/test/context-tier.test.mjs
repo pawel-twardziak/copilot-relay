@@ -46,6 +46,20 @@ test("contextOption labels the Default entry with the Settings value", () => {
   assert.equal(contextOption(null, undefined).options[0].name, "Default (200k)");
 });
 
+test("the Context select's wording speaks of a restart only while the handle cannot switch live (task 4.2)", () => {
+  const restarts = contextOption(null, "default");
+  assert.match(restarts.description, / Changing it restarts this session's Copilot, unless Copilot can switch it for the current model\.$/);
+  assert.equal(restarts._meta, undefined);
+  const live = contextOption(null, "default", true);
+  assert.equal(live.description, "Context window for this session. 1M needs a model with a long-context tier (e.g. Claude Sonnet 5.5) and may cost more.");
+  assert.deepEqual(live._meta, { liveSwitch: true }, "the window's line after a change names no restart");
+  assert.deepEqual({ ...live, description: null, _meta: null }, { ...restarts, description: null, _meta: null }, "nothing else differs");
+  const view = withContextOption([{ id: "model" }], null, "default", "long_context", true);
+  assert.deepEqual(view.at(-1)._meta, { liveSwitch: true });
+  assert.equal(view.at(-1).currentValue, "long_context", "the live tier still shows");
+  assert.match(withContextOption([{ id: "model" }], null, "default", "long_context").at(-1).description, /restarts/, "without the flag: the ACP wording");
+});
+
 test("withContextOption appends the select once and keeps Copilot's options", () => {
   const model = { id: "model", type: "select", options: [] };
   const out = withContextOption([model, { id: "context_tier" }], null, "default");

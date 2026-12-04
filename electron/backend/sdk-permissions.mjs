@@ -27,6 +27,11 @@ const OPTION = {
   [REJECT_ONCE]: { optionId: REJECT_ONCE, name: "Deny", kind: "reject_once" },
 };
 
+// The session option's name where the approval is wider than the card: a read approval names no path, and Copilot
+// then reads any file without asking, outside the working folder too (measured 2026-12-04, live turns run 2: the
+// read outside the folder comes as a `read` prompt, not a `path` prompt). The owner chose to keep the option and
+// say so (2026-12-04).
+const SESSION_NAME = { read: "Allow all file reads this session" };
 const OWNER_KEY = "github.com/copilot";
 const text = (v) => (typeof v === "string" ? v : "");
 const firstLine = (s) => text(s).split(/\r?\n/)[0];
@@ -50,11 +55,17 @@ export function decide(event, context = {}) {
     card: {
       reqId: data.requestId ?? null,
       toolCall: toolCallOf(request, owner),
-      options: [OPTION[ALLOW_ONCE], ...(approval ? [OPTION[ALLOW_SESSION]] : []), OPTION[REJECT_ONCE]].map((o) => ({ ...o })),
+      options: [OPTION[ALLOW_ONCE], ...(approval ? [sessionOption(approval)] : []), OPTION[REJECT_ONCE]].map((o) => ({ ...o })),
     },
     approval,
     relay: Boolean(context?.relay) && isRelayRequest(request, start),
   };
+}
+
+/** "Allow for this session", named for what the approval covers. */
+function sessionOption(approval) {
+  const name = SESSION_NAME[approval.kind];
+  return name ? { ...OPTION[ALLOW_SESSION], name } : OPTION[ALLOW_SESSION];
 }
 
 /** The relay's own tool, on the server the app passed: by kind, server name, tool name AND the server's config
@@ -76,14 +87,25 @@ export function isRelayRequest(request, start) {
   );
 }
 
+/** The longest reason a reject carries (task 4.6): the card's field takes as much. */
+export const FEEDBACK_MAX = 1000;
+
 /** The decision for the option the user chose on a card: `decided` is what `decide` returned for it. `optionId`
  *  null or "" (the card was dismissed: a mid-turn switch, a dead session) rejects, as ACP took a falsy id for
  *  cancelled. An option the card did not offer is
- *  not an answer: null, so the backend answers false and the request stays open. */
-export function resultFor(decided, optionId) {
+ *  not an answer: null, so the backend answers false and the request stays open.
+ *  `feedback`: the card's "Reject with feedback" (task 4.6). With the reject option, a text that is not blank goes
+ *  with the rejection, trimmed, and Copilot's model reads it; a blank one is a plain reject. Every other answer,
+ *  a dismissal included, carries none: only the user's reject says why. */
+export function resultFor(decided, optionId, feedback) {
   if (optionId == null || optionId === "") return { kind: "reject" };
   if (optionId === ALLOW_ONCE) return { kind: "approve-once" };
-  if (optionId === REJECT_ONCE) return { kind: "reject" };
+  if (optionId === REJECT_ONCE) {
+    // at most FEEDBACK_MAX characters (code points: a pair is never split): the card's field takes no more, and a
+    // longer text from another caller would go into the model's context whole
+    const why = typeof feedback === "string" ? [...feedback.trim()].slice(0, FEEDBACK_MAX).join("").trim() : "";
+    return why ? { kind: "reject", feedback: why } : { kind: "reject" };
+  }
   if (optionId === ALLOW_SESSION && decided?.approval) return { kind: "approve-for-session", approval: decided.approval };
   return null;
 }
