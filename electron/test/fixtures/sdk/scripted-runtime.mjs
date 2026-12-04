@@ -195,7 +195,7 @@
 // message.
 //
 // Flags (after the command; the app's --headless --no-auto-update --port 0 are ignored):
-//   --ignore-sigterm         only SIGKILL ends it
+//   --ignore-sigterm         only SIGKILL ends it (SIGTERM and runtime.shutdown are ignored: a stuck runtime)
 //   --leave-child            starts a child that ignores SIGTERM (in its process group) and exits 0 on SIGTERM
 //   --protocol-version <n>   the protocol version `connect` reports (default 4, the SDK 2.0.1's)
 //   --signed-out             auth.getStatus says it is not signed in
@@ -1722,6 +1722,7 @@ const serverCalls = {
     return { inUse: (p.sessionIds ?? []).filter((id) => live.get(id)?.conn && live.get(id).conn !== conn) };
   },
   "runtime.shutdown"() {
+    if (flag("--ignore-sigterm")) return null; // a stuck runtime: only SIGKILL ends it
     setImmediate(() => {
       process.stderr.write("scripted runtime: shutdown\n");
       process.exit(0);

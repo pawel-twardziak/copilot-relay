@@ -48,7 +48,7 @@ function atMost(promise, ms) {
     Promise.resolve(promise).then(() => {}, () => {}),
     new Promise((resolve) => {
       timer = setTimeout(resolve, ms);
-      timer.unref?.();
+      // not unref()ed: a Stop that waits for its bound must keep the process (and a test run) alive until it ends
     }),
   ]).finally(() => clearTimeout(timer));
 }
