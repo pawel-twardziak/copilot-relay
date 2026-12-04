@@ -1054,15 +1054,19 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   - Main answers the window `{ removedUserMessages, inPlace: true, plan }` and follows the cut as a reopen would
     start: the usage meter forgets the live figures and reads the cut file, the keeper waits for the next turn, the
     keeper's minimum context and the reply fallback's chain start over, the forwards waiting for approval are
-    dropped. A refusal before anything was cut (a turn, a target not found, a history not read whole, main's own
+    dropped. The delegation requests whose cards the window cuts with their turns (it names them in the call) are
+    dropped, as the reload dropped every one: the model no longer knows it asked. Reopen and link cards stay
+    answerable: the broker holds those requests and asks them again at every registration, so they came back after
+    a reload too. A refusal before anything was cut (a turn, a target not found, a history not read whole, main's own
     refusals) answers `{ refused }` while the session is open, and the window keeps its view (an edit keeps its
     text). A cut call that failed or did not answer may have cut or not: the handle closes itself and throws, main
     cleans up as for a close (`closeEntry`), and the window reloads the view from the history.
   - The window takes what the cut removes before it asks for the cut (`ViewCut.cutStart` on the turn marks:
     `beforeUser` from the message on, `beforeReply` after it, `afterReply` from the next message), without the
-    cards still waiting for an answer, so what arrives meanwhile stays. After the answer the elements leave the
-    log at its scroll position, with their panel entries, tools, groups (`Activity.forget`) and text blocks
-    (`StreamRuns.drop`), a date line left without messages, and a recalled message; the turn marks count on from
+    cards still waiting for an answer other than a delegation request's, so what arrives meanwhile stays. After
+    the answer the elements leave the log at its scroll position, with their panel entries, tools, groups
+    (`Activity.forget`) and text blocks (`StreamRuns.drop`), a date line left without messages, and a recalled
+    message; a line tells each delegation request dropped; the turn marks count on from
     the last message kept (`ViewCut.turnAfterCut`); the follow-up, the fallback's sequence and the forwards are
     cleared; the rows of the answer are shown when they differ from the last plan kept (`ViewCut.showPlan`). A view
     without the message named (or closed meanwhile) is reloaded instead. An edit sends its text in the cut view.
@@ -1085,7 +1089,12 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   and while the handle is `busy` with a turn the app did not start (section 3.5). Delete is not refused; it
   cancels. The handle's `truncate` checks again after it has read the history, just before the cut (a prompt, the
   keeper's ping or a cancel may have started during the read), and the keeper counts a session whose history is
-  being cut (main's `historyBusy`) as busy.
+  being cut (main's `historyBusy`) as busy. A truncate is also refused while a sub-agent runs (task 4.3): the
+  session stays open after the cut, and a sub-agent of a cut turn would go on, its events and its result reaching a
+  view and a model that no longer know its task. `busy` does not see it (the turn rules ignore sub-agent events,
+  and a background task's turn ends while it runs): the handle counts the live `subagent.started` without its
+  `subagent.completed` or `subagent.failed`, and a root `session.idle` (nothing runs in the background) clears
+  them.
 
 Files the app still reads (never writes) after the cut-over: `events.jsonl` for `usage.mjs`, `last-activity.mjs`,
 `messageTimes`, `countUserMessages`, content search and the reply fallback's tool lists;
@@ -1212,7 +1221,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
-| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards); the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
+| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
