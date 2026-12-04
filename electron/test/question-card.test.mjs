@@ -107,6 +107,7 @@ test("app.js: a mid-turn switch answers only permission cards as permissions; a 
 test("app.js: nothing queued goes out mid-turn while a question card is open", () => {
   const boundary = method("toolBoundary(u) {");
   // a subagent's card kept from an earlier turn does not hold the queue of later turns
-  assert.match(boundary, /const asking = \[\.\.\.this\.openCards\]\.some\(\(c\) => c\._pending\?\.kind === "question" && !c\._agentId\);/);
+  // and a plan-mode exit request's card (design 5.2) holds it as a question's does
+  assert.match(boundary, /const asking = \[\.\.\.this\.openCards\]\.some\(\(c\) => \(c\._pending\?\.kind === "question" \|\| c\._pending\?\.kind === "planExit"\) && !c\._agentId\);/);
   assert.match(boundary, /const s = \{ [^}]*\basking, [^}]*\};\n\s+if \(MessageQueue\.canDeliverMidTurn\(s\)\) this\.deliverMidTurn\(\);/);
 });

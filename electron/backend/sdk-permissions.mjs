@@ -90,6 +90,14 @@ export function isRelayRequest(request, start) {
 /** The longest reason a reject carries (task 4.6): the card's field takes as much. */
 export const FEEDBACK_MAX = 1000;
 
+/** The reason a user typed, as it goes to Copilot's model: trimmed, at most FEEDBACK_MAX characters (code points: a
+ *  pair is never split; the card's field takes no more, and a longer text from another caller would go into the
+ *  model's context whole). "" for a blank text or one that is not a string. Also the feedback of a plan kept in plan
+ *  mode (design 5.2). */
+export function feedbackText(feedback) {
+  return typeof feedback === "string" ? [...feedback.trim()].slice(0, FEEDBACK_MAX).join("").trim() : "";
+}
+
 /** The decision for the option the user chose on a card: `decided` is what `decide` returned for it. `optionId`
  *  null or "" (the card was dismissed: a mid-turn switch, a dead session) rejects, as ACP took a falsy id for
  *  cancelled. An option the card did not offer is
@@ -101,9 +109,7 @@ export function resultFor(decided, optionId, feedback) {
   if (optionId == null || optionId === "") return { kind: "reject" };
   if (optionId === ALLOW_ONCE) return { kind: "approve-once" };
   if (optionId === REJECT_ONCE) {
-    // at most FEEDBACK_MAX characters (code points: a pair is never split): the card's field takes no more, and a
-    // longer text from another caller would go into the model's context whole
-    const why = typeof feedback === "string" ? [...feedback.trim()].slice(0, FEEDBACK_MAX).join("").trim() : "";
+    const why = feedbackText(feedback);
     return why ? { kind: "reject", feedback: why } : { kind: "reject" };
   }
   if (optionId === ALLOW_SESSION && decided?.approval) return { kind: "approve-for-session", approval: decided.approval };

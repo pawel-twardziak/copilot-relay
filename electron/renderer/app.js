@@ -156,17 +156,15 @@ function bubble(cls, text, from) {
 }
 
 marked.use({ gfm: true, breaks: false });
-// Markdown images never become <img>: a local src must be read by the main process (see images:load), and every
-// image gets the same thumbnail + viewer. The placeholder is replaced by a thumbnail when the reply is finished.
-const attr = (x) => String(x ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-marked.use({ renderer: { image: ({ href, text }) => `<span class="img-ref" data-src="${attr(href)}" data-alt="${attr(text)}"></span>` } });
-// DOMPurify's default URI rules, plus file: for <a href> only. Links are opened by the main process on click, which
-// refuses network paths. An <img src="file://host/..."> would be fetched on render (on Windows an SMB connection that
-// leaks the NTLM hash), so file: stays forbidden everywhere else (and the CSP has no 'self' for images).
-DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-  if (node.nodeName === "A" && data.attrName === "href" && /^file:/i.test(data.attrValue)) data.forceKeepAttr = true;
-});
-const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), { ADD_ATTR: ["target"], ...options });
+// Markdown images never become <img> (model-html.js imageRef): the placeholder is replaced by a thumbnail when the
+// reply is finished. A task list's checkbox is a ☐ or ☑, not a form control.
+marked.use({ renderer: { image: ModelHtml.imageRef, checkbox: ModelHtml.checkbox } });
+// DOMPurify's default URI rules, plus file: for <a href> only (an <img src="file://host/..."> stays forbidden: an SMB
+// fetch on Windows); a class or a data attribute only where Markdown needs it (model-html.js attributeHook)
+DOMPurify.addHook("uponSanitizeAttribute", ModelHtml.attributeHook);
+// Every md() renders Markdown the app did not write (replies, plans, run details, files): what DOMPurify keeps by
+// default that could restyle the window, pose as its controls or fetch on render is forbidden (model-html.js).
+const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), ModelHtml.purifyOptions(options));
 // the DOM helpers schedules.js builds its page with (it loads before this file, so it reads them at call time)
 globalThis.AppUi = { h, md, copyBtn };
 
@@ -673,13 +671,17 @@ class SessionView {
     this.images ??= new Map();
     if (!this.images.has(src)) {
       const name = decodeURIComponentSafe(String(src).split(/[\\/]/).pop().replace(/[?#].*$/, "")) || "image";
-      const remote = /^https:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp)[;,]/i.test(src);
-      this.images.set(src, remote ? Promise.resolve({ dataUrl: src, name }) : api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
+      // a data: image is shown as it is; a web image is never fetched by the window (a reply's or a plan's image URL
+      // could carry data out, and the CSP allows data: images only): it opens in the browser on a click
+      const kind = UiState.imageSource(src);
+      const loaded = kind === "inline" ? Promise.resolve({ dataUrl: src, name }) : kind === "web" ? Promise.resolve({ web: true, name }) : null;
+      this.images.set(src, loaded ?? api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
     }
     return this.images.get(src);
   }
 
-  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip or an "unavailable" note. */
+  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip, an "open in the browser"
+   *  chip (a web image) or an "unavailable" note. */
   thumb(src, alt = "") {
     const slot = h("span", { class: "thumb-slot" });
     const show = (r) => {
@@ -696,6 +698,11 @@ class SessionView {
             .catch((e) => ({ problem: e.message, name: r.name }))
             .then(show);
         };
+        slot.replaceChildren(chip);
+      } else if (r.web) {
+        // the user's click opens it in the browser, which shows the address first; the window itself never loads it
+        const chip = h("button", { class: "img-chip", title: `${src}\nAn image on the web: the app does not load it. Click to open it in your browser.` }, `🖼 Open ${r.name} in the browser`);
+        chip.onclick = () => this.openLink(src.trim()); // imageSource read it trimmed; main's link test does not trim
         slot.replaceChildren(chip);
       } else slot.replaceChildren(h("span", { class: "img-chip off", title: r.problem ?? "" }, `🖼 ${r.name} unavailable`));
     };
@@ -2392,9 +2399,9 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    // a subagent's card kept from an earlier turn does not hold this turn's queue (a card without an owner counts as
-    // the main agent's: backlog B3)
-    const asking = [...this.openCards].some((c) => c._pending?.kind === "question" && !c._agentId);
+    // a question or a plan-mode exit request waits for its answer (design 5.1, 5.2). A subagent's card kept from an
+    // earlier turn does not hold this turn's queue (a card without an owner counts as the main agent's: backlog B3)
+    const asking = [...this.openCards].some((c) => (c._pending?.kind === "question" || c._pending?.kind === "planExit") && !c._agentId);
     const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
@@ -2659,6 +2666,114 @@ class SessionView {
   /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
   questionDone({ reqId, reason }) {
     for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
+  }
+
+  /** A plan-mode exit request (design 5.2): the plan Copilot wants to implement, a button for each way out of plan
+   *  mode it offers, and "Keep planning with feedback…"; the decision goes back to Copilot. An approval changes the
+   *  session's mode: the Mode select follows Copilot's mode change (a config update). The card shares the question
+   *  card's ways out (a Stop, the end of the turn, a mid-turn switch, a dead session cancel the request: the plan is
+   *  kept), its focus and its Esc. The summary is plain text; the plan is Markdown, rendered as the agent's replies
+   *  are (md: sanitized). */
+  planExit({ reqId, summary, planContent, actions, recommendedAction, toolCall }) {
+    this.flush();
+    const v = PlanExitCard.view({ summary, planContent, actions, recommendedAction });
+    // focusable (not by Tab): the card takes the focus itself, never a button a stray key would press
+    const card = h("div", { class: "perm plan-exit", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot wants to leave plan mode"), v.summary.trim() ? h("div", { class: "plan-summary" }, v.summary) : null));
+    if (v.planContent.trim()) {
+      const plan = h("div", { class: "plan-md" });
+      plan.innerHTML = md(v.planContent);
+      decoratePres(plan);
+      linkify(plan, { codeOnly: true }); // marked already links plain URLs in Markdown text
+      card.append(plan);
+    }
+    let settled = false; // decided here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      const hadFocus = card.contains(document.activeElement); // its field or a button goes: the composer takes it back
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerPlanExit(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(PlanExitCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "planExit", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (decision, label) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerPlanExit(this.sessionId, reqId, decision);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? PlanExitCard.doneLabel("ended") : label);
+    };
+    const choices = v.buttons.map((b) => h("button", { class: b.recommended ? "primary" : "", title: b.title, onclick: () => send(PlanExitCard.approval(b.action), PlanExitCard.approvedLabel(b)) }, b.label));
+    // "Keep planning with feedback…" (as the permission card's "Deny with feedback…", task 4.6): the choices give way
+    // to a line for what should change, which Copilot's model reads; Enter sends it (a blank line keeps the plan
+    // without words), Back or Esc on an empty line goes back to the choices
+    let field = null;
+    const back = () => {
+      field = null;
+      opts.replaceChildren(...choices, keepBtn);
+      keepBtn.focus();
+    };
+    const askWhy = () => {
+      field = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "What should change? Copilot reads this. Enter sends, Esc goes back", "aria-label": "What should change in the plan" });
+      const submit = () => {
+        const keep = PlanExitCard.keepPlanning(field?.value);
+        send(keep.decision, keep.label);
+      };
+      field.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      opts.replaceChildren(field, h("button", { onclick: submit }, "Keep planning"), h("button", { onclick: back }, "Back"));
+      field.focus();
+    };
+    const keepBtn = h("button", { class: "perm-why", onclick: askWhy }, "Keep planning with feedback…");
+    const opts = h("div", { class: "opts" }, choices, keepBtn);
+    card.append(opts);
+    // Esc stops, as in the composer (the card may have the focus); in the feedback line it clears the words, then goes
+    // back to the choices
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat || settled) return;
+      const act = PlanExitCard.escapeAction({ feedbackOpen: Boolean(field), fieldText: field && ev.target === field ? field.value : "", composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        field.value = "";
+      } else if (act === "back") {
+        ev.stopPropagation();
+        back();
+      } else if (this.busy) this.cancel();
+    });
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks to leave plan mode…";
+    // the decision belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    // a log you scrolled up stays where it is
+    if (PlanExitCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) card.focus({ preventScroll: !this.follow });
+  }
+
+  /** Copilot no longer asks to leave plan mode with `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  planExitDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "planExit" && card._reqId === reqId) card._done?.(reason);
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
@@ -5098,6 +5213,8 @@ api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
 api.onPermission((p) => views.get(p.sessionId)?.permission(p));
 api.onQuestion((p) => views.get(p.sessionId)?.question(p));
 api.onQuestionDone((p) => views.get(p.sessionId)?.questionDone(p));
+api.onPlanExit((p) => views.get(p.sessionId)?.planExit(p));
+api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));

@@ -97,7 +97,9 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
   which the view updates in place). Depends on A1 (the order may always be event first). Such a card also holds the
   mid-turn delivery of later turns if it is kept (`asking` in `toolBoundary`, app.js, skips only cards with an
   `_agentId`); a main agent's card cannot outlive its turn, so this needs B3's case and a turn that ends without a
-  Stop.
+  Stop. Fixed in task 4.5's fix round for a request and its event that both came while the handle held its events
+  (before `start()`, during an open's replay): the held event gives them to the held card. Left: the request live
+  before its event.
 - **B6. Switching to a session with an open question card puts the focus in the composer** (`activate`, app.js
   ~3485 `v.input.focus()`), where an answer would wait in the queue. Proposal: focus the card's text box (or the
   card) when the composer is empty, by the rule of `QuestionCard.takesFocus`.

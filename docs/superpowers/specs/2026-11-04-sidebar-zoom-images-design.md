@@ -98,7 +98,7 @@ text from relay/tool output, and replayed history (where app-typed and relay pro
 - The "inside" check is done in the **main process** on the real path (after resolving symlinks / `..`), not only
   on the text: a symlink inside `cwd` pointing outside it counts as outside. Network paths are always refused, even
   on click.
-- `https:` and `data:image/` (non-SVG) images load as today, no rule change.
+- `https:` and `data:image/` (non-SVG) images load as today, no rule change (`https:`: changed on 2026-12-04, below).
 - Relay bubbles therefore get thumbnails under the same rule (not excluded).
 
 **Loading local files safely (constraint, must hold):**
@@ -113,7 +113,10 @@ text from relay/tool output, and replayed history (where app-typed and relay pro
   small "image unavailable" placeholder), never an error dialog.
 - Size limit for preview: builder's choice; the existing attach limit is a reasonable default. Thumbnails may use
   the same data as the full preview (no separate down-scaling required).
-- `https:` images keep loading the way they do today (CSP already allows `https:`).
+- `https:` images keep loading the way they do today (CSP already allows `https:`). Changed on 2026-12-04 (task 4.5 of
+  the ACP to SDK migration, `2026-12-03-acp-to-sdk-design.md` section 5.2): a web image is not loaded by the window
+  (an injected reply's image URL could carry data out); it is a chip that opens it in the browser on a click, and
+  the CSP is `img-src data:`.
 
 **Thumbnails:**
 - Max box about 160 × 120 px, aspect ratio kept (`object-fit: contain`), rounded border, `cursor: zoom-in`.
