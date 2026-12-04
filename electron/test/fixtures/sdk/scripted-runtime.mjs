@@ -37,6 +37,9 @@
 //                        (session.permissions.handlePendingPermissionRequest), which ends in permission.completed.
 //                        A session whose SDK said it answers no requests gets none: the tool fails at once
 //   { wait: ms }         a pause
+//   { todosRead: ms }    holds until the app read the to-dos of the last plan step (plan.readSqlTodos after it), at
+//                        most ms: the app reads them when the runtime signals a change, and Copilot's next model call
+//                        takes far longer than that read (design 3.4). The scripted ACP agent ignores it
 //   { end: reason }      the turn's end: assistant.turn_end, then the next queued prompt or assistant.idle. The steps
 //                        after it play as a turn nobody sent (their content opens a turn of its own). "cancelled"
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)
@@ -303,6 +306,7 @@ function hold(record, events, conn, options) {
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     detachedBy: new Set(), // the connections whose detach ended this session for them (see the header)
+    todoReads: 0, planAt: null, todoWaiters: [], // plan.readSqlTodos calls, their count at the last plan step ({ todosRead })
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
   };
   live.set(s.id, s);
@@ -610,6 +614,7 @@ function createPlayer(s, steps, text) {
       } else if ("relay" in step) {
         await relay();
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
+      else if ("todosRead" in step) await Promise.race([todosRead(s), sleep(step.todosRead), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("switch" in step) {
         emitAll(s, s.converter.flush());
@@ -685,9 +690,16 @@ function createPlayer(s, steps, text) {
   return player;
 }
 
+/** A { todosRead } step: settles once plan.readSqlTodos came after the last plan step (at once when it did, or when
+ *  no plan step came). */
+const todosRead = (s) => (s.planAt == null || s.todoReads > s.planAt ? Promise.resolve() : new Promise((r) => s.todoWaiters.push(r)));
+
 /** What a { u } step changes besides its events: the state the runtime's calls answer from. */
 function sideEffects(s, u) {
-  if (u.sessionUpdate === "plan") s.record.todos = todoRows(u);
+  if (u.sessionUpdate === "plan") {
+    s.record.todos = todoRows(u);
+    s.planAt = s.todoReads;
+  }
   else if (u.sessionUpdate === "available_commands_update") s.record.commands = commandRows(u);
   else if (u.sessionUpdate === "session_info_update" && u.title) s.record.summary = u.title;
   else if (u.sessionUpdate === "usage_update") s.usage = { used: u.used, size: u.size };
@@ -1049,7 +1061,13 @@ const sessionCalls = {
     emit(s, { type: "session.snapshot_rewind", data: { upToEventId: p.eventId, eventsRemoved }, ephemeral: true });
     return { eventsRemoved };
   },
-  "plan.readSqlTodos": (s) => ({ rows: s.record.todos }),
+  "plan.readSqlTodos": (s) => {
+    s.todoReads++;
+    // a { todosRead } step goes on after this answer is on its way, so the app shows the rows before the next step
+    const waiters = s.todoWaiters.splice(0);
+    if (waiters.length) setImmediate(() => waiters.forEach((w) => w()));
+    return { rows: s.record.todos };
+  },
   "metadata.contextInfo": (s) => {
     // null until a usage figure exists, as on a resumed session before its first turn (design 3.6)
     if (!s.usage) return { contextInfo: null };

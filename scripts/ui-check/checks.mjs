@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { LATE_TEXT } from "../../electron/test/fixtures/scenarios/late-group-scenario.mjs";
 import { PARTS } from "../../electron/test/fixtures/scenarios/panel-scroll-scenario.mjs";
 import { RUNNING_TITLE } from "../../electron/test/fixtures/scenarios/tool-split-scenario.mjs";
@@ -256,7 +256,7 @@ const words = (n, line) => Array.from({ length: n }, () => line).join(" ");
  * SDK events of the updates after it (from-update.mjs, as the runtime converts a scenario's steps); only the stored
  * events (not the ephemeral ones). An open of the id (openSession) is then a resume of it, and its replay shows them.
  */
-function writeStoredSession(app, id, cwd, updates) {
+async function writeStoredSession(app, id, cwd, updates, scenario) {
   const converter = createConverter();
   const events = [];
   const start = Date.now() - 60_000;
@@ -285,9 +285,12 @@ function writeStoredSession(app, id, cwd, updates) {
   const dir = sessionFolder(app, id);
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, "events.jsonl"), events.map((e) => JSON.stringify(e) + "\n").join(""));
-  // the record's fields as the runtime writes them (scripted-runtime.mjs newRecord), for a stored session
+  // the record's fields as the runtime writes them (scripted-runtime.mjs newRecord), for a stored session: the
+  // options of the launch's scenario (optionsFor)
+  const { configOptions = [] } = (await import(pathToFileURL(scenario).href)).default;
+  const options = structuredClone((typeof configOptions === "function" ? configOptions(cwd) : configOptions) ?? []);
   const record = {
-    sessionId: id, cwd, name: null, summary: null, clientName: null, startTime: new Date(start).toISOString(), prompts, configOptions: [],
+    sessionId: id, cwd, name: null, summary: null, clientName: null, startTime: new Date(start).toISOString(), prompts, configOptions: options,
     model: { contextTier: null, reasoningEffort: null }, mode: null, permissionMode: null, todos: [], commands: [], starts: [], stored: true, storeAtDetach: false,
   };
   writeFileSync(path.join(dir, "scripted-runtime.json"), JSON.stringify(record, null, 2));
@@ -3093,7 +3096,7 @@ export const checks = [
       const panel = (await savedMode(app)) !== "off";
       await app.resize(1280, 500);
       const work = path.join(app.dir, "work");
-      writeStoredSession(app, "scripted-work", work, longHistory(30));
+      await writeStoredSession(app, "scripted-work", work, longHistory(30), scenario);
       await app.ev(`openSession({ sessionId: "scripted-work", cwd: ${JSON.stringify(work)} })`, "the session to open");
       await app.check(`(() => { const v = ${V}; return v && !v.busy && !v.resuming && Date.now() - (v.lastUpdate ?? 0) > 300; })()`, "the open to end");
       await frames(app);

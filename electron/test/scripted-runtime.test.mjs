@@ -1146,6 +1146,31 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   await assert.rejects(rpc.name.set({ name: "x".repeat(101) }), /between 1 and 100/);
 });
 
+test("todosRead: the step after a plan holds until the to-dos were read (plan.readSqlTodos), at most its time", async (t) => {
+  const plan = { u: { sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "pending" }] } };
+  const after = (id, ms) => [plan, { todosRead: ms }, { u: text(id, "after") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [after("m1", 5000), after("m2", 300)] }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const chunk = (id) => (e) => e.data?.messageId === id; // the text step's events
+  await session.send({ prompt: "one" });
+  await rec.waitFor(isType("session.todos_changed"));
+  await sleep(300);
+  assert.equal(rec.events.some(chunk("m1")), false, "held while the to-dos are not read");
+  const read = Date.now();
+  await session.rpc.plan.readSqlTodos();
+  await rec.waitFor(chunk("m1"));
+  assert.ok(Date.now() - read < 1000, "goes on after the read");
+  await rec.waitFor(isType("session.idle"));
+  // nobody reads: the step ends after its time
+  const from = rec.events.length;
+  const sent = Date.now();
+  await session.send({ prompt: "two" });
+  await rec.waitFor(chunk("m2"), from);
+  assert.ok(Date.now() - sent >= 280, "held for its time");
+  await session.disconnect();
+});
+
 test("commandResults: the scenario's own commands are listed as built-ins, and invoke answers their result as given", async (t) => {
   const rt = await startRuntime(t, {
     scenario: scenarioFile(`{ commandResults: {
