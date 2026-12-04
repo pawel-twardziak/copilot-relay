@@ -199,6 +199,8 @@ test("a runtime that cannot start: the page gets 502 with the reason, and no ses
   assert.equal(made.status, 502);
   assert.match(made.body.error, /^Failed to start eve.*not signed in/s);
   assert.equal((await b.health()).brokerSessions, 0);
+  // the event comes over the /events stream, which may be behind the answer (it was on Linux CI)
+  await b.events.wait((e) => e.type === "peer_removed", "the peer_removed event");
   assert.deepEqual(b.events.of("peer_removed").map((e) => e.reason), ["user"]);
 });
 

@@ -1,6 +1,12 @@
 name: Test
 
-on: [push, pull_request]
+# A tag runs the tests through the Desktop app workflow (workflow_call), which releases only when they pass;
+# so a push here runs them for branches only, not a second time for the tag.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
 
 permissions:
   contents: read

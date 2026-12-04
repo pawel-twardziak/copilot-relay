@@ -1,7 +1,7 @@
 name: Desktop app
 
 # Builds the Electron app (electron/) for Windows and Linux.
-# - push a tag like v0.2.0 → builds and attaches the files to a GitHub Release
+# - push a tag like v0.2.0 → runs the tests and builds; the GitHub Release is made only when both pass
 # - "Run workflow" in the Actions tab → builds and uploads the files as workflow artifacts only
 on:
   push:
@@ -12,6 +12,10 @@ permissions:
   contents: read
 
 jobs:
+  # the Test workflow itself: a release waits for it (a red test run publishes nothing)
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
     strategy:
       fail-fast: false
@@ -70,7 +74,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
