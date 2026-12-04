@@ -1035,6 +1035,9 @@ const sessionCalls = {
   "metadata.isProcessing": (s) => ({ processing: Boolean(s.turn) }),
   "options.update"(s, p) {
     if (p.mcp?.servers) s.mcpServers = p.mcp.servers;
+    // the tier of the inference options, as at a create: getCurrent() reports it from now on, with no event ([run] CLI
+    // 1.0.119, a session without a turn), and the startup change of a first turn carries it (a guess: needs a turn)
+    if (p.inference && Object.hasOwn(p.inference, "contextTier")) s.record.model.contextTier = p.inference.contextTier ?? null;
     const { sessionId, ...patch } = p;
     recordStart(s, "update", patch);
     return { success: true };
