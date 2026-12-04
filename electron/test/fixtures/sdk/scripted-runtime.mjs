@@ -53,6 +53,13 @@
 // queue). Its messages name it, or the prompt before it when it was sent "immediate". A model.switchTo during a turn
 // is deferred: it waits in the same queue as a /model command and applies, with its session.model_change, when the
 // queue reaches it (design 6). abort() and interruptMainTurn() as design section 3.5.
+// A send() with mode "immediate" during a turn waits in the steering lane (queue.pendingItems' steeringMessages): the
+// turn takes it at its next model call, which follows a root tool round (fixture steering-immediate: the new
+// assistant.turn_start, pending_messages.modified, then user.message { delivery: "steering", clientTurnId }), and the
+// send's own steps play next, inside that turn, before the rest of the running prompt's steps (an { end } among them
+// ends the turn). A turn that makes no more model call (text only, fixture queue) leaves it in the lane: at the turn's
+// end it runs as a queued prompt of its own (delivery "queued"), ahead of the queue. queue.clear() empties the lane too
+// (a guess: the types say "all pending queued items", no run had a steering message waiting).
 //
 // Copilot's history file: every stored (not ephemeral) event goes to $COPILOT_HOME/session-state/<id>/events.jsonl
 // with its id, as the runtime writes it, and getEvents(), readPersistedEvents and the file hold the same ids. The
@@ -284,6 +291,7 @@ function hold(record, events, conn, options) {
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
+    steering: [], // messages sent "immediate" during a turn, until the turn takes them (see the header)
   };
   live.set(s.id, s);
   store.put(record, events, s.cache);
@@ -363,16 +371,38 @@ function nextModelCall(s) {
   emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
   s.turn.turnId++;
   emit(s, { type: "assistant.turn_start", data: { turnId: String(s.turn.turnId), interactionId: s.turn.interactionId, agentMode: currentMode(s) } });
+  steerIn(s);
 }
 const noteToolRound = (s, events) => {
   if (s.turn && events.some((e) => e.type === "tool.execution_complete" && !e.agentId)) s.turn.toolRound = true;
 };
 
+/** The model call that just began takes the steering lane (fixture steering-immediate 33-35): each message as a
+ *  user.message { delivery: "steering" } of the running turn (its origin stays the turn's: rpc.d.ts "Immediate
+ *  steering does not replace the active run's origin"), and its steps play next in the turn's player. */
+function steerIn(s) {
+  if (!s.steering.length || !s.turn) return;
+  const jobs = s.steering.splice(0);
+  emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
+  for (const job of jobs) {
+    emit(s, {
+      type: "user.message",
+      data: {
+        ...(job.clientTurnId ? { clientTurnId: job.clientTurnId } : {}), content: job.content, messageId: job.messageId, delivery: "steering",
+        interactionId: s.turn.interactionId, turnId: String(s.turn.turnId), ...(job.source ? { source: job.source } : {}), ...(job.attachments ? { attachments: job.attachments } : {}),
+      },
+    });
+    s.turn.owner?.inject?.(job.steps);
+  }
+}
+
 /** After a turn, or a prompt that never started: the queue drains in its order (deferred switches apply, the next
  *  prompt starts at once: no idle between, fixture queue), else assistant.idle, a turn some player waits for, and
- *  session.idle when nothing is left to play. */
+ *  session.idle when nothing is left to play. What the steering lane still holds runs first, as queued prompts
+ *  (fixture queue: "immediate" in a turn without a tool call arrived as queued, before the message queued earlier). */
 function afterTurn(s, { aborted = false } = {}) {
   s.turn = null;
+  if (s.steering.length) s.queue.unshift(...s.steering.splice(0));
   if (nextQueued(s)) return;
   s.origin = null;
   emit(s, { type: "assistant.idle", data: aborted ? { aborted: true } : {}, ephemeral: true });
@@ -551,6 +581,12 @@ function createPlayer(s, steps, text) {
     }),
   };
   s.players.add(player);
+  // what is left to play: a steering message's steps go in right after the step whose model call took it (steerIn)
+  const list = [...steps];
+  let at = -1;
+  player.inject = (more) => {
+    if (Array.isArray(more) && more.length) list.splice(at + 1, 0, ...more);
+  };
   const owns = () => s.turn?.owner === player;
   /** The turn this player's content belongs to: its own, a new one when none runs, else the next after the one that
    *  runs (a turn nobody sent waits for the turns before it). */
@@ -565,7 +601,8 @@ function createPlayer(s, steps, text) {
   }
 
   async function play() {
-    for (const step of steps) {
+    for (at = 0; at < list.length; at++) {
+      const step = list[at];
       if (stopped) return;
       if ("end" in step) {
         if (!owns()) continue;
@@ -816,12 +853,15 @@ const sessionCalls = {
     save(s);
     const text = p.prompt ?? "";
     const steps = (typeof prompts === "function" ? prompts(text, n) : prompts[n]) ?? [];
-    // "immediate" in a turn without tool calls arrived as queued (fixture queue); steering is not played here
+    // "immediate" in a turn without tool calls arrived as queued (fixture queue); during a turn it waits in the
+    // steering lane for the turn's next model call (see the header)
     const busy = Boolean(s.turn || s.queue.length);
-    s.queue.push({
+    const job = {
       kind: "message", messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
       clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode, mode: p.mode,
-    });
+    };
+    if (p.mode === "immediate" && s.turn) s.steering.push(job);
+    else s.queue.push(job);
     if (busy) emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     setImmediate(() => pump(s)); // after the answer: send() resolves before its user.message arrives
     return { messageId };
@@ -851,11 +891,12 @@ const sessionCalls = {
       emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
       emit(s, { type: "abort", data: { reason: "user_abort" } });
       emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
-      if (!p.flushQueued && s.queue.length) {
+      if (!p.flushQueued && (s.queue.length || s.steering.length)) {
         s.queue.length = 0;
+        s.steering.length = 0; // the steering lane with it (a guess)
         emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
       }
-      afterTurn(s, { aborted: !s.queue.length });
+      afterTurn(s, { aborted: !s.queue.length && !s.steering.length });
     });
     return { interrupted: true };
   },
@@ -994,13 +1035,14 @@ const sessionCalls = {
   "queue.clear"(s) {
     cutAdmissions(s);
     s.queue.length = 0; // prompts and deferred switches ([types] V24)
+    s.steering.length = 0; // and the steering lane (a guess, see the header)
     emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     settleIdle(s);
     return null;
   },
   "queue.pendingItems": (s) => ({
     items: s.queue.map((j) => ({ id: j.queueId, ...(j.kind === "message" ? { messageId: j.messageId } : {}), kind: j.kind, displayText: j.content, agentMode: j.agentMode ?? "interactive" })),
-    steeringMessages: [],
+    steeringMessages: s.steering.map((j) => j.content),
   }),
   "name.get": (s) => ({ name: s.record.name ?? null }),
   "name.set"(s, p) {
