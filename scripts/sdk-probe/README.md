@@ -113,11 +113,11 @@ The middle column says what the app did before the migration, through ACP.
 | `mcp` | relay MCP over HTTP with headers | |
 | `abort`, `queue` | cancel, queue during a turn, take back | steering into a running turn |
 | `resume`, `crash` | resume after an app restart | runtime killed mid-turn |
-| `history` | fork and cut (today by editing `events.jsonl`) | native `sessions.fork` and `history.truncate` |
+| `history` | fork and cut (by editing `events.jsonl`) | native `sessions.fork` and `history.truncate` |
 | `attachments`, `subagents` | pasted images, sub-session tree | file attachments |
 | `ask-user` | | questions from the agent to the user |
 | `model-overflow` | change the model of a session whose conversation is bigger than the new model's window (through ACP the app gets no question and no error) | the SDK's `confirmation_required` answer and the decisions: cancel, long context, compact |
-| `cleanup` | delete a session (today by removing files) | native `deleteSession` |
+| `cleanup` | delete a session (by removing files) | native `deleteSession` |
 
 Not covered: client mode `"empty"` (meant for multi-user servers), OAuth for MCP servers, BYOK providers, remote
 (cloud) sessions.
@@ -199,6 +199,7 @@ node cache-ttl.mjs --live
   options (`electron/backend/sdk-options.mjs`) and the cache keeper's compaction (`history.compact` with the keeper's
   instructions). Two prompts and one compaction in a temporary folder (2 premium requests × the model multiplier,
   and the compaction's AI credits), then the test session is deleted with `deleteSession` (`--keep` keeps it).
+  Ctrl+C deletes the test session and stops Copilot too; a second Ctrl+C does not wait for the delete.
 - **The live test has not been run since it was ported from ACP to the SDK** (2026-12-04, task 7.2 of the migration
   plan): a run costs premium requests. It ran only against a fake SDK. Its first paid run checks the script too.
 - Show the owner the whole output. It is also saved to `results/cache-ttl-<time>.md`, which git ignores. It holds
@@ -207,7 +208,7 @@ node cache-ttl.mjs --live
 What to read in it: `cacheTtlSeconds` per model (300 means the cache lives 5 minutes), and in the compactions
 table the `premium Δ` of the clean rows (no turn in between: 0 means the compaction did not cost a premium
 request). The keeper passes no `trigger` to `history.compact`, so its compactions (and the live test's) are listed
-under trigger `?`.
+under trigger `?`, in the clean table or in the table of the other compactions, which lists every trigger.
 
 Before running it:
 
@@ -232,8 +233,9 @@ If it fails:
 - `unknown model <id>`: copy the id exactly as `--live` lists it. `model.switchTo did not apply <id>`: the account
   cannot use that model now; pick another.
 - `No session.shutdown in events.jsonl …`: the compaction's premium Δ shows `?`; the TTL rows are still valid.
-- `deleteSession failed` or `Could not remove …`: the test session stayed in `session-state`; delete it from the app,
-  or its folder by hand.
+- `deleteSession failed (…)`: Copilot did not delete the test session; the script removes its folder all the same
+  (unless `--keep`), so at most its rows in Copilot's `session-store.db` stay. `Could not remove …`: that folder
+  stayed (a file still in use); delete it by hand.
 
 ## Context meter on load (`context-on-load.mjs`)
 

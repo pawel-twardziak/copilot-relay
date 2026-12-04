@@ -30,6 +30,7 @@ const SECRET_TEXT = [
   /github_pat_[A-Za-z0-9_]{16,}/g,
   /Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
   /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,
+  /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g, // user:password of a URL (a proxy URL in an error message)
 ];
 const HOME = os.homedir();
 

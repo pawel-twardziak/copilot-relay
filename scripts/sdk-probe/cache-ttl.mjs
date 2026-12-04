@@ -5,7 +5,8 @@
 //   node cache-ttl.mjs --live               lists the models the live test can use, sends nothing (needs `npm install`)
 //   node cache-ttl.mjs --quota              free: billing mode of the account (account.getQuota; needs `npm install`)
 //   node cache-ttl.mjs --live --model <id>  two prompts and the cache keeper's compaction through the SDK, in a
-//                                           temporary folder (2 premium requests × the model multiplier)
+//                                           temporary folder (2 premium requests × the model multiplier, and the
+//                                           compaction's AI credits)
 //
 // The live test runs a session the way the app does: the app's runtime start (electron/copilot-runtime.mjs: the
 // Copilot command in headless TCP mode), its session options (electron/backend/sdk-options.mjs) and the keeper's
@@ -16,6 +17,7 @@
 // app's Settings; default COPILOT_PATH, then "copilot"), --keep (keep the test session). The report goes to
 // results/cache-ttl-<time>.md (ignored by git). It holds model names, numbers and endpoints only: no prompts, no
 // answers, no file names.
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -230,13 +232,18 @@ function report(results, title) {
       clean.forEach(row);
     } else say("None.");
     say();
-    const manual = compactions.filter((c) => c.trigger === "manual" && !c.clean);
-    say(`Manual compactions with a turn in between (${manual.length}, Δ includes that turn):`);
+    // every trigger: the keeper's compactions carry none ("?"), a threshold compaction often runs inside a turn
+    const unclean = compactions.filter((c) => !clean.includes(c));
+    say(`Compactions that are not clean (${unclean.length}: a turn in between, so the Δ includes that turn, or no checkpoint after them, so the Δ is unknown):`);
     say();
-    if (manual.length) {
+    if (!unclean.length) say("None.");
+    for (const [trigger, n] of count(unclean, (c) => c.trigger)) {
+      say(`Trigger ${trigger} (${n}${n > 20 ? ", the first 20" : ""}):`);
+      say();
       head();
-      manual.slice(0, 40).forEach(row);
-    } else say("None.");
+      unclean.filter((c) => c.trigger === trigger).slice(0, 20).forEach(row);
+      say();
+    }
   }
   say();
 }
@@ -338,6 +345,21 @@ async function live() {
   let lease = null;
   let session = null;
   let sessionId = null;
+  // Ctrl+C or a stop skips the finally below: the test session would stay in session-state, and on macOS and Linux the
+  // runtime, started detached as the app starts it, would keep running. A second signal does not wait for the delete.
+  let interrupted = false;
+  const onSignal = async (signal) => {
+    if (!interrupted) {
+      interrupted = true;
+      say(`Interrupted (${signal}): deleting the test session and stopping Copilot.`);
+      if (lease && sessionId && !keep) await withTimeout(lease.client.deleteSession(sessionId), 5_000, "deleteSession").catch(() => {});
+    }
+    runtime.killAllSync();
+    cleanup(ws, sessionId && !keep ? path.join(stateDir, sessionId) : null);
+    process.exit(signal === "SIGTERM" ? 143 : 130);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   say("## Live test through the SDK");
   say();
   say(`Copilot command: ${cleanText(command)}`);
@@ -355,9 +377,13 @@ async function live() {
     }
     if (!models.some((m) => m.id === model)) throw new Error(`unknown model ${model}; run with --live alone to list them`);
     // a new session as the app creates it; its permission handler answers no-result, so a tool call would wait for an
-    // answer that never comes: the prompts ask for no tool
-    session = await withTimeout(client.createSession(sessionOptions({ cwd: ws, onEvent: () => {}, create: true })), 120_000, "createSession");
-    sessionId = session.sessionId;
+    // answer that never comes: the prompts ask for no tool. The id is our own (the SDK takes one), so that a stop
+    // during the create still knows which session to remove.
+    sessionId = randomUUID();
+    session = await withTimeout(client.createSession({ ...sessionOptions({ cwd: ws, onEvent: () => {}, create: true }), sessionId }), 120_000, "createSession");
+    // a new session answers every switchTo with status "cancelled" until model.list has resolved its model catalog
+    // (measured with CLI 1.0.119; the app's own fix of this is on fix/sdk-model-catalog)
+    await withTimeout(session.rpc.model.list({}), 30_000, "model.list");
     const switched = await withTimeout(session.rpc.model.switchTo({ modelId: model, requireAvailable: true }), 60_000, "model.switchTo");
     if (switched?.status !== undefined && switched.status !== "applied") throw new Error(`model.switchTo did not apply ${model}: ${switched.message ?? switched.status}`);
     say(`Model: ${model}`);
@@ -381,12 +407,19 @@ async function live() {
     report([analyse(readEvents(file))], `Test session ${sessionId}`);
   } finally {
     if (session) await withTimeout(session.disconnect(), 30_000, "session.disconnect()").catch(() => {});
-    // the app deletes a session with deleteSession; what it leaves behind is removed by cleanup()
-    if (lease && sessionId && !keep) await withTimeout(lease.client.deleteSession(sessionId), 30_000, "deleteSession").catch((e) => say(`deleteSession failed: ${cleanText(e.message, 200)}`));
+    // the app deletes a session with deleteSession; what it leaves behind is removed by cleanup(). A session that was
+    // never stored (no turn) has nothing to delete: its refusal is not reported.
+    if (lease && sessionId && !keep) {
+      await withTimeout(lease.client.deleteSession(sessionId), 30_000, "deleteSession").catch((e) => {
+        if (fs.existsSync(path.join(stateDir, sessionId))) say(`deleteSession failed (${cleanText(e.message, 200)}): the session's folder is removed by hand; Copilot's session-store.db may keep its rows.`);
+      });
+    }
     lease?.release();
     await withTimeout(runtime.stopAll(), 20_000, "stop the Copilot runtime").catch(() => {});
     runtime.killAllSync();
     cleanup(ws, sessionId && !keep ? path.join(stateDir, sessionId) : null);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }
 
@@ -395,7 +428,7 @@ function cleanup(ws, sessionDir) {
     try {
       fs.rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
     } catch (e) {
-      say(`Could not remove ${d}: ${e.message}`);
+      say(`Could not remove ${cleanText(d)}: ${cleanText(e.message)}`);
     }
   }
 }
@@ -409,7 +442,8 @@ try {
   else if (flag("live")) await live();
   else scan();
 } catch (e) {
-  say(`ERROR: ${e?.message ?? e}`);
+  // a failed runtime start carries the end of Copilot's stderr: home paths, proxy URLs, tokens are cut
+  say(`ERROR: ${cleanText(String(e?.message ?? e), 1200)}`);
   process.exitCode = 1;
 }
 const dir = path.join(here, "results");
