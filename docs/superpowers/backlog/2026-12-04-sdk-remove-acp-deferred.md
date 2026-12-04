@@ -308,3 +308,33 @@ SDK path's behaviour. Its findings, and what was done with them:
    (4 of 4): a whole-text match, a match at the start only, no only-match fallback, the first of several taken.
 5. **D9** (above): a truthy `relay` is harmless.
 6. Confirmed: the unreachable "retried on the next start" line (`app.js` ~4456) is A3.
+
+## Review of tasks 7.1 and 7.3 (Opus 5.5, high, 2026-12-04)
+
+Nothing to fix before the merge: the code changes are comments only (all 26 code files compared with comments
+stripped: the image notice is the only difference), no test assert was dropped, every `git grep -in acp` hit left
+is history (B9), and the guard caught every seed in `electron/backend`, `src/`, `server.mjs`, `preload.cjs` and the
+renderer with file and line.
+
+- **Fixed by the coordinator (README statements that were not true or not measured):** `electron/README.md`
+  - Close: "The session itself stays" was false for a session closed before its first prompt (it is deleted, design
+    4.6); now says so.
+  - Rename: "the name is the same in the terminal CLI" was never measured (V3 measured the resume and
+    `rpc.sessions.list`); now says only that the name stays when the session is resumed.
+  - Setup, Save: "a new command restarts that session's Copilot ... a restart stops the session's subagents and shell
+    commands" described one process per session; now: the session opens again on a `copilot` started with that
+    command, the old one keeps serving other sessions, refused during a turn. Whether moving a session to another
+    runtime stops its subagents and shell commands was not measured (C below).
+  - The failed-start bullet: the message names the CLI, the app, or either (`PROTOCOL.unknown`).
+  - Comments that still described a Copilot process per session (no "ACP" in them, so the grep did not show them):
+    `renderer/app.js` `switchContext` doc, `main.mjs` `promptFor` and the new-session doc, `context-tier.mjs`
+    `saveAndReopen` doc.
+- **C. Moving a session to another command's runtime (unmeasured).** What happens to a session's running subagents
+  and shell commands when it is closed on one runtime and opened on another (Setup, a new command). Measure on the
+  real CLI with a long shell command; then say it in the README's Setup paragraph.
+- **D. Guard limits besides B10's (all missed hits, none a false alarm, all contrived; each was seeded and missed):**
+  code after a `/* ... */` on the same line is blanked; any code line starting with `*` is blanked (a line inside a
+  template literal, a multiplication continuation, a generator method); the skipped names `build`, `dist`, `test` are
+  skipped at every depth (a file in `electron/backend/build/` is not read); `new URL("./acp.mjs", import.meta.url)`
+  is not seen. Proposal if one ever matters: blank comments with a small tokenizer instead of by line shape; skip
+  `test`, `build`, `dist` only at the top of `electron/`.

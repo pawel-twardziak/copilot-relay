@@ -59,8 +59,8 @@ It runs on Windows, macOS and Linux.
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
   new file content. **Copy thread** copies the whole conversation as Markdown. Right-click shows Copy / Select All.
 - **Rename** a session: click its title in the header, type a name, press Enter (Esc cancels). The app sets the name in
-  Copilot itself, so the name is the same in the terminal CLI and in the list; it runs no model turn and is
-  not added to the conversation.
+  Copilot itself, so it stays when the session is resumed; it runs no model turn and is not added to the
+  conversation.
 - **Delete a whole session**: the **Delete** button in the session header, or 🗑 next to a session in the list (on
   hover). After a confirmation the app closes it and Copilot removes `~/.copilot/session-state/<id>/` and the session's
   rows in `~/.copilot/session-store.db`. This cannot be undone; files the agent changed are not reverted.
@@ -354,8 +354,9 @@ linked, so editing or deleting a template later changes no session.
 - On a child's card: the card that asks you to approve a new child has the editor, so you can add to the child's
   prompt before you click **Approve**. It can start with the parent's proposed prompt, marked "from …".
 - In a running session: the **Setup** button, with the session's own part and its Copilot command. **Save** gives a
-  new prompt to the running session at once; a new command restarts that session's Copilot, and the conversation
-  stays as it is in its view. It needs no running turn; a restart stops the session's subagents and shell commands.
+  new prompt to the running session at once; a new command opens the session again on a `copilot` started with
+  that command (the one it leaves keeps serving other sessions), and the conversation stays as it is in its view. It is
+  refused while a turn runs.
 
 Changes in **Settings** (default part, child part, templates) reach a session at its next start; running sessions
 are not restarted. A child's part is also taken at the start after it is adopted (and dropped after it is released).
@@ -573,8 +574,9 @@ and `~/.config/copilot-relay-desktop` on Linux.
 - **Don't use the same session in the app and in a terminal at the same time.** Both processes would write to
   the same session state. Close it in one place before resuming it in the other.
 - **Close** takes the session off the app's `copilot` process, which stops once nothing has used it for 5 minutes.
-  The session itself stays and can be resumed later, from the app or with `copilot --resume <id>`.
+  A session that has had a prompt stays and can be resumed later, from the app or with `copilot --resume <id>`; one
+  closed before its first prompt is removed (Copilot keeps a session only from its first turn).
 - Every prompt uses premium requests, the same as in the terminal.
 - The app talks to Copilot through `@microsoft/copilot-sdk` 2.0.1, which needs a Copilot CLI that speaks its
-  protocol version: a start with one that does not says whether to update the CLI or the app. Tested with Copilot
+  protocol version: a start with one that does not says what to update: the CLI, the app, or either when it cannot tell. Tested with Copilot
   CLI 1.0.119.

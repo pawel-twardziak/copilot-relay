@@ -357,7 +357,7 @@ function childLinkOf(sessionId) {
 /** The default part a session starts with: the Settings text, else the built-in one when the relay is on. */
 const defaultPartOf = (s) => effectiveDefaultPart(s.promptDefault, { relay: relayConfig().enabled });
 
-/** The prompt a Copilot process of the session starts with: own defaults to the stored part, isChild to its link. */
+/** The prompt the session is opened with: own defaults to the stored part, isChild to its link. */
 function promptFor(sessionId, { own = prompts.get(sessionId), isChild = childLinkOf(sessionId) !== null } = {}) {
   const s = loadSettings();
   return composePrompt({ defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), own, isChild });
@@ -662,7 +662,7 @@ handle("sessions:list", async () => (await listSessions()).sessions);
 // the sidebar's refresh: only a complete list may prune the sub-session tree
 handle("sessions:listChecked", listSessions);
 
-/** Start a Copilot process with a new session and attach it. `link` ({ name, parentKey }) is for delegated sessions;
+/** Create a new session on its command's Copilot runtime and attach it. `link` ({ name, parentKey }) is for delegated sessions;
  *  `tier` is the context tier to start with (null: the Settings default); `own` the session's own prompt part;
  *  `command` its own Copilot command ("" = Settings), `commandSource` where it comes from ("card" for a child: its approval card). */
 async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session") {

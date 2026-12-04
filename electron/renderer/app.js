@@ -3084,7 +3084,7 @@ class SessionView {
   }
 
   /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
-   *  it needs a new Copilot process: main closes the session, the reopen replays it. `live`: the select's
+   *  main closes the session and opens it again, and the reopen replays it. `live`: the select's
    *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on an open SDK
    *  session), so the line after it speaks of no restart. */
   async switchContext(sel, previous, live = false) {
