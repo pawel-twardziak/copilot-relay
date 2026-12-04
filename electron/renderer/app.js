@@ -1706,10 +1706,10 @@ class SessionView {
     for (const toolCallId of dropped) this.applyTool({ sessionUpdate: "tool_call_update", toolCallId, status: "interrupted" });
     // its permission question is gone with it (a card without a tool id was asked before the switch too); main still
     // holds the request open, so it is answered as cancelled. A subagent's question is not: the interruption is the
-    // main agent's, the subagent may still be waiting for the answer.
+    // main agent's, the subagent may still be waiting for the answer. A question card cancels its question itself.
     for (const card of [...this.openCards]) {
       if (!card._dismiss || card._agentId || (card._toolCallId != null && !dropped.has(card._toolCallId))) continue;
-      api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
+      if (card._pending?.kind === "permission") api.answerPermission(this.sessionId, card._reqId, null).catch(() => {});
       card._dismiss("→ interrupted");
     }
     delivery?.returned(); // its prompt has really started
@@ -2362,6 +2362,75 @@ class SessionView {
     this.append(card);
     this.openCard(card);
     this.statusEl.textContent = "Waiting for your permission…";
+  }
+
+  /** A question of the agent (design 5.1): its choices as buttons, a text box when it takes words; the answer goes
+   *  back as Copilot's answer. It shares the permission card's ways out: a Stop or the end of the turn (a subagent's
+   *  question stays after a turn that was not stopped), a mid-turn switch, a dead session; one that goes unanswered
+   *  that way cancels the question. Main takes it away when Copilot no longer asks (questionDone). Model-written:
+   *  plain text only. */
+  question({ reqId, question, choices, allowFreeform, toolCall }) {
+    this.flush();
+    const q = QuestionCard.view({ question, choices, allowFreeform });
+    const card = h("div", { class: "perm question" }, h("div", { class: "q" }, h("b", {}, "Copilot asks: "), h("span", { class: "question-text" }, q.question)));
+    let settled = false; // answered here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerQuestion(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(QuestionCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "question", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (answer) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerQuestion(this.sessionId, reqId, answer);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? QuestionCard.doneLabel("ended") : QuestionCard.answeredLabel(answer));
+    };
+    const buttons = q.choices.map((c) => h("button", { class: "primary", onclick: () => send(QuestionCard.choiceAnswer(c)) }, c));
+    let box = null;
+    if (q.allowFreeform) {
+      const input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
+      const submit = () => {
+        const answer = QuestionCard.textAnswer(input.value);
+        if (answer) send(answer);
+      };
+      const sendBtn = h("button", { class: q.choices.length ? "" : "primary", disabled: true, onclick: submit }, "Send");
+      input.addEventListener("input", () => (sendBtn.disabled = !QuestionCard.textAnswer(input.value)));
+      input.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      box = h("div", { class: "question-free" }, input, sendBtn);
+    }
+    const opts = h("div", { class: "opts" }, buttons, box);
+    card.append(opts);
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks you a question…";
+  }
+
+  /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  questionDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
@@ -4574,6 +4643,8 @@ api.onUpdate(({ sessionId, update }) => {
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
 api.onPermission((p) => views.get(p.sessionId)?.permission(p));
+api.onQuestion((p) => views.get(p.sessionId)?.question(p));
+api.onQuestionDone((p) => views.get(p.sessionId)?.questionDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));

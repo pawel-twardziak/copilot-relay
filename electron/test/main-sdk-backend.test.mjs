@@ -143,6 +143,29 @@ test("the keeper and the meter follow a turn the app did not start (the handle's
   assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+keeper\.turnEnded\(sessionId\);/);
 });
 
+test("a question of the agent (design 5.1): refused at once in a keeper turn and the turn stopped, else a card; the answer goes to the handle", () => {
+  const attach = body("function attach(");
+  const from = attach.indexOf('handle.on("question"');
+  assert.notEqual(from, -1, "attach listens to question");
+  const on = attach.slice(from, attach.indexOf("\n  });", from));
+  assert.match(
+    on,
+    /const route = routeQuestion\(\{ keeping: Boolean\(entry\.keeping\) \}\);\n\s+if \(route\.action === "refuse"\) \{\n\s+handle\.answerQuestion\(card\.reqId, route\.answer\);\n\s+return stopKeeperTurn\(sessionId, entry, entry\.keeping\);\n\s+\}/,
+  );
+  // nothing reaches the window, the keeper or a notification before the keeper's refusal
+  for (const later of ['send("session:question"', "keeper.activity(sessionId)", "notifyIfUnfocused("]) assert.ok(on.indexOf("routeQuestion(") < on.indexOf(later), later);
+  assert.match(on, /\n\s+send\("session:question", \{ sessionId, \.\.\.card \}\);$/);
+  assert.match(attach, /handle\.on\("questionDone", \(\{ reqId, reason \}\) => send\("session:questionDone", \{ sessionId, reqId, reason \}\)\);/);
+  const answer = body('handle("question:answer"');
+  assert.match(answer, /if \(typeof session\.answerQuestion !== "function"\) return false;/, "an ACP handle asks none");
+  assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
+  // the keeper does not ping while a question waits for its answer
+  assert.match(body("function keeperFacts("), /\|\| e\.handle\.pendingQuestions > 0 \|\|/);
+  // the window: the card, and its end
+  assert.match(appJs, /\napi\.onQuestion\(\(p\) => views\.get\(p\.sessionId\)\?\.question\(p\)\);\n/);
+  assert.match(appJs, /\napi\.onQuestionDone\(\(p\) => views\.get\(p\.sessionId\)\?\.questionDone\(p\)\);\n/);
+});
+
 test("a slash command a person types in the relay page waits for the end of the turn, as a typed one does", () => {
   // a command runs through commands.invoke and interrupts nothing: delivered mid-turn it would leave the running task
   // marked interrupted and send its "continue" for nothing (message-queue.js canDeliverMidTurn reads head.command)

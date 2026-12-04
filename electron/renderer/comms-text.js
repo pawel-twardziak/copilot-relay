@@ -15,7 +15,7 @@ const LIVE_WORDS = {
   "ended-no-report": "ended without report", "awaiting-reopen": "awaiting reopen",
 };
 const HELD_WORDS = { child: "from sub-sessions", parent: "from the parent", other: "from other sessions" };
-const CARD_WORDS = { permission: "a permission question", link: "a link request", reopen: "a reopen request", create: "a new session proposal" };
+const CARD_WORDS = { permission: "a permission question", question: "a question of the agent", link: "a link request", reopen: "a reopen request", create: "a new session proposal" };
 
 const pad2 = (n) => String(n).padStart(2, "0");
 /** m:ss, or h:mm:ss from an hour, of a duration in ms (never negative). */
