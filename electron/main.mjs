@@ -1281,7 +1281,7 @@ function waitRegistered(client, ms) {
  *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1;
  *  ACP's handle takes none). */
 async function setConfigFollowing(sessionId, entry, configId, value, opts = undefined) {
-  const updated = await (opts ? entry.handle.setConfigOption(configId, value, opts) : entry.handle.setConfigOption(configId, value));
+  const updated = await entry.handle.setConfigOption(configId, value, opts);
   // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note waits for it
   if (configId === "agent") entry.agentSetAt = { value, at: Date.now() };
   return updated;
@@ -1833,7 +1833,7 @@ handle("sessions:setConfig", async (sessionId, configId, value) => {
 
 // The window's answer to a model switch's question (task 4.1, design 4.5): "compact", "long_context" or "cancel".
 // The answer as the handle gives it (confirmModelSwitch), its options through viewConfig; null when the question is
-// not open (any more), or the handle asks none (ACP). A keeper turn never switches models: no keeper path. The
+// not open (any more). A keeper turn never switches models: no keeper path. The
 // compaction is a model call that takes a while: counted as a prompt, as the keeper's own compaction is, so the window
 // and main's refusals see the session busy (a cut, a rename); a Stop ends the wait for it (the handle's cancel). The
 // long context window is stored for the session while it is asked for, and stays only when it applied
@@ -1841,7 +1841,6 @@ handle("sessions:setConfig", async (sessionId, configId, value) => {
 handle("sessions:confirmModelSwitch", async (sessionId, confirmId, decision) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
-  if (typeof entry.handle.confirmModelSwitch !== "function") return null;
   keeper.activity(sessionId); // a new model has no fresh cache entry: the keeper waits for a turn
   const ask = (answer) => entry.handle.confirmModelSwitch(String(confirmId), answer);
   if (decision === "long_context") {

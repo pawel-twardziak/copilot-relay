@@ -99,9 +99,14 @@ compaction takes.
    the double's record of every `switchTo`, read once when all is quiet (the double writes its record by a rename,
    which a read at the same moment makes fail on Windows: an early version of the check that polled it broke the
    double's `switchTo` with EPERM). Two seeded faults were caught by it (main without `longContextSwitch`; Compact
-   answered as Cancel). `configNotApplied` and its unit tests stay for the ACP path until 3.33 (and for an SDK
-   answer with an unknown status); the header scenario lost its `refuse.model`, which only that check used. Open:
-   the dialog's look (no screenshot baseline), and a check of the dialog when the view dies while it is open.
+   answered as Cancel). The check waits for a cancel's answer before its next pick: without that, the pick reached
+   the handle first and replaced the question, and the cancel's `null` answer said "no longer open" (now silent, a
+   unit test); one more flake, "timed out waiting for the long context line" with no line at all, came 4 times in
+   about 40 runs before that wait and not in the runs after it; its cause was not found (the check now prints the
+   dialog's state and the double's record when a line does not come). `configNotApplied` and its unit tests stay
+   for an answer with an unknown status (D4); the header scenario lost its `refuse.model`, which only that check
+   used. Open: the dialog's look (no screenshot baseline), and a check of the dialog when the view dies while it is
+   open.
 2. **No line for a cancel.** `ModelSwitch.outcome` says nothing for `{ cancelled }`: the select went back and the
    person chose it. A line ("Model not changed.") would match the ACP path's habit of saying so; left out as noise.
 3. **The dialog's hint** ("Copilot first summarizes the earlier messages with a model request, which takes a while
@@ -163,8 +168,11 @@ compaction takes.
 3. **The double's guesses** (its header): the status of a `"cancel"` answer (`cancelled`), an unknown decision failing,
    the compaction's events for a switch and that an abort does not end them, and that a long window is offered only
    when it holds the conversation.
-4. **The ACP path's line** (`configNotApplied`) and its tests stay until task 3.33 deletes ACP; its comment now says
-   so.
+4. **The "not changed" line** (`configNotApplied`, `renderer/commands.js`) and its tests stay after 3.33 deleted ACP:
+   on the SDK path it is left for a model answer with a status no run has shown, and it fires falsely for two picks
+   in quick succession (C8). Its doc was rewritten for the SDK path (the 3.33 backlog's B3). After this merge main
+   no longer checks for an ACP handle in `sessions:confirmModelSwitch` and `setConfigFollowing`; the handle's
+   `modelConfirmation` flag is still read by `sessions:setConfig` (the 3.33 backlog's A2 may drop the others).
 
 ## Review (Opus 5.5, high, 2026-12-04)
 

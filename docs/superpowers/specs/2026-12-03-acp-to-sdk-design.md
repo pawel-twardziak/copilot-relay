@@ -1521,8 +1521,8 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
 - **Set results.** `applied` → the rebuilt options. `confirmation_required` → the options unchanged. For the
   model the window asks (task 4.1, section 4.5): main's set passes `confirm`, the handle answers `{ configOptions,
   confirm }`, and the window shows the model switch dialog ("Compact and switch", "Use the long context window
-  (<n>)" when offered, "Cancel") instead of the "not changed" line (`configNotApplied`), which stays for ACP until
-  task 3.33 and for any other answer that kept the old model. That line knows only the model, so for an effort, tier
+  (<n>)" when offered, "Cancel") instead of the "not changed" line (`configNotApplied`), which stays for any other
+  answer that kept the old model (none seen). That line knows only the model, so for an effort, tier
   or mode change that was not applied the handle emits a `notice` itself.
   A result's `deprecationWarnings` and `persistenceError` are added to the notice. `cancelled` (a model the
   session's catalog does not have **[run]**) → the change is refused with the reason (section 4.5): that notice's

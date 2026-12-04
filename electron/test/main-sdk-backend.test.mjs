@@ -599,8 +599,8 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   assert.match(set, /const confirm = entry\.handle\.capabilities\?\.modelConfirmation === true;/);
   assert.match(set, /await setConfigFollowing\(sessionId, entry, configId, value, confirm \? \{ confirm: true \} : undefined\);\n\s+return updated && viewSet\(sessionId, updated\);/);
   // the delegated child's sets and every other caller ask without it: nobody to show a question there (the handle
-  // answers it "cancel" and refuses), and an ACP handle takes no third argument
-  assert.match(body("async function setConfigFollowing("), /await \(opts \? entry\.handle\.setConfigOption\(configId, value, opts\) : entry\.handle\.setConfigOption\(configId, value\)\);/);
+  // answers it "cancel" and refuses)
+  assert.match(body("async function setConfigFollowing("), /const updated = await entry\.handle\.setConfigOption\(configId, value, opts\);/);
   assert.match(main, /for \(const \{ configId, value \} of config\.sets\) await withDeadline\(setConfigFollowing\(sessionId, entry, configId, value\), deadline, SETUP_TIMEOUT_TEXT\);/);
   // a set's answer: the options, or an object whose options go through viewConfig (the Context select with them)
   const view = body("const viewSet = ");
@@ -608,7 +608,7 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   assert.match(view, /return Array\.isArray\(res\.configOptions\) \? \{ \.\.\.res, configOptions: viewConfig\(sessionId, res\.configOptions\) \} : res;/);
 
   const answer = body('handle("sessions:confirmModelSwitch"');
-  assert.match(answer, /^handle\("sessions:confirmModelSwitch", async \(sessionId, confirmId, decision\) => \{\n\s+await keeper\.whenIdle\(sessionId\);\n\s+const entry = getOpen\(sessionId\);\n\s+if \(typeof entry\.handle\.confirmModelSwitch !== "function"\) return null;/, "an ACP handle asks none");
+  assert.match(answer, /^handle\("sessions:confirmModelSwitch", async \(sessionId, confirmId, decision\) => \{\n\s+await keeper\.whenIdle\(sessionId\);\n\s+const entry = getOpen\(sessionId\);\n\s+keeper\.activity\(sessionId\);/);
   assert.match(answer, /const ask = \(answer\) => entry\.handle\.confirmModelSwitch\(String\(confirmId\), answer\);/);
   // the long context window: stored while it is asked for, kept only when it applied (longContextSwitch), a restart or
   // a delete refused meanwhile, as for a live tier switch
