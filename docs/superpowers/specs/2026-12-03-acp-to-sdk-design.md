@@ -684,9 +684,36 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   - `setPrompt(promptText)` writes a **new** folder, calls `session.rpc.options.update({ instructions:
     { directories: [newDir] } })`, removes the old folder and answers `{ applied: true }` **[run]**: no reopen. A
     new folder, not the same one rewritten, because whether the runtime reads a folder again is not known.
-- **Command.** A session with another Copilot command lives on another runtime. A command change answers `{ reopen:
-  true }`; the renderer's existing reopen resumes the session on the other runtime. A session before its first
-  turn is deleted by the reopen's close and created again on the other runtime with the same id (section 4.6).
+- **Command.** A session with another Copilot command lives on another runtime. A command change, and a prompt
+  change the open handle could not apply live, restart the session's Copilot in main, and the window keeps its view
+  (task 4.7, "setup change without a reload"; the replay into a new view is gone from this path).
+  - `sessions:setPrompt` saves both (`saveSetup`), closes the entry (`restartGuards`: refused during a turn, a
+    delete, a cut or an open in flight; `historyBusy` while the close runs) and opens the session again at once on
+    the command now stored (`reopenInPlace`): `resumeSession` with `inPlace`, the path of the window's
+    `sessions:open` with its guards. So a stored session is resumed on the other runtime, and a session before its
+    first turn is deleted by the close and created again there with the same id (section 4.6). Nothing is awaited
+    between the close and the open.
+  - Of that open's replay main passes only the session's state to the window (`STATE_ONLY`: `session_info_update`,
+    `config_option_update`, `available_commands_update`, `usage_update`); the turns and the to-do rows (`plan`), which
+    the view shows already, stay out of it. main's own reads of the replay (the command names, the title, the
+    context figure) still run.
+  - The answer is `{ moved: true, configOptions }`. The view keeps its messages, scroll position, to-do rows and
+    meter, and its header takes the new handle's options. What belonged to the old connection ends: its permission
+    cards are dismissed, its sub-agents settled, and the delegation cards whose requests main dropped at the close
+    end ("This request is no longer open."). The reopen and link cards stay: the broker asks them again at the new
+    registration, with the ids the view knows. The view tells main's keeper again whether its queue or box holds
+    text. A view that was marked dead during the save (its runtime ended) is alive again.
+  - When that open fails, the session stays closed and the new setup saved: `{ closed: <reason> }`. The view
+    stays, dead, with "Could not resume this session with the new setup: <reason>"; a click on the session in the
+    list, or Setup, opens it again and builds the view again from the history, as for any dead view.
+  - A session that is not open (a dead view) answers `{ reopen: true }`: the window builds its view again from the
+    history and starts it, as before.
+  - The dialog's button is "Save", its note "A new prompt applies at once. A new command restarts this session's
+    Copilot; the conversation stays." While it saves, the status names a restart only for a new command
+    ("Restarting this session's Copilot with the new command…", else "Saving the setup…"); after it, "Session
+    prompt changed (no restart needed)." or "Copilot restarted with the new setup. The conversation stays."
+  - Not run on a real runtime (backlog `2026-12-04-sdk-setup-in-place-deferred.md`). The context tier's reopen
+    (below) still builds the view again.
 - **Context tier.**
   - **At create and at resume** the session's stored tier is passed as `inference: { contextTier }`. At create it
     sets the tier at once, also for a session without a model (`session.start` and `model.getCurrent()` then
