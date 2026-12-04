@@ -59,3 +59,52 @@ test("showPlan: the rows after the cut are shown when they differ from the last 
   assert.equal(VC.showPlan(a, null), false, "not read: the view keeps what it shows");
   assert.equal(VC.showPlan(null, undefined), false);
 });
+
+// ---- dropTurn: a user message the history does not have leaves the turn count (task 4.7) ---------------------------
+
+/** The items after applying a plan of VC.dropTurn, as app.js dropTurn changes the elements. */
+function applyDrop(items, plan) {
+  return items.map((i, k) => {
+    if (plan.strip.includes(k)) return {};
+    if (k === plan.toPrevious) return { kind: "reply", turn: items[plan.prev].turn };
+    return plan.renumber.includes(k) ? { ...i, turn: i.turn - 1 } : i;
+  });
+}
+
+test("dropTurn: two steered messages a Stop left unread: the earlier drop keeps the latest turn's reply mark; the later one gives its reply back to the turn before only when that has none", () => {
+  // A (1) with its reply, then S1 (2) and S2 (3) typed during A's turn; A's output after S2 was marked S2's reply
+  const log = [user(1), reply(1), user(2), user(3), reply(3)];
+  const first = VC.dropTurn(log, 2, { replyToPrevious: true });
+  assert.deepEqual([first.strip, first.toPrevious, first.renumber], [[2], -1, [3, 4]]);
+  assert.deepEqual(first.marks, { turn: 2, user: 3, reply: 4 }, "S2 (now 2) keeps its reply: its next output gets no second mark");
+  const after = applyDrop(log, first);
+  assert.deepEqual(after, [user(1), reply(1), {}, user(2), reply(2)]);
+  // S2: A already has its reply, so S2's goes with it
+  const second = VC.dropTurn(after, 3, { replyToPrevious: true });
+  assert.deepEqual([second.strip, second.toPrevious, second.renumber], [[3, 4], -1, []]);
+  assert.deepEqual(second.marks, { turn: 1, user: 0, reply: 1 });
+});
+
+test("dropTurn: the latest message dropped gives the turn before its marks back; with replyToPrevious the output after it becomes that turn's reply", () => {
+  // S steered before A showed any reply: A's output after S was marked S's reply
+  const log = [other(), user(1), user(2), reply(2), other()];
+  const unread = VC.dropTurn(log, 2, { replyToPrevious: true });
+  assert.deepEqual([unread.strip, unread.toPrevious, unread.prev, unread.renumber], [[2], 3, 1, []]);
+  assert.deepEqual(unread.marks, { turn: 1, user: 1, reply: 3 });
+  assert.deepEqual(applyDrop(log, unread), [other(), user(1), {}, reply(1), other()]);
+  // a CLI command's output is its own (not in the history): stripped, and A's next reply block gets the mark
+  const command = VC.dropTurn(log, 2);
+  assert.deepEqual([command.strip, command.toPrevious], [[2, 3], -1]);
+  assert.deepEqual(command.marks, { turn: 1, user: 1, reply: -1 });
+  // a CLI command after a whole turn: the turn before keeps its reply, as before the change
+  const after = VC.dropTurn([user(1), reply(1), user(2), reply(2)], 2);
+  assert.deepEqual([after.strip, after.marks], [[2, 3], { turn: 1, user: 0, reply: 1 }]);
+  // the first message of the view: nothing is left to count on from
+  assert.deepEqual(VC.dropTurn([other(), user(1), reply(1)], 1, { replyToPrevious: true }).marks, { turn: 0, user: -1, reply: -1 });
+});
+
+test("dropTurn: anything but a user message changes nothing", () => {
+  assert.equal(VC.dropTurn(LOG, 2), null);
+  assert.equal(VC.dropTurn(LOG, 0), null);
+  assert.equal(VC.dropTurn(LOG, 99), null);
+});

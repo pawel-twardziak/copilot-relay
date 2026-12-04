@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { createSdkBackend } from "../backend/sdk-backend.mjs";
+import { createSdkBackend, unreadText } from "../backend/sdk-backend.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-orders-"));
 after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
@@ -100,6 +100,7 @@ function fakeSession(id, options, log, noJournal = new Set()) {
       options: { update: call("options.update", { success: true }) },
       history: { truncate: call("history.truncate", { eventsRemoved: 0 }) },
       mcp: { list: call("mcp.list", { servers: [] }), listConfigured: call("mcp.listConfigured", { servers: [] }), reload: call("mcp.reload", {}) },
+      interruptMainTurn: call("interruptMainTurn", { interrupted: false }),
     },
   };
   return s;
@@ -2020,6 +2021,171 @@ test("a configured list that fails: a lost connection is told to the lease and l
   await sleep(20);
   assert.equal(told(), 1, "no line after the close");
   assert.equal(s.rt.leases.at(-1).lostCalls, lostBefore, "a closed handle tells its lease nothing");
+});
+
+// ---- Copilot's own queue (steering, the owner's option, design 4.2, task 4.7) -----------------------------------
+
+/** A fake session whose send() records its options and answers m-<prompt>; `msg(o, delivery)` is the user.message the
+ *  runtime sends for the message `o` (its clientTurnId echoed). */
+async function steerSession(t, s) {
+  const c = await created(t, s);
+  const sent = [];
+  c.session.impl.send = (o) => (sent.push(o), `m-${o.prompt}`);
+  const msg = (o, delivery) => ({ id: `e${++ids}`, type: "user.message", data: { content: o.prompt, clientTurnId: o.clientTurnId, messageId: `m-${o.prompt}`, delivery } });
+  const interrupts = () => c.session.calls.filter(([at]) => at === "interruptMainTurn");
+  return { ...c, sent, msg, interrupts };
+}
+const steerText = (x) => [{ type: "text", text: x }];
+const assistantIdle = (aborted) => ({ id: `e${++ids}`, type: "assistant.idle", data: aborted ? { aborted: true } : {} });
+const notices = (seen) => seen.filter(([k]) => k === "notice").map(([, p]) => p.text);
+
+test("steer: sent with mode immediate while a prompt of the backend runs, no interrupt; its steering user.message joins the run: both settle at its end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts, seen } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  const second = handle.prompt(steerText("two"), { steer: true });
+  await until(() => sent.length === 2);
+  assert.equal(sent[0].mode, undefined);
+  assert.equal(sent[1].mode, "immediate");
+  await sleep(20);
+  assert.deepEqual(interrupts(), [], "a steering send interrupts nothing");
+  session.emit(msg(sent[1], "steering"));
+  assert.deepEqual([await state(first), await state(second)], ["pending", "pending"], "it joined the running prompt");
+  session.emit(assistantIdle());
+  assert.deepEqual(await Promise.all([first, second]), ["end_turn", "end_turn"]);
+  assert.deepEqual(notices(seen), []);
+});
+
+test("steer: Copilot queued it instead (a turn with no more model call): the first settles at its user.message, the second at its own turn's end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  const second = handle.prompt(steerText("two"), { steer: true });
+  await until(() => sent.length === 2);
+  session.emit(msg(sent[1], "queued"));
+  assert.equal(await first, "end_turn");
+  assert.equal(await state(second), "pending");
+  session.emit(assistantIdle());
+  assert.equal(await second, "end_turn");
+  assert.deepEqual(interrupts(), []);
+});
+
+test("steer with nothing of the backend running (idle, or the first prompt still waiting) is a plain send; without steer a mid-turn send still interrupts", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const alone = handle.prompt(steerText("alone"), { steer: true });
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].mode, undefined, "the session is idle");
+  const waiting = handle.prompt(steerText("next"), { steer: true });
+  await until(() => sent.length === 2);
+  assert.equal(sent[1].mode, undefined, "the first one has not started: nothing runs");
+  session.emit(msg(sent[0], "idle"));
+  // the parity rule with the option off (design 4.2, task 3.30): enqueue, then the interrupt
+  const parity = handle.prompt(steerText("parity"));
+  await until(() => sent.length === 3);
+  assert.equal(sent[2].mode, "enqueue");
+  await until(() => interrupts().length === 1);
+  assert.deepEqual(interrupts()[0][1], { flushQueued: true });
+  session.emit(msg(sent[1], "queued"));
+  session.emit(msg(sent[2], "queued"));
+  session.emit(assistantIdle());
+  assert.deepEqual(await Promise.all([alone, waiting, parity]), ["end_turn", "end_turn", "end_turn"]);
+});
+
+test("steer: a send() that fails rejects only the steering prompt; the running one goes on; no notice", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, seen } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  session.impl.send = (o) => (sent.push(o), Promise.reject(new Error("Request session.send failed with message: refused")));
+  await assert.rejects(handle.prompt(steerText("two"), { steer: true }), /refused/);
+  assert.equal(await state(first), "pending");
+  session.emit(assistantIdle());
+  assert.equal(await first, "end_turn");
+  assert.deepEqual(notices(seen), []);
+});
+
+test("steer + Stop: one still in Copilot's queue settles cancelled at the clear and is told as unread; one that joined is not", async (t) => {
+  const s = setup(t);
+  // still waiting in the queue when the Stop comes
+  {
+    const { handle, session, sent, msg, seen } = await steerSession(t, s);
+    const first = handle.prompt(steerText("one"));
+    await until(() => sent.length === 1);
+    session.emit(msg(sent[0], "idle"));
+    const second = handle.prompt(steerText("read me   later"), { steer: true });
+    await until(() => sent.length === 2);
+    await tick();
+    session.impl.abort = () => session.emit(assistantIdle(true));
+    await handle.cancel();
+    assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
+    await tick();
+    assert.deepEqual(notices(seen), [unreadText("read me later")]);
+    // hedged: that the clear takes a steering message out of Copilot's queue is not measured (backlog A1)
+    assert.match(notices(seen)[0], /^Copilot may not have read your message "read me later": it was still waiting when the turn was stopped\.$/);
+  }
+  // it joined the turn before the Stop: Copilot read it
+  {
+    const { handle, session, sent, msg, seen } = await steerSession(t, s);
+    const first = handle.prompt(steerText("one"));
+    await until(() => sent.length === 1);
+    session.emit(msg(sent[0], "idle"));
+    const second = handle.prompt(steerText("two"), { steer: true });
+    await until(() => sent.length === 2);
+    session.emit(msg(sent[1], "steering"));
+    session.impl.abort = () => session.emit(assistantIdle(true));
+    await handle.cancel();
+    assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
+    await tick();
+    assert.deepEqual(notices(seen), []);
+  }
+});
+
+test("onUnread (review 4.7, finding 2): called before the promise resolves for any prompt that settles cancelled without Copilot taking its message; never for one it took, a failure or an end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const told = [];
+  const track = (name, promise) => promise.then((v) => [name, v, told.includes(name)]);
+  const how = (name, extra = {}) => ({ ...extra, onUnread: () => told.push(name) });
+  // a prompt that ran and ended
+  const done = track("done", handle.prompt(steerText("done"), how("done")));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  session.emit(assistantIdle());
+  assert.deepEqual(await done, ["done", "end_turn", false]);
+  // A runs; B, a mid-turn send of the app's queue (3.30), waits in Copilot's queue; C waits in the send chain behind
+  // B's interrupt; a Stop: A was read, B was cleared, C never went out
+  const a = track("A", handle.prompt(steerText("A"), how("A")));
+  await until(() => sent.length === 2);
+  session.emit(msg(sent[1], "idle"));
+  const hold = deferred();
+  session.impl.interruptMainTurn = () => hold.promise; // B's link waits on its interrupt
+  const b = track("B", handle.prompt(steerText("B"), how("B")));
+  await until(() => sent.length === 3);
+  assert.equal(sent[2].mode, "enqueue");
+  await until(() => interrupts().length === 1);
+  const c = track("C", handle.prompt(steerText("C"), how("C")));
+  session.impl.abort = () => session.emit(assistantIdle(true));
+  const stopping = handle.cancel();
+  hold.resolve({ interrupted: false });
+  await stopping;
+  assert.deepEqual(await Promise.all([a, b, c]), [["A", "cancelled", false], ["B", "cancelled", true], ["C", "cancelled", true]]);
+  assert.equal(sent.length, 3, "C was never sent");
+  // a send that fails rejects: not unread
+  session.impl.send = (o) => (sent.push(o), Promise.reject(new Error("refused")));
+  await assert.rejects(handle.prompt(steerText("F"), how("F")), /refused/);
+  assert.deepEqual(told, ["C", "B"], "C at the Stop's start (still in the send chain), B at the clear");
+});
+
+test("unreadText: the message on one line, cut at 80 characters", () => {
+  assert.equal(unreadText("a\n\n b"), 'Copilot may not have read your message "a b": it was still waiting when the turn was stopped.');
+  const long = unreadText("x".repeat(200));
+  assert.ok(long.includes(`"${"x".repeat(79)}…"`), long);
 });
 
 // ---- Questions of the agent (design 5.1) -----------------------------------------------------------------------

@@ -624,6 +624,18 @@ describe("table: user.message of a prompt in flight", () => {
     assert.deepEqual(settled, { A: { at: 6, result: "end_turn" }, S: { at: 6, result: "end_turn" } });
   });
 
+  test("ran (task 4.7): true once the runtime took the message (a steering join, its own turn, a claim by id), false for one a clear or a failed send settled", () => {
+    const ran = (name) => ["check", (t, p) => assert.equal(p[name].ran, true, `${name} ran`)];
+    const notRan = (name) => ["check", (t, p) => assert.equal(p[name].ran, false, `${name} did not run`)];
+    // a steering one joins; a queued one runs as its own turn
+    run([["send", "A", "a"], notRan("A"), um("a"), ran("A"), ["send", "S", "s"], notRan("S"), um("s", "steering"), ran("S"), ["send", "Q", "q"], um("q", "queued"), ran("Q"), idle(), ran("S")]);
+    // a Stop takes a waiting one out of the queue: it settles cancelled and never ran; a cut-off send neither
+    const { settled } = run([["send", "A", "a"], um("a"), ["send", "S", "s"], ["sending", "F"], ["cancelling"], ["clear"], notRan("S"), ["fail", "F", "cut off"], notRan("F"), abort(), idle(true), ran("A")]);
+    assert.deepEqual(settled, { S: { at: 5, result: "cancelled" }, F: { at: 7, result: "cancelled" }, A: { at: 10, result: "cancelled" } });
+    // a runtime without the echo: the message is claimed by send()'s answer
+    run([["sendingNoTurn", "A"], { type: "user.message", data: { messageId: "a", content: "text" } }, ["sent", "A", "a"], ran("A"), idle()]);
+  });
+
   test("steering before send() answered (mutant M30): it joins all the same", () => {
     const { settled } = run([["send", "A", "a"], um("a"), ["sending", "S"], um("s", "steering"), ["sent", "S", "s"], abort(), idle(true)]);
     assert.deepEqual(settled, { A: { at: 6, result: "cancelled" }, S: { at: 6, result: "cancelled" } });

@@ -314,7 +314,7 @@ test("a slash command of the session's list that the owner typed runs as Copilot
   // which text is a command is sdk-commands.mjs commandCall's (tested there): the owner's sources, the session's names
   const prompt = body('handle("sessions:prompt"');
   assert.match(prompt, /const cmd = session\.capabilities\.commands \? commandCall\(\{ source, text, names: entry\.commandNames \}\) : null;/);
-  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks\);/);
+  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks, \{ steer, onUnread \}\);/);
   // a command takes no images and makes no notes about them
   assert.match(prompt, /cmd\n\s+\? \{ blocks: \[\], notes: \[\] \}\n\s+: await promptBlocks\(text, cwd,/);
   // the command and the prompt share the rest: whenIdle, the keeper's turn, beginPrompt, the reply fallback's chain

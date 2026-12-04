@@ -10,8 +10,9 @@
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30), the
 // session's MCP servers and their reload (4.7, design 3.7, sdk-mcp.mjs: an opened session starts none until its first
-// prompt). Every model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5), and
-// the switches of a session go one at a time, each made from the state the one before it left (#switch).
+// prompt), and behind the owner's Settings option a message typed during a turn sent to Copilot's own queue
+// (steering, 4.7). Every model switch waits until the session's model catalog is resolved (#catalogReady, design
+// 4.5), and the switches of a session go one at a time, each made from the state the one before it left (#switch).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 // A truncate leaves the session open (4.3): the window cuts its view in place.
@@ -42,6 +43,16 @@ export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\
 
 export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
 const CLOSED_TEXT = "The session was closed.";
+
+/** The line for a message sent to Copilot's own queue during a turn (steering, design 4.2) that ended "cancelled"
+ *  before Copilot took it: the Stop's queue.clear() settled it while it waited (or cut its send off). Hedged: that the
+ *  clear takes a steering message out of Copilot's queue is the types' word ("all pending queued items"), not a run
+ *  (backlog 2026-12-04-sdk-native-queue-deferred.md, A1). */
+export function unreadText(prompt) {
+  const flat = String(prompt ?? "").replace(/\s+/g, " ").trim();
+  const shown = flat.length > 80 ? `${flat.slice(0, 79).trimEnd()}…` : flat;
+  return `Copilot may not have read your message "${shown}": it was still waiting when the turn was stopped.`;
+}
 
 /** At most `ms`, then go on: the timer does not keep the process alive. Resolves whether `promise` settled in time. */
 function atMost(promise, ms) {
@@ -389,6 +400,7 @@ class SdkSession extends EventEmitter {
       nativeHistory: true, // fork, truncate and delete are calls of the runtime (design 7): no process to wait for
       modelConfirmation: false,
       commands: true, // command(): commands.invoke (design 4.3)
+      steering: true, // prompt(blocks, { steer }): Copilot's own queue for a message typed during a turn (design 4.2, task 4.7)
     };
   }
 
@@ -695,8 +707,14 @@ class SdkSession extends EventEmitter {
     }
   }
 
-  /** A turn: "end_turn", "cancelled", or it throws; settles exactly once (sdk-turns.mjs). */
-  prompt(blocks) {
+  /** A turn: "end_turn", "cancelled", or it throws; settles exactly once (sdk-turns.mjs). `steer`: the owner's Settings
+   *  option (design 4.2, task 4.7) for a message typed during a turn: sent while a prompt of the backend runs, it goes
+   *  to Copilot's own queue with mode "immediate" and interrupts nothing. `onUnread`: called, before the promise
+   *  resolves, when the prompt settles "cancelled" and Copilot never took its message (sdk-turns token `ran`): no turn
+   *  of the history (main tells the window, which takes the bubble out of the turn count). */
+  prompt(blocks, how = null) {
+    const steer = how?.steer === true;
+    const onUnread = typeof how?.onUnread === "function" ? how.onUnread : null;
     let options;
     try {
       options = sendOptions(blocks);
@@ -705,17 +723,27 @@ class SdkSession extends EventEmitter {
     }
     const token = this.#turns.queued(this.#shared.newId());
     if (this.#gone) return token.result; // settled already: the session is closed
-    this.#chain = this.#chain.then(() => this.#link(token, options)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
+    // registered before the caller's await on the same promise: onUnread runs first
+    token.result.then((stop) => {
+      if (stop !== "cancelled" || token.ran) return;
+      onUnread?.();
+      // a steering message the Stop's clear settled while it waited: Copilot may not have read it (unreadText)
+      if (steer) this.#emit("notice", { text: unreadText(options.prompt) });
+    }, () => {});
+    this.#chain = this.#chain.then(() => this.#link(token, options, steer)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
     return token.result;
   }
 
   /** One link of the send chain (sdk-turns.mjs header). */
-  async #link(token, options) {
+  async #link(token, options, steer = false) {
     while (this.#gate) await this.#gate;
     if (this.#gone || !this.#turns.sending(token)) return;
     // a prompt sent while one of the backend's runs (token.midTurn, set by sending()) waits in the runtime's queue
-    // behind that turn: "enqueue", never "immediate" (design 4.2); #interrupt below makes it the next turn
-    const mode = token.midTurn ? { mode: "enqueue" } : {};
+    // behind that turn: "enqueue" (design 4.2); #interrupt below makes it the next turn. A steering one (the owner's
+    // option, task 4.7) goes with "immediate": Copilot takes it into the running turn at its next model call
+    // (delivery "steering") or runs it right after a turn that makes none (delivery "queued") [run], and nothing is
+    // interrupted. With nothing running both are a plain send.
+    const mode = token.midTurn ? { mode: steer ? "immediate" : "enqueue" } : {};
     const sending = Promise.resolve().then(() => this.#session.send({ ...options, ...mode, clientTurnId: token.clientTurnId }));
     // Stop gives up on a send() that has not answered after its bounded wait (and close on any): the link ends, so
     // the chain goes on. The prompt then settles cancelled (cancelling() set cancelOnFail); a late answer is ignored
@@ -747,7 +775,7 @@ class SdkSession extends EventEmitter {
       if (this.#underWay === sending) this.#underWay = null;
       this.#giveUp = null;
     }
-    await this.#interrupt(token);
+    if (!steer) await this.#interrupt(token);
   }
 
   /**
@@ -1848,6 +1876,8 @@ export function createSdkBackend({
 
   return {
     needsLogin,
+    /** Every handle's prompt() takes { steer } (capabilities.steering): the window offers the owner's option (task 4.7). */
+    steering: true,
 
     /** Copilot's session list, by `rpc.sessions.list` with the lease of the Settings command (design 4.1). */
     async listSessions() {

@@ -148,7 +148,7 @@ sketch in section 4 of the master plan.
 
 | Member | Result | Notes |
 |---|---|---|
-| `sessionId`, `configOptions`, `capabilities` | | `capabilities`: `{ images, liveContextTier, nativeHistory, modelConfirmation, commands }`, read when needed (see below) |
+| `sessionId`, `configOptions`, `capabilities` | | `capabilities`: `{ images, liveContextTier, nativeHistory, modelConfirmation, commands, steering }`, read when needed (see below) |
 | `start()` | promise | **A handle emits nothing before `start()`.** Main subscribes, then calls it. For an opened session the promise resolves when the whole history has been emitted; for a new one, when the events held during creation have been. |
 | event `update` | a session update | |
 | event `permission` | `{ reqId, toolCall, options }` | section 5 |
@@ -161,7 +161,7 @@ sketch in section 4 of the master plan.
 | `pendingQuestions` | number | SDK handle only: questions of the agent not answered; main's "busy" facts read it (section 5.1) |
 | `busy` | boolean | Copilot is working on the session although no prompt of the app is in flight (section 3.5); main's refusals read `prompting || busy` |
 | `liveTier` | `"default"`, `"long_context"` or `null` | what the Context select shows when it differs from the stored tier |
-| `prompt(blocks)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5) |
+| `prompt(blocks, { steer, onUnread }?)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5); `steer`: Copilot's own queue for a message typed during a turn, behind the owner's option (section 4.2, task 4.7); `onUnread()`: called before a `"cancelled"` resolves when Copilot never took the message (section 4.2) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
@@ -188,6 +188,9 @@ sketch in section 4 of the master plan.
   for a process (main skips `closeAndWait` and the `lingering` refusals).
 - `modelConfirmation`: a model switch can answer "confirmation required" (the dialog of task 4.1).
 - `commands`: `command()` exists.
+- `steering`: `prompt()` takes `{ steer: true }` (section 4.2, task 4.7). The SDK handle's is true; the ACP handle has
+  none, and main ignores the window's request there. The SDK backend object also says `steering: true`, which is how
+  `settings:get` tells the window that the option can apply.
 
 What stays in main, as today: the map of open sessions and the "already open" answer of `sessions:open` (it
 resends cards and held messages and replays nothing); `session:replayed`, sent in the `finally` around
@@ -426,7 +429,7 @@ it was marked stopped, and resolves `"end_turn"` otherwise. "Settles" below mean
 | SDK event (root only) | Effect |
 |---|---|
 | `user.message` whose `clientTurnId` is a prompt in flight, `delivery` not `steering` | that prompt is running; the prompt that was running before it settles (the runtime went on to the next message) |
-| `user.message` with `delivery: "steering"` whose `clientTurnId` is a prompt in flight | that prompt joins the running prompt and settles with it, the same way. The parity backend never sends in a mode that steers (section 4.2); the rule is there for task 4.6 |
+| `user.message` with `delivery: "steering"` whose `clientTurnId` is a prompt in flight | that prompt joins the running prompt and settles with it, the same way. The backend sends in a mode that steers only behind the owner's option (section 4.2, task 4.7) |
 | any other `user.message` that is not injected (section 3.1: no `source`, no `isAutopilotContinuation`) and not steering: a message of another client of the session | the running prompt settles (the runtime went on); the turn that starts is not the app's, so nothing is running and the handle is `busy` |
 | `abort` (any `reason`: `user_initiated` for Stop, `user_abort` for an interrupt, `remote_command`, `autopilot_credit_limit` **[types]**) | the running prompt is marked stopped; nothing settles yet (after a Stop text keeps arriving **[run]**) |
 | `assistant.idle` | the running prompt settles; with `aborted: true` it is marked stopped first, whether an `abort` was seen or not. Every waiting prompt that has a kept error rejects too (it could not start; see Errors) |
@@ -666,7 +669,7 @@ whose first read replaces the list (backlog C10: until then, or when that read f
 - `needsLogin`: the runtime start checks `getAuthStatus().isAuthenticated` (task 2.2); the backend maps that
   failure to today's login hint.
 
-### 4.2 Prompt, cancel, mid-turn send (tasks 3.9, 3.10, 3.30)
+### 4.2 Prompt, cancel, mid-turn send (tasks 3.9, 3.10, 3.30, 4.7)
 
 - `prompt(blocks)`: text blocks are joined into `prompt`; an image block becomes `attachments: [{ type: "blob",
   data, mimeType, displayName }]`. `session.send({ prompt, attachments })` returns the message id the prompt waits
@@ -707,7 +710,63 @@ whose first read replaces the list (backlog C10: until then, or when that read f
   - A narrow race stays: when the first turn ends between the check and the runtime's handling of the interrupt,
     the interrupt hits the second prompt's own turn, which is then shown as cancelled (backlog).
 - The parity backend sends every prompt with `mode: "enqueue"` or none: never `immediate`, never
-  `queue.sendNow`.
+  `queue.sendNow`, unless the owner's option below is on.
+- **Copilot's own queue (steering), the owner's option (task 4.7, 2026-12-04).** Settings → Sessions, "Send
+  messages during a turn to Copilot at once (steering)", stored as `steerMidTurn`, off by default (a settings file
+  without the key keeps it off; `settings:set` saves it off unless the form says on). With it off nothing changes.
+  With it on, on the SDK path (`settings:get` answers `steerAvailable` from the backend), a message the owner types
+  in the window while a prompt of that view runs goes to Copilot at once instead of the window's queue
+  (`message-queue.js` `canSteer`):
+  - The window shows it as the owner's message at once, with the line "sent during the turn" under it; it joins the
+    view's chain of prompts (one turn), interrupts nothing, has no switch point, takes neither the turn's relay
+    delivery nor a reply-fallback chain of its own. The app's queue, the hold of "My messages while busy" and the
+    edit/reorder/delete of queued items are not used for it.
+  - With the queue option on too: while a steering prompt of the view's chain is pending, nothing of the app's
+    queue goes out mid-turn (`chain.midTurnBlocked()`); it goes when the turn has ended. The interrupt of a mid-turn
+    send would end the turn with the steering message in it, or (on the double) run a waiting one as a turn of its
+    own before the queue's item (review of 4.7).
+  - Main passes `{ steer: true }` to `prompt()` only for `source: "app"`, never for a slash command, and only on a
+    handle with `capabilities.steering`.
+  - The backend sends it, in the send chain as any prompt, with `mode: "immediate"` when a prompt of the backend is
+    running at the time its `send()` goes out, and as a plain send otherwise; it never calls `interruptMainTurn`
+    for it. Copilot takes it into the running turn at the turn's next model call (`delivery: "steering"`, fixture
+    `steering-immediate`, a turn with tool calls **[run]**): it joins the running prompt and settles with it
+    (section 3.5). A turn that makes no more model call (text only) leaves it waiting: it runs right after that
+    turn as a turn of its own, ahead of the queue (`delivery: "queued"`, fixture `queue` **[run]**): the running
+    prompt settles at its `user.message`, it settles at its own turn's end. Attachments go with it: the types
+    allow them with `immediate` **[types]**; no run sent one.
+  - Not steered, handled as before (the app's queue, the hold, or today's "Wait until Copilot finishes this turn."):
+    slash commands (`/agent` and `/rename` included), relay deliveries and the relay page's messages, the keeper's
+    turns (main's `whenIdle` holds a typed prompt until a ping ends), a turn the app did not start (the window is
+    not prompting then: the message is a plain prompt that Copilot queues), a message typed during an edit, a
+    fork/delete, a mid-turn send of the app's queue waiting for its switch point, or after the owner's Stop. Nor
+    while a slash command of the view runs (`chain.steerBlocked()`): the backend runs no prompt then, so the
+    message would be a turn of its own, and the window's count of stored messages around a command that stores none
+    (`/compact`, `/context`) would take it for the command's (re-review of 4.7).
+  - Stop is the same `cancel()`: `queue.clear()` then `abort()`. A steering prompt still waiting in Copilot's queue
+    settles `"cancelled"` at the clear; the running one and every prompt that joined it settle `"cancelled"` by the
+    abort. The window shows one "Stopped." for the chain and marks the bubble "sent during the turn · stopped with
+    the turn" (not for one an interruption cancelled). When the steering prompt settled `"cancelled"` before
+    Copilot took it (`sdk-turns` token `ran` false), the bubble says "sent during the turn · still waiting when the
+    turn was stopped", and the handle sends a hedged `notice`: Copilot may not have read the message, it was still
+    waiting when the turn was stopped. Hedged because whether `queue.clear()` takes steering messages at all was not
+    run (the types say "all pending queued items"); the double assumes it does.
+  - The prompts of one run reject with the turn's one error; in a chain with a steering prompt the window shows it
+    once (`chain.failed(record, text).showError`).
+  - Not measured (no paid turn was spent on it): steering on the real runtime through the app, what the model sees
+    of a steering message, a Stop with a message in Copilot's steering lane, an image sent with `immediate`
+    (backlog `2026-12-04-sdk-native-queue-deferred.md`).
+- **A message Copilot never took is no turn (review of 4.7).** For every prompt, not only a steering one: when it
+  settles `"cancelled"` and its message never reached Copilot (still in the send chain at the Stop, a waiting
+  steering message or a 3.30 mid-turn send that the clear took, a send the Stop cut off), the handle calls
+  `onUnread`, and `sessions:prompt` answers `"unread"` instead of `"cancelled"`. The window counts it as cancelled
+  and takes its bubble out of the turn count (`dropTurn`, after `view-cut.js` `ViewCut.dropTurn`: the later bubbles'
+  ordinals move down by one, the output after it becomes the turn before's reply when that turn has none yet, and the
+  view counts on from the latest turn left with its reply mark): the history has no `user.message` for it, and a cut
+  matches the bubble's text by inclusion at its ordinal (`history-cut.mjs` `userIndex`), so a kept ordinal could cut
+  the wrong message (a short "ok" against a later "ok then run the tests"). Should the runtime still run such a
+  message later, its `user.message` is another client's turn and the window shows it as a new bubble with its own
+  ordinal.
 
 ### 4.3 Slash commands (task 3.9a)
 
@@ -1510,7 +1569,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
 | 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
-| 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit |
+| 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit. Built (the owner's pick, 2026-12-04): Copilot's own queue (steering) as a Settings option, off by default (section 4.2) |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
 
