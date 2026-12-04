@@ -160,7 +160,7 @@ sketch in section 4 of the master plan.
 | `pendingQuestions` | number | SDK handle only: questions of the agent not answered; main's "busy" facts read it (section 5.1) |
 | `busy` | boolean | Copilot is working on the session although no prompt of the app is in flight (section 3.5); main's refusals read `prompting || busy` |
 | `liveTier` | `"default"`, `"long_context"` or `null` | what the Context select shows when it differs from the stored tier |
-| `prompt(blocks, { steer }?)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5); `steer`: Copilot's own queue for a message typed during a turn, behind the owner's option (section 4.2, task 4.7) |
+| `prompt(blocks, { steer, onUnread }?)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5); `steer`: Copilot's own queue for a message typed during a turn, behind the owner's option (section 4.2, task 4.7); `onUnread()`: called before a `"cancelled"` resolves when Copilot never took the message (section 4.2) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
@@ -644,6 +644,10 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
     view's chain of prompts (one turn), interrupts nothing, has no switch point, takes neither the turn's relay
     delivery nor a reply-fallback chain of its own. The app's queue, the hold of "My messages while busy" and the
     edit/reorder/delete of queued items are not used for it.
+  - With the queue option on too: while a steering prompt of the view's chain is pending, nothing of the app's
+    queue goes out mid-turn (`chain.midTurnBlocked()`); it goes when the turn has ended. The interrupt of a mid-turn
+    send would end the turn with the steering message in it, or (on the double) run a waiting one as a turn of its
+    own before the queue's item (review of 4.7).
   - Main passes `{ steer: true }` to `prompt()` only for `source: "app"`, never for a slash command, and only on a
     handle with `capabilities.steering`.
   - The backend sends it, in the send chain as any prompt, with `mode: "immediate"` when a prompt of the backend is
@@ -655,16 +659,29 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
     prompt settles at its `user.message`, it settles at its own turn's end. Attachments go with it: the types
     allow them with `immediate` **[types]**; no run sent one.
   - Not steered, handled as before (the app's queue, the hold, or today's "Wait until Copilot finishes this turn."):
-    slash commands (`/agent` and `/rename` included), relay deliveries and the relay page's messages, the keeper's turns (main's `whenIdle` holds a typed prompt until a ping ends), a turn the app
-    did not start (the window is not prompting then: the message is a plain prompt that Copilot queues), a message
-    typed during an edit, a fork/delete, a mid-turn send of the app's queue waiting for its switch point, or after
-    the owner's Stop.
+    slash commands (`/agent` and `/rename` included), relay deliveries and the relay page's messages, the keeper's
+    turns (main's `whenIdle` holds a typed prompt until a ping ends), a turn the app did not start (the window is
+    not prompting then: the message is a plain prompt that Copilot queues), a message typed during an edit, a
+    fork/delete, a mid-turn send of the app's queue waiting for its switch point, or after the owner's Stop.
   - Stop is the same `cancel()`: `queue.clear()` then `abort()`. A steering prompt still waiting in Copilot's queue
     settles `"cancelled"` at the clear; the running one and every prompt that joined it settle `"cancelled"` by the
     abort. The window shows one "Stopped." for the chain and marks the bubble "sent during the turn · stopped with
-    the turn"; when the steering prompt settled `"cancelled"` before Copilot took it (`sdk-turns` token `ran`
-    false), the handle sends a `notice`: Copilot did not read the message, the Stop took it out of its queue.
-    Whether `queue.clear()` takes steering messages at all was not run (the types say "all pending queued items").
+    the turn" (not for one an interruption cancelled). When the steering prompt settled `"cancelled"` before
+    Copilot took it (`sdk-turns` token `ran` false), the bubble says "sent during the turn · still waiting when the
+    turn was stopped", and the handle sends a hedged `notice`: Copilot may not have read the message, it was still
+    waiting when the turn was stopped. Hedged because whether `queue.clear()` takes steering messages at all was not
+    run (the types say "all pending queued items"); the double assumes it does.
+  - The prompts of one run reject with the turn's one error; in a chain with a steering prompt the window shows it
+    once (`chain.failed(record, text).showError`).
+- **A message Copilot never took is no turn (review of 4.7).** For every prompt, not only a steering one: when it
+  settles `"cancelled"` and its message never reached Copilot (still in the send chain at the Stop, a waiting
+  steering message or a 3.30 mid-turn send that the clear took, a send the Stop cut off), the handle calls
+  `onUnread`, and `sessions:prompt` answers `"unread"` instead of `"cancelled"`. The window counts it as cancelled
+  and takes its bubble out of the turn count (`dropTurn`, which now also moves the ordinals of later bubbles down
+  by one): the history has no `user.message` for it, and a cut matches the bubble's text by inclusion at its
+  ordinal (`history-cut.mjs` `userIndex`), so a kept ordinal could cut the wrong message (a short "ok" against a
+  later "ok then run the tests"). Should the runtime still run such a message later, its `user.message` is another
+  client's turn and the window shows it as a new bubble with its own ordinal.
   - Not measured (no paid turn was spent on it): steering on the real runtime through the app, what the model sees
     of a steering message, a Stop with a message in Copilot's steering lane, an image sent with `immediate`
     (backlog `2026-12-04-sdk-native-queue-deferred.md`).
