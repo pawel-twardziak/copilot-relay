@@ -73,6 +73,24 @@ What is open:
      runtime carries every session of a command, so a built-in that acts on the whole runtime (exit, logout, login,
      if listed) would now reach the other sessions too; under ACP each session had its own process. Proposal:
      record the names in the next probe run and leave out the runtime-wide ones in `#showCommands`.
+   - Recorded 2026-12-04 with a free call (CLI 1.0.119, `commands.list({ includeBuiltins: true, includeSkills:
+     true })` on a new session; see the live turns backlog, `2026-12-04-sdk-live-turns-deferred.md`): 34
+     built-ins, all `kind: "builtin"`: `add-dir`, `allow-all`, `permissions`, `autopilot`, `compact`,
+     `blame`, `chronicle`, `context`, `cwd`, `env`, `every`, `after`, `fleet`, `index`, `init`,
+     `list-dirs`, `mcp`, `memory`, `model`, `plan`, `plugin`, `rename`, `research`, `remote`,
+     `reset-allowed-tools`, `review`, `rubber-duck`, `sandbox`, `security-review`, `session`, `share`,
+     `skills`, `subconscious`, `usage`.
+     - Aliases: `allow-all`/`yolo`, `autopilot`/`goal`, `cwd`/`cd`, `every`/`loop`, `model`/`models`,
+       `session`/`sessions`.
+     - Allowed during a turn (`allowDuringAgentExecution`): `add-dir`, `allow-all`, `permissions`,
+       `autopilot`, `context`, `env`, `every`, `after`, `list-dirs`, `model`, `plan`, `rename`,
+       `reset-allowed-tools`, `session`, `share`, `usage`.
+     - `exit`, `logout` and `login` are not listed. Which of the 34 act beyond the session is not known.
+       Candidates by name: `plugin` and `mcp` (user-wide configuration); `allow-all`, `permissions` and
+       `reset-allowed-tools` (the permission state, per session or per runtime); `memory`, `share`, `remote`
+       and `sandbox`; `init` (writes into the repository); `every` and `after` (scheduled prompts).
+     - Proposal unchanged: check those before the popup offers them. The live turns test prints the names on each
+       run.
 
 ## B. Window and wording
 
