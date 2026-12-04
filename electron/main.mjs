@@ -1189,6 +1189,24 @@ async function setConfigFollowing(sessionId, entry, configId, value) {
   return updated;
 }
 
+const DISCARD_DELETE_WAIT_MS = 10_000;
+
+/** The delete of a delegated child that createChild discards before its task prompt (design 4.6), on the child's own
+ *  command's runtime as sessions:delete does (ACP's backend ignores the command). Bounded: a delete that fails or
+ *  does not answer is logged, never thrown. Main's own rows of the child stay, as at any close. */
+async function deleteDiscarded(sessionId) {
+  const deleting = Promise.resolve()
+    .then(() => backend.delete(sessionId, { command: commandFor(sessionId) }))
+    .then(
+      () => true,
+      (e) => {
+        console.warn(`[delegation] could not delete the discarded session ${sessionId}: ${e?.message ?? e}`);
+        return true;
+      },
+    );
+  if (!(await settledOrAfter(deleting, DISCARD_DELETE_WAIT_MS))) console.warn(`[delegation] the delete of the discarded session ${sessionId} did not answer within ${DISCARD_DELETE_WAIT_MS / 1000} s`);
+}
+
 /** Create the approved child and link it to its parent. Never throws; resolves to what the card is told:
  *  { outcome: "created" } or { outcome: "failed", text, retry }. With `retry` the child's Copilot never started, the
  *  parent has been told nothing and the request stays open; every other failure ends as an outcome for the parent.
@@ -1209,7 +1227,14 @@ async function createChild(req, own = "", command = undefined, fields) {
   let announced = false; // the renderer knows this child and has to be told when it goes away
   const discard = async () => {
     if (!child) return;
-    await closeEntry(child.sessionId).catch(() => {});
+    // closed until its process is gone (ACP: it could write the folder again); a process that lingers keeps it
+    const closed = await closeEntry(child.sessionId, { wait: true }).then(
+      () => true,
+      () => false,
+    );
+    // it never got its task, so it had no turn: deleted, folder included (owner's decision of 2026-12-04, design 4.6).
+    // Named at its create, Copilot would keep it as an empty session it lists
+    if (closed) await deleteDiscarded(child.sessionId);
     if (announced) send("delegation:closed", { sessionId: child.sessionId });
     // its link was made on registration: a child that never came to be must not stay in the tree (best effort)
     await brokerPost("/api/links/forget", { keys: [`cli:${child.sessionId}`] }).then(refreshLinks, (e) => console.warn(`[links] forget: ${e.message}`));

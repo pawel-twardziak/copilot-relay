@@ -157,3 +157,19 @@ test("quitting: the handles are closed first, the runtimes stop after the backen
   assert.match(kill, /const backendStopped = Promise\.resolve\(\)\n\s+\.then\(\(\) => backend\.stopAll\(\)\)\n\s+\.catch\(\(\) => \{\}\);/, "a backend stop that throws or rejects still stops the runtimes");
   assert.equal((kill.match(/runtime\.stopAll\(\)/g) ?? []).length, 1);
 });
+
+test("a delegated child discarded before its task prompt is deleted once its handle is closed, bounded and logged (design 4.6)", () => {
+  const create = body("async function createChild(");
+  const from = create.indexOf("const discard = async () => {");
+  const discard = create.slice(from, create.indexOf("\n  };", from));
+  const order = ["closeEntry(child.sessionId, { wait: true })", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  assert.match(discard, /\n\s+if \(closed\) await deleteDiscarded\(child\.sessionId\);/, "not while its ACP process lingers");
+  // every discard goes through it: the card's choice refused, the relay not registered in time, a setup error
+  assert.equal((create.match(/await discard\(\);/g) ?? []).length, 3);
+  const del = body("async function deleteDiscarded(");
+  assert.match(del, /backend\.delete\(sessionId, \{ command: commandFor\(sessionId\) \}\)/, "on the child's own command's runtime");
+  assert.match(del, /await settledOrAfter\(deleting, DISCARD_DELETE_WAIT_MS\)/, "bounded");
+  assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
+  assert.doesNotMatch(del, /\bthrow\b/);
+});
