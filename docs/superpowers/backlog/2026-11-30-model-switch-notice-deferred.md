@@ -28,6 +28,11 @@ handler in `electron/renderer/app.js` `setConfig`). Line numbers were taken at t
      `model-overflow` on `feat/sdk-probe-model-overflow`). Use `rpc.model.switchTo`, not `session.setModel()`, which
      returns nothing. Until then, an in-app dialog could offer "Compact and switch" (/compact, then set again) and
      "Larger window" (the live context switch, then set again), based on the line this fix adds.
+   - **Done on the SDK path by task 4.1** (branch `feat/sdk-model-refused`, 2026-12-04): the model switch dialog
+     ("Compact and switch", "Use the long context window (<n>)" when offered, "Cancel"), through
+     `rpc.model.switchTo` and `compactionDecision`; see design section 4.5 ("A model switch the conversation does not
+     fit") and what is still open in `2026-12-04-sdk-model-switch-dialog-deferred.md`. The ACP path keeps this
+     line until task 3.33 deletes ACP.
 
 ## B. Window and wording
 
