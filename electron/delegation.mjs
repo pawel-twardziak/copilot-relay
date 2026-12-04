@@ -280,4 +280,16 @@ export class PendingRequests {
   dropForParent(parentId) {
     for (const [id, req] of this.#byId) if (req.parentSessionId === parentId) this.#byId.delete(id);
   }
+
+  /** Drops the requests of `ids` that `parentId` made (a cut of its history removed the turns that asked, task 4.3);
+   *  answers the ids dropped. Another parent's request, or one already answered, stays as it is. */
+  dropIds(parentId, ids) {
+    const dropped = [];
+    for (const id of ids) {
+      if (this.#byId.get(id)?.parentSessionId !== parentId) continue;
+      this.#byId.delete(id);
+      dropped.push(id);
+    }
+    return dropped;
+  }
 }

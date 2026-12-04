@@ -18,6 +18,13 @@ function body(start) {
   return main.slice(at, at + end);
 }
 
+/** The text of a SessionView method of app.js, from its first line to the next line that is a lone "  }". */
+function appMethod(start) {
+  const at = appJs.indexOf(start);
+  assert.notEqual(at, -1, `not found: ${start}`);
+  return appJs.slice(at, at + appJs.slice(at).search(/\n  \}\n/));
+}
+
 test("a failed create or open takes the session out of `open` itself: an SDK close() gives no exit", () => {
   const drop = body("function dropFailedStart(");
   assert.match(drop, /open\.get\(sessionId\)/);
@@ -65,7 +72,7 @@ test("a fork, a delete and a count of a session that is not open run on its own 
 test("a truncate of an open SDK session runs on its handle and leaves it open; a cut call that failed closes it, main cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
   // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
-  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);");
+  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);");
   assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return await historyOp(sessionId"));
   assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
   assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
@@ -80,12 +87,35 @@ test("a truncate of an open SDK session runs on its handle and leaves it open; a
 test("a truncate that leaves the SDK session open: the window cuts its view in place, and main's state of its turns follows the cut (4.3)", () => {
   const open = body("async function truncateOpen(");
   // in place only while the entry is still the one cut and its handle is open; the window gets the rows after the cut
-  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+if \(inPlace\) followCut\(sessionId, entry\);\n\s+return \{ removedUserMessages, inPlace, plan \};/);
+  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+if \(inPlace\) followCut\(sessionId, entry, requests\);\n\s+return \{ removedUserMessages, inPlace, plan \};/);
   const follow = body("function followCut(");
   // as a reopen starts it: the meter reads the cut file (forget first, or the last turn's live figures stay), the
   // keeper waits for the next turn, the reply fallback's chain is over
   for (const call of ["entry.contextUsed = undefined;", "entry.chain.start();", "keeper.activity(sessionId);"]) assert.ok(follow.includes(call), call);
   assert.ok(follow.indexOf("usage.forget(sessionId);") !== -1 && follow.indexOf("usage.forget(sessionId);") < follow.indexOf("usage.refresh(sessionId);"), "forget, then refresh");
+});
+
+test("a cut in place drops the delegation requests whose cards the window cuts with their turns, as a reload dropped them (4.3)", () => {
+  // the window names them (preload passes them on); main keeps only strings, and drops them once the cut stands
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /truncateSession: \(sessionId, target, opts\) => call\("sessions:truncate", sessionId, target, opts\)/);
+  const cut = body('handle("sessions:truncate"');
+  assert.match(cut, /^handle\("sessions:truncate", async \(sessionId, target, opts\) => \{/);
+  assert.match(cut, /const requests = Array\.isArray\(opts\?\.requests\) \? opts\.requests\.filter\(\(id\) => typeof id === "string"\)/);
+  assert.ok(cut.includes("return truncateOpen(sessionId, entry, target, requests);"));
+  assert.match(body("async function truncateOpen("), /^async function truncateOpen\(sessionId, entry, target, requests = \[\]\)/);
+  const follow = body("function followCut(");
+  assert.match(follow, /^function followCut\(sessionId, entry, requests = \[\]\)/);
+  assert.ok(follow.includes("pendingRequests.dropIds(sessionId, requests);"), "dropped");
+  // the window: both flows name the requests of the span; the span takes a delegation card along, and the cut ends it
+  for (const flow of [appMethod("  async deleteFrom("), appMethod("  async sendEdit(")]) {
+    assert.ok(flow.includes("await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });"));
+  }
+  assert.ok(appMethod("  cutSpan(").includes('.filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");'), "only a delegation card of the cut turns goes");
+  assert.ok(appMethod("  cutRequests(").includes('.filter((el) => el._pending?.kind === "create" && this.openCards.has(el)).map((el) => el._pending.id);'));
+  const inPlace = appMethod("  cutInPlace(");
+  assert.match(inPlace, /if \(this\.openCards\.has\(el\)\) \{\n\s+this\.closeCard\(el\);\n\s+dropped\.push\(el\._pending\?\.name \?\? ""\);\n\s+\}/);
+  assert.ok(inPlace.includes('for (const name of dropped) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);'));
 });
 
 test("a truncate an SDK session refused or failed before its cut answers { refused }: the session is open and untouched, the window keeps its view", () => {
@@ -96,11 +126,7 @@ test("a truncate an SDK session refused or failed before its cut answers { refus
 });
 
 test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (ACP, a view that does not match, a failed cut)", () => {
-  const method = (start) => {
-    const at = appJs.indexOf(start);
-    assert.notEqual(at, -1, `not found: ${start}`);
-    return appJs.slice(at, at + appJs.slice(at).search(/\n  \}\n/));
-  };
+  const method = appMethod;
   for (const [name, flow, error] of [["deleteFrom", method("  async deleteFrom("), "Could not delete"], ["sendEdit", method("  async sendEdit("), "Could not replace the message"]]) {
     // what the cut removes is taken before the history is cut: what arrives meanwhile stays
     assert.ok(flow.indexOf("const span = this.cutSpan(") !== -1 && flow.indexOf("const span = this.cutSpan(") < flow.indexOf("await api.truncateSession("), name);
@@ -137,7 +163,23 @@ test("the window cuts its view in place after an SDK truncate, and reloads it ot
     assert.ok(cut.includes(call), call);
   }
   assert.ok(cut.indexOf("const top = this.log.scrollTop;") < cut.indexOf("el.remove()"), "the position is read before anything leaves");
-  assert.match(method("  cutSpan("), /\.filter\(\(el\) => !this\.openCards\.has\(el\)\)/, "a card still waiting for an answer stays");
+  assert.match(method("  cutSpan("), /\.filter\(\(el\) => !this\.openCards\.has\(el\) \|\|/, "a card still waiting for an answer stays");
+});
+
+test("cutInPlace: what tracks the removed elements follows them; cutSpan: a plan block of the span takes no update (4.3)", () => {
+  const cut = appMethod("  cutInPlace(");
+  // a date line goes with the last message of its day: walked from the end, it stays only before a timed element
+  assert.match(cut, /for \(const el of \[\.\.\.this\.log\.children\]\.reverse\(\)\) \{\n\s+if \(el\.classList\.contains\("day-sep"\)\) \{\n\s+if \(!timedAfter\) el\.remove\(\);\n\s+\} else if \(el\._time != null\) timedAfter = true;\n\s+\}/);
+  // the tools of a removed group or a removed element, and the removed groups, leave the maps (activity.forget gets them)
+  assert.match(cut, /for \(const \[id, t\] of this\.tools\) \{\n\s+if \(!groups\.has\(t\.group\) && !removed\.has\(t\.el\)\) continue;\n\s+this\.tools\.delete\(id\);\n\s+goneTools\.push\(id\);\n\s+\}/);
+  assert.match(cut, /for \(const \[id, g\] of this\.groupEls\) \{\n\s+if \(!groups\.has\(g\)\) continue;\n\s+this\.groupEls\.delete\(id\);\n\s+goneGroups\.push\(id\);\n\s+\}/);
+  // a recalled message that was cut: the box gets back what was typed before it was recalled
+  assert.match(cut, /if \(this\.recallEl && removed\.has\(this\.recallEl\)\) \{\n(\s+\/\/.*\n)*\s+this\.setRecalled\(null\);\n\s+this\.input\.value = this\.draft;\n\s+this\.draft = "";\n\s+this\.autosize\(\);\n\s+\}/);
+  assert.ok(cut.includes("if (this.planEl && !this.planEl.isConnected) this.planEl = null;"));
+  // the sidebar's last activity is the cut history's
+  assert.match(cut, /\n\s+scheduleRefresh\(\);[^\n]*$/, "the last step");
+  // a plan update during the cut must not go into a block the cut removes
+  assert.ok(appMethod("  cutSpan(").includes("if (span.includes(this.planEl)) this.planEl = null;"));
 });
 
 test("a fork is named after the title the window shows, and gets the source's folder", () => {

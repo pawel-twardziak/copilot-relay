@@ -171,6 +171,17 @@ test("PendingRequests reports its size and can be emptied", () => {
   assert.equal(p.take("a"), undefined);
 });
 
+test("PendingRequests.dropIds drops the parent's requests named (a cut removed the turns that asked), and nothing else", () => {
+  const p = new PendingRequests();
+  for (const [requestId, parentSessionId] of [["a", "x"], ["b", "x"], ["c", "x"], ["d", "y"]]) p.add({ requestId, parentSessionId });
+  p.take("b"); // answered meanwhile
+  assert.deepEqual(p.dropIds("x", ["a", "b", "d", "zz"]), ["a"]);
+  assert.equal(p.has("a"), false);
+  assert.equal(p.has("c"), true, "a request of a turn kept stays");
+  assert.equal(p.has("d"), true, "another parent's request stays");
+  assert.deepEqual(p.dropIds("x", []), []);
+});
+
 test("PendingRequests tells whether a parent has a request waiting", () => {
   const p = new PendingRequests();
   p.add({ requestId: "a", parentSessionId: "x" });

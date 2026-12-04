@@ -1594,14 +1594,16 @@ handle("sessions:fork", async (sessionId, target) => {
 // cut the history. ACP: the session is closed first and the renderer reopens it via sessions:open. SDK: the open
 // session cuts its own history and stays open, and the renderer cuts its view in place (`inPlace`, task 4.3); a
 // refusal or a failure before the cut leaves it open and untouched ({ refused }, as sessions:delete answers), so the
-// window keeps its view
-handle("sessions:truncate", async (sessionId, target) => {
+// window keeps its view. `requests`: the delegation requests whose cards are in the part of the view the cut removes;
+// a cut in place drops them (ACP's close drops every request of the session)
+handle("sessions:truncate", async (sessionId, target, opts) => {
   target = cutTarget(target);
+  const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];
   try {
     await refuseWhilePrompting(sessionId);
     return await historyOp(sessionId, async () => {
       const entry = open.get(sessionId);
-      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
+      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);
       // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
       if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
       await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
@@ -1622,12 +1624,12 @@ handle("sessions:truncate", async (sessionId, target) => {
  *  its turns follows the cut (followCut) and the renderer cuts its view in place (`inPlace`). A cut call that failed
  *  closed the handle (the history may be cut or not): main cleans up as for any close, and the renderer reloads the
  *  view via sessions:open, which shows what is stored. A handle still open threw before it cut. */
-async function truncateOpen(sessionId, entry, target) {
+async function truncateOpen(sessionId, entry, target, requests = []) {
   try {
     const { removedUserMessages, plan = null } = await entry.handle.truncate(target);
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
     const inPlace = open.get(sessionId) === entry && !entry.handle.exited;
-    if (inPlace) followCut(sessionId, entry);
+    if (inPlace) followCut(sessionId, entry, requests);
     return { removedUserMessages, inPlace, plan };
   } finally {
     if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
@@ -1637,13 +1639,17 @@ async function truncateOpen(sessionId, entry, target) {
 /** What main keeps of an open session's turns after a cut that left it open, as a reopen would start it: the meter
  *  reads the cut history from the file again (forget drops the last turn's live figures), the keeper's minimum
  *  context waits for the next turn's figures, the keeper's pause ends until the next turn (it was planned on the cache
- *  of the history before the cut), and the reply fallback's chain is over (its reply may be gone with the cut). */
-function followCut(sessionId, entry) {
+ *  of the history before the cut), and the reply fallback's chain is over (its reply may be gone with the cut). The
+ *  delegation requests of the cut turns are dropped, as a reload dropped them: the model no longer knows it asked, and
+ *  an approval would tell it the outcome of a request it forgot. Reopen and link cards stay: the broker holds those
+ *  requests and asks them again at every registration, so they came back after a reload too. */
+function followCut(sessionId, entry, requests = []) {
   entry.contextUsed = undefined;
   entry.chain.start();
   usage.forget(sessionId);
   usage.refresh(sessionId);
   keeper.activity(sessionId);
+  pendingRequests.dropIds(sessionId, requests); // historyOp re-plans the keeper: an open card kept it from acting
 }
 
 /** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than

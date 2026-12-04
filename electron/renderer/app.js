@@ -1289,7 +1289,7 @@ class SessionView {
     let failure = null;
     let res = null;
     try {
-      res = await api.truncateSession(sessionId, target); // ACP: main closes the session first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes the session first
     } catch (e) {
       failure = e;
       // it may have failed before or after main closed the session: close it for sure, the reopen replays it
@@ -1316,15 +1316,22 @@ class SessionView {
   }
 
   /** The log's elements a cut at `target` removes (ViewCut.cutStart), taken before the history is cut: what arrives
-   *  meanwhile stays, and so do the cards still waiting for an answer (main still waits for them). null when the view
-   *  has no such message: it is then reloaded after the cut. */
+   *  meanwhile stays, and so do the cards still waiting for an answer that main still waits for (permission, reopen and
+   *  link: the broker asks those again whatever the history holds). A delegation request's card goes with its turn:
+   *  main drops the request with the cut (cutRequests). null when the view has no such message: it is then reloaded
+   *  after the cut. */
   cutSpan(target) {
     const children = [...this.log.children];
     const from = ViewCut.cutStart(children.map((el) => ({ kind: el._kind, turn: el._turn })), target);
     if (from === -1) return null;
-    const span = children.slice(from).filter((el) => !this.openCards.has(el));
+    const span = children.slice(from).filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");
     if (span.includes(this.planEl)) this.planEl = null; // a plan shown meanwhile goes into a block of its own
     return span;
+  }
+
+  /** The delegation requests whose cards are in `span` (cutSpan) and still open: a cut in place drops them in main. */
+  cutRequests(span) {
+    return (span ?? []).filter((el) => el._pending?.kind === "create" && this.openCards.has(el)).map((el) => el._pending.id);
   }
 
   /**
@@ -1338,11 +1345,16 @@ class SessionView {
     const top = this.log.scrollTop;
     const removed = new Set(span.filter((el) => el.parentNode === this.log));
     const groups = new Set([...removed].filter((el) => el._info));
+    const dropped = []; // the names of the delegation requests main dropped with the cut (cutRequests)
     for (const el of removed) {
+      if (this.openCards.has(el)) {
+        this.closeCard(el);
+        dropped.push(el._pending?.name ?? "");
+      }
       if (groups.has(el)) this.removeGroup(el); // and its entry in the panel
       else el.remove();
     }
-    // a date line goes with the first message of its day
+    // a date line goes when the cut took every message of its day (none with a time follows it)
     let timedAfter = false;
     for (const el of [...this.log.children].reverse()) {
       if (el.classList.contains("day-sep")) {
@@ -1386,6 +1398,7 @@ class SessionView {
     this.forwards = [];
     this.renderForwards();
     this.refreshBg();
+    for (const name of dropped) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
     this.log.scrollTop = top; // where it was, or the end of a log that is shorter now
     const shown = kept.findLast((el) => el.classList.contains("plan"))?._entries ?? null;
     if (ViewCut.showPlan(shown, plan)) this.plan(plan);
@@ -3117,7 +3130,7 @@ class SessionView {
     let failure = null;
     let res = null;
     try {
-      res = await api.truncateSession(sessionId, target); // ACP: main closes it first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes it first
     } catch (e) {
       failure = e;
       await api.closeSession(sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
