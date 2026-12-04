@@ -230,6 +230,18 @@ describe("slash commands, injected messages, keep-alives, bookkeeping (hand-writ
     assert.equal(cutIndex(events, { ordinal: 2, text: "one two   three", where: "beforeUser" }), 1);
     assert.equal(cutIndex(events, { ordinal: 1, text: "  two\n\tthree ", where: "beforeUser" }), 1);
   });
+
+  test("the bubble's text matches a message with the relay's [from …] and folder lines, also at a wrong ordinal", () => {
+    // the window's bubble shows the message without the relay's lines; when the message at the ordinal does not
+    // match, the only message that does is taken (the case history.test had for the ACP path's cutIndex)
+    const relayed = '[from tester]\n[folder "/a b"]\nhello';
+    const events = [ev("session.start"), ev("user.message", { content: "first" }), ev("assistant.message", { content: "a" }), ev("user.message", { content: relayed }), ev("assistant.message", { content: "b" })];
+    assert.equal(cutIndex(events, { ordinal: 2, text: "hello", where: "beforeUser" }), 3);
+    assert.equal(cutIndex(events, { ordinal: 7, text: "hello", where: "beforeUser" }), 3, "an ordinal past the end");
+    assert.equal(cutIndex(events, { ordinal: 1, text: "hello", where: "beforeUser" }), 3, "the ordinal's message does not match");
+    const twice = [...events, ev("user.message", { content: relayed })];
+    assert.throws(() => cutIndex(twice, { ordinal: 7, text: "hello", where: "beforeUser" }), new RegExp(NOT_FOUND), "two matches: none is guessed");
+  });
 });
 
 describe("the ACP path's guards", () => {

@@ -422,6 +422,40 @@ test("quitting: the handles are closed first, the runtimes stop after the backen
   assert.match(kill, /\(runtimeStopping = Promise\.all\(\[runtimeStopping, backendStopped\.then\(\(\) => runtime\.stopAll\(\)\)\]\)\.catch\(\(\) => \{\}\)\)/, "the runtimes' stop waits for the backend's, and will-quit for both");
   assert.match(kill, /const backendStopped = Promise\.resolve\(\)\n\s+\.then\(\(\) => backend\.stopAll\(\)\)\n\s+\.catch\(\(\) => \{\}\);/, "a backend stop that throws or rejects still stops the runtimes");
   assert.equal((kill.match(/runtime\.stopAll\(\)/g) ?? []).length, 1);
+  // pending from the call until the last stop settles (a second killAll adds its stop to the pending one)
+  assert.match(kill, /^function killAll\(\) \{\n\s+runtimeStopPending = true;\n/);
+  assert.match(kill, /stopping\.then\(\(\) => \{\n\s+if \(runtimeStopping === stopping\) runtimeStopPending = false;\n\s+\}\);/);
+  // will-quit holds the quit back once while that stop is pending, and quits again when it has settled: without the
+  // wait a session without a turn would not be deleted on its runtime, and a runtime's CLI would be left running
+  const at = main.indexOf('app.on("will-quit", (e) => {');
+  assert.notEqual(at, -1, "will-quit");
+  const quit = main.slice(at, main.indexOf("\n  });", at));
+  assert.match(quit, /\{\n\s+if \(runtimesAwaited \|\| !runtimeStopPending\) return;\n\s+runtimesAwaited = true;\n\s+e\.preventDefault\(\);\n\s+runtimeStopping\.then\(\(\) => app\.quit\(\)\);$/);
+  assert.match(main, /\n {2}let runtimesAwaited = false;\n {2}app\.on\("will-quit", /);
+  // and killAll runs before it: in before-quit, once the user confirmed leaving the delegated children
+  const before = main.slice(main.indexOf('app.on("before-quit", (e) => {'));
+  assert.match(before, /^app\.on\("before-quit", \(e\) => \{\n\s+if \(confirmLeavingChildren\(\)\) \{\n\s+killAll\(\);/);
+});
+
+test("a restart for a new context window or setup is refused while the session is busy, deleted, opening or cut", () => {
+  // restartGuards: the refusal switchTier and saveSetup ask before they close the session. A restart during a delete
+  // would close the session and open it again under the delete
+  const guards = body("function restartGuards(");
+  const refusal = guards.slice(guards.indexOf("const refusal = () => {"), guards.indexOf("const close = async () => {"));
+  for (const line of [
+    'if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";',
+    'if (deleting.has(sessionId)) return "This session is being deleted.";',
+    'if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";',
+    'if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";',
+  ]) {
+    assert.ok(refusal.includes(line), line);
+  }
+  // the close is marked in historyBusy, so a delete or a cut of the session is refused meanwhile
+  assert.match(guards, /historyBusy\.add\(sessionId\);\n\s+try \{\n\s+await closeEntry\(sessionId\);\n\s+\} finally \{\n\s+historyBusy\.delete\(sessionId\);/);
+  assert.match(body('handle("sessions:delete"'), /if \(historyBusy\.has\(sessionId\)\) return \{ refused: /);
+  // both restarts ask it
+  assert.match(body('handle("sessions:setContextTier"'), /switchTier\(\{ sessionId, value, tiers, \.\.\.restartGuards\(sessionId\), live: liveTierSwitch\(sessionId, value\) \}\)/);
+  assert.match(body('handle("sessions:setPrompt"'), /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), /);
 });
 
 test("a delegated child discarded before its task prompt is deleted once its handle is closed, only without a turn, bounded and logged (design 4.6)", () => {
