@@ -75,8 +75,12 @@ function sessionOption(approval) {
 
 /** "Allow git, curl, sh this session" for a shell approval's identifiers (each once, in order); "Allow these commands
  *  this session" when there are none to name, too many, or they are too long together. */
+// what a button must not show of an identifier: C0 and C1 controls, the bidi embeddings, overrides and isolates
+// (U+202A-202E, U+2066-2069; they could make a name read as another), and the zero-width characters
+const UNSHOWN = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b-\u200f\u2060\ufeff]/g;
+
 function commandsName(ids) {
-  const named = [...new Set((Array.isArray(ids) ? ids : []).map((id) => text(id).trim()).filter(Boolean))];
+  const named = [...new Set((Array.isArray(ids) ? ids : []).map((id) => text(id).replace(UNSHOWN, "").trim()).filter(Boolean))];
   const list = named.join(", ");
   if (!named.length || named.length > NAMED_COMMANDS_MAX || list.length > NAMED_COMMANDS_CHARS) return "Allow these commands this session";
   return `Allow ${list} this session`;

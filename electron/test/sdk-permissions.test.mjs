@@ -67,6 +67,8 @@ describe("the card's options and their decisions", () => {
     assert.equal(shell(["a", "b", "c", "d", "e", "f"]).name, "Allow these commands this session");
     assert.equal(shell(["x".repeat(70)]).name, "Allow these commands this session");
     assert.equal(shell(["  ", "git"]).name, "Allow git this session");
+    // controls, bidi overrides and isolates, zero-width characters are not shown
+    assert.equal(shell(["g\u202eit", "cu\u200brl", "s\u0007h\u009b", "\u2066rm\u2069", "\ufeff\u200f"]).name, "Allow git, curl, sh, rm this session");
     assert.equal(shell([]).name, undefined, "no identifiers: no session option at all");
   });
 
