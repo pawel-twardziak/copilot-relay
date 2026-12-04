@@ -167,6 +167,7 @@ sketch in section 4 of the master plan.
 | `truncate(target)` | `{ removedUserMessages, reopen }` | section 7 |
 | `close()` | promise | prompts in flight reject, as they do today when the session's process is killed; a session before its first turn is deleted after the disconnect (section 4.6); never rejects |
 | `exited` | boolean | |
+| `hadTurn` | boolean | SDK handle only: the session had a turn as far as the handle knows (section 4.6); main deletes a delegated child it discards only when this is `false` |
 
 `capabilities` is a getter, because two of its fields follow the session's state:
 
@@ -787,11 +788,15 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     of an earlier run (one whose delete did not land) cannot be opened.
   - **A delegated child discarded before its task.** main's `createChild` names a child at its create, so Copilot
     stores it. A child it discards before the task prompt (the card's agent or model refused, the relay not
-    registered in time, a setup error) has had no turn, so main deletes it after closing it, folder included
-    (owner's decision of 2026-12-04): `closeEntry(id, { wait: true })` (an ACP process is gone first; one that
-    lingers keeps its session), then `backend.delete(id, { command })` on the child's own command's runtime,
-    within 10 s; a failure or no answer is logged, never thrown. Main's own rows of the child stay, as at any
-    close.
+    registered in time, a setup error) normally has had no turn, so main deletes it after closing it, folder
+    included (owner's decision of 2026-12-04): `closeEntry(id, { wait: true })` (an ACP process is gone first; one
+    that lingers keeps its session), then `backend.delete(id, { command })` on the child's own command's runtime,
+    within 10 s; a failure or no answer is logged, never thrown. Only when the handle's `hadTurn` is `false`, read
+    after the close: the user may have typed into the child's view during the relay registration wait, and that
+    work stays. `hadTurn` (SDK handle only) is the facts of the stored rule without the name at the create: a root
+    `user.message`, a `send()` answered, under way or not answered (maybe stored), a resume. ACP's handle has no
+    such field, so an ACP child is never deleted here (kept, as before). Main's own rows of the child stay, as at
+    any close.
   - Main keeps its own stores at a turnless close (tier, prompt, command, records): the reopen reads them, and
     none of them shows a session by itself (the sidebar lists Copilot's sessions and the open views). A turnless
     session that is closed and not opened again leaves its rows until main's own clean-up (backlog).

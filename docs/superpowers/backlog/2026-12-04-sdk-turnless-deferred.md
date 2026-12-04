@@ -14,15 +14,19 @@ review (this file's state):
   a first `send()` the runtime took while the connection dropped, or one Stop gave up on before its late
   `user.message`; the create with its id would then have replaced that history. `recreate()` now reads
   `client.rpc.sessions.readPersistedEvents({ sessionId, max: 1 })` on the open's lease, within the open's bound
-  (`storedNow`, sdk-backend.mjs ~1153): an answer means stored (the id is forgotten, the session resumed); the
-  measured words for that id (`NO_JOURNAL_TEXT` ~1146) create it; any other failure fails the open ("Copilot did not
+  (`storedNow`, sdk-backend.mjs ~1163): an answer means stored (the id is forgotten, the session resumed); the
+  measured words for that id (`NO_JOURNAL_TEXT` ~1156) create it; any other failure fails the open ("Copilot did not
   say whether it has kept this session, so it was not opened: ..."), creates nothing and keeps the id.
 - **Maybe stored.** A `send()` that went out and was not answered (given up on, or failed) sets `#maybeStored`
-  (`#link` ~549, ~561): the close neither deletes nor remembers the session, an end of the runtime does not remember
-  it, its next open is a resume (`#turnless()` ~1076).
+  (`#link` ~559, ~571): the close neither deletes nor remembers the session, an end of the runtime does not remember
+  it, its next open is a resume (`#turnless()` ~1086).
 - **Delegated children** (owner's decision 1): main's `createChild` discard path (main.mjs ~1228) closes the child
   until its process is gone, then deletes it through `deleteDiscarded` (~1197: `backend.delete(id, { command })`,
-  10 s, logged, never thrown).
+  10 s, logged, never thrown), only when the SDK handle's `hadTurn` (sdk-backend.mjs ~274) is `false` after the
+  close (~1240): a child the user typed into during the registration wait keeps that work. `hadTurn` is the facts
+  of the stored rule without the name at the create (a root `user.message`, a `send()` answered, under way or maybe
+  stored, a resume). ACP's handle has no `hadTurn`, so an ACP child is never deleted there (kept, as before).
+  Seeded: 10 of 10 faults in the getter and the condition caught.
 - The double answers the measured words also for a deleted session and an id it never had; the hand-made fake
   (`sdk-backend-orders.test.mjs`) answers them for a session before its first turn and a deleted one.
 - Seeded faults of the fix round: 20 of 20 caught (a script in the session's scratchpad, not kept: the check
@@ -36,17 +40,17 @@ review (this file's state):
 
 What the branch does, in short:
 - `electron/backend/sdk-backend.mjs`, `SdkSession`: `#stored` (stored when opened by a resume, created with a name,
-  from the first root `user.message` ~225, from a `send()` the runtime answered, or while a `send()` is under way),
+  from the first root `user.message` ~227, from a `send()` the runtime answered, or while a `send()` is under way),
   `#maybeStored` (above), `#carry` (the name `rename()` set, the selects `setConfigOption()` set and Copilot
-  applied, in the order of their last change), `close()` (~1060: disconnect, then `shared.dropTurnless` ~1244 on
-  the same lease within `closeWaitMs`, logged, never thrown, then the release), `#ended` (~1098: a turnless end is
-  remembered, nothing deleted), `_quit()` (~1109: a turnless handle is closed as by `close()`), `#setCarried()`
-  (~407: the recreated handle's `start()` sets the selects again, then the name by `name.set`).
-- The backend: `shared.turnless` (id -> carry and the close's delete), `recreate()` (~1347), `resume()` (~1383),
-  `openSession` (~1460: a remembered id goes to the recreate, any other is resumed), `delete()` (~1501: forgets the
-  id), `stopAll()` (~1519: waits for the turnless closes within `closeWaitMs` before the runtimes stop),
-  `createSession` (~1445: a named create is stored).
-- `electron/main.mjs`, `killAll()` (~2277): the handles are closed first, the runtimes stop after
+  applied, in the order of their last change), `close()` (~1070: disconnect, then `shared.dropTurnless` ~1254 on
+  the same lease within `closeWaitMs`, logged, never thrown, then the release), `#ended` (~1108: a turnless end is
+  remembered, nothing deleted), `_quit()` (~1119: a turnless handle is closed as by `close()`), `#setCarried()`
+  (~417: the recreated handle's `start()` sets the selects again, then the name by `name.set`).
+- The backend: `shared.turnless` (id -> carry and the close's delete), `recreate()` (~1357), `resume()` (~1393),
+  `openSession` (~1470: a remembered id goes to the recreate, any other is resumed), `delete()` (~1511: forgets the
+  id), `stopAll()` (~1529: waits for the turnless closes within `closeWaitMs` before the runtimes stop),
+  `createSession` (~1455: a named create is stored).
+- `electron/main.mjs`, `killAll()` (~2280): the handles are closed first, the runtimes stop after
   `backend.stopAll()`; `will-quit` waits for both as before. `createChild`'s discard (above). No other change in
   main: its stores stay at a turnless close, because the reopen reads them.
 - The double (`fixtures/sdk/scripted-runtime.mjs`) learned the measured behaviour (header of the file).
@@ -75,7 +79,7 @@ stored; a session named at its create answers after its disconnect (`session.sta
 ## A. Worth doing first
 
 1. **A session without a turn of an earlier run cannot be opened.**
-   - Where: `sdk-backend.mjs`, `openSession` (~1460): the memory of turnless closes (`shared.turnless`) lives for one
+   - Where: `sdk-backend.mjs`, `openSession` (~1470): the memory of turnless closes (`shared.turnless`) lives for one
      run. A session whose delete did not land (a delete that failed or took longer than `closeWaitMs` at the close
      or at quit, an app that was killed or crashed, a runtime that ended) keeps its folder, is not listed, and an
      open of it is a resume, which Copilot refuses with its raw words (live-smoke B1).
@@ -87,7 +91,7 @@ stored; a session named at its create answers after its disconnect (`session.sta
      closed before its first prompt; Copilot did not keep it."). Owner's choice. Either needs a test on the double.
 
 2. **A maybe-stored session that Copilot did not store fails at its open (the old A1 behaviour, for a rare case).**
-   - Where: `#link` (~549, ~561), `#turnless()` (~1076). A first `send()` that Stop gave up on, or that failed
+   - Where: `#link` (~559, ~571), `#turnless()` (~1086). A first `send()` that Stop gave up on, or that failed
      (a lost connection included), makes the session maybe stored: its close keeps it, nothing remembers it, its
      next open is a resume.
    - Analysis: when the runtime never took that message, Copilot has nothing of the session, and the resume fails
@@ -110,7 +114,7 @@ stored; a session named at its create answers after its disconnect (`session.sta
      Needs a look at which main paths close for good.
 
 4. **What stores a session is partly a guess.**
-   - Where: `SdkSession` `_event` (~225), `#link` (~532), `#turnless()` (~1076).
+   - Where: `SdkSession` `_event` (~227), `#link` (~542), `#turnless()` (~1086).
    - Measured: a root `user.message` (a turn) stores it; a name at create stores it at the disconnect; `name.set`
      does not (the live test's rename, then the refused open of earlier runs).
    - Not measured: a slash command that is not an `agent-prompt` (`/usage`, `/compact` on a new session), other
@@ -126,7 +130,7 @@ stored; a session named at its create answers after its disconnect (`session.sta
      switch, an agent select, then list, resume.
 
 5. **The carried selects are verified live only for the mode.**
-   - Where: `#setCarried()` (~407) and `setConfigOption` (the carry after an applied set).
+   - Where: `#setCarried()` (~417) and `setConfigOption` (the carry after an applied set).
    - The live test carries the mode and the name (the brief: no model, effort or permission set). The model, effort,
      agent and permissions are set again through the same `setConfigOption` path, tested on the double and the fake
      only. An effort is refused while the model is not known (section 6), so it is carried only after a model the
@@ -149,40 +153,44 @@ stored; a session named at its create answers after its disconnect (`session.sta
    stays; nothing tells the user. Left so because the recreate goes over it in the same run; for a later run see A1.
    The same for a discarded child (`[delegation] could not delete the discarded session ...`).
 4. **A close's delete that hangs makes the next open fail with the start-timeout text** ("Copilot did not answer
-   within 60 seconds."), which does not say that the delete is what did not answer (`recreate` ~1347, C2).
+   within 60 seconds."), which does not say that the delete is what did not answer (`recreate` ~1357, C2).
    Proposal: a text of its own ("Copilot did not finish deleting this session's empty copy; try again.").
 
 ## C. Small behaviour
 
-1. **Quit can take up to `closeWaitMs` (2 s) longer** when a turnless delete does not answer (`stopAll` ~1519). With
+1. **Quit can take up to `closeWaitMs` (2 s) longer** when a turnless delete does not answer (`stopAll` ~1529). With
    several turnless sessions the deletes run side by side under one bound. After it the runtimes are stopped and a
    delete still under way may not land (A1).
 2. **The recreate waits for the close's delete** within the start timeout (60 s): an open right after a close whose
    delete hangs waits that long and then fails, with the id still remembered (wording: B4). Not seen live (deletes
    took 6 to 35 ms).
 3. **A turnless `close()` can take up to 2 x `closeWaitMs` (4 s)**: the disconnect's bound, then the delete's
-   (`close()` ~1060, `dropTurnless` ~1244). `sessions:close`, the tier restart and the prompt-change restart await
-   it (C1 covers only quit). `stopAll` (~1521) waits only `closeWaitMs` from its own start, so a slow disconnect
+   (`close()` ~1070, `dropTurnless` ~1254). `sessions:close`, the tier restart and the prompt-change restart await
+   it (C1 covers only quit). `stopAll` (~1531) waits only `closeWaitMs` from its own start, so a slow disconnect
    followed by the delete can be cut by `runtime.stopAll()`: the session's folder stays (harmless; A1 for its open).
-4. **The id is remembered only after the disconnect** (`dropTurnless` ~1254 runs after the disconnect's bound): an
+4. **The id is remembered only after the disconnect** (`dropTurnless` ~1264 runs after the disconnect's bound): an
    open of the id in that window takes the resume path and fails "Session not found". Main awaits the close on every
    restart path, so it cannot happen today. Proposal: remember the id, with a pending delete, before the
    disconnect; the recreate already waits for that delete.
 5. **A discarded delegated child** (`createChild` ~1228): the discard now waits for the close until the child's
    process is gone (ACP: at most about 8 s; SDK: the disconnect's bound, 2 s: a named child is stored, so its close
    deletes nothing) and for the delete (at most 10 s, then it goes on in the background) before the card gets its
-   answer. A child whose ACP process lingers is not deleted (its close throws; the delete would race the process). A
-   user who typed into the child's view during the relay registration wait (at most 10 s after `delegation:created`)
-   gave it a turn; the discard deletes it with that turn (before this round it was closed and kept). Rare; not
-   tested. Proposal if it matters: skip the delete when main saw a prompt of the child (a flag set by
-   `beginPrompt`).
+   answer. A child the user typed into during the relay registration wait (at most 10 s after `delegation:created`)
+   has a turn and is kept: the delete runs only when the handle's `hadTurn` is `false` after the close (a send the
+   close cut off counts, as maybe stored). Such a kept child is closed all the same, as before this branch, and its
+   parent is told it was not created. Limits: `hadTurn` knows only what this handle saw (a turn another client ran
+   on the child before any event reached it would not count; the child is minutes old at most, so not looked at);
+   a slash command without a `user.message` is no turn here either (A4). An ACP child is never deleted (no
+   `hadTurn` on its handle; C8). The main side is checked from main's text only (no Electron run).
 6. **Two opens of the same remembered id at once:** the first claims the id, the second goes to the resume and fails
    as before. Main's map of open sessions and its "already open" answer make this unlikely; not tested.
 7. **`delete()` forgets the id before the runtime answers**, so a delete that fails for a lost connection still
    leaves the id forgotten: a later open is a resume that fails.
 8. **The ACP path is unchanged**, but main's `killAll()` order changed for both builds: the shared runtime (the quota
    query's CLI) now stops after `backend.stopAll()`; for ACP that call settles at once. ACP's discarded child is
-   deleted too (ACP's `delete` removes its folder and its rows of `session-store.db`).
+   closed until its process is gone (`closeEntry(id, { wait: true })`, at most about 8 s) and kept: its handle has no
+   `hadTurn`, and the conservative choice was to skip ACP's delete altogether rather than track prompts in main. The
+   ACP backend goes with task 3.33.
 9. **The broker's own sessions** (`src/sdk-agent.mjs`) keep the old behaviour: a session closed before its first
    turn keeps its folder. They do not use this backend; changing them was out of scope.
 
