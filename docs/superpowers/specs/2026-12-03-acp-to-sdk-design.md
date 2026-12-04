@@ -166,7 +166,8 @@ sketch in section 4 of the master plan.
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
 | `answerQuestion(reqId, answer)` | boolean | SDK handle only: `answer` is `{ answer, wasFreeform }`, or `null` to cancel; false when the question is not open or the answer is none it takes (section 5.1) |
-| `setConfigOption(id, value)` | `configOptions` or `null` | |
+| `setConfigOption(id, value, { confirm }?)` | `configOptions` or `null`; with `confirm` on the SDK handle also `{ configOptions, confirm }` | `confirm`: the caller can show a model switch's question (the window, task 4.1, section 4.5); `confirm` in the answer is that question, `{ id, modelId, name, currentTokens, targetLimit, longContextLimit }`; without `confirm` such a switch is answered "cancel" and refused with the reason |
+| `confirmModelSwitch(confirmId, decision)` | `{ applied, compacted?, deferred?, tierKept? }`, `{ cancelled }`, `{ refused }`, `{ confirm }` (asked again) or `{ stopped }`, each with `configOptions`; `null` when the question is not open | SDK handle only: `decision` is `"compact"`, `"long_context"` (only when offered) or `"cancel"` (section 4.5, task 4.1) |
 | `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | the SDK handle never answers `reopen` (section 4.5, task 4.2) |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
@@ -186,7 +187,9 @@ sketch in section 4 of the master plan.
   only without it.
 - `nativeHistory`: fork, truncate and delete are calls of the backend that need no closed session and no wait
   for a process (main skips `closeAndWait` and the `lingering` refusals).
-- `modelConfirmation`: a model switch can answer "confirmation required" (the dialog of task 4.1).
+- `modelConfirmation`: a model switch can answer "confirmation required", and the handle shows it as a question
+  (`setConfigOption` with `confirm`, `confirmModelSwitch`; the dialog of task 4.1). True on the SDK handle, false on
+  the ACP one (ACP keeps the old model without a word: the window's "not changed" line).
 - `commands`: `command()` exists.
 - `steering`: `prompt()` takes `{ steer: true }` (section 4.2, task 4.7). The SDK handle's is true; the ACP handle has
   none, and main ignores the window's request there. The SDK backend object also says `steering: true`, which is how
@@ -997,6 +1000,66 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     and is stored, which is a known limit of the rule.
   - A tier that could not be applied (the model has none) gives a `notice` with the reason; the session goes on
     with the tier it has.
+- **A model switch the conversation does not fit** (task 4.1, B13, V10). Measured on the company PC on 2026-11-30
+  (CLI 1.0.117, the probe's `model-overflow`; the report stays on that machine, no fixture in the repo): a
+  `switchTo` to a model whose window is smaller than the conversation (136k tokens into a 128k model) answers
+  `{ status: "confirmation_required", confirmation: { targetModelDisplayName, currentTokens, targetLimit,
+  longContextLimit? } }` and switches nothing **[run]**. It is answered by the same `switchTo` with
+  `compactionDecision`, which takes exactly `"compact"` and `"cancel"` (the values the CLI's own model picker sends)
+  **[run]**: `"compact"` compacted 135k down to 22k tokens, then switched, and the next turn worked; `"cancel"`
+  leaves the model **[run]**. A long context window is no decision: the CLI's picker sends `"cancel"`, then the
+  switch again with `contextTier: "long_context"` and no decision; that path was not run (the target offered no
+  long window). ACP in the same case kept the old model with no error (the silent failure of B13). A resumed copy
+  with no turn since its load switched without asking **[run, FAIL]** (backlog).
+  - **The question.** `setConfigOption("model", …, { confirm: true })` (main passes it for the window's select;
+    `capabilities.modelConfirmation`) answers `{ configOptions, confirm }`: the options as they are (the Model select
+    shows the model that runs) and the question `{ id, modelId, name, currentTokens, targetLimit, longContextLimit
+    }`, kept open by the handle. `longContextLimit` is the offer of the target's long window: the types say Copilot
+    sends it only when that tier fits the conversation and policy permits it; the model list names no tiers, so it
+    is the only source, and one below the conversation's size is no offer. Without `confirm` (the carry to a
+    recreate, a delegated child's sets: nobody to ask; neither has a conversation that could overflow) the question
+    is answered `"cancel"` and the set throws "Copilot did not switch to <name>: the conversation (<n> tokens) is
+    larger than its context window (<n>)." The answer's `modelState`, if any, is not read as a snapshot.
+  - **The answer**, `confirmModelSwitch(id, decision)`, goes through the handle's switches (`#switch`) in the order
+    asked for, from the state the switches before it left (`decisionCall`, sdk-config.mjs): `"cancel"` sends
+    `{ modelId, compactionDecision: "cancel", requireAvailable }`; `"compact"` the switch as a select makes it (the
+    tier, a queued effort) with `compactionDecision: "compact"`; `"long_context"` (only when offered) the `"cancel"`
+    and then the switch with `contextTier: "long_context"` and no decision, asked back to back. Copilot may answer
+    the compaction with a new question (`{ confirm }`: the window shows it again), cancel it (`{ refused }` with its
+    words, else "Copilot cancelled the switch to <name>."), or apply it (`{ applied, compacted: { before, after } }`,
+    the figures of the root `session.compaction_complete` with trigger `model_switch`). An applied answer is carried
+    to a recreate as any select is. A switch or a tier switch asked for while a question is open answers it
+    `"cancel"` first; `close()` answers it `"cancel"` on the connection before the disconnect, without waiting; after
+    the runtime's end there is nobody to answer. A question id that is not open answers `null`. While a question is
+    open (`modelQuestion`, a copy) main counts the session as waiting for the user (`waitsForUser`: the keeper pings
+    and compacts nothing, broker:status counts it working), a cut is refused ("Answer the question about the switch
+    to <name> first."), and a window that opens the session again (it has no live view, so the dialog went with the
+    old one: a reload) gets it answered `"cancel"` (`resumeSession`'s `alreadyOpen`); so does a question whose set
+    comes back after the window started a new page load (`sessions:setConfig` compares main's count of the page
+    loads, `windowLoad`): the new page's open may have come before the question was asked.
+  - **The compaction takes a while and is a model call.** While its switch is unanswered (`#compacting`) the handle
+    is `busy`, a cut, a model, effort or tier switch and a command are refused ("Wait until Copilot finishes
+    compacting the conversation.": a switch would wait in the handle's switches for as long as the compaction takes,
+    and a `/compact` goes out at once, outside the send chain, as a second model call; main's own refusals of a
+    restart, a rename, an MCP reload or a cut say the same, from the handle's `compacting`: `busyText`), and a
+    prompt sent meanwhile (a steered one too) waits in the send chain until Copilot answered the switch: what the
+    runtime does with a message sent during a compaction for a switch was not run. Main counts the call as a prompt (`beginPrompt`, as the keeper's own
+    compaction), so the window and main's refusals see the session working. **Stop** ends the wait at once
+    (`{ stopped }`), not the compaction: an `abort()` does not stop `history.compact` **[run, live turns run 2]**, and
+    nothing says it stops a compaction for a switch either, so the handle does not pretend it does. It stays `busy`,
+    the prompt waits (a Stop cancels a prompt that waited, as any queued one), and the switch's outcome, when it
+    comes, is a `notice` (a question Copilot asks then is answered `"cancel"`, nobody sees it; only that question:
+    one the window asked meanwhile stays open). A close or the
+    runtime's end rejects the wait with the end's words (a connection lost before the exit is seen answers
+    `{ refused }` with its words, as a live tier switch does). The wait settles once.
+  - **The long context window** follows the live tier switch: main stores `long_context` for the session before it
+    asks and puts the old tier back unless the answer is `applied` (`longContextSwitch`, context-tier.mjs), so the
+    Context select follows it; while the switch runs and until a macrotask after, a switch asked after it names the
+    tier the session runs with (`#tierAsked`, as for `setContextTier`). A switch Copilot applied with another tier
+    (`#tierKept`) is applied, with `tierKept` and the notice that says which tier runs: the model is carried, main
+    puts its stored tier back, the window says "Model: <name>.". Otherwise the handle learns the tier (`#knownTier`).
+  - Effort, tier and mode switches answered `confirmation_required` keep their notice "… was not changed: Copilot
+    asks for a confirmation that this window cannot show yet." (never seen; backlog).
 
 ### 4.6 Close, exit, quit (task 3.16)
 
@@ -1459,8 +1522,11 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   the company account's list has `billing.multiplier`. Task 3.12 is done when the header selects equal ACP's there,
   except for the usage label if no source for it exists.
 - **Set results.** `applied` → the rebuilt options. `confirmation_required` → the options unchanged. For the
-  model, today's "not changed" notice (`configNotApplied`) then fires until task 4.1 adds the dialog; that notice
-  knows only the model, so for a mode change that was not applied the handle emits a `notice` itself.
+  model the window asks (task 4.1, section 4.5): main's set passes `confirm`, the handle answers `{ configOptions,
+  confirm }`, and the window shows the model switch dialog ("Compact and switch", "Use the long context window
+  (<n>)" when offered, "Cancel") instead of the "not changed" line (`configNotApplied`), which stays for any other
+  answer that kept the old model (none seen). That line knows only the model, so for an effort, tier
+  or mode change that was not applied the handle emits a `notice` itself.
   A result's `deprecationWarnings` and `persistenceError` are added to the notice. `cancelled` (a model the
   session's catalog does not have **[run]**) → the change is refused with the reason (section 4.5): that notice's
   words about the context size would be wrong for it.
@@ -1669,7 +1735,7 @@ holds before the first turn was not looked at (backlog).
 | V7 | `mode: "immediate"` steers during tool calls; `interruptMainTurn({ flushQueued: true })` gives today's mid-turn behaviour. Section 4.2. | |
 | V8 | The plan is a file, no `session.plan_changed` came; to-dos are rows plus `session.todos_changed`; the exit request exists only with a handler registered. Section 3.4; the card is section 5.2 (task 4.5). | to-do row statuses **[types]**; what an approval does (the mode change, the tool's result) **[types]** |
 | V9 | `rpc.sessions.list` has `name`; `client.listSessions()` drops it. Section 4.1. | speed with hundreds of sessions **[company]** |
-| V10 | Not run: it fills a whole context window. | `model-overflow` with `--overflow`, before task 4.1 |
+| V10 | Run on the company PC on 2026-11-30 (CLI 1.0.117, `model-overflow --overflow`; the report stays on that machine, no fixture): 136k tokens into a 128k model answers `confirmation_required` with `{ targetModelDisplayName, currentTokens, targetLimit }` and switches nothing; `compactionDecision` takes `"compact"` (135k down to 22k tokens, then the switch, and the next turn worked) and `"cancel"` (the model stays); ACP kept the old model with no error. Task 4.1 built the dialog on it (section 4.5). | on CLI 1.0.119: the same answer; the compaction's model call and how long it takes; the long context path (cancel, then `contextTier: "long_context"`: the target offered none); a resumed copy with no turn switched without asking **[run, FAIL]**; a send and an abort during the compaction (backlog 2026-12-04-sdk-model-switch-dialog-deferred) |
 | V11 | `deleteSession` removes folder, list entry and store rows, also when connected. Section 7. | |
 | V12 | Both calls cut before the named event; only stored events are valid; works across a compaction; the file is complete at a turn's idle. Section 7. | |
 | V13 | Blobs of 2 MB and 8 MB accepted; the models declare `vision.max_prompt_image_size` (3 MB) and `max_prompt_images` (1 to 10). | every model of the Pro account has vision: a model without it was not run |
@@ -1691,7 +1757,8 @@ Found while writing this spec, not in the plan's list:
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
 | V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none. Measured (live turns run 2): a read outside the folder comes as a `read` prompt, and a read approval covers it; the read card names the option "Allow all file reads this session" |
 
-The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
+The open rows do not block Phase 1 or 2. V10 was answered before task 4.1 (its open items are a paid run's), V17
+must be before 3.34. The **[company]**
 rows are checks on the company account before the cut-over is released there; none of them changes a rule of this
 spec.
 
@@ -1737,7 +1804,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 4.5 | plan mode stays in the Mode select, so the card is built (section 5.2): the exit-plan-mode handler at every create, resume and recreate, the questions' machinery for both kinds, a config read after an approval; its UI check waits for 3.31 (backlog `2026-12-04-sdk-plan-exit-deferred.md`, D1) |
 | 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP kept the reload until 3.33 deleted it (section 7) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit. Built (the owner's pick, 2026-12-04): Copilot's own queue (steering) as a Settings option, off by default (section 4.2) |
-| 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
+| 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18); `model-overflow` (V10) ran on the company PC on 2026-11-30 (CLI 1.0.117), its long context path and a rerun on 1.0.119 are open |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
 
 ## 11. Decisions for the owner

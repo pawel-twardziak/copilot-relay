@@ -43,7 +43,11 @@ contextBridge.exposeInMainWorld("api", {
   truncateSession: (sessionId, target, opts) => call("sessions:truncate", sessionId, target, opts),
   // removes the whole session from disk (closes it first)
   deleteSession: (sessionId) => call("sessions:delete", sessionId),
+  // the options after it; a model switch Copilot asks to confirm: { configOptions, confirm } (task 4.1)
   setConfig: (sessionId, configId, value) => call("sessions:setConfig", sessionId, configId, value),
+  // the answer to that question ("compact" | "long_context" | "cancel"): { applied | cancelled | refused | confirm |
+  // stopped, configOptions }, or null when it is not open any more
+  confirmModelSwitch: (sessionId, confirmId, decision) => call("sessions:confirmModelSwitch", sessionId, confirmId, decision),
   // the session's MCP servers connect again (SDK sessions; refused during a turn): the list follows mcp_servers_update
   mcpReload: (sessionId) => call("sessions:mcpReload", sessionId),
   // closes the session for a restart with the new context window; the caller reopens it

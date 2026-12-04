@@ -34,9 +34,10 @@ async function branchTexts() {
     },
     { file: "keeper-scenario.mjs", texts: [`${KEEPALIVE_MARKER} ping`, "/compact", "hello"] },
     { file: "keeper-scenario.mjs", module: keeperWait, texts: [`${KEEPALIVE_MARKER} ping`] },
+    { file: "model-switch-scenario.mjs", texts: ["more"] }, // one branch: every turn reports 150k tokens
   ];
 }
-const unreachable = []; // every branch of the four function scenarios is reached by a text above
+const unreachable = []; // every branch of the function scenarios is reached by a text above
 
 test("every step of every scenario file converts; every branch of the function scenarios is walked", async () => {
   const files = readdirSync(SCENARIOS).filter((f) => f.endsWith("-scenario.mjs"));

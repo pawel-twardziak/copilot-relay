@@ -9,6 +9,4 @@ export default {
     select("context_size", "Context size", "context", "default", [["default", "200K"], ["long_context", "1M"]]),
     select("allow_all", "Permissions", "permissions", "off", [["off", "Ask"], ["on", "Allow all"]]),
   ],
-  // header-model-not-changed: Copilot keeps the model back (a context larger than this model's window)
-  refuse: { model: ["small-128k"] },
 };

@@ -379,9 +379,12 @@ test("a question of the agent (design 5.1): refused at once in a keeper turn and
 });
 
 /** keeperFacts, the delete and broker:status read what waits for the user's answer through waitsForUser: permission
- *  requests, questions of the agent (design 5.1) and plan-mode exit requests (5.2). */
+ *  requests, questions of the agent (design 5.1), plan-mode exit requests (5.2) and a model switch question (4.1). */
 function assertWaitsForUser() {
-  assert.match(main, /\nconst waitsForUser = \(handle\) => Boolean\(handle\) && \(handle\.pendingPermissions > 0 \|\| handle\.pendingQuestions > 0 \|\| handle\.pendingPlanExits > 0\);\n/);
+  assert.match(
+    main,
+    /\nconst waitsForUser = \(handle\) =>\n\s+Boolean\(handle\) && \(handle\.pendingPermissions > 0 \|\| handle\.pendingQuestions > 0 \|\| handle\.pendingPlanExits > 0 \|\| Boolean\(handle\.modelQuestion\)\);\n/,
+  );
   assert.match(body("function keeperFacts("), /busy: Boolean\(e\.prompting\) \|\| Boolean\(e\.handle\.busy\) \|\| waitsForUser\(e\.handle\) \|\|/);
   assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{/);
   assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| waitsForUser\(e\.handle\)\)/);
@@ -443,7 +446,7 @@ test("a restart for a new context window or setup is refused while the session i
   const guards = body("function restartGuards(");
   const refusal = guards.slice(guards.indexOf("const refusal = () => {"), guards.indexOf("const close = async () => {"));
   for (const line of [
-    'if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";',
+    "if (turnRunning(entry)) return busyText(entry);",
     'if (deleting.has(sessionId)) return "This session is being deleted.";',
     'if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";',
     'if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";',
@@ -589,6 +592,53 @@ test("reject with feedback (task 4.6): the window's text reaches the handle; mai
   assert.doesNotMatch(card, /"Reject with feedback…"|\{ onclick: send \}, "Reject"\)/);
   // the other choices answer as before: their option, no text
   assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
+});
+
+test("a model switch Copilot asks to confirm (task 4.1): the window's set asks with confirm; the answer through main, its options as viewConfig makes them", () => {
+  const set = body('handle("sessions:setConfig"');
+  assert.match(set, /const confirm = entry\.handle\.capabilities\?\.modelConfirmation === true;/);
+  // a window that reloaded while the switch was on its way shows no dialog: main answers the question "cancel" (the
+  // new page's open may have come before the question, so resumeSession found none)
+  assert.match(main, /\nlet windowLoad = 0;\n/);
+  assert.match(main, /win\.webContents\.on\("did-start-navigation", \(details\) => \{\n\s+if \(details\.isMainFrame && !details\.isSameDocument\) windowLoad\+\+;\n\s+\}\);/);
+  assert.match(
+    set,
+    /const load = windowLoad;\n\s+const updated = await setConfigFollowing\([^\n]+\n\s+if \(updated\?\.confirm && load !== windowLoad\) \{\n(\s+\/\/[^\n]*\n)+\s+const res = await entry\.handle\.confirmModelSwitch\(updated\.confirm\.id, "cancel"\)\.catch\(/,
+  );
+  assert.match(set, /return viewSet\(sessionId, res\?\.configOptions \?\? updated\.configOptions\);\n\s+\}\n\s+return updated && viewSet\(sessionId, updated\);/);
+  assert.match(set, /const updated = await setConfigFollowing\(sessionId, entry, configId, value, confirm \? \{ confirm: true \} : undefined\);\n/);
+  // the delegated child's sets and every other caller ask without it: nobody to show a question there (the handle
+  // answers it "cancel" and refuses)
+  assert.match(body("async function setConfigFollowing("), /const updated = await entry\.handle\.setConfigOption\(configId, value, opts\);/);
+  assert.match(main, /for \(const \{ configId, value \} of config\.sets\) await withDeadline\(setConfigFollowing\(sessionId, entry, configId, value\), deadline, SETUP_TIMEOUT_TEXT\);/);
+  // a set's answer: the options, or an object whose options go through viewConfig (the Context select with them)
+  const view = body("const viewSet = ");
+  assert.match(view, /if \(Array\.isArray\(res\)\) return viewConfig\(sessionId, res\);/);
+  assert.match(view, /return Array\.isArray\(res\.configOptions\) \? \{ \.\.\.res, configOptions: viewConfig\(sessionId, res\.configOptions\) \} : res;/);
+
+  const answer = body('handle("sessions:confirmModelSwitch"');
+  assert.match(answer, /^handle\("sessions:confirmModelSwitch", async \(sessionId, confirmId, decision\) => \{\n\s+await keeper\.whenIdle\(sessionId\);\n\s+const entry = getOpen\(sessionId\);\n\s+keeper\.activity\(sessionId\);/);
+  assert.match(answer, /const ask = \(answer\) => entry\.handle\.confirmModelSwitch\(String\(confirmId\), answer\);/);
+  // the long context window: stored while it is asked for, kept only when it applied (longContextSwitch), a restart or
+  // a delete refused meanwhile, as for a live tier switch
+  assert.match(answer, /if \(decision === "long_context"\) \{\n\s+historyBusy\.add\(sessionId\);[^\n]*\n\s+try \{\n\s+return viewSet\(sessionId, await longContextSwitch\(\{ sessionId, tiers, run: \(\) => ask\(decision\), cancel: \(\) => ask\("cancel"\) \}\)\);\n\s+\} finally \{\n\s+historyBusy\.delete\(sessionId\);/);
+  // the compaction: counted as a prompt (the session is busy for the window, a cut and a rename), the meter and the
+  // keeper's plan after it, as after the keeper's own compaction
+  assert.match(
+    answer,
+    /if \(beginPrompt\(entry\)\) entry\.relay\?\.state\(true\);\n\s+try \{\n\s+return viewSet\(sessionId, await ask\(decision\)\);\n\s+\} finally \{\n\s+if \(endPrompt\(entry\)\) \{\n\s+entry\.relay\?\.state\(false\);\n\s+if \(open\.get\(sessionId\) === entry\) \{\n\s+usage\.refresh\(sessionId\);[^\n]*\n\s+keeper\.replan\(sessionId\);/,
+  );
+  assert.ok(answer.indexOf('if (decision !== "compact") return viewSet(sessionId, await ask(decision));') < answer.indexOf("beginPrompt(entry)"), "a cancel is no prompt");
+  // a Stop reaches the handle's cancel(), which ends the wait for the compaction
+  assert.match(body('handle("sessions:cancel"'), /cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
+  // a compaction for a switch (also after a Stop ended the wait) is no turn: main's refusals say so (busyText)
+  assert.match(main, /\nconst busyText = \(entry\) => \(entry\?\.handle\?\.compacting \? "Wait until Copilot finishes compacting the conversation\." : "Wait until Copilot finishes this turn\."\);\n/);
+  // an open question waits for the user (the keeper stays away: assertWaitsForUser); a window that opens the session
+  // again has lost the dialog with its old view: the question is answered "cancel"
+  assertWaitsForUser();
+  const again = body("async function resumeSession(");
+  assert.match(again, /const asked = handle\.modelQuestion;\n\s+if \(asked\) handle\.confirmModelSwitch\(asked\.id, "cancel"\)\.catch\(/);
+  assert.ok(again.indexOf("handle.confirmModelSwitch(asked.id") < again.indexOf("alreadyOpen: true"), "before the answer to the window");
 });
 
 test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools come from its handle (currentAgent), the history only when the handle cannot say", () => {

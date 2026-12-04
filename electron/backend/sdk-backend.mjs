@@ -21,13 +21,32 @@
 // Questions from the agent (4.4, design 5.1, sdk-questions.mjs) and plan-mode exit requests (4.5, design 5.2,
 // sdk-plan-exit.mjs): the SDK's handler, a card for main, the answer back; a Stop, the close and the runtime's end
 // answer an open one as cancelled. Both go through one machinery (ASKS, #ask).
+// A model switch Copilot asks to confirm (4.1, design 4.5): the question goes to the window as a dialog, its answer
+// (compact, long context, cancel) back through the handle's switches (confirmModelSwitch).
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
 import { normalizeTier } from "../context-tier.mjs";
 import { writePromptDir } from "../session-prompts.mjs";
 import { completeSnapshot, cutAt } from "./history-cut.mjs";
-import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
+import {
+  buildConfigOptions,
+  confirmationOf,
+  currentModelId,
+  decisionCall,
+  DECISIONS,
+  observe,
+  observeCurrent,
+  observeResult,
+  outcomeOf,
+  overflowText,
+  pendingAfter,
+  pendingSeen,
+  setCall,
+  tierCall,
+  tierEvent,
+  tokensText,
+} from "./sdk-config.mjs";
 import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
@@ -45,6 +64,9 @@ export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\
 
 export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
 const CLOSED_TEXT = "The session was closed.";
+// Copilot compacts the conversation for a model switch (confirmModelSwitch "compact"), also after a Stop ended the
+// wait for it: a cut, a switch and a command are refused until it answers (a prompt waits in the send chain)
+const COMPACTING_TEXT = "Wait until Copilot finishes compacting the conversation.";
 
 /** The line for a message sent to Copilot's own queue during a turn (steering, design 4.2) that ended "cancelled"
  *  before Copilot took it: the Stop's queue.clear() settled it while it waited (or cut its send off). Hedged: that the
@@ -211,6 +233,12 @@ class SdkSession extends EventEmitter {
   #catalog = null; // the resolve of the session's model catalog (#catalogReady): shared while it runs, kept once done
   #switches = Promise.resolve(); // the last model switch asked for (#switch): the next one goes out after it
   #tierAsked = null; // { tier } of a live tier switch (setContextTier) until main's store is right again (#switchTier)
+  // a model switch Copilot asks to confirm (task 4.1): the question the window was given, until it is answered or
+  // replaced ({ id, modelId, name, currentTokens, targetLimit, longContextLimit })
+  #confirm = null;
+  #compacting = null; // the switch of a "compact" answer until Copilot answers it: the send chain and a cut wait for it
+  #compactWait = null; // { stop } of the confirmModelSwitch call that waits for that compaction: a Stop ends its wait
+  #switchCompacted = null; // { before, after } tokens of the last root compaction for a model switch
   #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
   #knownTier; // the effective tier as this handle last learned it: the create or resume option, a set, a `tier` event
   #refresh = coalesced(async () => {
@@ -465,7 +493,7 @@ class SdkSession extends EventEmitter {
       // always: a switchTo once the model is known, the session's options before (design 4.5, task 4.2)
       liveContextTier: true,
       nativeHistory: true, // fork, truncate and delete are calls of the runtime (design 7): no process to wait for
-      modelConfirmation: false,
+      modelConfirmation: true, // setConfigOption(…, { confirm: true }) and confirmModelSwitch (task 4.1)
       commands: true, // command(): commands.invoke (design 4.3)
       steering: true, // prompt(blocks, { steer }): Copilot's own queue for a message typed during a turn (design 4.2, task 4.7)
     };
@@ -499,8 +527,23 @@ class SdkSession extends EventEmitter {
     return this.#pending("planExit");
   }
 
+  /** A turn runs, or Copilot compacts the conversation for a model switch (confirmModelSwitch; also after a Stop
+   *  ended the wait for it): main refuses a cut meanwhile. */
   get busy() {
-    return this.#busy;
+    return this.#busy || this.#compacting !== null;
+  }
+
+  /** Copilot compacts the conversation for a model switch (confirmModelSwitch), also after a Stop ended the wait for
+   *  it: part of `busy`, and main's refusals say so (busyText) instead of speaking of a turn. */
+  get compacting() {
+    return this.#compacting !== null;
+  }
+
+  /** The model switch question Copilot asked and nobody answered yet (task 4.1: setConfigOption with `confirm`), a
+   *  copy, else null. Main counts it as waiting for the user (the keeper stays away), and answers it "cancel" when a
+   *  reloaded window has lost its dialog. */
+  get modelQuestion() {
+    return this.#confirm ? { ...this.#confirm } : null;
   }
 
   /** The tier the session runs with as Copilot last reported it (a switch still queued shows its own), null while
@@ -573,6 +616,11 @@ class SdkSession extends EventEmitter {
     if (root && event?.type === "session.model_change" && c.current && typeof event.data?.newModel === "string" && event.data.newModel)
       c.current = { ...c.current, modelId: event.data.newModel };
     if (root && event?.type === "session.mode_changed" && typeof event.data?.newMode === "string" && event.data.newMode) c.mode = event.data.newMode;
+    // the figures a "compact" answer to a model switch's question reports (confirmModelSwitch)
+    if (root && event?.type === "session.compaction_complete" && event.data?.trigger === "model_switch" && event.data?.success === true) {
+      const { preCompactionTokens: before, postCompactionTokens: after } = event.data;
+      this.#switchCompacted = Number.isFinite(before) && Number.isFinite(after) ? { before, after } : null;
+    }
     // Copilot changed the tier by itself: main stores it (followNativeTier), so the next start has it too. Only a root
     // model change can say so; the stored tier is read (two files in main) only then, not for every streamed delta.
     const tier = root && event?.type === "session.model_change" ? tierEvent(event, this.#effectiveTier()) : null;
@@ -822,7 +870,9 @@ class SdkSession extends EventEmitter {
 
   /** One link of the send chain (sdk-turns.mjs header). */
   async #link(token, options, steer = false) {
-    while (this.#gate) await this.#gate;
+    // a Stop's gate, and a compaction Copilot runs for a model switch (confirmModelSwitch): what it does with a message
+    // sent meanwhile was not run, so the message waits for the switch's answer (a Stop meanwhile cancels it)
+    while (this.#gate || this.#compacting) await (this.#gate ?? this.#compacting);
     if (this.#gone || !this.#turns.sending(token)) return;
     // a prompt sent while one of the backend's runs (token.midTurn, set by sending()) waits in the runtime's queue
     // behind that turn: "enqueue" (design 4.2); #interrupt below makes it the next turn. A steering one (the owner's
@@ -899,6 +949,8 @@ class SdkSession extends EventEmitter {
    *  to have an answer all the same). Never rejects. */
   cancel() {
     if (this.#gone) return Promise.resolve();
+    // the wait for a compaction of a model switch ends here; Copilot goes on with it (confirmModelSwitch)
+    this.#compactWait?.stop();
     this.#stops++; // a command invoked before this Stop sends no prompt after it (command())
     if (!this.#gate) this.#stopping ??= [];
     this.#cancelAsks("cancelled");
@@ -1192,7 +1244,8 @@ class SdkSession extends EventEmitter {
    * one. Resolves { call, result }, or { call } when `build()` gives no call then (unchanged, refused). A failed call
    * tells a lost connection; a switch that throws ends `pending` (it named everything the app wants), and its error
    * goes on. A `cancelled` answer changes nothing known: its modelState names the running model only, or nothing
-   * ([run]), and would drop the effort and the tier. An options.update answered other than `success: false` sets
+   * ([run]), and would drop the effort and the tier; nor does a `confirmation_required` one (task 4.1: a question,
+   * no switch). An options.update answered other than `success: false` sets
    * `liveTier` at once (task 4.2: such an answer counts as set), so a switch after it names that tier. `resend`: the
    * queued switch sent again at the idle (#resendPending), whose answer alone says what stays queued. Every call
    * waits through #untilEnd: one never answered rejects at the end with the end's words.
@@ -1231,7 +1284,8 @@ class SdkSession extends EventEmitter {
         throw e;
       }
       c.pending = pendingAfter(resend ? null : c.pending, call, result);
-      if (result?.status !== "cancelled") {
+      // a question changes nothing either (task 4.1): what its answer may carry is no snapshot of the switch
+      if (result?.status !== "cancelled" && !confirmationOf(result)) {
         c.tracked = observeResult(c.tracked, result);
         // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
         if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
@@ -1248,13 +1302,23 @@ class SdkSession extends EventEmitter {
    * window's own "not changed" line fires (configNotApplied); another option that is not applied gives a `notice`.
    * A change that cannot be made (the model is not known yet, an unknown value, a model Copilot does not have for this
    * session, a model catalog that could not be resolved) throws with the reason.
+   * A model switch Copilot asks to confirm (the conversation is larger than the target's window, task 4.1): with
+   * `confirm` (the window, which can show the question) the answer is { configOptions, confirm }, the options as they
+   * are and the question (`id`, the target `modelId` and `name`, `currentTokens`, `targetLimit`, and
+   * `longContextLimit` when Copilot offers the target's long context window, else null), kept open for
+   * confirmModelSwitch; without it (a recreate's carry, a delegated child: nobody to ask) the question is answered
+   * "cancel" and the change refused with the reason. A switch asked for while a question is open cancels it first.
    */
-  async setConfigOption(id, value) {
+  async setConfigOption(id, value, { confirm = false } = {}) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     const build = () => setCall(id, value, this.#switchState(id === "model" ? value : null));
     let call = build();
     if (call.unchanged) return this.configOptions;
     if (call.refused) throw new Error(call.refused);
+    // a switch would wait in the handle's switches behind the compaction's, for as long as it takes (unmeasured): the
+    // window says why at once and puts the select back
+    if (call.method === "model.switchTo" && this.#compacting) throw new Error(COMPACTING_TEXT);
+    if (call.method === "model.switchTo") this.#dropConfirm(); // asked first: it goes out before this switch
     let result;
     try {
       // a switch is made again in its turn, from the state the switches before it left (#switch)
@@ -1271,6 +1335,24 @@ class SdkSession extends EventEmitter {
     if (call.method === "agent.select") this.#selected = result?.agent && typeof result.agent === "object" ? result.agent : null;
     else if (call.method === "agent.deselect") this.#selected = null;
     const outcome = outcomeOf(id, result, call.params);
+    const asked = id === "model" ? confirmationOf(result) : null;
+    if (asked) {
+      if (confirm) {
+        const card = this.#askSwitch(call.params.modelId, asked);
+        await this.#refresh();
+        if (this.#gone) throw new Error(CLOSED_TEXT);
+        return { configOptions: this.configOptions, confirm: card };
+      }
+      const name = asked.name ?? this.#modelName(call.params.modelId);
+      try {
+        await this.#switch(() => decisionCall("cancel", call.params.modelId));
+      } catch (e) {
+        if (this.#gone) throw this.#endError();
+        console.warn(`[sdk] the cancel of a model switch nobody can confirm: ${e?.message ?? e}`);
+      }
+      await this.#refresh();
+      throw new Error(`Copilot did not switch to ${name}: ${overflowText(asked, name)}.`);
+    }
     if (outcome.refused) {
       // a switch Copilot cancelled: the window says why and puts the select back (its own line would blame the context)
       await this.#refresh();
@@ -1299,6 +1381,8 @@ class SdkSession extends EventEmitter {
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (this.#compacting) return { refused: COMPACTING_TEXT }; // as a model switch (setConfigOption)
+    this.#dropConfirm(); // a model switch's question still open is cancelled first (task 4.1)
     const asked = (this.#tierAsked = { tier: normalizeTier(tier) });
     try {
       return await this.#liveTier(tier);
@@ -1395,6 +1479,194 @@ class SdkSession extends EventEmitter {
     await this.#refresh();
   }
 
+  // ---- a model switch Copilot asks to confirm (task 4.1, design 4.5) -----------------------------------------------
+
+  /**
+   * The answer to the question of a model switch (setConfigOption with `confirm`): `confirmId` names it, `decision` is
+   * "compact", "long_context" or "cancel" (DECISIONS). Each is sent through the handle's switches (#switch), in the
+   * order asked for, from the state the switches before it left (decisionCall):
+   * - "cancel": compactionDecision "cancel"; the model stays.
+   * - "compact": compactionDecision "compact": Copilot compacts the conversation (a model call, which takes a while),
+   *   then switches. Until Copilot answers, a prompt waits in the send chain and a cut is refused (#compacting). A Stop
+   *   ends the wait at once ({ stopped: true }), not the compaction: an abort does not stop one ([run] for
+   *   history.compact, live turns run 2); the switch's outcome, when it comes, is then a notice.
+   * - "long_context", only when Copilot offered it: "cancel", then the switch again with contextTier long_context and
+   *   no decision ([run]: "long_context" is no decision value). Main stores the tier before it asks, as for a live tier
+   *   switch (switchTier), and puts the old one back unless the answer is `applied`; until then a switch made after
+   *   this one names the tier the session runs with (#tierAsked, #switchTier).
+   * Resolves { applied: true, configOptions, compacted?, tierKept? } (`compacted`: { before, after } tokens of the
+   * compaction; `tierKept`: a long context switch Copilot applied with another tier, a notice says which),
+   * { cancelled: true, configOptions }, { refused, configOptions } (Copilot did not switch: why), { confirm,
+   * configOptions } (Copilot asks again: a new question), { stopped: true, configOptions }, or null when the question
+   * is not open (answered already, or a later switch replaced it). Throws for an answer that is none of these or a
+   * long context window Copilot did not offer (the question stays open), and with the end's words when the handle
+   * ends first. Settles once.
+   */
+  async confirmModelSwitch(confirmId, decision) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    const open = this.#confirm;
+    if (!open || open.id !== confirmId) return null;
+    if (!DECISIONS.includes(decision)) throw new Error(`Unknown answer to a model switch: ${decision}`);
+    if (decision === "long_context" && !open.longContextLimit) throw new Error(`Copilot did not offer a long context window for ${open.name}.`);
+    this.#confirm = null;
+    if (decision === "compact") return this.#compactSwitch(open);
+    if (decision === "long_context") return this.#longContextSwitch(open);
+    try {
+      await this.#switch(() => decisionCall("cancel", open.modelId));
+    } catch (e) {
+      if (this.#gone) throw this.#endError();
+      console.warn(`[sdk] the cancel of a model switch: ${e?.message ?? e}`); // the model stays all the same
+    }
+    await this.#refresh();
+    if (this.#gone) throw this.#endError();
+    return { cancelled: true, configOptions: this.configOptions };
+  }
+
+  /** "compact" (confirmModelSwitch): the switch with the decision, and the wait for it that a Stop ends. */
+  #compactSwitch(open) {
+    this.#switchCompacted = null; // the figures of this compaction, when its event comes (#track)
+    const run = this.#switch(() => decisionCall("compact", open.modelId, this.#switchState(open.modelId)));
+    const compacting = run.then(
+      () => {},
+      () => {},
+    );
+    this.#compacting = compacting;
+    compacting.then(() => {
+      if (this.#compacting === compacting) this.#compacting = null;
+    });
+    return new Promise((resolve, reject) => {
+      let waiting = true;
+      const wait = {
+        stop: () => {
+          if (!waiting) return;
+          waiting = false;
+          if (this.#compactWait === wait) this.#compactWait = null;
+          resolve({ stopped: true, configOptions: this.configOptions });
+        },
+      };
+      this.#compactWait = wait;
+      this.#decided(open, "compact", run).then(
+        (out) => {
+          if (this.#compactWait === wait) this.#compactWait = null;
+          if (!waiting) return this.#lateOutcome(open, out);
+          waiting = false;
+          resolve(out);
+        },
+        (e) => {
+          if (this.#compactWait === wait) this.#compactWait = null;
+          if (!waiting) return;
+          waiting = false;
+          reject(e);
+        },
+      );
+    });
+  }
+
+  /** "long_context" (confirmModelSwitch): "cancel", then the switch with the tier, asked back to back so that no other
+   *  switch of the handle goes between them; the answer of the second decides. */
+  async #longContextSwitch(open) {
+    const asked = (this.#tierAsked = { tier: "long_context" });
+    try {
+      this.#switch(() => decisionCall("cancel", open.modelId)).catch((e) => {
+        if (!this.#gone) console.warn(`[sdk] the cancel before the long context window: ${e?.message ?? e}`);
+      });
+      return await this.#decided(open, "long_context", this.#switch(() => decisionCall("long_context", open.modelId, this.#switchState(open.modelId))));
+    } finally {
+      setImmediate(() => {
+        if (this.#tierAsked === asked) this.#tierAsked = null;
+      });
+    }
+  }
+
+  /** What the answer to a "compact" or "long_context" switch means (confirmModelSwitch); the options read again. */
+  async #decided(open, decision, run) {
+    let call;
+    let result;
+    try {
+      ({ call, result } = await run);
+    } catch (e) {
+      if (this.#gone) throw this.#endError();
+      await this.#refresh();
+      if (this.#gone) throw this.#endError(); // a lost connection: its end came meanwhile
+      return { refused: e?.message ?? String(e), configOptions: this.configOptions };
+    }
+    if (this.#gone) throw this.#endError();
+    const reply = async (out) => {
+      await this.#refresh();
+      if (this.#gone) throw this.#endError();
+      return { ...out, configOptions: this.configOptions };
+    };
+    if (!call?.method) return reply({ refused: call?.refused ?? `Copilot did not switch to ${open.name}.` });
+    const again = confirmationOf(result);
+    if (again) return reply({ confirm: this.#askSwitch(open.modelId, again) });
+    const outcome = outcomeOf("model", result, call.params);
+    if (outcome.status === "not_applied") {
+      // Copilot's own words; its `cancelled` without them is no "not available" here: the question just passed it
+      const words = (typeof result?.message === "string" && result.message) || (result?.status === "cancelled" ? `Copilot cancelled the switch to ${open.name}.` : notAppliedReason(result));
+      return reply({ refused: words });
+    }
+    if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    // the model switched with another tier than the long window asked for: applied, the line says which (main puts
+    // the stored tier back: `tierKept`)
+    const kept = this.#tierKept(call, result);
+    if (kept) this.#emit("notice", { text: kept });
+    // the tier it runs with now: the long window, or the one Copilot kept (#switchTier falls back to it when main
+    // gives no stored tier)
+    if (decision === "long_context") this.#knownTier = kept ? (normalizeTier(result?.modelState?.contextTier) ?? "default") : "long_context";
+    // carried to a recreate (design 4.6), as a select the app set
+    this.#carry.sets.delete("model");
+    this.#carry.sets.set("model", open.modelId);
+    const compacted = decision === "compact" ? this.#switchCompacted : null;
+    // a switch during a turn is queued (O5): the options show it at once, as for a select
+    return reply({
+      applied: true,
+      ...(outcome.status === "deferred" ? { deferred: true } : {}),
+      ...(compacted ? { compacted: { ...compacted } } : {}),
+      ...(kept && decision === "long_context" ? { tierKept: true } : {}),
+    });
+  }
+
+  /** The outcome of a compaction whose wait a Stop ended: nobody waits for it, so it is a notice (a new question is
+   *  answered "cancel": nobody can see it). */
+  #lateOutcome(open, out) {
+    if (out.applied) {
+      const figures = out.compacted ? ` (${tokensText(out.compacted.before)} to ${tokensText(out.compacted.after)} tokens)` : "";
+      return this.#emit("notice", { text: `Copilot compacted the conversation${figures} and switched to ${open.name}.` });
+    }
+    if (out.confirm) {
+      // only its own question: one asked meanwhile (a switch made while the options were read again) is the window's
+      if (this.#confirm?.id === out.confirm.id) this.#dropConfirm();
+      return this.#emit("notice", { text: `Copilot did not switch to ${open.name}: ${overflowText(out.confirm, open.name)}.` });
+    }
+    if (out.refused) this.#emit("notice", { text: `Copilot did not switch to ${open.name}: ${out.refused}` });
+  }
+
+  /** The question of a switch to `modelId` (confirmationOf's answer), kept open; a copy goes to the window. One still
+   *  open (asked again by a compaction whose wait a Stop ended, then replaced) is answered "cancel" first. */
+  #askSwitch(modelId, asked) {
+    this.#dropConfirm();
+    const { name, currentTokens, targetLimit, longContextLimit } = asked;
+    this.#confirm = { id: randomUUID(), modelId, name: name ?? this.#modelName(modelId), currentTokens, targetLimit, longContextLimit };
+    return { ...this.#confirm };
+  }
+
+  /** A question still open is answered "cancel" (a new switch replaces it): asked now, so it goes out before what is
+   *  asked after it. */
+  #dropConfirm() {
+    const open = this.#confirm;
+    if (!open) return;
+    this.#confirm = null;
+    this.#switch(() => decisionCall("cancel", open.modelId)).catch((e) => {
+      if (!this.#gone) console.warn(`[sdk] the cancel of an open model switch: ${e?.message ?? e}`);
+    });
+  }
+
+  /** A model's name in the list (client.listModels), else its id. */
+  #modelName(modelId) {
+    const name = (this.#cfg.models ?? []).find((m) => m?.id === modelId)?.name;
+    return typeof name === "string" && name ? name : modelId;
+  }
+
   // ---- the session's setup (design 4.5) ----------------------------------------------------------------------
 
   /**
@@ -1451,6 +1723,9 @@ class SdkSession extends EventEmitter {
    */
   async command(name, input = "") {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    // commands.invoke goes out at once, outside the send chain: a /compact now would be a second model call racing the
+    // one Copilot runs for a model switch (also after a Stop ended the wait for it)
+    if (this.#compacting) throw new Error(COMPACTING_TEXT);
     const typed = typeof input === "string" ? input : "";
     const stops = this.#stops;
     let result;
@@ -1590,6 +1865,11 @@ class SdkSession extends EventEmitter {
   #refuseCut() {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
+    // Copilot compacts the history for a model switch (confirmModelSwitch), also after a Stop ended the wait for it
+    if (this.#compacting) throw new Error(COMPACTING_TEXT);
+    // a model switch question still open: its answer (a "cancel" too) names the target, and a cut that made the
+    // conversation fit might let that switch apply (not run); the window's dialog is modal, so this is another caller
+    if (this.#confirm) throw new Error(`Answer the question about the switch to ${this.#confirm.name} first.`);
     // the session stays open after a cut (task 4.3): a sub-agent started in a cut turn would go on, and its events and
     // its result would come back to a view and a model that no longer know its task. `busy` does not see it: the turn
     // rules ignore every sub-agent event, and a background task's turn ends while it runs
@@ -1621,7 +1901,16 @@ class SdkSession extends EventEmitter {
     if (this.#gone) return;
     const heldElsewhere = this.#shared.heldElsewhere(this, this.sessionId, this.#lease.client);
     const turnless = this.#turnless();
+    const open = this.#confirm; // a model switch's question nobody answered: answered "cancel" (task 4.1)
     const session = this.#end(new Error(CLOSED_TEXT));
+    if (open && session) {
+      // sent before the disconnect (or the handover to the handle that holds it too), on the same connection; its
+      // answer is not waited for
+      const { params } = decisionCall("cancel", open.modelId);
+      Promise.resolve()
+        .then(() => session.rpc.model.switchTo(params))
+        .catch(() => {});
+    }
     if (heldElsewhere) {
       if (turnless && this.sessionId) this.#shared.rememberTurnless(this.sessionId, this.#carry);
       this.#lease.release();
@@ -1658,6 +1947,7 @@ class SdkSession extends EventEmitter {
     for (const { kind, resolve } of this.#asks.values()) resolve({ ...ASKS[kind].cancelled });
     this.#asks.clear();
     this.#asked.clear(); // the asks a Stop took are answered by its gate, which ends at the end too
+    this.#confirm = null; // a model switch's question: close() answered it; after an exit there is nobody to answer
     this.#held = [];
     this.#shared.handles.delete(this);
     this.#shared.removeDir(this.#promptDir);
