@@ -121,8 +121,12 @@ const HELD_NOTICE = { child: "A sub-session replied", parent: "Your parent sessi
 const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSettings().contextTier);
 /** The config options as the window gets them: Copilot's own plus the Context select. */
 // the Context select shows the tier Copilot runs with when it differs: the SDK handle reports it as liveTier (an ACP
-// handle's options carry Copilot's own context option, which withContextOption reads first)
-const viewConfig = (sessionId, configOptions) => withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, open.get(sessionId)?.handle?.liveTier);
+// handle's options carry Copilot's own context option, which withContextOption reads first). Its wording speaks of a
+// restart only while the handle cannot switch the tier live (an ACP one without that option; an SDK one always can)
+const viewConfig = (sessionId, configOptions) => {
+  const handle = open.get(sessionId)?.handle;
+  return withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, handle?.liveTier, handle?.capabilities?.liveContextTier === true);
+};
 // The system prompt per session: the Settings parts plus the session's own part, given to each Copilot process in an
 // instructions folder of its own under promptRoot/run (see session-prompts.mjs)
 const prompts = createPromptStore(path.join(app.getPath("userData"), "session-prompts.json"));
@@ -1691,11 +1695,12 @@ handle("sessions:setConfig", async (sessionId, configId, value) => {
   return updated && viewConfig(sessionId, updated);
 });
 
-// a new context window: live through Copilot's own context option when the open session has one that takes the tier
-// ({ configOptions }: no restart); otherwise it takes a new Copilot process: the session is closed here and the
-// renderer reopens it (sessions:open starts Copilot with the new flag and replays the history). Refusals come back as
-// { refused } with the session untouched: the window must not close and reopen it (a delegated child may still be
-// set up).
+// a new context window: live when the open session's handle can switch it ({ configOptions }: no restart). An SDK
+// handle always can (design 4.5: a model switch, or the session's options before its first turn); an ACP one through
+// Copilot's own context option, when it has one that takes the tier. Otherwise (an ACP handle without it, a session
+// that is not open) the session is closed here and the renderer reopens it (sessions:open starts Copilot with the new
+// tier and replays the history). Refusals come back as { refused } with the session untouched: the window must not
+// close and reopen it (a delegated child may still be set up).
 handle("sessions:setContextTier", async (sessionId, value) => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
@@ -1722,11 +1727,11 @@ function followNativeTier(sessionId, now) {
 const LIVE_TIER_LOST = "Copilot cannot switch the context window of this session right now. Try again.";
 
 /** How the open session switches to the tier `value` stands for without a restart, or null: when its handle can
- *  (over ACP: through Copilot's own context option, when it has one with a value for that tier). */
+ *  (an SDK handle always; over ACP through Copilot's own context option, when it has one with a value for that tier). */
 function liveTierSwitch(sessionId, value) {
   const entry = open.get(sessionId);
   const tier = effectiveTier(value, loadSettings().contextTier);
-  // the SDK handle has no canSetContextTier: its capabilities say whether a live switch exists now
+  // the SDK handle has no canSetContextTier: its capabilities say whether a live switch exists (always, task 4.2)
   const live = entry && (entry.handle.canSetContextTier ? entry.handle.canSetContextTier(tier) : entry.handle.capabilities.liveContextTier);
   if (!live) return null;
   return async () => {
@@ -1735,8 +1740,8 @@ function liveTierSwitch(sessionId, value) {
     try {
       const res = await entry.handle.setContextTier(tier);
       if (res.refused) throw new Error(res.refused);
-      // the handle could not switch live after all (the SDK one while its model is not known): nothing changed, and
-      // the stored tier goes back; a later try takes the reopen
+      // the handle could not switch live after all (an ACP one whose option lost the tier's value meanwhile: a later
+      // try takes the reopen; an SDK one never answers a reopen): nothing changed, and the stored tier goes back
       if (res.reopen || !Array.isArray(res.configOptions)) throw new Error(LIVE_TIER_LOST);
       return viewConfig(sessionId, res.configOptions);
     } finally {
