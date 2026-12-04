@@ -738,13 +738,20 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
       again. A failed `startupAdmission` only leads to the list; a runtime without `model.list` (method not found)
       leaves the switch to answer for itself. A close while it runs rejects the change as closed. It is not done
       at the open: most sessions never switch, and the list is a fetch.
+    - The switches of a handle go one at a time, in the order they were asked for, and each is made when its turn
+      comes, from the state the answers before it left: a call made at the ask, while another switch waited for the
+      catalog, would name the state before that switch and undo it (Model, then Reasoning Effort during the list
+      sent the effort with the old model). A change that is no longer valid then (an effort the new model lacks) is
+      refused, and nothing is sent.
     - **A model the catalog does not have** answers `{ status: "cancelled", deferred: false, modelId: <the model
       that runs>, modelState: { modelId: <it> } }`: no error, no message **[run]**. The backend refuses a
       `cancelled` switch with "<model> is not available to this session (Copilot cancelled the switch)." (Copilot's
       message instead when it gives one): `setConfigOption` throws it, so the window says "Could not change Model:
       …" and puts the select back, instead of its own "not changed" line, which blames the context size;
       `setContextTier` answers `{ refused }` with it; the resend at the idle and the carry to a recreate name it in
-      their notice. Nothing is carried.
+      their notice. Nothing is carried, and nothing the backend knows changes: the answer's `modelState` names the
+      running model only (or nothing), so it is not read as a snapshot (it would drop the effort and set the default
+      window); the read after the refusal says what runs.
     - Not measured: a session resumed in a fresh runtime **after** turns (a turn costs a premium request); the
       backend treats it the same way (`startupAdmission` says whether it needs the list).
   - **`liveTier`** is the tier of the session as the runtime last reported it; `null` while nothing reported one.
