@@ -378,6 +378,27 @@ test("a perm step: the handler is asked, answers no-result, the decision by RPC 
   assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "reject" } }), { success: false });
 });
 
+test("the runtime records every permission answer it got (scripted-runtime.json `answers`), a reject's feedback and a late one included", async (t) => {
+  const home = freshDir("home");
+  const rt = await startRuntime(t, { home, scenario: scenarioFile({ prompts: [PROMPTS[1]] }) });
+  const rec = recorder();
+  const session = await (await rt.connect()).createSession({ workingDirectory: freshDir(), permissions: { onRequest: () => ({ kind: "no-result" }) }, events: { onEvent: rec.onEvent } });
+  const file = path.join(home, "session-state", session.sessionId, "scripted-runtime.json");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).answers, undefined, "no answer yet, no key");
+  await session.send({ prompt: "go" });
+  const { requestId } = rec.events[await rec.waitFor(isType("permission.requested"))].data;
+  const feedback = { kind: "reject", feedback: "Not in this folder." };
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: feedback }), { success: true });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "approve-once" } }), { success: false });
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).answers, [
+    { requestId, result: feedback, settled: true },
+    { requestId, result: { kind: "approve-once" }, settled: false },
+  ]);
+  // the completion carries the feedback as the runtime words it (from-update.mjs completedResult)
+  assert.deepEqual(rec.events.find(isType("permission.completed")).data.result, { kind: "denied-interactively-by-user", feedback: "Not in this folder." });
+});
+
 test("permissions.request as the SDK sends it: no handler at create, no request; a resume always asks, and nobody answers", async (t) => {
   const home = freshDir("home");
   const scenario = scenarioFile({ prompts: [PROMPTS[1], PROMPTS[1]] });
