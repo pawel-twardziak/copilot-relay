@@ -102,15 +102,17 @@ const runtimeRequests = (method) =>
     .map(({ pid, message }) => ({ pid, params: message.params ?? {} }));
 /** The params of every request of `method` the launch's runtimes took, in order. */
 const runtimeCalls = (method) => runtimeRequests(method).map((r) => r.params);
-/** The check `check` with the runtimes logging their requests to RUNTIME_LOG (a fresh one, removed after it). */
+/** The check `check` with the runtimes logging their requests to RUNTIME_LOG. Not removed when the check starts: the
+ *  launch's runtimes may have logged already (the Settings command's starts with the app). Removed once the app and
+ *  its runtimes have stopped (close() is idempotent), so that no late request of theirs reaches a later check. */
 const withRuntimeLog = (check) => ({
   ...check,
   env: { ...check.env, SCRIPTED_LOG_FILE: RUNTIME_LOG },
   async run(app) {
-    rmSync(RUNTIME_LOG, { force: true });
     try {
       await check.run(app);
     } finally {
+      await app.close();
       rmSync(RUNTIME_LOG, { force: true });
     }
   },
@@ -4340,15 +4342,17 @@ export const checks = [
     modes: ["off"],
     env: { SCRIPTED_ENV_FILE: ENV_FILE },
     async run(app) {
+      // not removed when the check starts: the Settings command's runtime may have started with the app (the session
+      // list) and written its line already; removed once the app and its runtimes have stopped
       const envFile = ENV_FILE;
-      rmSync(envFile, { force: true });
       try {
         await app.newSession();
         await app.check(`!!${V} && !${V}.busy`, "the session's view");
         const lines = readFileSync(envFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
-        assert.ok(lines.length >= 1, "the agent was started");
+        assert.ok(lines.length >= 1, "the runtime was started");
         assert.ok(lines.every((l) => l.COPILOT_RELAY_MANAGED === "1"), `every start had COPILOT_RELAY_MANAGED=1: ${JSON.stringify(lines)}`);
       } finally {
+        await app.close();
         rmSync(envFile, { force: true });
       }
     },
