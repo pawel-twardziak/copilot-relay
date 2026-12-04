@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTranslator } from "../backend/sdk-events.mjs";
-import { createMcpServers, MCP_UPDATE, relayNotice } from "../backend/sdk-mcp.mjs";
+import { createMcpServers, MCP_UPDATE, NOT_STARTED, relayNotice } from "../backend/sdk-mcp.mjs";
 import { SESSION_STATE } from "../session-updates.mjs";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
@@ -107,6 +107,60 @@ test("a snapshot is the whole set: a server it does not name is gone; removed an
   assert.deepEqual(mcp.update().servers, []);
   assert.equal(mcp.list(null), false);
   assert.equal(mcp.list({ servers: "x" }), false);
+});
+
+test("an error is kept only for a failure or a needed sign-in: not from a status event, a list or a configured list that says otherwise", () => {
+  const mcp = createMcpServers();
+  mcp.event(status("a", "connected", { error: "stale" }));
+  mcp.event(status("b", "needs-auth", { error: "sign in at the browser" }));
+  assert.deepEqual(mcp.update().servers.map((s) => [s.name, s.error ?? null]), [["a", null], ["b", "sign in at the browser"]]);
+  mcp.list({ servers: [{ name: "a", status: "pending", error: "x" }, { name: "b", status: "failed", error: "gone" }] });
+  assert.deepEqual(mcp.update().servers.map((s) => [s.name, s.error ?? null]), [["a", null], ["b", "gone"]]);
+  mcp.configured({ servers: [{ name: "a", enabled: true, live: { status: "not_configured", error: "x" } }, { name: "b", enabled: true, live: { status: "connected", error: "y" } }] });
+  assert.deepEqual(mcp.update().servers.map((s) => [s.name, s.status, s.error ?? null]), [["a", "not_started", null], ["b", "connected", null]]);
+});
+
+test("configured: each server not started until the runtime runs it, disabled when its configuration is off; the whole set; no relay line for it", () => {
+  const mcp = createMcpServers({ own: "relay" });
+  const answer = {
+    servers: [
+      { name: "relay", enabled: true, live: { status: "not_configured" } },
+      { name: "github-mcp-server", enabled: true, source: "builtin", displayName: "GitHub MCP Server", live: { status: "not_configured" } },
+      { name: "off", enabled: false, source: "user", live: { status: "not_configured" } },
+      { name: "nolive", enabled: true, source: "workspace" },
+      { name: "up", enabled: true, source: "user", live: { status: "connected", toolsLoaded: true } },
+      { name: "down", enabled: true, live: { status: "failed", toolsLoaded: false, error: "spawn down ENOENT" } },
+      { enabled: true },
+      null,
+    ],
+  };
+  assert.equal(mcp.configured(answer), true);
+  assert.deepEqual(mcp.update().servers, [
+    { name: "relay", status: NOT_STARTED, own: true },
+    { name: "down", status: "failed", error: "spawn down ENOENT" },
+    { name: "github-mcp-server", status: NOT_STARTED, source: "builtin", displayName: "GitHub MCP Server" },
+    { name: "nolive", status: NOT_STARTED, source: "workspace" },
+    { name: "off", status: "disabled", source: "user" },
+    { name: "up", status: "connected", source: "user" },
+  ]);
+  assert.equal(mcp.ownFailure(), null, "not started is no failure");
+  assert.equal(mcp.configured(answer), false, "the same answer changes nothing");
+  // the first prompt's load: pending, then the real status
+  mcp.event(status("relay", "pending"));
+  mcp.event(status("relay", "failed", { error: "connection refused" }));
+  assert.match(mcp.ownFailure(), /^The relay's MCP server failed: connection refused\./);
+  assert.equal(mcp.configured(null), false);
+  assert.equal(mcp.configured({ servers: "x" }), false);
+});
+
+test("a snapshot makes up no status: a server it names without one is skipped when unknown, kept as it is when known", () => {
+  const mcp = createMcpServers();
+  assert.equal(mcp.list({ servers: [{ name: "x" }] }), false);
+  assert.deepEqual(mcp.update().servers, []);
+  mcp.event(status("y", "connected"));
+  mcp.event(tools("y", 2));
+  assert.equal(mcp.list({ servers: [{ name: "y", source: "user" }] }), true);
+  assert.deepEqual(mcp.update().servers, [{ name: "y", status: "connected", toolCount: 2, source: "user" }]);
 });
 
 test("the app's own server comes first and is marked only when the session has the relay", () => {

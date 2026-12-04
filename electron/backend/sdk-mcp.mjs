@@ -3,12 +3,16 @@
 // shows, and the one line the conversation gets when the relay's own server fails. Pure: no SDK, no I/O.
 //
 // Measured on CLI 1.0.119 (design 3.7, [run]): a session loads its MCP servers lazily, at its first send or at the first
-// `mcp.list()`, never at the create or the resume; the load's events arrive during that call, before its answer. Every
-// MCP event is ephemeral (a replay has none). `mcp.list()` answers no tool counts; `session.mcp_server_tools_loaded`
-// comes once per connection and may come after the answer (or before `connected`, from a cached snapshot).
+// `mcp.list()`, never at the create; the load's events arrive during that call, before its answer. Every MCP event is
+// ephemeral (a replay has none). `mcp.list()` answers no tool counts; `session.mcp_server_tools_loaded` comes once per
+// connection and may come after the answer (or before `connected`, from a cached snapshot). `mcp.listConfigured()`
+// starts nothing: before the load each server's `live.status` is `not_configured`.
 
 /** The update kind of the contract (session-updates.mjs). */
 export const MCP_UPDATE = "mcp_servers_update";
+/** The app's own status of a configured server the runtime has not started (an opened session before its first
+ *  prompt: `mcp.listConfigured()`); not one of the runtime's (rpc.d.ts McpServerStatus). */
+export const NOT_STARTED = "not_started";
 
 /** The statuses that mean a server cannot be used until something is done (rpc.d.ts McpServerStatus). */
 const FAILED = new Set(["failed", "needs-auth"]);
@@ -30,10 +34,12 @@ export function relayNotice(server) {
  * One session's MCP servers. `own`: the name of the app's own server (the relay's, when the session has the relay),
  * marked `own` in the update and the only one whose failure becomes a line of the conversation.
  *
- * - `event(e)`: a root MCP event (the translator's `mcp` signal); `list(answer)`: what `mcp.list()` answered. Both
- *   return whether anything changed. A snapshot (`session.mcp_servers_loaded`, a list answer) is the whole set: a
- *   server it does not name is gone. Events and answers come over one connection in order, so an answer is never
- *   older than an event that came before it.
+ * - `event(e)`: a root MCP event (the translator's `mcp` signal); `list(answer)`: what `mcp.list()` answered;
+ *   `configured(answer)`: what `mcp.listConfigured()` answered, each server `not_started` unless the runtime has it
+ *   running (`live`), `disabled` when its configuration is off. Each returns whether anything changed. A snapshot
+ *   (`session.mcp_servers_loaded`, either answer) is the whole set: a server it does not name is gone, and one it
+ *   names without a status is not made up. Events and answers come over one connection in order, so an answer is
+ *   never older than an event that came before it.
  * - A server's tool count is the one of its current connection: it goes when the server leaves `connected` (or fails),
  *   and stays while a snapshot still says `connected`.
  * - `session.mcp_server_needs_reconnect` marks the server (`reconnect: true`) until its next status event.
@@ -66,7 +72,7 @@ export function createMcpServers({ own = null } = {}) {
     const named = new Set();
     for (const x of list) {
       const name = text(x?.name);
-      if (!name) continue;
+      if (!name || (!text(x.status) && !servers.has(name))) continue; // no status made up for a server never seen
       named.add(name);
       const s = entry(name);
       setStatus(s, x.status, x.error);
@@ -117,6 +123,11 @@ export function createMcpServers({ own = null } = {}) {
       return key() !== before;
     },
     list: (answer) => snapshot(answer?.servers),
+    configured(answer) {
+      const status = (x) => (x?.enabled === false ? "disabled" : text(x?.live?.status) && x.live.status !== "not_configured" ? x.live.status : NOT_STARTED);
+      const list = Array.isArray(answer?.servers) ? answer.servers.map((x) => x && { name: x.name, status: status(x), error: x.live?.error, source: x.source, displayName: x.displayName }) : null;
+      return snapshot(list);
+    },
     update,
     ownFailure() {
       const s = own ? servers.get(own) : null;

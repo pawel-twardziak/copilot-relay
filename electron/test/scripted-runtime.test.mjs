@@ -1190,6 +1190,16 @@ test("the mcp option: the servers load at the first mcp.list(), never at the cre
   const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
   await sleep(100);
   assert.deepEqual(rec.events.filter(isMcp), [], "nothing at the create ([run])");
+  // what is configured, without a load: not_configured before it ([run])
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), {
+    servers: [
+      { name: "relay", enabled: true, live: { status: "not_configured" } },
+      { name: "github-mcp-server", enabled: true, source: "builtin", displayName: "GitHub MCP Server", live: { status: "not_configured" } },
+      { name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } },
+    ],
+  });
+  await sleep(50);
+  assert.deepEqual(rec.events.filter(isMcp), [], "listConfigured starts nothing");
 
   let from = rec.events.length;
   const list = await session.rpc.mcp.list();
@@ -1211,6 +1221,12 @@ test("the mcp option: the servers load at the first mcp.list(), never at the cre
     { name: "files", status: "failed", source: "workspace", error: "spawn files ENOENT" },
   ];
   assert.deepEqual(list, { servers: summaries });
+  // after the load, each server's live status
+  assert.deepEqual((await session.rpc.mcp.listConfigured()).servers.map((x) => [x.name, x.live]), [
+    ["relay", { status: "connected", toolsLoaded: true }],
+    ["github-mcp-server", { status: "connected", toolsLoaded: true }],
+    ["files", { status: "failed", toolsLoaded: false, error: "spawn files ENOENT" }],
+  ]);
   from = rec.events.length;
   assert.deepEqual(await session.rpc.mcp.list(), { servers: summaries });
   await sleep(50);
@@ -1251,6 +1267,7 @@ test("without the mcp option there are no MCP servers: mcp.list answers none, mc
   const rt = await startRuntime(t);
   const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
   assert.deepEqual(await session.rpc.mcp.list(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), { servers: [] });
   assert.deepEqual(await session.rpc.mcp.reload(), {});
   await session.send({ prompt: "go" });
   await rec.waitFor(isType("session.idle"));

@@ -51,6 +51,9 @@ test("a new session reads its MCP servers once start() played what it held: the 
   await sleep(50);
   assert.equal(mcpUpdates(rec).length, n);
   assert.ok(s.w.raw.some((e) => e.type === "session.mcp_servers_loaded"), "the runtime did send its summary");
+  // a reload reads the list again once it answered (what an event may have missed)
+  await handle.reloadMcp();
+  assert.deepEqual(calls.filter(([p]) => p.startsWith("mcp.")).map(([p]) => p), ["mcp.list", "mcp.reload", "mcp.list"]);
 });
 
 test("the relay's failure is a notice once: not again for the next prompt's summary or a reload that fails again; again after it connected", async (t) => {
@@ -89,21 +92,56 @@ test("without the relay no server is the app's own: a failing server named relay
   assert.deepEqual(notices(rec), []);
 });
 
-test("an opened session reads its servers after the replay", async (t) => {
-  const s = await setup(t);
+const NOT_STARTED = [
+  { name: "relay", status: "not_started", own: true },
+  { name: "files", status: "not_started", source: "workspace" },
+  { name: "github-mcp-server", status: "not_started", source: "builtin", displayName: "GitHub MCP Server" },
+];
+
+/** A stored session of the scenario, closed again: its id and folder. */
+async function storedSession(t, s) {
   const { handle } = await created(t, s, { relay: RELAY });
   assert.equal(await handle.prompt(text("hello")), "end_turn");
-  const id = handle.sessionId;
-  const cwd = handle.cwd;
   await handle.close();
-  const opened = await s.backend.openSession(s.params({ sessionId: id, cwd, relay: RELAY }));
+  return { sessionId: handle.sessionId, cwd: handle.cwd };
+}
+
+test("an opened session starts no server: after the replay its configured servers, not started, and no MCP event; its first prompt starts them and reads the list", async (t) => {
+  const calls = [];
+  const s = await setup(t, { wrap: { session: { rpc: spyRpc(calls) } } });
+  const { sessionId, cwd } = await storedSession(t, s);
+  calls.length = 0;
+  const from = s.w.raw.length;
+  const opened = await s.backend.openSession(s.params({ sessionId, cwd, relay: RELAY }));
   const rec = record(opened);
   await opened.start();
   const replayed = rec.seen.length;
   assert.ok(replayed > 0, "the history was replayed");
   assert.deepEqual(mcpUpdates(rec), [], "nothing of MCP in the replay: its events are not stored");
-  await until(() => JSON.stringify(lastServers(rec)) === JSON.stringify(LOADED), 5000, "the servers after the replay");
-  assert.ok(rec.seen.findIndex(([k, u]) => k === "update" && u.sessionUpdate === "mcp_servers_update") >= replayed);
+  await until(() => lastServers(rec)?.length === 3, 5000, "the configured servers");
+  assert.deepEqual(lastServers(rec), NOT_STARTED);
+  await sleep(100);
+  assert.deepEqual(calls.filter(([p]) => p.startsWith("mcp.")).map(([p]) => p), ["mcp.listConfigured"]);
+  assert.deepEqual(s.w.raw.slice(from).filter((e) => e.type.startsWith("session.mcp_")), [], "the runtime started nothing");
+  assert.deepEqual(notices(rec), []);
+  // the first prompt: the runtime loads the servers, the list follows
+  assert.equal(await opened.prompt(text("hello")), "end_turn");
+  await until(() => JSON.stringify(lastServers(rec)) === JSON.stringify(LOADED), 5000, "the loaded servers");
+  assert.deepEqual(calls.filter(([p]) => p.startsWith("mcp.")).map(([p]) => p), ["mcp.listConfigured", "mcp.list"]);
+});
+
+test("an MCP read that never answers holds up no create, open or prompt (mcp.list() takes 14 s when the relay's port refuses)", async (t) => {
+  const never = () => new Promise(() => {});
+  const s = await setup(t, { wrap: { session: { rpc: spyRpc([], { "mcp.list": never, "mcp.listConfigured": never }) } } });
+  const bounded = (p, what) => Promise.race([p, sleep(5000).then(() => assert.fail(`${what} waited for the MCP read`))]);
+  const { handle } = await bounded(created(t, s, { relay: RELAY }), "the create");
+  assert.equal(await bounded(handle.prompt(text("hello")), "the prompt"), "end_turn");
+  const { sessionId, cwd } = { sessionId: handle.sessionId, cwd: handle.cwd };
+  await handle.close();
+  const opened = await s.backend.openSession(s.params({ sessionId, cwd, relay: RELAY }));
+  record(opened);
+  await bounded(opened.start(), "the open");
+  assert.equal(await bounded(opened.prompt(text("again")), "the opened session's prompt"), "end_turn");
 });
 
 test("a session without MCP servers gets no update", async (t) => {

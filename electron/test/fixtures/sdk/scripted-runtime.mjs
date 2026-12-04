@@ -37,8 +37,11 @@
 //                        connected. Every prompt's user.message has a session.mcp_servers_loaded (the summaries) before
 //                        it (fixtures). mcp.list answers { servers } (the summaries: no tool counts) after the load;
 //                        mcp.reload sends pending for every server, then each one's status as above, and answers {}.
-//                        Without the option the runtime has no MCP servers: mcp.list answers none, mcp.reload {}, and
-//                        no MCP event is sent (a { relay } step still calls the options' relay)
+//                        mcp.listConfigured answers { servers: [{ name, enabled: true, source?, displayName?, live }] }
+//                        without a load or an event: `live` { status: "not_configured" } before the load, then the
+//                        server's status (toolsLoaded, error). Without the option the runtime has no MCP servers:
+//                        mcp.list and mcp.listConfigured answer none, mcp.reload {}, and no MCP event is sent (a
+//                        { relay } step still calls the options' relay)
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -710,12 +713,18 @@ function sendMcpStatus(s, server) {
   if (server.status === "connected") emit(s, { type: "session.mcp_server_tools_loaded", data: { serverName: server.name, toolCount: server.tools ?? 1 }, ephemeral: true });
 }
 
+/** The servers the session is configured with: the options' own, then the scenario's (see `mcp` in the header). */
+function mcpConfigured(s) {
+  const servers = new Map();
+  for (const name of Object.keys(s.mcpServers ?? {})) servers.set(name, { name, status: "connected", tools: 1 });
+  for (const server of mcpOption?.servers ?? []) servers.set(server.name, { status: "connected", tools: 1, ...server });
+  return servers;
+}
+
 /** The load of the session's MCP servers: once, at its first mcp.list() or prompt (see `mcp` in the header). */
 function loadMcp(s) {
   if (!mcpOption || s.mcp) return;
-  s.mcp = new Map();
-  for (const name of Object.keys(s.mcpServers ?? {})) s.mcp.set(name, { name, status: "connected", tools: 1 });
-  for (const server of mcpOption.servers ?? []) s.mcp.set(server.name, { status: "connected", tools: 1, ...server });
+  s.mcp = mcpConfigured(s);
   for (const server of s.mcp.values()) {
     emit(s, { type: "session.mcp_server_status_changed", data: { serverName: server.name, status: "pending" }, ephemeral: true });
     sendMcpStatus(s, server);
@@ -1094,6 +1103,13 @@ const sessionCalls = {
   "mcp.list"(s) {
     loadMcp(s);
     return { servers: [...(s.mcp?.values() ?? [])].map(mcpSummary) };
+  },
+  // what is configured, without a load and without an event ([run]: `live.status` not_configured before the load)
+  "mcp.listConfigured"(s) {
+    if (!mcpOption) return { servers: [] };
+    const live = (server) => (s.mcp ? { status: server.status, toolsLoaded: server.status === "connected", ...(server.status === "failed" && server.error ? { error: server.error } : {}) } : { status: "not_configured" });
+    const servers = [...(s.mcp ?? mcpConfigured(s)).values()];
+    return { servers: servers.map((server) => ({ name: server.name, enabled: true, ...(server.source ? { source: server.source } : {}), ...(server.displayName ? { displayName: server.displayName } : {}), live: live(server) })) };
   },
   "mcp.reload"(s) {
     if (!s.mcp) {
