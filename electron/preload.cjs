@@ -36,7 +36,8 @@ contextBridge.exposeInMainWorld("api", {
   // target: { ordinal, text, where } – the message to cut at, see electron/history.mjs
   countFrom: (sessionId, target) => call("sessions:countFrom", sessionId, target),
   forkSession: (sessionId, target) => call("sessions:fork", sessionId, target),
-  truncateSession: (sessionId, target) => call("sessions:truncate", sessionId, target),
+  // opts: { requests } – the delegation requests of the turns the cut removes (an SDK session cut in place drops them)
+  truncateSession: (sessionId, target, opts) => call("sessions:truncate", sessionId, target, opts),
   // removes the whole session from disk (closes it first)
   deleteSession: (sessionId) => call("sessions:delete", sessionId),
   setConfig: (sessionId, configId, value) => call("sessions:setConfig", sessionId, configId, value),

@@ -170,7 +170,7 @@ sketch in section 4 of the master plan.
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
 | `compact(instructions)` | `{ success, text? }` | for the keeper |
-| `truncate(target)` | `{ removedUserMessages, reopen }` | section 7 |
+| `truncate(target)` | ACP: `{ removedUserMessages, reopen }`; SDK: `{ removedUserMessages, plan }`, the session stays open | section 7 |
 | `close()` | promise | prompts in flight reject, as they do today when the session's process is killed; a session before its first turn is deleted after the disconnect (section 4.6); never rejects |
 | `exited` | boolean | |
 | `hadTurn` | boolean | SDK handle only: the session had a turn as far as the handle knows (section 4.6); main deletes a delegated child it discards only when this is `false` |
@@ -951,6 +951,14 @@ a `{ kind: "read" }` sent for one path outside the workspace could allow every r
 `canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
 not offered.
 
+**A read approval covers every read (measured 2026-12-04, live turns run 2).** Copilot asks for a read outside the
+working folder with a `read` tool prompt, not a `path` prompt, and offers the session option on it; once a
+`{ kind: "read" }` approval is given (here for a file in the folder), a later read outside the folder asks nothing
+and runs. So the option on a read card says what it does: "Allow all file reads this session" (`SESSION_NAME` in
+`sdk-permissions.mjs`; the owner's choice, 2026-12-04, over dropping the option for reads). The write and MCP
+cards keep "Allow for this session"; whether a write approval also covers writes outside the folder was not
+measured (backlog `2026-12-04-sdk-live-turns-deferred.md` A7).
+
 `answerPermission(reqId, null)` (the card was dismissed: a mid-turn switch, a dead session) answers `{ kind:
 "reject" }` unless the request is already settled **[owner]**. Today's answer is ACP's "cancelled". The SDK has a
 decision of that name and takes it from a client, but it does not end anything: the tool call fails with
@@ -1293,11 +1301,38 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   answers `{ sessionId, name? }`; `cwd` in the result is the source session's (main passes it), `name` the one
   sent, `prefill` from history-cut. The runtime copies the files; the app writes nothing.
 - **Truncate:** `session.rpc.history.truncate({ eventId })` on the open session; `eventId: null` means nothing to
-  remove. `checkpointCleanupFailed` in the answer is logged, not shown. The handle then closes itself and answers
-  `reopen: true`, so the renderer reloads the view exactly as it does today; main runs its own clean-up of a
-  closed session (`closeEntry`) as for any close. Keeping the view open is task 4.3. The confirm text of a
-  truncate promises a backup file (`events.jsonl.bak`), which this path does not write: the text changes with
-  task 3.24.
+  remove (no call). `checkpointCleanupFailed` in the answer is logged, not shown. The session stays open (task
+  4.3): the runtime forgets the turns cut and a next prompt goes on after the messages kept, on the same session
+  **[run]** (the probe's live cut, and the `history` fixture: a turn after the cut answers from the kept history).
+  The handle then reads `plan.readSqlTodos()` once, bounded as a config read, and answers
+  `{ removedUserMessages, plan }`: `plan` is the to-do list as a plan update carries it (null when the read failed,
+  did not answer in time, or nothing was cut), and it becomes the last list shown, so the runtime's next signal
+  with the same rows shows nothing. The rows come in the answer, not as an update: an invoke answer can overtake
+  the updates sent before it, so the window could not tell which plans the cut removed. Whether the runtime cuts
+  its to-do rows with the history was not measured (backlog).
+  - Main answers the window `{ removedUserMessages, inPlace: true, plan, dropped }` and follows the cut as a reopen
+    would start: the usage meter forgets the live figures and reads the cut file, the keeper waits for the next
+    turn, the keeper's minimum context and the reply fallback's chain start over, the forwards waiting for approval
+    are dropped. The delegation requests whose cards the window cuts with their turns (it names every card not
+    answered yet, at most 100) are dropped, as the reload dropped every one: the model no longer knows it asked.
+    `dropped` lists the ids main really dropped; the window takes only those open cards away. A request whose Approve
+    is still starting the child is marked instead: a start that then fails ends it, since no card is left to answer
+    it. Reopen and link cards stay answerable: the broker holds those requests and asks them again at every
+    registration, so they came back after a reload too. A refusal before anything was cut (a turn, a target not found, a history not read whole, main's own
+    refusals) answers `{ refused }` while the session is open, and the window keeps its view (an edit keeps its
+    text). A cut call that failed or did not answer may have cut or not: the handle closes itself and throws, main
+    cleans up as for a close (`closeEntry`), and the window reloads the view from the history.
+  - The window takes what the cut removes before it asks for the cut (`ViewCut.cutStart` on the turn marks:
+    `beforeUser` from the message on, `beforeReply` after it, `afterReply` from the next message), without the
+    cards still waiting for an answer other than a delegation request's, so what arrives meanwhile stays. After
+    the answer the elements leave the log at its scroll position, with their panel entries, tools, groups
+    (`Activity.forget`) and text blocks (`StreamRuns.drop`), a date line left without messages, and a recalled
+    message; a line tells each delegation request dropped; the turn marks count on from
+    the last message kept (`ViewCut.turnAfterCut`); the follow-up, the fallback's sequence and the forwards are
+    cleared; the rows of the answer are shown when they differ from the last plan kept (`ViewCut.showPlan`). A view
+    without the message named (or closed meanwhile) is reloaded instead. An edit sends its text in the cut view.
+  - The ACP path keeps the close and the reload until task 3.33. The confirm text of a truncate promises a backup
+    file (`events.jsonl.bak`), which this path does not write: the text changes with task 3.24.
 - **After a compaction:** a cut before the compaction works and removes the compaction too **[run]**; no special
   case.
 - **Delete:** as today, main cancels a running turn (which settles open requests) and closes the handle (a
@@ -1315,7 +1350,12 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   and while the handle is `busy` with a turn the app did not start (section 3.5). Delete is not refused; it
   cancels. The handle's `truncate` checks again after it has read the history, just before the cut (a prompt, the
   keeper's ping or a cancel may have started during the read), and the keeper counts a session whose history is
-  being cut (main's `historyBusy`) as busy.
+  being cut (main's `historyBusy`) as busy. A truncate is also refused while a sub-agent runs (task 4.3): the
+  session stays open after the cut, and a sub-agent of a cut turn would go on, its events and its result reaching a
+  view and a model that no longer know its task. `busy` does not see it (the turn rules ignore sub-agent events,
+  and a background task's turn ends while it runs): the handle counts the live `subagent.started` without its
+  `subagent.completed` or `subagent.failed`, and a root `session.idle` (nothing runs in the background) clears
+  them. A `checkpoint: true` record counts for nothing, as for the config state.
 
 Files the app still reads (never writes) after the cut-over: `events.jsonl` for `usage.mjs`, `last-activity.mjs`,
 `messageTimes`, `countUserMessages`, content search and the reply fallback's tool lists;
@@ -1398,7 +1438,7 @@ Found while writing this spec, not in the plan's list:
 | V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. A prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` (section 3.5). Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
-| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |
+| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none. Measured (live turns run 2): a read outside the folder comes as a `read` prompt, and a read approval covers it; the read card names the option "Allow all file reads this session" |
 
 The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
 rows are checks on the company account before the cut-over is released there; none of them changes a rule of this
@@ -1444,6 +1484,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
 | 4.5 | plan mode stays in the Mode select, so the card is built (section 5.2): the exit-plan-mode handler at every create, resume and recreate, the questions' machinery for both kinds, a config read after an approval; its UI check waits for 3.31 (backlog `2026-12-04-sdk-plan-exit-deferred.md`, D1) |
+| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
