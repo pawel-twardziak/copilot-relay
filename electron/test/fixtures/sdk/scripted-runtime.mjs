@@ -65,9 +65,20 @@
 // when it changed): the prompt count, the config options, the options of every create, resume and options.update in
 // `starts` (as the fake SDK sends them: handlers as flags). Without $COPILOT_HOME the sessions live in this process.
 //
+// A session before its first turn is not stored, as on the real runtime ([run] CLI 1.0.119, design 4.6): its folder
+// (scripted-runtime.json) is written at the create and stays after the disconnect until a delete, but it has no
+// events.jsonl, is not in sessions.list, and its resume and readPersistedEvents fail with the measured words ("Failed
+// to load session events: Session not found: <id>", "Persisted event journal is unavailable for session <id>"). It
+// is stored from its first root user.message on (the events so far are written then), or at its disconnect when it
+// was named at the create (a name at the create makes the real runtime store it: listed after the disconnect, not
+// before; a later name.set does not). A create with a `sessionId` takes that id; one that exists is not refused, as on
+// the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is replaced by a new
+// one, which keeps its name when the create names none ([run], on a stored session).
+//
 // What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
-// is a UUID, or $SCRIPTED_SESSION_ID), chosen by the runtime, not by the SDK; ephemeral events are only the ones the
-// app's backend reads; each tool call that follows no text gets its own announcing message.
+// is a UUID, or $SCRIPTED_SESSION_ID) when the create names none, chosen by the runtime, not by the SDK; ephemeral
+// events are only the ones the app's backend reads; each tool call that follows no text gets its own announcing
+// message.
 //
 // Flags (after the command; the app's --headless --no-auto-update --port 0 are ignored):
 //   --ignore-sigterm         only SIGKILL ends it
@@ -120,6 +131,11 @@ const fail = (message) => new Error(message);
 /** An error that goes out as it is, with its code (method not found, the handshake). */
 const wireError = (message, code) => Object.assign(new Error(message), { code, wire: true });
 const notFound = (id) => fail(`Session not found: ${id}`); // the wording is a guess
+// the resume of a session without stored events, and its readPersistedEvents ([run] CLI 1.0.119, design 4.6)
+const notStored = (id) => fail(`Failed to load session events: Session not found: ${id}`);
+const noJournal = (id) => fail(`Persisted event journal is unavailable for session ${id}`);
+/** A record says it is not stored only with `stored: false` (newRecord); one written by hand without it is stored. */
+const isStored = (record) => record?.stored !== false;
 const BOOKKEEPING = new Set(["session.tool_baseline", "session.usage_record"]); // in the file, not in getEvents() (design 3.6)
 
 // ---- storage -------------------------------------------------------------------------------------------------
@@ -241,7 +257,17 @@ function newRecord(id, cwd, options) {
     sessionId: id, cwd, name: options.name ?? null, summary: null, clientName: options.clientName ?? null, startTime: now(),
     prompts: 0, configOptions: optionsFor(cwd), model: { contextTier: options.inference?.contextTier ?? null, reasoningEffort: options.inference?.reasoningEffort ?? null },
     mode: null, permissionMode: null, todos: [], commands: [], starts: [],
+    // not stored before its first turn; named at the create: stored at its disconnect (see the header)
+    stored: false, storeAtDetach: Boolean(options.name),
   };
+}
+
+/** The session is stored from now on (see the header): the events so far go to the file. */
+function markStored(s) {
+  if (isStored(s.record)) return;
+  s.record.stored = true;
+  save(s);
+  store.rewrite(s.id, s.events);
 }
 
 function hold(record, events, conn, options) {
@@ -298,7 +324,7 @@ function emit(s, ev, { liveOnly = false } = {}) {
     // the runtime's own bookkeeping: in the file only, never sent, not a parent of what follows (a guess)
     const event = { type: ev.type, data: ev.data ?? {}, id: randomUUID(), timestamp: now(), parentId: s.lastEventId };
     s.events.push(event);
-    store.append(s.id, event);
+    if (isStored(s.record)) store.append(s.id, event); // else written when the session is stored (markStored)
     return event;
   }
   const event = {
@@ -309,7 +335,7 @@ function emit(s, ev, { liveOnly = false } = {}) {
     s.lastEventId = event.id;
     if (!liveOnly) {
       s.events.push(event);
-      store.append(s.id, event);
+      if (isStored(s.record)) store.append(s.id, event); // else written when the session is stored (markStored)
     }
     s.view.push(event);
   }
@@ -480,6 +506,7 @@ function startPrompt(s, job) {
   // before it (fixtures queue 221 and 252, interrupt-queued 87)
   s.origin = job.mode === "immediate" ? (s.origin ?? job.messageId) : job.messageId;
   s.turn = { owner: player, turnId: 0, interactionId: randomUUID(), messageId: job.messageId, origin: s.origin, toolRound: false };
+  markStored(s); // the first turn stores the session ([run], design 4.6)
   emit(s, {
     type: "user.message",
     data: {
@@ -831,6 +858,8 @@ const sessionCalls = {
   },
   getMessages: (s) => ({ events: s.view }),
   detach(s, p, conn) {
+    // a session named at its create is stored at its disconnect ([run], see the header)
+    if (s.record.storeAtDetach) markStored(s);
     // a disconnect only adds session.shutdown to the history (design 7, [run])
     emit(s, { type: "session.shutdown", data: { shutdownType: "routine" } });
     if (s.conn === conn) s.conn = null;
@@ -1053,19 +1082,26 @@ const serverCalls = {
     const cwd = options.workingDirectory ?? process.cwd();
     let id = options.sessionId ?? baseIdOf(cwd);
     let starts = [];
+    let oldName = null;
     if (uniqueIds && !process.env.SCRIPTED_SESSION_ID && !options.sessionId) {
       // the n-th session of the folder (counted for ever, not from the sessions left) is scripted-<folder>-n
       let n = nextCount(cwd);
       id = n === 1 ? baseIdOf(cwd) : `${baseIdOf(cwd)}-${n}`;
       while (exists(id)) id = `${baseIdOf(cwd)}-${(n = nextCount(cwd))}`;
     } else if (exists(id)) {
-      // as the scripted agent's session/new: a new session in the folder's id, which keeps the starts of the old one
-      starts = recordOf(id).record.starts ?? [];
+      // as the scripted agent's session/new: a new session in the folder's id, which keeps the starts of the old one;
+      // a create that names an id that exists is not refused either, as on the real runtime ([run], see the header)
+      const old = recordOf(id).record;
+      starts = old.starts ?? [];
+      oldName = old.name ?? null;
       stopPlayers(live.get(id) ?? { players: new Set(), waiters: [] });
       live.delete(id);
       store.remove(id);
     }
     const record = { ...newRecord(id, cwd, options), starts };
+    // the name stays, and with it the session is stored at its disconnect ([run], on a stored session that was named
+    // at its create; on one named by name.set this was not run)
+    if (options.sessionId && !record.name && oldName) Object.assign(record, { name: oldName, storeAtDetach: true });
     const s = hold(record, [], conn, options);
     recordStart(s, "create", options);
     const model = modelState(s);
@@ -1083,7 +1119,8 @@ const serverCalls = {
   async "session.resume"(p, conn) {
     const { sessionId: id, ...options } = p ?? {};
     const stored = recordOf(id);
-    if (!stored) throw notFound(id);
+    // no events stored: a session that never was, and one without a turn (its folder kept or not) [run]
+    if (!stored || !isStored(stored.record)) throw notStored(id);
     if (load.delay) await sleep(load.delay);
     if (load.error) throw fail(String(load.error));
     // [run] spec2.log D, spec6.log G: the tier of the options is set; a resume without one keeps the session's tier,
@@ -1112,7 +1149,8 @@ const serverCalls = {
   },
   "sessions.list"(p) {
     const ids = new Set([...store.ids(), ...live.keys()]);
-    const entries = [...ids].map((id) => recordOf(id)).filter(Boolean).map(({ record, events }) => sessionEntry(record, events));
+    // a session without stored events is not listed, also while it is open [run]
+    const entries = [...ids].map((id) => recordOf(id)).filter((r) => r && isStored(r.record)).map(({ record, events }) => sessionEntry(record, events));
     const cwd = p?.filter?.cwd;
     return { sessions: entries.filter((e) => !cwd || e.context.cwd === cwd).sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime)) };
   },
@@ -1121,6 +1159,7 @@ const serverCalls = {
   "sessions.fork"(p) {
     const source = recordOf(p.sessionId);
     if (!source) throw notFound(p.sessionId);
+    if (!isStored(source.record)) throw noJournal(p.sessionId); // a guess: what readPersistedEvents answers
     let events = source.events;
     if (p.toEventId) {
       const i = events.findIndex((e) => e.id === p.toEventId);
@@ -1128,7 +1167,7 @@ const serverCalls = {
       events = events.slice(0, i); // before the named event; ids are kept (V12)
     }
     const id = randomUUID();
-    const record = { ...structuredClone(source.record), sessionId: id, name: p.name ?? null, startTime: now(), starts: [], prompts: events.filter(isPrompt).length };
+    const record = { ...structuredClone(source.record), sessionId: id, name: p.name ?? null, startTime: now(), starts: [], prompts: events.filter(isPrompt).length, stored: true, storeAtDetach: false };
     const copied = structuredClone(events);
     store.copy(p.sessionId, id);
     store.rewrite(id, copied);
@@ -1147,6 +1186,7 @@ const serverCalls = {
   "sessions.readPersistedEvents"(p) {
     const stored = recordOf(p.sessionId);
     if (!stored) throw notFound(p.sessionId);
+    if (!isStored(stored.record)) throw noJournal(p.sessionId); // [run]
     const max = Math.min(1000, Math.max(1, p.max ?? 200));
     const all = stored.events;
     // the cursor is an index into the stored events (its format is the runtime's own; a guess); a backward read

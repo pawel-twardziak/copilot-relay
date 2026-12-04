@@ -11,6 +11,8 @@
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
+// A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
+// it in the same run creates it again with the same id (recreate).
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -33,13 +35,13 @@ export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\
 export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
 const CLOSED_TEXT = "The session was closed.";
 
-/** At most `ms`, then go on: the timer does not keep the process alive. */
+/** At most `ms`, then go on: the timer does not keep the process alive. Resolves whether `promise` settled in time. */
 function atMost(promise, ms) {
   let timer;
   return Promise.race([
-    Promise.resolve(promise).then(() => {}, () => {}),
+    Promise.resolve(promise).then(() => true, () => true),
     new Promise((r) => {
-      timer = setTimeout(r, ms);
+      timer = setTimeout(() => r(false), ms);
       timer.unref?.();
     }),
   ]).finally(() => clearTimeout(timer));
@@ -110,6 +112,11 @@ const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.conte
  * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
  * again on the translator's `config` signal and after every set; the window gets a `config_option_update` only when
  * the array (or the live tier, which main's Context select shows) changed since it last got one.
+ *
+ * Whether Copilot stores the session (design 4.6, `#stored`): one opened with a replay or created with a name is
+ * stored; a new one from its first turn on (its first root user.message, or a send() the runtime took, which brings
+ * it). Until then it is turnless: its close deletes it, and the backend creates it again with the same id when it is
+ * opened in the same run, with what the handle carries (`#carry`: the name and the selects the app set).
  */
 class SdkSession extends EventEmitter {
   #shared;
@@ -173,8 +180,13 @@ class SdkSession extends EventEmitter {
   #readCommands = coalesced(async () => this.#showCommands(await this.#listCommands()));
   #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
   #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
+  #stored; // Copilot stores this session (see the class comment); false: turnless
+  // what a recreate sets again (design 4.6): the name rename() set, and the selects setConfigOption() set, by option id
+  // in the order of their last change (a model before its effort, an agent after a model the user chose before it)
+  #carry = { name: null, sets: new Map() };
+  #recreated; // created again from a turnless close: start() sets what was carried first
 
-  constructor(shared, lease, { cwd, promptDir, relayOn, replay, tier = null, tierOf = null }) {
+  constructor(shared, lease, { cwd, promptDir, relayOn, replay, stored = false, carry = null, tier = null, tierOf = null }) {
     super();
     this.#knownTier = normalizeTier(tier);
     this.#tierOf = typeof tierOf === "function" ? tierOf : null;
@@ -183,6 +195,9 @@ class SdkSession extends EventEmitter {
     this.#promptDir = promptDir;
     this.#relayOn = relayOn;
     this.#replay = replay;
+    this.#stored = Boolean(replay || stored);
+    this.#recreated = Boolean(carry);
+    if (carry) this.#carry = { name: carry.name ?? null, sets: new Map(carry.sets ?? []) };
     this.cwd = cwd;
     this.sessionId = null;
     this.configOptions = []; // Copilot's own options, in ACP's shape (sdk-config.mjs); main adds the Context select
@@ -205,6 +220,9 @@ class SdkSession extends EventEmitter {
   /** Internal to the backend: the SDK's onEvent of this session. */
   _event(event) {
     if (this.#gone) return;
+    // Copilot stores a session from its first turn on (design 4.6): the turn's root user.message, also of a turn the
+    // app did not start
+    if (event?.type === "user.message" && !event.agentId) this.#stored = true;
     if (this.#holding) this.#held.push({ event });
     else this.#live(event);
   }
@@ -336,6 +354,8 @@ class SdkSession extends EventEmitter {
     for (const { notice } of notices) this.#emit("notice", { text: notice });
     if (!this.#replay) {
       this.#drain();
+      if (this.#recreated) await this.#setCarried();
+      if (this.#gone) throw new Error(CLOSED_TEXT);
       // the slash commands once after the create (design 3.4), read beside the first read of the options
       const [, commands] = await Promise.all([this.#refresh(), this.#listCommands()]);
       if (this.#gone) throw new Error(CLOSED_TEXT);
@@ -375,6 +395,31 @@ class SdkSession extends EventEmitter {
     this.#showCommands(commands);
     setImmediate(() => this.#drain(replayed));
     return { configOptions: this.configOptions };
+  }
+
+  /** A session created again after a turnless close (design 4.6): the selects the app had set are set again, in the
+   *  order they were set, through setConfigOption (one that fails is a notice: the header shows what runs), then the
+   *  name, by name.set (a name at create would make Copilot store the session: it stays turnless). */
+  async #setCarried() {
+    const { name, sets } = this.#carry;
+    if (sets.size) await this.#refresh(); // a set is built from the options as they are (setCall)
+    for (const [id, value] of [...sets]) {
+      if (this.#gone) return;
+      try {
+        await this.setConfigOption(id, value);
+      } catch (e) {
+        if (this.#gone) return;
+        const option = this.configOptions.find((o) => o.id === id);
+        const shown = option?.options?.find((o) => o.value === value)?.name ?? value;
+        this.#emit("notice", { text: `Copilot did not set ${option?.name ?? id} to ${shown || "the default"} again after the restart: ${e?.message ?? e}` });
+      }
+    }
+    if (!name || this.#gone) return;
+    try {
+      await this.rename(name);
+    } catch (e) {
+      if (!this.#gone) console.warn(`[sdk] the name of the session created again: ${e?.message ?? e}`);
+    }
   }
 
   /** What an opened session shows after its replay: its title (the name the user set, else the list entry's) and
@@ -500,6 +545,9 @@ class SdkSession extends EventEmitter {
         sending.catch(() => {});
         return;
       }
+      // the runtime took the message: its user.message (and the stored session) follow; a close before that event
+      // must not delete a session that is being stored (design 4.6)
+      this.#stored = true;
       this.#turns.sent(token, answer);
     } catch (e) {
       this.#turns.sendFailed(token, e);
@@ -769,6 +817,11 @@ class SdkSession extends EventEmitter {
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
     const kept = outcome.status === "applied" ? this.#tierKept(call, result) : null;
     if (kept) this.#emit("notice", { text: kept });
+    if (outcome.status !== "not_applied") {
+      // carried to a recreate (design 4.6), in the order of the last change
+      this.#carry.sets.delete(id);
+      this.#carry.sets.set(id, value);
+    }
     await this.#refresh();
     return this.configOptions;
   }
@@ -925,6 +978,7 @@ class SdkSession extends EventEmitter {
       this.#lostIf(e);
       throw e;
     }
+    this.#carry.name = cut; // carried to a recreate (design 4.6)
     return cut;
   }
   /**
@@ -989,12 +1043,28 @@ class SdkSession extends EventEmitter {
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
   }
 
-  /** Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. */
+  /**
+   * Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. A turnless
+   * session (design 4.6) is deleted after the disconnect, on the same lease, bounded and never throwing, and the
+   * backend remembers it for a recreate (dropTurnless). Never rejects.
+   */
   async close() {
     if (this.#gone) return;
+    const turnless = this.#turnless();
     const session = this.#end(new Error(CLOSED_TEXT));
-    if (session) await atMost(Promise.resolve().then(() => session.disconnect()), this.#shared.closeWaitMs);
-    this.#lease.release();
+    const closing = (async () => {
+      if (session) await atMost(Promise.resolve().then(() => session.disconnect()), this.#shared.closeWaitMs);
+      if (turnless && session) await this.#shared.dropTurnless(this.sessionId, this.#lease.client, this.#carry);
+      this.#lease.release();
+    })();
+    if (turnless && session) this.#shared.closing(closing); // a quit waits for it before the runtimes stop (stopAll)
+    await closing;
+  }
+
+  /** Copilot stores nothing of this session yet (design 4.6). A send under way counts as stored: the runtime may take
+   *  it, and store the session, while the handle ends. */
+  #turnless() {
+    return !this.#stored && !this.#underWay;
   }
 
   /** The end of the handle: nothing is emitted after it. Returns the SDK session for a disconnect. */
@@ -1013,20 +1083,25 @@ class SdkSession extends EventEmitter {
     return this.#session;
   }
 
-  /** An end the app did not ask for: the runtime's exit, or a shutdown of type error. */
+  /** An end the app did not ask for: the runtime's exit, or a shutdown of type error. A turnless session is
+   *  remembered for a recreate (its folder may stay: a create with its id goes over it, design 4.6), not deleted. */
   #ended(end, { error = new Error(endText(end)), disconnect = false } = {}) {
     if (this.#gone) return;
+    if (this.#turnless() && this.sessionId) this.#shared.rememberTurnless(this.sessionId, this.#carry);
     const session = this.#end(error);
     if (disconnect && session) Promise.resolve().then(() => session.disconnect()).catch(() => {});
     this.#lease.release();
     this.#emit("exit", { code: end?.code ?? null, signal: end?.signal ?? null, stderr: end?.stderr ?? "" }, { always: true });
   }
 
-  /** Internal to the backend: quitting, the runtimes are stopped next. No disconnect, no `exit`. */
-  _drop() {
-    if (this.#gone) return;
+  /** Internal to the backend: quitting, the runtimes are stopped next. A turnless session is closed, so it is deleted
+   *  as by a close (design 4.6); any other is dropped: no disconnect, no `exit`. */
+  _quit() {
+    if (this.#gone) return Promise.resolve();
+    if (this.#turnless()) return this.close();
     this.#end(new Error(CLOSED_TEXT));
     this.#lease.release();
+    return Promise.resolve();
   }
 }
 
@@ -1123,6 +1198,33 @@ export function createSdkBackend({
         console.warn(`[session-prompts] could not remove ${dir.dir}: ${e.message}`); // it goes at the next start
       }
     },
+    // the sessions closed (or ended) in this run before their first turn, which an open creates again (design 4.6):
+    // id -> { carry: what the handle carried, deleting: its delete, settled true or false (never rejects) }
+    turnless: new Map(),
+    closings: new Set(), // the closes of turnless handles under way: a quit waits for them (stopAll)
+    rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
+      shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
+    },
+    /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`),
+     *  within closeWaitMs; a failure or no answer is logged, never thrown. Remembered either way: Copilot stores
+     *  nothing of it, and a create with its id goes over a folder that stayed [run]. */
+    async dropTurnless(sessionId, client, carry) {
+      const deleting = Promise.resolve()
+        .then(() => client.deleteSession(sessionId))
+        .then(
+          () => true,
+          (e) => {
+            console.warn(`[sdk] could not delete the session ${sessionId}, closed before its first turn: ${e?.message ?? e}`);
+            return false;
+          },
+        );
+      shared.rememberTurnless(sessionId, carry, deleting);
+      if (!(await atMost(deleting, closeWaitMs))) console.warn(`[sdk] the delete of the session ${sessionId}, closed before its first turn, did not answer within ${closeWaitMs} ms`);
+    },
+    closing(promise) {
+      shared.closings.add(promise);
+      promise.finally(() => shared.closings.delete(promise)).catch(() => {});
+    },
   };
 
   /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). */
@@ -1153,8 +1255,8 @@ export function createSdkBackend({
   }
 
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
-   *  folder and the handle. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay }) {
+   *  folder and the handle (`stored`, `carry`: see SdkSession). */
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay, stored = false, carry = null }) {
     const held = await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release());
     let promptDir = null;
     try {
@@ -1166,7 +1268,7 @@ export function createSdkBackend({
           throw Object.assign(new Error(`Could not write this session's prompt to ${promptRoot}: ${e.message}`), { startFailure: true });
         }
       }
-      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, tier, tierOf });
+      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, stored, carry, tier, tierOf });
       handle._command = command; // a history call on this session takes a lease of its runtime (onHistoryLease)
       return { lease: held, handle, server, promptDir };
     } catch (e) {
@@ -1193,6 +1295,31 @@ export function createSdkBackend({
       if (isLostConnection(e)) held.lost();
       shared.removeDir(promptDir);
       if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
+      throw e;
+    }
+  }
+
+  /**
+   * An open of a session this backend closed (or saw end) before its first turn, in this run (design 4.6): Copilot
+   * has nothing stored to resume, so the session is created again with the same id, on the lease of the command it is
+   * opened with and with the open's options (tier, prompt, relay). Its start() sets again what the handle carried and
+   * replays nothing; the new handle is turnless again. The close's delete is awaited first: one that landed after the
+   * create would remove the new session. A failure leaves the id remembered, so a later open tries again.
+   */
+  async function recreate(params, closed) {
+    const { sessionId } = params;
+    shared.turnless.delete(sessionId); // claimed: a second open meanwhile takes the resume, which fails as before
+    const deadline = Date.now() + startTimeoutMs;
+    try {
+      await bounded(closed.deleting, deadline, START_TIMEOUT_TEXT);
+      const prepared = await prepare(params, { deadline, replay: false, carry: closed.carry });
+      const { handle, lease: held } = prepared;
+      // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
+      const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), create: true }), sessionId };
+      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
+      return await open(prepared, () => bounded(held.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
+    } catch (e) {
+      if (!shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
       throw e;
     }
   }
@@ -1243,7 +1370,8 @@ export function createSdkBackend({
     async createSession(params) {
       const deadline = params.deadline ?? Date.now() + startTimeoutMs;
       const text = params.deadline != null ? setupTimeoutText : START_TIMEOUT_TEXT;
-      const prepared = await prepare(params, { deadline, replay: false });
+      // a session named at create (a delegated child) is stored from the start: listed and resumed without a turn [run]
+      const prepared = await prepare(params, { deadline, replay: false, stored: Boolean(cutName(params.name)) });
       const { handle, lease: held } = prepared;
       const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, name: params.name, onEvent: (e) => handle._event(e), create: true });
       // a create that answers after the deadline: nobody holds that session, it is disconnected
@@ -1251,8 +1379,12 @@ export function createSdkBackend({
     },
 
     /** An existing session: checkInUse (a notice, and the open goes on: O2), then the resume. Its start() replays
-     *  the stored history. `params` as createSession's, with `sessionId` and without `deadline`. */
+     *  the stored history. `params` as createSession's, with `sessionId` and without `deadline`. A session this
+     *  backend closed before its first turn is created again instead (recreate, design 4.6); any other id is resumed,
+     *  and a resume Copilot refuses stays a failure. */
     async openSession(params) {
+      const closed = shared.turnless.get(params.sessionId);
+      if (closed) return recreate(params, closed);
       const prepared = await prepare(params, { replay: true });
       const { handle, lease: held } = prepared;
       try {
@@ -1304,8 +1436,10 @@ export function createSdkBackend({
     /** Removes the session for good (design 7): Copilot removes its folder and its rows of session-store.db. Main has
      *  closed an open handle first. { leftover: null, store: {} }: today's shape, with nothing left behind. A delete
      *  that fails for a session Copilot no longer lists counts as done, as a session without a folder did. `command`:
-     *  the session's own, whose runtime deletes it (main closed it, so no handle names it; onHistoryLease). */
+     *  the session's own, whose runtime deletes it (main closed it, so no handle names it; onHistoryLease). A
+     *  deleted session is not created again by a later open (recreate). */
     delete(sessionId, { command = null } = {}) {
+      shared.turnless.delete(sessionId);
       return onHistoryLease(sessionId, command, async (client) => {
         try {
           await client.deleteSession(sessionId);
@@ -1319,9 +1453,12 @@ export function createSdkBackend({
     /** For tests: the handles the backend still holds (a closed or ended one is not among them). */
     _openCount: () => shared.handles.size,
 
-    /** Quitting: every handle is dropped (prompts in flight reject, prompt folders go), then the runtimes stop. */
+    /** Quitting: every handle is dropped (prompts in flight reject, prompt folders go), then the runtimes stop. A
+     *  turnless session is closed and deleted first, as by a close (design 4.6); the runtimes stop once those closes,
+     *  and those main started, are done, or after closeWaitMs. */
     async stopAll() {
-      for (const handle of [...shared.handles]) handle._drop();
+      for (const handle of [...shared.handles]) handle._quit();
+      if (shared.closings.size) await atMost(Promise.all([...shared.closings]), closeWaitMs);
       await runtime.stopAll();
     },
   };

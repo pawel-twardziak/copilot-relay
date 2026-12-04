@@ -2245,21 +2245,25 @@ function notifyIfUnfocused(title, body) {
 // The Copilot CLI of the quota query: quitting waits for it to be gone. Every killAll() adds its stopAll() to the
 // pending one (a second call finds nothing left to stop and would settle at once), and runtimeStopPending stays set
 // until the combined promise settles (the runtime's size() is already 0 while the stop is still running).
+// The runtimes stop after the backend's own stop: the close of an SDK session that had no turn deletes it on its
+// runtime first, bounded by the backend (design 4.6).
 let runtimeStopping = Promise.resolve();
 let runtimeStopPending = false;
 function killAll() {
   runtimeStopPending = true;
-  const stopping = (runtimeStopping = Promise.all([runtimeStopping, runtime.stopAll()]).catch(() => {}));
-  stopping.then(() => {
-    if (runtimeStopping === stopping) runtimeStopPending = false;
-  });
   for (const [sessionId, { handle, relay }] of open) {
     relay?.stop();
     stopHandle(handle);
     keeper.closed(sessionId);
   }
   open.clear();
-  backend.stopAll();
+  const backendStopped = Promise.resolve()
+    .then(() => backend.stopAll())
+    .catch(() => {});
+  const stopping = (runtimeStopping = Promise.all([runtimeStopping, backendStopped.then(() => runtime.stopAll())]).catch(() => {}));
+  stopping.then(() => {
+    if (runtimeStopping === stopping) runtimeStopPending = false;
+  });
 }
 
 // The log file (see main-log.mjs): the console's lines and the window's warnings and errors, for an app without a

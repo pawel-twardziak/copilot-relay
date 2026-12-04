@@ -148,3 +148,12 @@ test("a slash command a person types in the relay page waits for the end of the 
   // marked interrupted and send its "continue" for nothing (message-queue.js canDeliverMidTurn reads head.command)
   assert.match(appJs, /const command = human && SlashCommands\.isCommandPrompt\(String\(m\.prompt \?\? ""\)\);\n[^\n]*\n    this\.enqueue\(\{ kind: "relay", [^\n]*, command \}\);/);
 });
+
+test("quitting: the handles are closed first, the runtimes stop after the backend's stop (a session without a turn is deleted on its runtime first)", () => {
+  const kill = body("function killAll(");
+  const order = ["stopHandle(handle)", "open.clear()", "backend.stopAll()", "runtime.stopAll()"].map((s) => kill.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  assert.match(kill, /\(runtimeStopping = Promise\.all\(\[runtimeStopping, backendStopped\.then\(\(\) => runtime\.stopAll\(\)\)\]\)\.catch\(\(\) => \{\}\)\)/, "the runtimes' stop waits for the backend's, and will-quit for both");
+  assert.match(kill, /const backendStopped = Promise\.resolve\(\)\n\s+\.then\(\(\) => backend\.stopAll\(\)\)\n\s+\.catch\(\(\) => \{\}\);/, "a backend stop that throws or rejects still stops the runtimes");
+  assert.equal((kill.match(/runtime\.stopAll\(\)/g) ?? []).length, 1);
+});

@@ -561,6 +561,94 @@ test("stopAll: prompts reject, prompt folders go, the runtime stops, no exit is 
   assert.equal(rec.of("exit").length, 0);
 });
 
+// ---- a session before its first turn (design 4.6) ---------------------------------------------------------------
+
+const folderOf = (s, id) => path.join(s.home, "session-state", id);
+
+test("a close before the first turn deletes the session, folder included; one with a turn, or named at its create, is kept and listed", async (t) => {
+  const s = await setup(t);
+  const turnless = await created(t, s);
+  const id = turnless.handle.sessionId;
+  assert.equal(existsSync(folderOf(s, id)), true, "Copilot makes the folder at the create");
+  await turnless.handle.close();
+  assert.equal(existsSync(folderOf(s, id)), false, "deleted, folder included");
+  const turned = await created(t, s);
+  await turned.handle.prompt([{ type: "text", text: "x" }]);
+  await turned.handle.close();
+  const named = await created(t, s, { name: "Named child" });
+  await named.handle.close();
+  const kept = [turned.handle.sessionId, named.handle.sessionId];
+  for (const k of kept) assert.equal(existsSync(folderOf(s, k)), true);
+  assert.deepEqual((await s.backend.listSessions()).sessions.map((x) => x.sessionId).sort(), kept.sort());
+});
+
+test("an open of a session closed before its first turn creates it again: the same id, the open's command, the mode and the name it had, nothing replayed; still not stored, its close deletes it again", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const first = await created(t, s, { cwd });
+  const id = first.handle.sessionId;
+  const firstPid = (await s.leases[0].client.getStatus()).pid;
+  await first.handle.setConfigOption("mode", "plan");
+  assert.equal(await first.handle.rename("Carried"), "Carried");
+  await first.handle.close();
+  assert.equal(existsSync(folderOf(s, id)), false);
+
+  const own = { command: command("--own"), source: "session" };
+  const handle = await s.backend.openSession(s.params({ cwd, sessionId: id, command: own }));
+  const rec = record(handle);
+  await handle.start();
+  assert.equal(handle.sessionId, id);
+  assert.notEqual((await s.leases.at(-1).client.getStatus()).pid, firstPid, "on the runtime of the open's command");
+  assert.equal(handle.configOptions.find((o) => o.id === "mode").currentValue, "plan");
+  assert.equal(s.stored(id).name, "Carried");
+  assert.deepEqual(rec.updates().filter((u) => /_chunk$/.test(u.sessionUpdate)), [], "nothing replayed");
+  assert.deepEqual(rec.of("notice"), []);
+  assert.equal((await s.backend.listSessions()).sessions.some((x) => x.sessionId === id), false, "not stored: no turn yet");
+  await handle.close();
+  assert.equal(existsSync(folderOf(s, id)), false, "deleted again");
+});
+
+test("an id never closed here before its first turn is resumed: Copilot's refusal of a session without a turn stays a failure", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  // a session the backend never saw (one of another run), without a turn, on the runtime the handle holds
+  const raw = await s.leases.at(-1).client.createSession({ workingDirectory: fresh(), permissions: { onRequest: () => ({ kind: "no-result" }) }, events: { onEvent: () => {} } });
+  await raw.disconnect();
+  assert.equal(existsSync(folderOf(s, raw.sessionId)), true);
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: raw.sessionId })), new RegExp(`Request session\\.resume failed with message: Failed to load session events: Session not found: ${raw.sessionId}`));
+  assert.equal(s.leases.at(-1).released, true);
+  assert.equal(s.backend._openCount(), 1);
+  await handle.close();
+});
+
+test("quit: a session before its first turn is deleted before the runtime stops; one with a turn is kept", async (t) => {
+  const s = await setup(t);
+  const turnless = await created(t, s);
+  const turned = await created(t, s);
+  await turned.handle.prompt([{ type: "text", text: "x" }]);
+  await s.backend.stopAll();
+  assert.equal(existsSync(folderOf(s, turnless.handle.sessionId)), false);
+  assert.equal(existsSync(folderOf(s, turned.handle.sessionId)), true);
+});
+
+test("a delete at the close that fails: the close resolves and logs it, the folder stays, an open creates the session again over it", async (t) => {
+  const refuse = () => async () => {
+    throw new Error("Request session.delete failed with message: locked");
+  };
+  const s = await setup(t, { wrap: { client: { deleteSession: refuse } } });
+  const warn = t.mock.method(console, "warn", () => {});
+  const cwd = fresh();
+  const { handle } = await created(t, s, { cwd });
+  const id = handle.sessionId;
+  await handle.close();
+  assert.equal(existsSync(folderOf(s, id)), true);
+  assert.match(String(warn.mock.calls.at(-1).arguments[0]), new RegExp(`could not delete the session ${id}, closed before its first turn: .*locked`));
+  const again = await s.backend.openSession(s.params({ cwd, sessionId: id }));
+  await again.start();
+  assert.equal(again.sessionId, id);
+  assert.equal(s.leases.at(-1).released, false);
+});
+
 // ---- list, login, placeholders ---------------------------------------------------------------------------------
 
 test("listSessions: entries by rpc.sessions.list, title from the name, else the summary, the lease given back", async (t) => {
@@ -570,10 +658,14 @@ test("listSessions: entries by rpc.sessions.list, title from the name, else the 
   const named = await created(t, s, { name: "Named child" });
   const plain = await created(t, s);
   await plain.handle.prompt([{ type: "text", text: "hi" }]);
+  // Copilot lists a session from its first turn on, one named at its create from its disconnect on [run]: the close of
+  // a named one keeps it (design 4.6)
+  await named.handle.close();
   const before = s.leases.length;
   const { sessions, complete } = await s.backend.listSessions();
   assert.equal(complete, true);
   assert.deepEqual(listed, [{ source: "local" }]);
+  assert.equal(sessions.length, 2);
   assert.equal(s.leases.length, before + 1);
   assert.equal(s.leases.at(-1).released, true);
   const byId = new Map(sessions.map((x) => [x.sessionId, x]));

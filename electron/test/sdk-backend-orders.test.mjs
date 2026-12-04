@@ -34,8 +34,10 @@ function deferred() {
  *  ("model.getCurrent", ...) replaces one, and `reads` counts them by path. */
 function fakeSession(id, options, log) {
   const reads = {};
+  const calls = []; // every rpc call of the session as [path, params]
   const call = (p, fallback) => async (params) => {
     reads[p] = (reads[p] ?? 0) + 1;
+    calls.push([p, params]);
     return s.impl[p] ? s.impl[p](params) : fallback;
   };
   const s = {
@@ -60,6 +62,7 @@ function fakeSession(id, options, log) {
       if (s.impl.disconnect) return s.impl.disconnect();
     },
     reads,
+    calls,
     rpc: {
       queue: {
         clear: async () => {
@@ -71,10 +74,11 @@ function fakeSession(id, options, log) {
         handlePendingPermissionRequest: async () => ({ success: true }),
         getMode: call("permissions.getMode", { mode: "manual" }),
         getCapabilities: call("permissions.getCapabilities", { assistedApproval: false }),
+        setMode: call("permissions.setMode", { success: true }),
       },
       model: { getCurrent: call("model.getCurrent", {}), switchTo: call("model.switchTo", { status: "applied" }) },
-      mode: { get: call("mode.get", "interactive") },
-      agent: { list: call("agent.list", { agents: [] }), getCurrent: call("agent.getCurrent", { agent: null }) },
+      mode: { get: call("mode.get", "interactive"), set: call("mode.set", { status: "unchanged", modeApplied: true }) },
+      agent: { list: call("agent.list", { agents: [] }), getCurrent: call("agent.getCurrent", { agent: null }), select: call("agent.select", {}), deselect: call("agent.deselect", null) },
       name: { get: call("name.get", { name: null }), set: call("name.set", undefined) },
       plan: { readSqlTodos: call("plan.readSqlTodos", { rows: [] }) },
       commands: { list: call("commands.list", { commands: [] }), invoke: call("commands.invoke", { kind: "completed" }) },
@@ -101,8 +105,9 @@ function fakeRuntime() {
       exit: (end = { code: 1, signal: null, stderr: "" }) => [...listeners].forEach((fn) => fn(end)),
       client: {
         createSession: async (options) => {
-          rt.log.push("createSession");
-          const s = fakeSession(`s${++n}`, options, rt.log);
+          // the create's own id when it names one (the backend's recreate), as the runtime takes it [run]
+          rt.log.push(options.sessionId ? `createSession ${options.sessionId}` : "createSession");
+          const s = fakeSession(options.sessionId ?? `s${++n}`, options, rt.log);
           rt.sessions.push(s);
           return rt.impl.create ? rt.impl.create(s, lease) : s;
         },
@@ -389,11 +394,212 @@ test("stopAll releases every handle's lease, without a disconnect", async (t) =>
   const s = setup(t);
   const a = await created(t, s);
   const b = await created(t, s);
+  // sessions Copilot stores (a turn); a turnless one is deleted at quit (the tests of design 4.6 below)
+  for (const { session } of [a, b]) session.emit(userMessage("other"));
   await s.backend.stopAll();
   assert.equal(a.lease.released, 1);
   assert.equal(b.lease.released, 1);
   assert.equal(s.rt.log.some((l) => l.startsWith("disconnect")), false);
   assert.equal(s.rt.stopped, 1);
+});
+
+// ---- a session before its first turn (design 4.6) ---------------------------------------------------------------
+
+const deletes = (s) => s.rt.log.filter((l) => l.startsWith("deleteSession"));
+
+test("a close before the first turn deletes the session after its disconnect, on its own lease; a turn, a send the runtime took or under way, or a name at the create keeps it", async (t) => {
+  const s = setup(t);
+  const turnless = await created(t, s);
+  let releasedAtDelete = null;
+  s.rt.impl.deleteSession = () => void (releasedAtDelete = turnless.lease.released);
+  await turnless.handle.close();
+  assert.deepEqual(s.rt.log.slice(-2), ["disconnect s1", "deleteSession s1"]);
+  assert.equal(releasedAtDelete, 0, "deleted on the handle's lease, before it is given back");
+  assert.equal(turnless.lease.released, 1);
+  assert.equal(s.rt.leases.length, 1, "no lease of its own");
+  // a sub-agent's user.message is no turn of the session
+  const sub = await created(t, s);
+  sub.session.emit({ ...userMessage("sub"), agentId: "sub-1" });
+  await sub.handle.close();
+  assert.equal(s.rt.log.at(-1), "deleteSession s2");
+
+  // kept: a root user.message (here of a turn the app did not start), a send() the runtime answered, one under way,
+  // a name at the create
+  const turned = await created(t, s);
+  turned.session.emit(userMessage("other"));
+  const sent = await created(t, s);
+  const p1 = sent.handle.prompt([{ type: "text", text: "one" }]);
+  await until(() => s.rt.log.includes("send one"));
+  await tick();
+  const under = await created(t, s);
+  under.session.impl.send = () => new Promise(() => {});
+  const p2 = under.handle.prompt([{ type: "text", text: "two" }]);
+  await until(() => s.rt.log.includes("send two"));
+  const named = await created(t, s, { name: "Child" });
+  for (const x of [turned, sent, under, named]) await x.handle.close();
+  await assert.rejects(p1, /closed/);
+  await assert.rejects(p2, /closed/);
+  assert.deepEqual(deletes(s), ["deleteSession s1", "deleteSession s2"]);
+  assert.ok(s.rt.leases.every((l) => l.released === 1));
+});
+
+test("a delete at the close that fails or does not answer is logged, never thrown; the lease is given back, the session is created again by an open", async (t) => {
+  const s = setup(t, { closeWaitMs: 100, startTimeoutMs: 150 });
+  const warn = t.mock.method(console, "warn", () => {});
+  const a = await created(t, s);
+  s.rt.impl.deleteSession = () => Promise.reject(new Error("Request session.delete failed with message: busy"));
+  await a.handle.close();
+  assert.equal(a.lease.released, 1);
+  assert.match(String(warn.mock.calls.at(-1).arguments[0]), /could not delete the session s1, closed before its first turn: .*busy/);
+  const b = await created(t, s);
+  s.rt.impl.deleteSession = () => new Promise(() => {});
+  const t0 = Date.now();
+  await b.handle.close();
+  assert.ok(Date.now() - t0 < 1000, "bounded by closeWaitMs");
+  assert.equal(b.lease.released, 1);
+  assert.match(String(warn.mock.calls.at(-1).arguments[0]), /the delete of the session s2, closed before its first turn, did not answer within 100 ms/);
+  // Copilot keeps a folder a delete did not remove; a create with the id goes over it [run]
+  assert.equal((await s.backend.openSession(s.params({ sessionId: "s1" }))).sessionId, "s1");
+  // a delete still under way holds the create (it would remove the new session), within the start's bound
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "s2" })), /did not answer within 0\.15 seconds/);
+  assert.equal(s.rt.log.includes("createSession s2"), false);
+});
+
+test("an open of a session closed before its first turn creates it again: the same id, the open's command and options, the selects and the name set again, nothing replayed; its close deletes it again", async (t) => {
+  const s = setup(t);
+  const acquired = [];
+  s.rt.impl.acquire = async (command) => void acquired.push(command);
+  s.rt.impl.listModels = () => MODELS;
+  const first = await created(t, s, { command: { command: "copilot-a", source: "session" } });
+  first.session.impl["mode.set"] = ({ mode }) => (mode === "autopilot" ? { status: "confirmation_required", modeApplied: false, confirmation: { targetLimit: 5 } } : { status: "applied", modeApplied: true });
+  await first.handle.setConfigOption("model", "m-b");
+  await first.handle.setConfigOption("mode", "plan");
+  await first.handle.setConfigOption("mode", "autopilot"); // not applied: not carried
+  await first.handle.setConfigOption("model", "m-a"); // the last change of an option counts, in its place
+  assert.equal(await first.handle.rename("Carried name"), "Carried name");
+  await first.handle.close();
+  assert.deepEqual(deletes(s), ["deleteSession s1"]);
+
+  const handle = await s.backend.openSession(s.params({ sessionId: "s1", command: { command: "copilot-b", source: "session" }, tier: "long_context", promptText: "p" }));
+  assert.equal(handle.sessionId, "s1");
+  assert.deepEqual(acquired, ["copilot-a", "copilot-b"], "on the runtime of the open's command");
+  assert.deepEqual(s.rt.log.filter((l) => /^(create|resume)Session/.test(l)), ["createSession", "createSession s1"]);
+  const again = s.rt.sessions.at(-1);
+  assert.equal(again.options.sessionId, "s1");
+  assert.deepEqual(again.options.inference, { contextTier: "long_context" }, "the open's tier");
+  assert.ok(again.options.instructions?.directories?.length === 1, "the open's prompt");
+  assert.equal(again.options.name, undefined, "no name at the create: it would make Copilot store the session [run]");
+  const seen = record(handle);
+  await handle.start();
+  assert.equal(s.rt.log.slice(s.rt.log.indexOf("createSession s1")).includes("getEvents"), false, "nothing replayed");
+  assert.deepEqual(seen.filter(([k, u]) => k === "update" && /_chunk$/.test(u.sessionUpdate)), []);
+  const sets = again.calls.filter(([p]) => ["mode.set", "model.switchTo", "name.set"].includes(p));
+  assert.deepEqual(sets.map(([p, v]) => [p, v.mode ?? v.modelId ?? v.name]), [["mode.set", "plan"], ["model.switchTo", "m-a"], ["name.set", "Carried name"]]);
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+  // turnless again: its close deletes it again, and an open creates it once more
+  await handle.close();
+  assert.deepEqual(deletes(s), ["deleteSession s1", "deleteSession s1"]);
+  await (await s.backend.openSession(s.params({ sessionId: "s1" }))).close();
+  assert.equal(s.rt.log.filter((l) => l === "createSession s1").length, 2);
+});
+
+test("a carried select Copilot refuses at the recreate is a notice; the others and the name are still set", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = () => MODELS;
+  const first = await created(t, s);
+  await first.handle.setConfigOption("model", "m-b");
+  await first.handle.setConfigOption("mode", "plan");
+  await first.handle.rename("N");
+  await first.handle.close();
+  s.rt.impl.create = (session) => ((session.impl["model.switchTo"] = () => Promise.reject(new Error('Model "m-b" is not available.'))), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  const seen = record(handle);
+  await handle.start();
+  assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), ['Copilot did not set Model to M-B again after the restart: Model "m-b" is not available.']);
+  assert.deepEqual(s.rt.sessions.at(-1).calls.filter(([p]) => ["mode.set", "name.set"].includes(p)).map(([p]) => p), ["mode.set", "name.set"]);
+});
+
+test("an id this backend did not close before its first turn is resumed, and Copilot's refusal stays a failure; a delete forgets a closed one", async (t) => {
+  const s = setup(t);
+  s.rt.impl.resume = (session) => {
+    throw new Error(`Request session.resume failed with message: Failed to load session events: Session not found: ${session.sessionId}`);
+  };
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "other" })), /Session not found: other/);
+  const a = await created(t, s);
+  await a.handle.close();
+  assert.deepEqual(await s.backend.delete("s1"), { leftover: null, store: {} });
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "s1" })), /Session not found: s1/);
+  assert.deepEqual(s.rt.log.filter((l) => /^(create|resume)Session/.test(l)), ["resumeSession other", "createSession", "resumeSession s1"]);
+});
+
+test("an end the app did not ask for, before the first turn: nothing is deleted, an open creates the session again", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  a.lease.exit();
+  await tick();
+  assert.equal(a.handle.exited, true);
+  assert.deepEqual(deletes(s), []);
+  assert.equal((await s.backend.openSession(s.params({ sessionId: "s1" }))).sessionId, "s1");
+  assert.ok(s.rt.log.includes("createSession s1"));
+});
+
+test("the recreate waits for the close's delete: a create before it would be removed by it", async (t) => {
+  const s = setup(t, { closeWaitMs: 50 });
+  t.mock.method(console, "warn", () => {});
+  const del = deferred();
+  s.rt.impl.deleteSession = () => del.promise;
+  const a = await created(t, s);
+  await a.handle.close(); // after closeWaitMs, the delete still under way
+  const opening = s.backend.openSession(s.params({ sessionId: "s1" }));
+  await sleep(30);
+  assert.equal(s.rt.log.includes("createSession s1"), false);
+  del.resolve();
+  assert.equal((await opening).sessionId, "s1");
+  assert.deepEqual(s.rt.log.slice(-2), ["deleteSession s1", "createSession s1"]);
+});
+
+test("a recreate that fails keeps the id: a later open tries again", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  await a.handle.close();
+  s.rt.impl.create = () => {
+    throw new Error("Request session.create failed with message: no");
+  };
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "s1" })), /no/);
+  delete s.rt.impl.create;
+  assert.equal((await s.backend.openSession(s.params({ sessionId: "s1" }))).sessionId, "s1");
+  assert.deepEqual(s.rt.log.filter((l) => /^(create|resume)Session/.test(l)), ["createSession", "createSession s1", "createSession s1"]);
+});
+
+test("stopAll: a session before its first turn is closed and deleted before the runtimes stop; a stored one is dropped; the wait is bounded", async (t) => {
+  const s = setup(t, { closeWaitMs: 2000 });
+  const turnless = await created(t, s);
+  const kept = await created(t, s);
+  kept.session.emit(userMessage("other"));
+  const del = deferred();
+  s.rt.impl.deleteSession = () => del.promise;
+  const stopping = s.backend.stopAll();
+  await until(() => s.rt.log.includes("deleteSession s1"));
+  await sleep(20);
+  assert.equal(s.rt.stopped, 0, "the runtimes wait for the delete");
+  del.resolve();
+  await stopping;
+  assert.equal(s.rt.stopped, 1);
+  assert.deepEqual(s.rt.log.filter((l) => /^(disconnect|deleteSession)/.test(l)), ["disconnect s1", "deleteSession s1"]);
+  assert.equal(turnless.lease.released, 1);
+  assert.equal(kept.lease.released, 1);
+
+  // main closes its handles before the backend's stop (killAll): those closes are waited for too, within closeWaitMs
+  const q = setup(t, { closeWaitMs: 100 });
+  t.mock.method(console, "warn", () => {});
+  const h = await created(t, q);
+  q.rt.impl.deleteSession = () => new Promise(() => {});
+  h.handle.close();
+  const t0 = Date.now();
+  await q.backend.stopAll();
+  assert.ok(Date.now() - t0 >= 80 && Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+  assert.equal(q.rt.stopped, 1);
+  await until(() => h.lease.released === 1); // the close gives it back at its own bound
 });
 
 // ---- the list ----------------------------------------------------------------------------------------------------
@@ -726,7 +932,8 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   assert.deepEqual(await deleteAsMain(one.handle), { leftover: null, store: {} });
   assert.deepEqual(s.rt.log.slice(s.rt.log.indexOf("send one")), ["send one", "clear", "abort", `disconnect ${id}`, `deleteSession ${id}`]);
   assert.equal(await first, "cancelled", "its message had not started: the clear took it");
-  // a send() that never answers: the handle gives up on it after cancelWaitMs, then still clears and aborts
+  // a send() that never answers: the handle gives up on it after cancelWaitMs, then still clears and aborts. The
+  // runtime never took the message, so the close deletes the session (design 4.6) before main's delete does
   const two = await created(t, s);
   two.session.impl.send = () => new Promise(() => {});
   const second = two.handle.prompt([{ type: "text", text: "two" }]);
@@ -734,7 +941,7 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   const from = s.rt.log.length;
   await deleteAsMain(two.handle);
   const id2 = two.handle.sessionId;
-  assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`]);
+  assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`, `deleteSession ${id2}`]);
   assert.equal(await second, "cancelled");
 });
 
@@ -744,7 +951,8 @@ test("a session with its own command, closed, is counted, forked and deleted on 
   s.rt.impl.acquire = async (command) => void acquired.push(command); // the command's text: one runtime per text
   const own = { command: "own-copilot", source: "session" };
   const target = { ordinal: 1, text: "x", where: "beforeUser" };
-  const { handle } = await created(t, s, { command: own });
+  const { handle, session } = await created(t, s, { command: own });
+  session.emit(userMessage("other")); // a stored session: one without a turn is deleted at its close (design 4.6)
   const id = handle.sessionId;
   // open here: the runtime the handle runs on, whatever main passes
   await s.backend.countFrom(id, target, { command: { command: "other-copilot", source: "session" } });
