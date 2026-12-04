@@ -156,17 +156,18 @@ function bubble(cls, text, from) {
 }
 
 marked.use({ gfm: true, breaks: false });
-// Markdown images never become <img>: a local src must be read by the main process (see images:load), and every
-// image gets the same thumbnail + viewer. The placeholder is replaced by a thumbnail when the reply is finished.
-const attr = (x) => String(x ?? "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-marked.use({ renderer: { image: ({ href, text }) => `<span class="img-ref" data-src="${attr(href)}" data-alt="${attr(text)}"></span>` } });
+// Markdown images never become <img> (model-html.js imageRef): the placeholder is replaced by a thumbnail when the
+// reply is finished.
+marked.use({ renderer: { image: ModelHtml.imageRef } });
 // DOMPurify's default URI rules, plus file: for <a href> only. Links are opened by the main process on click, which
 // refuses network paths. An <img src="file://host/..."> would be fetched on render (on Windows an SMB connection that
 // leaks the NTLM hash), so file: stays forbidden everywhere else (and the CSP has no 'self' for images).
 DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
   if (node.nodeName === "A" && data.attrName === "href" && /^file:/i.test(data.attrValue)) data.forceKeepAttr = true;
 });
-const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), { ADD_ATTR: ["target"], ...options });
+// Every md() renders Markdown the app did not write (replies, plans, run details, files): what DOMPurify keeps by
+// default that could restyle the window, pose as its controls or fetch on render is forbidden (model-html.js).
+const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), ModelHtml.purifyOptions(options));
 // the DOM helpers schedules.js builds its page with (it loads before this file, so it reads them at call time)
 globalThis.AppUi = { h, md, copyBtn };
 
