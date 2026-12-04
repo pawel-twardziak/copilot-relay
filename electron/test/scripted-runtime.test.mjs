@@ -527,6 +527,116 @@ test("an ask step for a session without a user-input handler plays nothing; a ha
   assert.match(recorded.error, /Request userInput\.request failed with message: nope/);
 });
 
+const PLAN = { summary: "- Make hello.txt", planContent: "# Plan\n\n1. Make it.", toolCallId: "p1" };
+const PLANNING = [{ planExit: PLAN }, { u: text("m9", "next") }, { end: "end_turn" }];
+const startsOf = (home, id) => JSON.parse(readFileSync(path.join(home, "session-state", id, "scripted-runtime.json"), "utf8")).starts;
+
+test("a planExit step: exit_plan_mode, exit_plan_mode.requested, the handler gets the request as the SDK gives it; an approval changes the mode, completes the request and the tool, and is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING] }) });
+  const asked = [];
+  const decide = (request, invocation) => (asked.push({ request, invocation }), { approved: true, selectedAction: "interactive" });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: decide } });
+  await session.rpc.mode.set({ mode: "plan" });
+  const from = rec.events.length;
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.types(from, i + 1).slice(-13), [
+    "assistant.turn_start", "assistant.message", "tool.execution_start", "exit_plan_mode.requested", "exit_plan_mode.completed", "session.mode_changed", "tool.execution_complete",
+    "assistant.turn_end", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const at = (type) => rec.events.slice(from).find(isType(type));
+  // the shapes of fixture plan-mode
+  assert.deepEqual(at("tool.execution_start").data, { toolCallId: "p1", toolName: "exit_plan_mode", arguments: { summary: PLAN.summary, recommendedAction: "interactive" }, toolTitle: "Plan ready for review", turnId: "0" });
+  const requested = at("exit_plan_mode.requested");
+  assert.equal(requested.ephemeral, true);
+  const { requestId } = requested.data;
+  assert.deepEqual(requested.data, { requestId, summary: PLAN.summary, actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive", toolCallId: "p1", planContent: PLAN.planContent });
+  assert.deepEqual(asked, [{ request: { summary: PLAN.summary, planContent: PLAN.planContent, actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive", requestId }, invocation: { sessionId: session.sessionId } }]);
+  assert.deepEqual(at("exit_plan_mode.completed").data, { approved: true, selectedAction: "interactive", requestId });
+  assert.equal(at("exit_plan_mode.completed").ephemeral, true);
+  assert.deepEqual(at("session.mode_changed").data, { previousMode: "plan", newMode: "interactive" });
+  assert.equal(await session.rpc.mode.get(), "interactive");
+  assert.deepEqual(rec.events.slice(from).find(isType("session.idle")).data, { mode: "interactive" });
+  const done = at("tool.execution_complete").data;
+  assert.equal(done.success, true);
+  assert.match(done.result.content, /^Plan approved\./);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, summary: PLAN.summary, result: { approved: true, selectedAction: "interactive" } }]);
+  // the fake SDK sends the handler as the real one does
+  assert.deepEqual(startsOf(rt.home, session.sessionId)[0].options.interaction, { requestUserInput: false, requestExitPlanMode: true });
+});
+
+test("a planExit step kept with feedback: the fixture's words, the mode stays plan; the action names the mode an approval leaves for", async (t) => {
+  const autopilot = [{ planExit: { ...PLAN, actions: ["autopilot", "exit_only"], recommendedAction: "autopilot" } }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING, autopilot, autopilot] }) });
+  const answers = [{ approved: false, feedback: "Add a test step." }, { approved: true, selectedAction: "autopilot" }];
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: () => answers.shift() } });
+  await session.rpc.mode.set({ mode: "plan" });
+  let from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const kept = rec.events.slice(from);
+  const { requestId } = kept.find(isType("exit_plan_mode.requested")).data;
+  assert.deepEqual(kept.find(isType("exit_plan_mode.completed")).data, { approved: false, feedback: "Add a test step.", requestId });
+  assert.deepEqual(kept.find(isType("tool.execution_complete")).data.result, {
+    content: "Plan not approved. User feedback:\n\nAdd a test step.\n\nPlease update the plan based on this feedback and try again.",
+    detailedContent: "📝 Plan changes requested",
+  });
+  assert.ok(!kept.some(isType("session.mode_changed")));
+  assert.equal(await session.rpc.mode.get(), "plan");
+  from = rec.events.length;
+  await session.send({ prompt: "again" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.slice(from).find(isType("session.mode_changed")).data, { previousMode: "plan", newMode: "autopilot" });
+});
+
+test("Stop during a plan exit: exit_plan_mode.completed without a decision, then the abort; nothing more plays, a late answer is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING] }) });
+  let decide;
+  const waiting = new Promise((r) => (decide = r));
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: () => waiting } });
+  await session.rpc.mode.set({ mode: "plan" });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("exit_plan_mode.requested"));
+  const { requestId } = rec.events[i].data;
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "the step after planExit came before the decision");
+  await session.abort();
+  await rec.waitFor(isType("session.idle"), i);
+  assert.deepEqual(rec.types(i), [
+    "exit_plan_mode.requested", "exit_plan_mode.completed", "abort", "session.info", "agent.interrupted", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.deepEqual(rec.events.slice(i).find(isType("exit_plan_mode.completed")).data, { requestId });
+  decide({ approved: false });
+  for (const end = Date.now() + 5000; answersOf(rt.home, session.sessionId)?.length !== 1 && Date.now() < end; ) await sleep(20);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, summary: PLAN.summary, result: { approved: false } }]);
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some((e) => e.type === "tool.execution_complete" || e.type === "session.mode_changed"), "the answer after the Stop completed the tool");
+  assert.equal(await session.rpc.mode.get(), "plan");
+});
+
+test("a planExit step for a session without the handler plays nothing; a handler that throws fails the tool", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING, PLANNING] }) });
+  const client = await rt.connect();
+  const bare = await newSession(client, freshDir(), { interaction: { onUserInputRequest: () => ({ answer: "", wasFreeform: false }) } });
+  await bare.session.send({ prompt: "go" });
+  await bare.rec.waitFor(isType("session.idle"));
+  assert.ok(!bare.rec.events.some((e) => e.type.startsWith("exit_plan_mode.") || e.type.startsWith("tool.")), bare.rec.types().join(", "));
+  assert.ok(bare.rec.events.some(isType("assistant.message")));
+  assert.deepEqual(startsOf(rt.home, bare.session.sessionId)[0].options.interaction, { requestUserInput: true });
+  // a request that reached such a session anyway: the SDK approves it itself (session.js _handleExitPlanModeRequest)
+  assert.deepEqual(await bare.session._handleExitPlanModeRequest({ summary: "S", actions: ["interactive"], recommendedAction: "interactive" }), { approved: true });
+
+  const failing = await newSession(client, freshDir(), { interaction: { onExitPlanModeRequest: () => { throw new Error("nope"); } } });
+  await failing.session.send({ prompt: "go" });
+  await failing.rec.waitFor(isType("session.idle"));
+  assert.deepEqual(Object.keys(failing.rec.events.find(isType("exit_plan_mode.completed")).data), ["requestId"]);
+  const tool = failing.rec.events.find(isType("tool.execution_complete")).data;
+  assert.equal(tool.success, false);
+  assert.match(tool.error.message, /Request exitPlanMode\.request failed with message: nope/);
+  const [recorded] = answersOf(rt.home, failing.session.sessionId);
+  assert.match(recorded.error, /Request exitPlanMode\.request failed with message: nope/);
+});
+
 test("Stop during a message stores no partial message (fixture abort 45-61)", async (t) => {
   const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [[{ u: text("m1", "before") }, { wait: 5000 }, { u: text("m1", "after") }]] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());

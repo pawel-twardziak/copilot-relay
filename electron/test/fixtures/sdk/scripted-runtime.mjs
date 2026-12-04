@@ -62,6 +62,25 @@
 //                        ends the question itself); `wait: false` plays the next step at once: the answer is only
 //                        recorded, and neither the question nor the tool ends unless a step says so. No run had a
 //                        question: the tool's arguments and result, and the end on a Stop, are guesses from the types
+//   { planExit: request } the model asks to leave plan mode ({ summary?, planContent?, actions?, recommendedAction?,
+//                        toolCallId?, requestId?, wait? }; design 5.2; fixture plan-mode, whose values are the
+//                        defaults): the root tool exit_plan_mode starts ({ summary, recommendedAction }, toolTitle
+//                        "Plan ready for review"), exit_plan_mode.requested (ephemeral, with toolCallId), then the
+//                        request exitPlanMode.request { sessionId, requestId, summary, planContent, actions,
+//                        recommendedAction } goes to the session's connection; the next step waits for its answer:
+//                        exit_plan_mode.completed { approved, selectedAction?, feedback?, requestId } (ephemeral); on an
+//                        approval the session's mode changes to the one the action names (PLAN_EXIT_MODES, with
+//                        session.mode_changed when it changes: a guess, no run approved a plan); then the tool's
+//                        completion: for a plan not approved with feedback the fixture's "Plan not approved. User
+//                        feedback:\n\n<feedback>\n\nPlease update the plan based on this feedback and try again." ("📝 Plan
+//                        changes requested"), the words for the other answers and for a client's error (which fails
+//                        the tool) are guesses. A Stop or an interrupt meanwhile ends the request with
+//                        exit_plan_mode.completed { requestId } and nothing more plays. Every answer is recorded in
+//                        `answers` ({ requestId, summary, result } or { requestId, summary, error }). A session whose
+//                        SDK gave no handler (interaction.requestExitPlanMode) has no exit_plan_mode tool (design 4.1
+//                        [run]): the step plays nothing. The step does not check that the session is in plan mode (the
+//                        scenario sets it, or the test sets the Mode select). `requestId` and `wait: false` as for
+//                        { ask }.
 // A prompt is user.message { messageId of send(), clientTurnId, delivery }, a root system.message, then
 // assistant.turn_start, its steps, assistant.turn_end, then assistant.idle and session.idle { mode } (fixture turn).
 // A send() during a turn is queued (delivery "queued") and runs when the turn ends, with no idle between (fixture
@@ -265,6 +284,10 @@ function instructionsIn(dirs) {
 
 const live = new Map(); // session id -> the session this process holds
 
+// a { planExit } step's summary and plan when it names none (fixture plan-mode)
+const PLAN_SUMMARY = "- Create `hello.txt` in the workspace with the exact content `hi`.\n- Verify the file contains exactly `hi`.\n- The three-step plan and a tracked to-do are saved; approve leaving plan mode to implement it.";
+const PLAN_CONTENT = "# Plan: Create `hello.txt`\r\n\r\nCreate `hello.txt` in the workspace with the exact content `hi`.\r\n\r\n## Steps\r\n1. Create `hello.txt` in the workspace.\r\n2. Write `hi` to the file.\r\n3. Verify the file contains exactly `hi`.\r\n";
+
 const optionOf = (s, id) => s.record.configOptions.find((o) => o.id === id);
 const optionsFor = (cwd) => structuredClone((typeof configOptions === "function" ? configOptions(cwd) : configOptions) ?? []);
 const currentMode = (s) => optionOf(s, "mode")?.currentValue ?? s.record.mode ?? "interactive";
@@ -298,6 +321,9 @@ function hold(record, events, conn, options) {
     requestPermission: Boolean(options.permissions?.request),
     // whether the SDK answers questions of the agent (its user-input handler; design 5.1): only then is ask_user offered
     requestUserInput: Boolean(options.interaction?.requestUserInput),
+    // whether the SDK answers plan-mode exit requests (design 5.2): only then is exit_plan_mode offered ([run] V8)
+    requestExitPlanMode: Boolean(options.interaction?.requestExitPlanMode),
+    planExits: new Map(),
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
@@ -495,6 +521,33 @@ function endQuestions(s) {
   }
 }
 
+/** Every open plan-mode exit request ends: exit_plan_mode.completed without a decision (a Stop or an interrupt; a
+ *  guess, no run had one). Its request stays with the client: an answer that comes later is recorded and changes
+ *  nothing. */
+function endPlanExits(s) {
+  for (const [requestId, p] of s.planExits) {
+    s.planExits.delete(requestId);
+    emit(s, { type: "exit_plan_mode.completed", data: { requestId }, ephemeral: true });
+    p.end();
+  }
+}
+
+/** The mode a { planExit } approval leaves plan mode for, by the action selected (types: ExitPlanModeAction; a guess:
+ *  no run approved a plan, and `autopilot_fleet` has no mode of its own in the Mode select). No action: interactive. */
+const PLAN_EXIT_MODES = { interactive: "interactive", autopilot: "autopilot", autopilot_fleet: "autopilot", exit_only: "interactive" };
+
+/** The session's mode changed by the runtime itself (a { planExit } approval): as mode.set changes it, with
+ *  session.mode_changed when it is another mode. */
+function changeMode(s, mode) {
+  const previousMode = currentMode(s);
+  if (previousMode === mode) return;
+  const option = optionOf(s, "mode");
+  if (option) option.currentValue = mode;
+  else s.record.mode = mode;
+  save(s);
+  emit(s, { type: "session.mode_changed", data: { previousMode, newMode: mode } });
+}
+
 /** send() calls still being admitted: a clear or an abort cuts them off (design 3.5, [run] spec4). */
 function cutAdmissions(s) {
   for (const cut of s.admitting) cut();
@@ -507,6 +560,7 @@ function cutAdmissions(s) {
 function stopTurn(s) {
   cancelPermissions(s);
   endQuestions(s);
+  endPlanExits(s);
   emit(s, { type: "abort", data: { reason: "user_initiated" } });
   emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
   s.converter.discard();
@@ -621,6 +675,10 @@ function createPlayer(s, steps, text) {
         await turn();
         if (stopped) return;
         await askUser(step.ask ?? {});
+      } else if ("planExit" in step) {
+        await turn();
+        if (stopped) return;
+        await exitPlan(step.planExit ?? {});
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("switch" in step) {
@@ -729,6 +787,69 @@ function createPlayer(s, steps, text) {
       const reply = `User answered: ${answer ?? ""}`;
       emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: reply, contents: [{ type: "text", text: reply }] } } });
     }
+    s.turn.toolRound = true;
+  }
+  /** { planExit }: the model asks to leave plan mode (see the header). The next step waits for the decision, a Stop
+   *  or an interrupt. */
+  async function exitPlan(p) {
+    emitAll(s, s.converter.flush());
+    const conn = s.conn;
+    if (!s.requestExitPlanMode || !conn) return; // no handler: the runtime offers no exit_plan_mode tool ([run] V8)
+    nextModelCall(s);
+    const toolCallId = p.toolCallId ?? `call_plan_${randomUUID().slice(0, 8)}`;
+    const requestId = p.requestId ?? randomUUID();
+    const summary = String(p.summary ?? PLAN_SUMMARY);
+    const planContent = String(p.planContent ?? PLAN_CONTENT);
+    const actions = p.actions ?? ["autopilot", "interactive", "exit_only"];
+    const recommendedAction = p.recommendedAction ?? "interactive";
+    emitAll(s, s.converter.startTool(toolCallId, { toolName: "exit_plan_mode", arguments: { summary, recommendedAction }, toolTitle: "Plan ready for review" }));
+    emit(s, { type: "exit_plan_mode.requested", data: { requestId, summary, actions, recommendedAction, toolCallId, planContent }, ephemeral: true });
+    let end;
+    const ended = new Promise((r) => (end = r));
+    if (p.wait !== false) s.planExits.set(requestId, { end: () => end(null) });
+    const answered = conn.request("exitPlanMode.request", { sessionId: s.id, requestId, summary, planContent, actions, recommendedAction }).then(
+      (result) => ({ result }),
+      (e) => ({ error: e?.message ?? String(e) }),
+    );
+    // every answer is recorded, also one that comes after a Stop (see the header)
+    answered.then((outcome) => {
+      (s.record.answers ??= []).push({ requestId, summary, ...outcome });
+      try {
+        save(s);
+      } catch (e) {
+        process.stderr.write(`scripted runtime: the answer's record: ${e?.message ?? e}\n`);
+      }
+    });
+    if (p.wait === false) return;
+    const outcome = await Promise.race([answered, ended, cancelled.then(() => null)]);
+    s.planExits.delete(requestId);
+    if (stopped || !outcome) return;
+    if (outcome.error) {
+      // the words of a failed request are a guess
+      emit(s, { type: "exit_plan_mode.completed", data: { requestId }, ephemeral: true });
+      emit(s, { type: "tool.execution_complete", data: { toolCallId, success: false, error: { message: `Failed to get plan approval: ${outcome.error}`, code: "failure" } } });
+      s.turn.toolRound = true;
+      return;
+    }
+    const r = outcome.result ?? {};
+    const approved = r.approved === true;
+    const selectedAction = typeof r.selectedAction === "string" ? r.selectedAction : undefined;
+    const feedback = typeof r.feedback === "string" && r.feedback ? r.feedback : undefined;
+    emit(s, { type: "exit_plan_mode.completed", data: { approved, ...(selectedAction ? { selectedAction } : {}), ...(feedback ? { feedback } : {}), requestId }, ephemeral: true });
+    let reply;
+    let detail;
+    if (approved) {
+      const mode = PLAN_EXIT_MODES[selectedAction] ?? "interactive";
+      changeMode(s, mode);
+      // the words of an approval are a guess
+      reply = selectedAction === "exit_only" ? "Plan approved. Plan mode is off; do not implement the plan until the user asks." : `Plan approved. The session is now in ${mode} mode: implement the plan.`;
+      detail = "✅ Plan approved";
+    } else {
+      // fixture plan-mode; the words without feedback are a guess
+      reply = feedback ? `Plan not approved. User feedback:\n\n${feedback}\n\nPlease update the plan based on this feedback and try again.` : "Plan not approved. Please update the plan and try again.";
+      detail = "📝 Plan changes requested";
+    }
+    emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: detail } } });
     s.turn.toolRound = true;
   }
   function say(reply) {
@@ -922,6 +1043,7 @@ const sessionCalls = {
       stopPlayers(s, [s.turn.owner]);
       cancelPermissions(s);
       endQuestions(s);
+      endPlanExits(s);
       s.converter.discard();
       emit(s, { type: "agent.interrupted", data: { activity: "model_call", turn: s.turn.turnId, cancelPhase: "mid_stream" }, ephemeral: true });
       emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });

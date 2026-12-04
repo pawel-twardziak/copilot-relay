@@ -30,6 +30,10 @@
 //   userInput.request (client.js handleUserInputRequest): options.interaction.onUserInputRequest(request, { sessionId })
 //   with { question, choices, allowFreeform, requestId }, its answer as the result; no handler fails with the real
 //   words. create and resume send interaction.requestUserInput as the real SDK does (only when `interaction` is given).
+//   The other is exitPlanMode.request (client.js handleExitPlanModeRequest, the same checks and words):
+//   options.interaction.onExitPlanModeRequest(request, { sessionId }) with { summary, planContent, actions,
+//   recommendedAction, requestId }, its answer as the result; no handler answers { approved: true }, as the real
+//   session does. create and resume send interaction.requestExitPlanMode: true when that handler is given.
 // What it does not have: the other runtime connections (stdio, in-process), tools, hooks, canvases, sendAndWait,
 // workflows, lifecycle events (onLifecycle registers nothing: no run saw one for a lost runtime), a session id made
 // by the SDK (the runtime picks it: scripted-<folder>; a create's own `sessionId` goes to the runtime, which takes it,
@@ -79,7 +83,16 @@ function wireOptions(options, { resume }) {
     permissions: asFlags({ request: resume ? true : Boolean(permissions?.onRequest), sandbox: permissions?.sandbox, mode: permissions?.mode }),
     events: asFlags({ streaming: events?.streaming, includeSubAgentStreamingEvents: events?.includeSubAgentStreamingEvents ?? true }),
     // the real SDK names the user-input handler requestUserInput (client.js, create and resume)
-    ...(interaction ? { interaction: asFlags({ ...withoutKey(interaction, "onUserInputRequest"), requestUserInput: Boolean(interaction.onUserInputRequest) }) } : {}),
+    // and the exit-plan-mode handler requestExitPlanMode (sent here only when it is given: see the header)
+    ...(interaction
+      ? {
+          interaction: asFlags({
+            ...withoutKey(withoutKey(interaction, "onUserInputRequest"), "onExitPlanModeRequest"),
+            requestUserInput: Boolean(interaction.onUserInputRequest),
+            ...(interaction.onExitPlanModeRequest ? { requestExitPlanMode: true } : {}),
+          }),
+        }
+      : {}),
   };
 }
 const withoutKey = (o, key) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== key));
@@ -170,16 +183,18 @@ export class CopilotSession {
   #all = new Set();
   #permissionHandler;
   #userInputHandler;
+  #exitPlanModeHandler;
   #disconnected = false;
   #rpc = null;
 
   /** @internal made by CopilotClient */
-  constructor(sessionId, call, { onRequest, onEvent, forget, onUserInputRequest }) {
+  constructor(sessionId, call, { onRequest, onEvent, forget, onUserInputRequest, onExitPlanModeRequest }) {
     this.#id = sessionId;
     this.#call = call;
     this.#forget = forget;
     this.#permissionHandler = onRequest;
     this.#userInputHandler = onUserInputRequest;
+    this.#exitPlanModeHandler = onExitPlanModeRequest;
     if (onEvent) this.on(onEvent);
   }
 
@@ -259,6 +274,12 @@ export class CopilotSession {
     if (this.#disconnected) throw new Error("Session is disconnected");
     if (!this.#userInputHandler) throw new Error("User input requested but no handler registered");
     return this.#userInputHandler(request, { sessionId: this.#id });
+  }
+  /** @internal the runtime's exitPlanMode.request for this session (session.js _handleExitPlanModeRequest) */
+  async _handleExitPlanModeRequest(request) {
+    if (this.#disconnected) throw new Error("Session is disconnected");
+    if (!this.#exitPlanModeHandler) return { approved: true };
+    return this.#exitPlanModeHandler(request, { sessionId: this.#id });
   }
   async #askHandler({ requestId, permissionRequest, promptRequest }) {
     const answer = (result) => this.rpc.permissions.handlePendingPermissionRequest({ requestId, result });
@@ -357,13 +378,24 @@ export class CopilotClient {
     if (!this.#conn) await this.start();
   }
 
-  /** A request of the runtime (see the header): userInput.request as client.js handleUserInputRequest checks it. */
+  /** A request of the runtime (see the header): userInput.request as client.js handleUserInputRequest checks it,
+   *  exitPlanMode.request as its handleExitPlanModeRequest does. */
   async #serve(method, params) {
+    if (method === "exitPlanMode.request") return this.#exitPlanMode(params);
     if (method !== "userInput.request") throw Object.assign(new Error(`Unhandled method ${method}`), { code: -32601 });
     if (!params || typeof params.sessionId !== "string" || typeof params.question !== "string") throw new Error("Invalid user input request payload");
     const session = this.#sessions.get(params.sessionId);
     if (!session) throw new Error(`Session not found: ${params.sessionId}`);
     return session._handleUserInputRequest({ question: params.question, choices: params.choices, allowFreeform: params.allowFreeform, requestId: params.requestId });
+  }
+
+  async #exitPlanMode(params) {
+    if (!params || typeof params.sessionId !== "string" || typeof params.summary !== "string" || !Array.isArray(params.actions) || typeof params.recommendedAction !== "string") {
+      throw new Error("Invalid exit plan mode request payload");
+    }
+    const session = this.#sessions.get(params.sessionId);
+    if (!session) throw new Error(`Session not found: ${params.sessionId}`);
+    return session._handleExitPlanModeRequest({ summary: params.summary, planContent: params.planContent, actions: params.actions, recommendedAction: params.recommendedAction, requestId: params.requestId });
   }
 
   #event({ sessionId, event }) {
@@ -383,6 +415,7 @@ export class CopilotClient {
     const session = new CopilotSession(id, (m, p) => this.#call(m, p), {
       onRequest: options.permissions?.onRequest,
       onUserInputRequest: options.interaction?.onUserInputRequest,
+      onExitPlanModeRequest: options.interaction?.onExitPlanModeRequest,
       onEvent: options.events?.onEvent,
       forget: () => {
         if (this.#sessions.get(id) === session) this.#sessions.delete(id);
