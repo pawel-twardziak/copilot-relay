@@ -43,10 +43,21 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
    measured 8 ms, no event, nothing started) and shows its servers "not started" (○ "MCP 0/n", the list's note
    "not started yet: they start at the first prompt, or with Reload") until the runtime starts them; `mcp.list()`
    follows at its first MCP event or root `user.message`. What follows from it:
+   - The cost: an opened session's first prompt waits for the load that the open used to do in the background. The
+     runtime loads at `send()`, before the `user.message`: 0.6 s with the relay up, up to 14 s with its port refused
+     (the chip shows the servers connecting meanwhile).
    - An opened session's relay failure is told only at its first prompt (the load fails then), not when it opens.
    - Opening the list does not start the servers (only Reload or a prompt does): looking is not starting.
-   - Whether `mcp.reload()` starts servers that were never started was not measured; the `mcp.list()` after it
-     starts them either way.
+   - Reload before the first prompt (measured by the re-review): `mcp.reload()` on a session that never loaded
+     starts only the relay (`pending`, `failed` after 13.8 s) and leaves the other server `not_configured`; the
+     `mcp.list()` after it loads them all and tries the relay again (14.3 s more). So `reloadMcp()` is `mcp.list()`
+     alone while the servers never loaded (`#mcpListed` false): one load, every server.
+   - Where the decision does not hold: a session that had no turn and is opened again in the same run is created
+     again (`#recreated`, no replay, `start()` ~416), takes the new session's path and so lists and starts its
+     servers at the open.
+   - Not verified: whether `mcp.list()` names a disabled server. `listConfigured()` names it (`enabled: false`,
+     shown `disabled`); if the list leaves it out, the snapshot drops it and the chip's set changes at the first
+     prompt (a free look with a disabled server in the config settles it).
    - The alternative the owner may prefer: `mcp.list()` for an opened session too (the chip right before the first
      prompt, the relay's line at once), at the cost of starting every configured server (a process per stdio
      server, up to 14 s of the runtime's work) for a session that is only read. It is one line (`#peekMcp()` ~458 →
@@ -79,7 +90,9 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
    "app's own" as the relay's mark, the line's pointer "(MCP in the header: Reload)" instead of a button in the line;
    "MCP 0/3" for servers not started may read as a failure at a glance (the look is muted, the tooltip says why).
 4. **The list is a small popover**: the focus moves into it on open (Reload, or the list itself when Reload is off);
-   Esc, Tab out (`focusout`), a click outside or on the chip close it. It has no arrow-key walk (it has one button).
+   a Reload that goes off while focused (its click, a turn that starts) hands the focus to the list; Esc, Tab out
+   (`focusout`), a click outside or on the chip close it. It is placed again when its servers change and on a
+   window resize (a listener only while it is open). It has no arrow-key walk (it has one button).
    A server without a status change (no `tools_loaded`) shows no tool count.
 
 ## C. Small behaviour
@@ -125,10 +138,12 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
    server's error text; `session.mcp_server_needs_reconnect` (never seen: the rule is from the types); `needs-auth`
    and OAuth/login servers (V14); a resume: whether it loads the servers by itself and what `listConfigured` answers
    after it (a resume needs a stored session, which needs a prompt: not run here; the code shows whatever `live`
-   says, and reads the list at the first MCP event); `mcp.reload()` on servers never started;
+   says, and reads the list at the first MCP event); whether `mcp.list()` names a disabled server (A1);
    `session.mcp_server_removed` (never seen); the company PC with many configured servers (load time, the chip during
-   a long load).
-3. **The window's DOM code** (`setMcp`, `toggleMcp`, `placeMcp`, `renderMcp`, `reloadMcp` in `app.js`) has no unit
+   a long load). Measured since (the re-review): `mcp.reload()` on servers never started (A1), two lists at once
+   (one load), a list after a failed load (2 ms, no retry).
+3. **The window's DOM code** (`setMcp`, `setMcpReloadOff`, `toggleMcp`, `placeMcp`, `renderMcp`, `reloadMcp` in
+   `app.js`) has no unit
    test: its pure parts (`mcp-status.js`: `summary`, `rows`, `note`, `canReload`, `shiftInto`) are tested, the
    wiring by text tests (`main-sdk-backend.test.mjs`). D1 covers it.
 4. **The live look is not a test.** A `COPILOT_LIVE_TEST` case could pin the measured order (lazy load, the events
@@ -171,3 +186,42 @@ load, a list at every `user.message`, a configured read after the list was asked
 `listConfigured` loading, the window's not-started look and note, `canReload`, `shiftInto`, each `closedIds` step, the
 focus, `focusout`, the placement, the hidden box, the guard and the disabling in `app.js`, and `mcp-status.js`
 without its function scope).
+
+## Re-review (Opus 5.5, high, 2026-12-04)
+
+Of 9ecea88 and 2bc0ea7. Nothing must-fix. What it verified:
+- The decision works as described (measured live): an opened session starts nothing until its first prompt.
+- ACP is unaffected (it sends no `mcp_servers_update`; the box stays hidden).
+- The `closedIds` order is right (added in `dropView`, cleared after `views.set` in `openSession`); `shiftInto` is
+  right.
+- Its seeded faults: 16 of 22 caught.
+- Live figures (CLI 1.0.119):
+  - two `mcp.list()` calls at once join one load (both 14.3 s);
+  - a list after a failed load answers in 2 ms and does not retry;
+  - `mcp.reload()` on a session that never loaded starts only the relay (`pending` → `failed`, 13.8 s) and leaves
+    the other server `not_configured`; the `mcp.list()` after it loads all and tries the relay again (14.3 s more).
+
+Fixed in this round:
+1. `#peekMcp` checks `#gone` and `#mcpListed` again after its await. `listConfigured()` answers at once also during a
+   load, so an answer that came after the list's would have turned every server back to `not_started`. Test: the
+   configured read held, the load's events and the list's answer, then the configured answer; the chip stays
+   connected.
+2. `reloadMcp()` on an opened session whose servers never loaded is `mcp.list()` alone (the figures above; A1).
+3. A Reload that goes off while it has the focus (its own click, a turn that starts while the list is open) hands
+   the focus to the list (`setMcpReloadOff`): a disabled button dropped it to the page, where Esc no longer closed
+   the list.
+4. The list is placed again when its servers change (a long error widens it from 260 to 460 px) and on a window
+   resize (a listener only while it is open).
+5. Tests for the seeds it missed:
+   - the `idle` class: the levels now come from `McpStatus.LEVELS`, tested against `summary`;
+   - the note line in `renderMcp`;
+   - `#peekMcp`'s catch: a lost connection from `listConfigured` is told to the lease; after a close nothing is
+     logged or told.
+
+Seeded faults of this round: 15 new, all caught (the late configured answer, the reload before the first load, the
+catch without `#lostIf` or without the close check, `LEVELS` without `idle`, the toggle without it, the note, an open
+list not rendered or not placed on a change, the resize listener missing, kept or not placing, the focus handover,
+`reloadMcp` and `setBusy` turning Reload off past `setMcpReloadOff`). The earlier 62 were run again: all caught.
+
+What the decision costs and the open check are in A1 (the first prompt waits for the load; the turnless reopened
+session lists at its open; whether `mcp.list()` names a disabled server).

@@ -206,7 +206,8 @@ class SdkSession extends EventEmitter {
   });
   // mcp.listConfigured() (design 3.7): an opened session's servers without starting one (the owner may only read the
   // session), each `not_started` until its first prompt; read after the replay and the held events, unless the list
-  // was asked for meanwhile. Nothing waits for it
+  // was asked for meanwhile. Its answer is dropped once the list was asked for: it answers at once also during a load
+  // [run], so it may come after the list's answer and would make every server `not_started` again. Nothing waits for it
   #peekMcp = async () => {
     const session = this.#session;
     if (!session || this.#gone || this.#mcpListed) return;
@@ -219,6 +220,7 @@ class SdkSession extends EventEmitter {
       console.warn(`[sdk] mcp.listConfigured: ${e?.message ?? e}`);
       return;
     }
+    if (this.#gone || this.#mcpListed) return;
     this.#showMcp(this.#mcp.configured(answer));
   };
   #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
@@ -1063,9 +1065,12 @@ class SdkSession extends EventEmitter {
   /** The MCP servers connected again (design 3.7): `mcp.reload()`, whose events (every server pending, then its
    *  status) the window follows, then `mcp.list()` once more, so what an event may have missed is read. Resolves once
    *  both answered (the list's failure is logged, not thrown); rejects with the reload's error. Main refuses it during
-   *  a turn. */
+   *  a turn. An opened session whose servers never loaded gets only the list, which starts them all: a reload there
+   *  starts only the relay [run], and the list after it would wait for the relay a second time (28 s in all when its
+   *  port refuses). */
   async reloadMcp() {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (!this.#mcpListed) return this.#readMcp();
     try {
       await this.#session.rpc.mcp.reload();
     } catch (e) {

@@ -213,8 +213,15 @@ test("the window's MCP chip: shown from mcp_servers_update, kept for a view not 
   // loaded before app.js
   assert.match(appJs, /this\.mcpBox = h\("div", \{ class: "mcp", hidden: true \}, this\.mcpChip, this\.mcpPop\);/);
   assert.match(appJs, /\n\s+this\.mcpBox,\n\s+this\.selects,/);
-  assert.match(method("setMcp"), /this\.mcpBox\.hidden = !sum;/);
-  const html = readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
+  const setMcp = method("setMcp");
+  assert.match(setMcp, /this\.mcpBox\.hidden = !sum;/);
+  // the chip's look: every level summary gives (mcp-status.test.mjs), the others off
+  assert.match(setMcp, /for \(const level of McpStatus\.LEVELS\) this\.mcpChip\.classList\.toggle\(level, level === sum\.level\);/);
+  // an open list follows the new servers, and is placed again (a long error widens it)
+  assert.match(setMcp, /if \(!this\.mcpPop\.hidden\) \{\n\s+this\.renderMcp\(\);\n\s+this\.placeMcp\(\);[^\n]*\n\s+\}/);
+  // the list's note (why some are not started) above its rows
+  assert.match(method("renderMcp"), /const note = McpStatus\.note\(this\.mcpServers\);\n\s+this\.mcpRows\.replaceChildren\(\n\s+\.\.\.\(note \? \[h\("div", \{ class: "mcp-note" \}, note\)\] : \[\]\),\n\s+\.\.\.McpStatus\.rows\(/);
+  const html =readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
   assert.ok(html.indexOf('<script src="mcp-status.js">') > 0 && html.indexOf('<script src="mcp-status.js">') < html.indexOf('<script src="app.js">'));
 });
 
@@ -229,11 +236,13 @@ test("a view closed in this run: a late MCP list or notice of its old handle is 
 
 test("Reload of the MCP list: not during a turn, in a dead or deleting view, or while one runs (canReload, mcp-status.js), in each place", () => {
   assert.match(method("mcpCanReload"), /McpStatus\.canReload\(\{ busy: this\.busy, dead: this\.dead, deleting: this\.deleting, reloading: this\.mcpReloading \}\)/);
-  assert.match(method("setBusy"), /this\.mcpReloadBtn\.disabled = !this\.mcpCanReload\(\);/);
-  assert.match(method("renderMcp"), /this\.mcpReloadBtn\.disabled = !this\.mcpCanReload\(\);/);
+  assert.match(method("setBusy"), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.match(method("renderMcp"), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.equal(appJs.match(/this\.mcpReloadBtn\.disabled = /g).length, 1, "only setMcpReloadOff turns Reload on or off");
   const reload = method("async reloadMcp");
   const guard = reload.indexOf("if (!this.mcpCanReload()) {");
   assert.ok(guard !== -1 && guard < reload.indexOf("api.mcpReload("), "the guard comes before the call");
+  assert.ok(reload.indexOf("this.setMcpReloadOff(true);") > guard && reload.indexOf("this.setMcpReloadOff(true);") < reload.indexOf("api.mcpReload("));
   assert.match(reload, /if \(!this\.mcpCanReload\(\)\) \{\n\s+if \(this\.busy && !this\.mcpReloading\) this\.statusEl\.textContent = "Wait until Copilot finishes this turn\.";\n\s+return;\n\s+\}/);
 });
 
@@ -243,4 +252,11 @@ test("the MCP list and the keyboard: the focus goes into it on open, leaves it c
   assert.match(appJs, /"aria-label": "MCP servers", tabindex: "-1", hidden: true/);
   assert.match(appJs, /this\.mcpPop\.addEventListener\("focusout", \(e\) => \{\n\s+if \(!this\.mcpPop\.hidden && e\.relatedTarget && !this\.mcpPop\.contains\(e\.relatedTarget\) && e\.relatedTarget !== this\.mcpChip\) this\.toggleMcp\(false\);/);
   assert.match(method("placeMcp"), /McpStatus\.shiftInto\(this\.mcpPop\.getBoundingClientRect\(\), document\.documentElement\.clientWidth\)/);
+  // a focused Reload that goes off (its click, a turn that starts) hands the focus to the list first: a disabled
+  // button drops it to the page, where Esc no longer closes the list
+  assert.match(method("setMcpReloadOff"), /if \(off && document\.activeElement === this\.mcpReloadBtn\) this\.mcpPop\.focus\(\);\n\s+this\.mcpReloadBtn\.disabled = off;/);
+  // placed again while open when the window is resized; the listener goes with the list
+  assert.match(appJs, /this\.onMcpResize = \(\) => this\.placeMcp\(\);/);
+  assert.match(toggle, /document\.addEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.addEventListener\("resize", this\.onMcpResize\);/);
+  assert.match(toggle, /\} else \{\n\s+document\.removeEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.removeEventListener\("resize", this\.onMcpResize\);\n\s+\}/);
 });

@@ -434,6 +434,7 @@ class SessionView {
     this.onMcpOutside = (e) => {
       if (!this.mcpPop.contains(e.target) && !this.mcpChip.contains(e.target)) this.toggleMcp(false);
     };
+    this.onMcpResize = () => this.placeMcp(); // while the list is open: it stays inside the window
     this.log = h("div", { class: "log" });
     // the activity panel beside the log: in a panel mode it holds the bodies of groups (place), each in an entry
     this.panelBody = h("div", { class: "panel-body" }); // the panel's scroller, zoomed with the chat
@@ -1359,7 +1360,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    this.mcpReloadBtn.disabled = !this.mcpCanReload(); // a reload drops the connections a turn's tools use
+    this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
     // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
@@ -2969,13 +2970,23 @@ class SessionView {
     if (!sum) return this.toggleMcp(false);
     this.mcpChip.textContent = sum.label;
     this.mcpChip.title = sum.title;
-    for (const level of ["ok", "warn", "busy", "idle"]) this.mcpChip.classList.toggle(level, level === sum.level);
-    if (!this.mcpPop.hidden) this.renderMcp();
+    for (const level of McpStatus.LEVELS) this.mcpChip.classList.toggle(level, level === sum.level);
+    if (!this.mcpPop.hidden) {
+      this.renderMcp();
+      this.placeMcp(); // a long error widens the list
+    }
   }
 
   /** Whether Reload can be used now (mcp-status.js canReload). */
   mcpCanReload() {
     return McpStatus.canReload({ busy: this.busy, dead: this.dead, deleting: this.deleting, reloading: this.mcpReloading });
+  }
+
+  /** Reload on or off. A focused Reload that goes off (its own click, a turn that starts) hands the focus to the list,
+   *  so that Esc and Tab keep working there (a disabled button drops it to the page). */
+  setMcpReloadOff(off) {
+    if (off && document.activeElement === this.mcpReloadBtn) this.mcpPop.focus();
+    this.mcpReloadBtn.disabled = off;
   }
 
   /** Opens or closes the list; the focus goes into it (Esc, Tab out, or a press outside it and the chip close it). */
@@ -2989,7 +3000,11 @@ class SessionView {
       this.placeMcp();
       (this.mcpReloadBtn.disabled ? this.mcpPop : this.mcpReloadBtn).focus();
       document.addEventListener("pointerdown", this.onMcpOutside, true);
-    } else document.removeEventListener("pointerdown", this.onMcpOutside, true);
+      window.addEventListener("resize", this.onMcpResize);
+    } else {
+      document.removeEventListener("pointerdown", this.onMcpOutside, true);
+      window.removeEventListener("resize", this.onMcpResize);
+    }
   }
 
   /** The list below its chip, kept inside the window (the page does not scroll: a list past its edge is cut off). */
@@ -3019,7 +3034,7 @@ class SessionView {
         ),
       ),
     );
-    this.mcpReloadBtn.disabled = !this.mcpCanReload();
+    this.setMcpReloadOff(!this.mcpCanReload());
   }
 
   /** Reload: every server connects again (main refuses it during a turn); the list follows the events. */
@@ -3029,7 +3044,7 @@ class SessionView {
       return;
     }
     this.mcpReloading = true;
-    this.mcpReloadBtn.disabled = true;
+    this.setMcpReloadOff(true);
     this.mcpReloadBtn.textContent = "Reloading…";
     try {
       await api.mcpReload(this.sessionId);

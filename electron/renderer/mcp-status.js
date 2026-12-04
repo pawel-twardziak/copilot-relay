@@ -75,7 +75,10 @@
     return waiting ? `${waiting === 1 ? "One server is" : `${waiting} servers are`} ${NOT_STARTED_TEXT}.` : null;
   }
 
-  const McpStatus = { summary, rows, note, canReload, shiftInto };
+  /** Every `level` summary() gives: the chip's classes (app.js toggles each). */
+  const LEVELS = ["ok", "warn", "busy", "idle"];
+
+  const McpStatus = { summary, rows, note, canReload, shiftInto, LEVELS };
   globalThis.McpStatus = McpStatus;
   if (typeof module !== "undefined") module.exports = McpStatus;
 })();

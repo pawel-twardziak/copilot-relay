@@ -537,8 +537,8 @@ MCP event is ephemeral **[run]**: a replay has none, so the list is read after i
 | `session.mcp_server_removed { serverName }` | `mcp`: the server is gone |
 | `session.mcp_server_needs_reconnect { serverName }` | `mcp`: a known server gets `reconnect: true` until its next status event **[types]** |
 | `rpc.mcp.list()` → `{ servers[] { name, status, source?, displayName?, error?, … }, host }` | starts the servers that are not running and answers once they loaded. Read once a new session's `start()` has played what it held; for an opened session at its first MCP event or root `user.message` (the runtime is starting them: a prompt, a turn from elsewhere); and after a reload. A snapshot as above. Nothing waits for it |
-| `rpc.mcp.listConfigured()` → `{ servers[] { name, enabled, source?, displayName?, live?: { status, error?, toolsLoaded? } } }` | an opened session only, after the replay and the held events, unless the list was asked for already: starts nothing. Each server is `not_started` (the app's own status) while `live` is missing or `not_configured`, `disabled` when `enabled` is false, else its `live.status`. A snapshot as above; a server named without a status gets none made up |
-| `rpc.mcp.reload()` → `{}` | the window's Reload (IPC `sessions:mcpReload`, main refuses it during a turn), then `mcp.list()` |
+| `rpc.mcp.listConfigured()` → `{ servers[] { name, enabled, source?, displayName?, live?: { status, error?, toolsLoaded? } } }` | an opened session only, after the replay and the held events, unless the list was asked for already: starts nothing. Each server is `not_started` (the app's own status) while `live` is missing or `not_configured`, `disabled` when `enabled` is false, else its `live.status`. A snapshot as above; a server named without a status gets none made up. Its answer is dropped when the list was asked for while it was out: it answers at once also during a load, so it may come after the list's answer |
+| `rpc.mcp.reload()` → `{}` | the window's Reload (IPC `sessions:mcpReload`, main refuses it during a turn), then `mcp.list()`. On an opened session whose servers never loaded the Reload is `mcp.list()` alone: a reload there starts only the relay, and the list after it would wait for the relay again (below) |
 
 The state is pure (`backend/sdk-mcp.mjs`). The backend sends `mcp_servers_update` with the whole list when it changed
 (a summary that repeats what is known sends nothing): the app's own server first, then by name. A tool count belongs
@@ -550,6 +550,16 @@ server, up to 14 s of the runtime's work). It shows them `not_started` from `mcp
 review: 8 ms, no event, nothing started) until its first prompt starts them. A new session keeps `mcp.list()` at
 start: a prompt comes soon, and the relay's line comes before it. Neither read is awaited by `start()` (measured by the
 review: `start()`'s own reads answered in 2 to 3 ms beside a list of 14.4 s).
+
+What the decision costs and where it does not hold:
+
+- An opened session's first prompt waits for the load that the open used to do in the background: the runtime loads
+  at `send()`, before the `user.message`, so the turn starts 0.6 s later with the relay up, up to 14 s with its port
+  refused (the chip shows the servers connecting meanwhile).
+- A session that had no turn and is opened again in the same run is created again (`#recreated`, no replay): it takes
+  the new session's path and so lists and starts its servers at the open.
+- Not verified: whether `mcp.list()` names a disabled server. `listConfigured()` names it (`enabled: false`, shown
+  `disabled`); if the list leaves it out, the snapshot drops it, and the chip's set changes at the first prompt.
 
 Measured on CLI 1.0.119 **[run]** (free calls only, on sessions created for the look and deleted again):
 
@@ -564,6 +574,10 @@ Measured on CLI 1.0.119 **[run]** (free calls only, on sessions created for the 
   In the fixtures a prompt's `user.message` follows a `session.mcp_servers_loaded`.
 - (The review's look) During a load the runtime retries a refused relay port: a listener started 2 s late got its
   request 40 ms after it came up. The servers load one after another.
+- (The re-review's look) Two `mcp.list()` calls at once join one load (both answered after 14.3 s). After a failed
+  load a list answers in 2 ms and does not try again. `mcp.reload()` on a session that never loaded starts only the
+  relay (`pending`, then `failed` after 13.8 s) and leaves the other server `not_configured`; the `mcp.list()` after
+  it loads them all and tries the relay again (14.3 s more). Hence Reload's list alone on such a session.
 
 **The relay's line.** With the relay on, the server named `relay` is the app's own (`own: true`). When it is `failed`
 or `needs-auth`, the conversation gets one notice: "The relay's MCP server failed: <error, at most 300 characters>.
@@ -574,8 +588,9 @@ Another server's failure is shown only in the window.
 **The window.** A chip before the header's selects: "MCP 4/5" (connected, of the servers not `disabled` or
 `not_configured`), with a warning look when one failed, needs a sign-in or a reconnect, a muted dot while one
 connects, a hollow one while servers are not started (with the line "not started yet: they start at the first prompt,
-or with Reload"). A click opens the list and moves the focus into it (Esc, Tab out or a click elsewhere close it; it
-is kept inside the window): the name (the display name when there is one), "app's own" for the relay, the status in
+or with Reload"). A click opens the list and moves the focus into it (Esc, Tab out or a click elsewhere close it; a
+Reload that goes off while it has the focus hands it to the list; the list is kept inside the window, placed again
+when its servers change and when the window is resized): the name (the display name when there is one), "app's own" for the relay, the status in
 words, the tool count, the error text, and Reload (off during a turn, in a dead view and while one runs). ACP sends no
 `mcp_servers_update`, so nothing is shown there (not even an empty slot). Main keeps the last update of each open
 session and sends it again when a reloaded window opens a session that is still open, since it comes only when the

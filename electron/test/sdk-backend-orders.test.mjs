@@ -1244,3 +1244,72 @@ test("start() waits for neither MCP read: a mcp.list() or mcp.listConfigured() t
   await bounded(opened.start(), "the open");
   await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
 });
+
+const mcpShown = (seen) => seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "mcp_servers_update").map(([, u]) => u.servers);
+
+test("a configured list that answers after the list was asked for is dropped: the servers stay as the load left them", async (t) => {
+  const s = setup(t);
+  const configured = deferred();
+  s.rt.impl.resume = (session) => {
+    session.impl["mcp.listConfigured"] = () => configured.promise;
+    session.impl["mcp.list"] = () => ({ servers: [{ name: "files", status: "connected", source: "workspace" }] });
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length === 1);
+  // the first prompt's load (the runtime answers listConfigured at once during a load [run]): events, the list
+  session.emit(mcpStatus("files", "pending"));
+  session.emit(mcpStatus("files", "connected"));
+  await until(() => mcpCalls(session).includes("mcp.list"));
+  await tick();
+  configured.resolve({ servers: [{ name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } }] });
+  await sleep(20);
+  assert.deepEqual(mcpShown(seen).at(-1), [{ name: "files", status: "connected", source: "workspace" }]);
+  assert.ok(mcpShown(seen).every((list) => list.every((x) => x.status !== "not_started")), "never shown as not started");
+});
+
+test("Reload of an opened session whose servers never loaded is the list alone (a reload would start only the relay, then the list again)", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length === 1);
+  await handle.reloadMcp();
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured", "mcp.list"]);
+  // once they loaded, a reload is a reload, then the list
+  await handle.reloadMcp();
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured", "mcp.list", "mcp.reload", "mcp.list"]);
+});
+
+test("a configured list that fails: a lost connection is told to the lease and logged; after a close nothing is", async (t) => {
+  const s = setup(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const failing = deferred();
+  s.rt.impl.resume = (session) => ((session.impl["mcp.listConfigured"] = () => failing.promise), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
+  failing.reject(new Error("Connection is disposed."));
+  const lease = s.rt.leases.at(-1);
+  await until(() => lease.lostCalls === 1);
+  const told = () => warn.mock.calls.filter((c) => /mcp\.listConfigured/.test(String(c.arguments[0]))).length;
+  assert.equal(told(), 1);
+  // the same failure after the handle was closed: nothing is told
+  const late = deferred();
+  s.rt.impl.resume = (session) => ((session.impl["mcp.listConfigured"] = () => late.promise), session);
+  const other = await s.backend.openSession(s.params({ sessionId: "old-2" }));
+  record(other);
+  await other.start();
+  await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
+  await other.close();
+  const lostBefore = s.rt.leases.at(-1).lostCalls;
+  late.reject(new Error("Connection is disposed."));
+  await sleep(20);
+  assert.equal(told(), 1, "no line after the close");
+  assert.equal(s.rt.leases.at(-1).lostCalls, lostBefore, "a closed handle tells its lease nothing");
+});

@@ -62,6 +62,13 @@ test("not started (an opened session before its first prompt): the idle look, on
   assert.equal(McpStatus.summary([waiting[0], github]).level, "idle");
 });
 
+test("LEVELS (the chip's classes app.js toggles) holds every level summary gives", () => {
+  const lists = [[relay], [{ name: "x", status: "failed" }], [{ name: "x", status: "pending" }], [{ name: "x", status: "not_started" }], [{ name: "x", status: "disabled" }]];
+  const levels = new Set(lists.map((l) => McpStatus.summary(l).level));
+  assert.deepEqual([...levels].sort(), ["busy", "idle", "ok", "warn"]);
+  for (const level of levels) assert.ok(McpStatus.LEVELS.includes(level), level);
+});
+
 test("canReload: not during a turn, in a dead or deleting view, or while a reload runs", () => {
   assert.equal(McpStatus.canReload({ busy: false, dead: false, deleting: false, reloading: false }), true);
   assert.equal(McpStatus.canReload({}), true);
