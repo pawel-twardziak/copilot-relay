@@ -965,24 +965,40 @@ class SdkSession extends EventEmitter {
           giveUp?.(); // too late for a send() that answered meanwhile: its link has taken the answer already
         }
         if (this.#gone) return;
-        try {
-          await this.#session.rpc.queue.clear();
-          this.#turns.queueCleared();
-        } catch (e) {
-          console.warn(`[sdk] queue.clear: ${e?.message ?? e}`);
-          this.#lostIf(e);
+        // the clear and the abort are each bounded by cancelWaitMs: a clear that does not answer still lets the abort
+        // go, and neither keeps the gate shut. A clear that answers after its bound settles nothing: by then the gate
+        // may be open and a prompt sent after the Stop waits in the queue
+        let clearInTime = true;
+        const clearing = Promise.resolve()
+          .then(() => this.#session.rpc.queue.clear())
+          .then(
+            () => {
+              if (clearInTime) this.#turns.queueCleared();
+            },
+            (e) => {
+              console.warn(`[sdk] queue.clear: ${e?.message ?? e}`);
+              this.#lostIf(e);
+            },
+          );
+        if (!(await atMost(clearing, this.#shared.cancelWaitMs))) {
+          clearInTime = false;
+          console.warn(`[sdk] queue.clear did not answer in ${this.#shared.cancelWaitMs} ms; the abort is sent all the same`);
         }
         if (this.#gone) return;
+        let aborting;
         try {
           // the answers with the abort, not before it. The SDK writes the abort's request when abort() is called and
           // a handler's reply microtasks later, so the order of these two lines does not change the wire's
-          const aborting = this.#session.abort();
-          this.#answerStopped();
-          await aborting;
+          aborting = Promise.resolve(this.#session.abort()).catch((e) => {
+            console.warn(`[sdk] abort: ${e?.message ?? e}`);
+            this.#lostIf(e);
+          });
         } catch (e) {
           console.warn(`[sdk] abort: ${e?.message ?? e}`);
           this.#lostIf(e);
         }
+        this.#answerStopped();
+        if (aborting && !(await atMost(aborting, this.#shared.cancelWaitMs))) console.warn(`[sdk] abort did not answer in ${this.#shared.cancelWaitMs} ms`);
       } finally {
         this.#answerStopped();
       }
@@ -2059,7 +2075,7 @@ const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput
  * @param {string} deps.promptRoot        the folder of the per-session prompt folders (see session-prompts.mjs)
  * @param {number} [deps.startTimeoutMs]  how long a runtime's start and a create may take
  * @param {string} [deps.setupTimeoutText] the error of a caller's deadline (a delegated child's setup)
- * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s)
+ * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s), and then for queue.clear() and abort() each
  * @param {number} [deps.closeWaitMs]     how long close() waits for the disconnect
  * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
  * @param {number} [deps.configReadMs]    how long a read of the config options waits for its calls (start(), a set)

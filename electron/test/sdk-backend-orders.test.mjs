@@ -266,6 +266,47 @@ test("Stop after close does nothing", async (t) => {
   assert.equal(s.rt.log.includes("abort"), false);
 });
 
+test("a queue.clear() that never answers: Stop still sends the abort, and the gate opens", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  session.impl.clear = () => new Promise(() => {});
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  assert.equal(await Promise.race([stopping.then(() => "opened"), sleep(1500).then(() => "shut")]), "opened");
+  assert.ok(s.rt.log.includes("abort"), "the abort went out");
+  await until(() => s.rt.log.includes("send after"));
+  assert.equal(await state(p), "pending");
+});
+
+test("an abort() that never answers does not keep the gate shut", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  session.impl.abort = () => new Promise(() => {});
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  assert.equal(await Promise.race([stopping.then(() => "opened"), sleep(1500).then(() => "shut")]), "opened");
+  await until(() => s.rt.log.includes("send after"));
+  assert.equal(await state(p), "pending");
+});
+
+test("an RPC answer with a lost connection's words (a proxy's socket hang up) does not report the client lost", async (t) => {
+  const s = setup(t);
+  const answer = (words) => () => {
+    throw Object.assign(new Error(`Request session.commands.invoke failed with message: ${words}`), { code: -32603 });
+  };
+  s.rt.impl.create = (session) => ((session.impl["commands.list"] = answer("socket hang up")), session);
+  const { handle, session, lease } = await created(t, s);
+  for (const words of ["socket hang up", "Connection closed", "read ECONNRESET"]) {
+    session.impl["commands.invoke"] = answer(words);
+    await assert.rejects(handle.command("context"), new RegExp(words));
+  }
+  assert.equal(lease.lostCalls, 0, "an answer came over the connection: it works");
+  // the connection itself gone: told
+  session.impl["commands.invoke"] = () => { throw new Error("Connection is disposed."); };
+  await assert.rejects(handle.command("context"), /disposed/);
+  assert.equal(lease.lostCalls, 1);
+});
+
 test("a prompt sent while the cancel gate is shut waits for the whole gate (clear and abort), then goes out", async (t) => {
   const s = setup(t);
   const { handle, session } = await created(t, s);
