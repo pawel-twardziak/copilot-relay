@@ -1329,7 +1329,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
+    // a new prompt or command may take a restart; a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     renderList();
@@ -2356,6 +2356,43 @@ class SessionView {
         ),
       ),
     );
+    // "Deny with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
+    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices. Every
+    // label uses the reject option's own name, so the card says one word for the one decision.
+    const why = ToolCalls.rejectWithFeedback(options, "");
+    const askWhy = () => {
+      const choices = [...opts.children]; // the buttons, for Back
+      const input = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "Why? Copilot reads this. Enter sends, Esc goes back", "aria-label": "Why the tool call is rejected" });
+      let sent = false;
+      const send = async () => {
+        if (sent) return; // one answer: Enter and the button may both come
+        sent = true;
+        const answer = ToolCalls.rejectWithFeedback(options, input.value);
+        await api.answerPermission(this.sessionId, reqId, answer.optionId, answer.feedback).catch((e) => this.error(e.message));
+        card.classList.add("done");
+        opts.replaceChildren(h("span", {}, `→ ${answer.label}`));
+        this.closeCard(card);
+      };
+      const back = () => {
+        opts.replaceChildren(...choices);
+        whyBtn.focus();
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          send();
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          back();
+        }
+      });
+      opts.replaceChildren(input, h("button", { onclick: send }, why.name), h("button", { onclick: back }, "Back"));
+      input.focus();
+    };
+    const whyBtn = why ? h("button", { class: "perm-why", onclick: askWhy }, `${why.name} with feedback…`) : null;
+    if (whyBtn) opts.append(whyBtn);
     card.append(opts);
     decoratePres(card);
     linkify(card);
@@ -2663,9 +2700,11 @@ class SessionView {
     }
   }
 
-  /** A new context window: live when Copilot's own option takes it (main answers { configOptions }); otherwise it
-   *  needs a new Copilot process: main closes the session, the reopen replays it. */
-  async switchContext(sel, previous) {
+  /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
+   *  it needs a new Copilot process: main closes the session, the reopen replays it. `live`: the select's
+   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on the SDK path; over
+   *  ACP while Copilot's own context option is there), so the line after it speaks of no restart. */
+  async switchContext(sel, previous, live = false) {
     if (this.busy || this.dead || this.deleting) {
       sel.value = previous;
       sel._retitle?.();
@@ -2690,7 +2729,7 @@ class SessionView {
       if (res?.configOptions) {
         this.setConfig(res.configOptions);
         this.setBusy(false);
-        this.statusEl.textContent = "Context window changed (no restart needed).";
+        this.statusEl.textContent = live ? "Context window changed." : "Context window changed (no restart needed).";
         return;
       }
     } catch (e) {
@@ -2779,7 +2818,7 @@ class SessionView {
           sel._retitle();
           sel.addEventListener("change", async () => {
             sel._retitle();
-            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue);
+            if (c.id === "context_tier") return this.switchContext(sel, c.currentValue, c._meta?.liveSwitch === true);
             try {
               const requested = sel.value;
               const busy = this.busy;

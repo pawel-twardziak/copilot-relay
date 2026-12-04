@@ -5146,7 +5146,8 @@ export const checks = [
       assert.equal(ids.filter((v) => v.includes("long_context")).length, 1, `one context select: ${JSON.stringify(ids)}`);
       const before = { view: await app.ev(`(window.__headerView = ${V}, true)`), agents: (await app.runtimes()).join() };
       await app.ev(`(() => { const s = [...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "inherit")); s.value = "long_context"; s.dispatchEvent(new Event("change")); })()`);
-      await app.check(`${V}.statusEl.textContent === "Context window changed (no restart needed)." && !${V}.busy`, "the live switch");
+      // the select's liveSwitch (always on the SDK path): the line speaks of no restart (task 4.2)
+      await app.check(`${V}.statusEl.textContent === "Context window changed." && !${V}.busy`, "the live switch");
       assert.equal(await app.ev(`${V} === window.__headerView`), before.view, "the same view: no reopen");
       assert.equal((await app.runtimes()).join(), before.agents, "the same Copilot process");
       const stored = JSON.parse(readFileSync(path.join(app.dir, "config", "copilot-relay-desktop", "context-tiers.json"), "utf8"));

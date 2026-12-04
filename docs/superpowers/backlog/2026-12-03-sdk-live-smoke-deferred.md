@@ -8,8 +8,9 @@ user's own Copilot home folder, the way main does. No model request: no `prompt(
 What it runs, in order:
 - the session list (it starts the runtime);
 - a create in a fresh temporary folder, its `start()`, the config options, the command list and the handle's state;
-- `setContextTier("long_context")` (answers `{ reopen: true }`, no call), the mode `plan` and back to
-  `interactive`, a rename, a prompt change;
+- `setContextTier("long_context")` (answers `{ reopen: true }`, no call; since task 4.2 `long_context` and back to
+  `default` through the session's options, see A1), the mode `plan` and back to `interactive`, a rename, a prompt
+  change;
 - the list again, a close, an open of the closed session;
 - a delete, the list, a second delete;
 - `stopAll()`, then a check that no process of the runtime's tree is left.
@@ -119,6 +120,14 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
        deletes it again. The pins of this finding (not listed while open and after the disconnect, the folder kept,
        the resume refused with "Failed to load session events: Session not found") run on a session the test makes
        on the runtime itself, through `rpc.sessions.list` and `resumeSession` directly (D5).
+   - **Status 2026-12-04: proposal 1 done** (task 4.2, branch `feat/sdk-context-live`, design section 4.5): while the
+     model is not known, `setContextTier` sends `options.update({ inference: { contextTier } })`, reads the options
+     again (`getCurrent()` gives `liveTier`) and answers `{ configOptions }`; `capabilities.liveContextTier` is always
+     true, so the Context select of a new session switches live, with no reopen and no restart wording. The live test
+     now checks it both ways (`long_context`, then `default`): each answered `{ configOptions }` and `liveTier`
+     followed, with no failed read (CLI 1.0.119, 2026-12-04, about 3 ms each). Still not measured, because it needs a
+     turn: that the first turn then runs on that tier (its `startup` model change carrying it); carried to
+     `2026-12-04-sdk-context-live-deferred.md`, A1.
 
 2. **The three session approvals of section 5 are still not run.**
    - Section 8 of the design gives them to this test: "the live smoke test (3.32) covers … the three session

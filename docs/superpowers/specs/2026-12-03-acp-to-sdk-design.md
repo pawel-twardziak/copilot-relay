@@ -158,9 +158,9 @@ sketch in section 4 of the master plan.
 | `prompt(blocks)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
-| `answerPermission(reqId, optionId)` | boolean | `optionId: null` means "dismissed" |
+| `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
 | `setConfigOption(id, value)` | `configOptions` or `null` | |
-| `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | |
+| `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | the SDK handle never answers `reopen` (section 4.5, task 4.2) |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
 | `compact(instructions)` | `{ success, text? }` | for the keeper |
@@ -172,7 +172,10 @@ sketch in section 4 of the master plan.
 `capabilities` is a getter, because two of its fields follow the session's state:
 
 - `images`: the current model takes images. It changes with the model, so main reads it per prompt.
-- `liveContextTier`: `setContextTier` can change the tier without a reopen right now.
+- `liveContextTier`: `setContextTier` can change the tier without a reopen right now. Always true on the SDK handle
+  (task 4.2: before the first turn through the session's options, section 4.5); the ACP handle's is true only while
+  Copilot's own context option is there. Main passes it to the Context select, whose wording speaks of a restart
+  only without it.
 - `nativeHistory`: fork, truncate and delete are calls of the backend that need no closed session and no wait
   for a process (main skips `closeAndWait` and the `lingering` refusals).
 - `modelConfirmation`: a model switch can answer "confirmation required" (the dialog of task 4.1).
@@ -693,11 +696,26 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     it. Without the option a resume keeps the session's own tier **[run]** (V5).
   - **`setContextTier(tier)`** on a live session: `session.rpc.model.switchTo({ modelId: <current>, contextTier:
     tier, requireAvailable: true })`; `{ configOptions }` when applied, `{ refused }` with the message otherwise.
-    A tier-only change works both ways and keeps the reasoning effort **[run]**. `switchTo` needs a `modelId`
-    **[run]**: while the session's model is not known yet (a new session before its first turn, section 6) the
-    answer is `{ reopen: true }`, and the reopen applies the tier through the create option: such a session has
-    nothing stored, so the reopen creates it again with the same id and the new tier (section 4.6). `capabilities
-    .liveContextTier` is false for that time. A live change of the tier through `options.update` is task 4.2.
+    A tier-only change works both ways and keeps the reasoning effort **[run]**.
+  - **Before the model is known** (a new session before its first turn, section 6) `switchTo` cannot be used: it
+    needs a `modelId` **[run]**. The session's options take the tier instead (task 4.2):
+    `session.rpc.options.update({ inference: { contextTier: tier } })`. On a session without a turn it answers
+    `{ success: true }`, and `model.getCurrent()` then reports the tier; no event comes **[run]** (CLI 1.0.119, both
+    ways, also through the backend in the live smoke test). So the handle:
+    - takes `success: true` as the tier set (`liveTier`), then reads the options again, whose `getCurrent()` says
+      what runs: another tier there is `{ refused }`, worded as for a switch that kept another tier; a read that
+      fails keeps the tier of the answer;
+    - answers `{ refused: "Copilot kept the setting." }` for `success: false`, and `{ refused }` with the message
+      when the call throws (a lost connection is told to the lease);
+    - names no effort (none is known before the model) and calls no `switchTo`.
+
+    So `capabilities.liveContextTier` is always true on the SDK handle and `setContextTier` never answers
+    `{ reopen: true }`: main's `liveTierSwitch` always switches an open SDK session live, and the window's line after
+    it names no restart (the Context select carries `_meta.liveSwitch`). The stored tier and its rules stay: main
+    stores it before the call and puts the old one back on a refusal; a recreate (section 4.6) passes it as the
+    create option. Not measured, because it needs a turn: that the first turn then runs on that tier, its `startup`
+    model change carrying it as it carries the tier of the create (backlog
+    `2026-12-04-sdk-context-live-deferred.md`, A1). The double does so.
   - **Every `switchTo` of the backend names everything the app wants**: the model, the tier, and for an effort
     or a tier change the effort.
     - A switch that names only the model drops the tier to the default, with `contextTier: null` in its event
@@ -823,7 +841,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 
 ---
 
-## 5. Permissions (task 3.11)
+## 5. Permissions (tasks 3.11, 4.6)
 
 A session without a permission handler gets no request at all: the tool call fails at once **[run]**. So every
 session registers a handler, and the handler always answers `{ kind: "no-result" }`: the decision is made from the
@@ -832,7 +850,7 @@ result })`. One path for every request, an answer may come minutes later **[run]
 rebuild the cards if that is ever needed.
 
 `backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
-`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` is `{ relay, start }`: `relay`
+`{ card, approval, relay }`, and `resultFor(decided, optionId, feedback)` returns the decision. `context` is `{ relay, start }`: `relay`
 says that the session has the app's relay server (without it no card is marked), `start` is what the backend
 knows about the tool call from its `tool.execution_start` (owner, MCP source), the translator's
 `start(toolCallId)`; the start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
@@ -901,6 +919,32 @@ decision of that name and takes it from a client, but it does not end anything: 
 "Permission denied and could not request permission from user … no one could answer" and the model goes on
 **[run]**. That is the text of `user-not-available`, which is not what happened, so `reject` stays. `permission.completed` for a request with a card removes the entry; a late answer is harmless (`success:
 false`) **[run]**.
+
+**Reject with feedback (task 4.6).** The SDK's reject takes a text for the model: `{ kind: "reject", feedback? }`,
+"Optional feedback explaining the rejection" (`PermissionDecisionReject`, rpc.d.ts); the runtime's
+`permission.completed` then says `{ kind: "denied-interactively-by-user", feedback? }` **[types]**.
+
+- The card: after the backend's options, a "Deny with feedback…" button, shown when the card has an option of kind
+  `reject_once` (`ToolCalls.rejectWithFeedback` in `renderer/tool-calls.js`). It turns the row of choices into a
+  one-line text field (at most 1000 characters) with Deny and Back: Enter sends, Escape goes back to the choices
+  (the button gets the focus again). The other choices are unchanged; the answered card says
+  "→ Deny with feedback: <text>", or "→ Deny" for a blank text. Every label takes the reject option's own name
+  ("Deny" on an SDK card), so the card says one word for the one decision.
+- The answer: the window sends the reject option with the text as a fourth argument of `permission:answer`; main
+  hands it to `answerPermission(reqId, optionId, feedback)` as it came. `resultFor` puts it on the reject only,
+  trimmed and cut at `FEEDBACK_MAX` (1000) code points, as many as the field takes: a blank or missing text, or one
+  that is not a string, is a plain `{ kind: "reject" }`. Every other answer
+  carries none: an approval, a dismissal (`null`), main's keeper refusal and its relay approval (main passes no
+  text on those).
+- The card's payload stays `{ reqId, toolCall, options }`: no new field. The window offers the choice on every card
+  with a `reject_once` option, which on this build is every SDK card. The ACP backend (not wired since Phase 3,
+  deleted in task 3.33) ignores the text: its reject stays plain.
+- The broker's own sessions (`src/sdk-agent.mjs`) keep a plain reject: they call `resultFor` with two arguments, and
+  the page's `POST /api/permission { agent, reqId, optionId }` has no text. The app's sessions have no remote path
+  that answers a permission (a relay tool of the app's own server is approved by main, never by the broker).
+- What the model does with the text is not measured: it needs a paid turn (backlog
+  `2026-12-04-sdk-reject-feedback-deferred.md`). The double records every answer it gets (`answers` in its
+  `scripted-runtime.json`), so a UI check can read the text the runtime got.
 
 ---
 
@@ -1185,7 +1229,8 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |
 | 3.14 | a child's final name is set by `rename()` after registration; names are cut to 100 characters |
 | 3.18, 3.21 | a prompt folder per handle through `instructions.directories`; a prompt change is a new folder and `options.update`, no reopen |
-| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown; a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered; the tier a switch passes is the effective tier; a snapshot without `contextTier` means `default` |
+| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown (replaced by 4.2); a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered; the tier a switch passes is the effective tier; a snapshot without `contextTier` means `default` |
+| 4.2 | while the model is unknown the tier goes to `options.update({ inference: { contextTier } })`, and `getCurrent()` after it gives `liveTier`; `capabilities.liveContextTier` is always true, no reopen; the Context select's wording follows the capability (section 4.5) |
 | 3.22 | `history-cut.mjs` works on the stored events, read with `sessions.readPersistedEvents`, and skips sub-agent events and injected messages (a fix of today's rule); a cut before a skill's message is made before its `skill.invoked`; an incomplete snapshot is refused |
 | 3.24 | the handle closes after a truncate so that the renderer's reload replays (until 4.3); the confirm text no longer promises a backup file |
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |

@@ -382,6 +382,27 @@ test("a perm step: the handler is asked, answers no-result, the decision by RPC 
   assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "reject" } }), { success: false });
 });
 
+test("the runtime records every permission answer it got (scripted-runtime.json `answers`), a reject's feedback and a late one included", async (t) => {
+  const home = freshDir("home");
+  const rt = await startRuntime(t, { home, scenario: scenarioFile({ prompts: [PROMPTS[1]] }) });
+  const rec = recorder();
+  const session = await (await rt.connect()).createSession({ workingDirectory: freshDir(), permissions: { onRequest: () => ({ kind: "no-result" }) }, events: { onEvent: rec.onEvent } });
+  const file = path.join(home, "session-state", session.sessionId, "scripted-runtime.json");
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).answers, undefined, "no answer yet, no key");
+  await session.send({ prompt: "go" });
+  const { requestId } = rec.events[await rec.waitFor(isType("permission.requested"))].data;
+  const feedback = { kind: "reject", feedback: "Not in this folder." };
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: feedback }), { success: true });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(await session.rpc.permissions.handlePendingPermissionRequest({ requestId, result: { kind: "approve-once" } }), { success: false });
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).answers, [
+    { requestId, result: feedback, settled: true },
+    { requestId, result: { kind: "approve-once" }, settled: false },
+  ]);
+  // the completion carries the feedback as the runtime words it (from-update.mjs completedResult)
+  assert.deepEqual(rec.events.find(isType("permission.completed")).data.result, { kind: "denied-interactively-by-user", feedback: "Not in this folder." });
+});
+
 test("permissions.request as the SDK sends it: no handler at create, no request; a resume always asks, and nobody answers", async (t) => {
   const home = freshDir("home");
   const scenario = scenarioFile({ prompts: [PROMPTS[1], PROMPTS[1]] });
@@ -753,6 +774,26 @@ test("startupModel: a session on no named model learns it at its first prompt, b
   await session.send({ prompt: "again" });
   await rec.waitFor(isType("session.idle"), from);
   assert.ok(!rec.events.slice(from).some(isType("session.model_change")));
+});
+
+test("options.update with inference.contextTier sets the tier: getCurrent() reports it, no event; the first turn's startup change carries it", async (t) => {
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [select("model", "", ["m-a", "m-b"])], startupModel: "m-b", prompts: [turn] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { inference: { contextTier: "default" } });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "default" });
+  const from = rec.events.length;
+  // [run] CLI 1.0.119, a session without a turn: { success: true }, then getCurrent() has the tier, and no event comes
+  assert.deepEqual(await session.rpc.options.update({ inference: { contextTier: "long_context" } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  // an update without the tier leaves it (the double's; not measured on the real runtime)
+  assert.deepEqual(await session.rpc.options.update({ instructions: { directories: [] } }), { success: true });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { contextTier: "long_context" });
+  assert.deepEqual(rec.events.slice(from), [], "no event: answers and events leave in order, so one would have come by now");
+  // the first turn starts on it (a guess: it needs a turn to measure)
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.find(isType("session.model_change")).data, { previousModel: null, newModel: "m-b", source: "startup", contextTier: "long_context" });
+  assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", contextTier: "long_context" });
 });
 
 test("a switch step: Copilot changes the model state by itself, one root model_change with the source and what changed", async (t) => {

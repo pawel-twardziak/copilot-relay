@@ -343,6 +343,26 @@ test("a card, answered each way: once, for the session, deny, dismissed", async 
   assert.deepEqual(session.data.result.approval, { kind: "commands", commandIdentifiers: ["rm"] });
 });
 
+test("reject with feedback (task 4.6): the runtime gets the text with the reject; a blank one is a plain reject", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  const why = await asking(handle, rec);
+  assert.equal(handle.answerPermission(why.card.reqId, "reject_once", " Do not delete x; move it to old/. "), true);
+  assert.equal(await why.p, "end_turn");
+  const blank = await asking(handle, rec);
+  assert.equal(handle.answerPermission(blank.card.reqId, "reject_once", "  "), true);
+  assert.equal(await blank.p, "end_turn");
+  // what the double got, as it records every answer (scripted-runtime.json `answers`)
+  const file = path.join(process.env.COPILOT_HOME, "session-state", handle.sessionId, "scripted-runtime.json");
+  const { answers } = JSON.parse((await import("node:fs")).readFileSync(file, "utf8"));
+  assert.deepEqual(answers, [
+    { requestId: why.card.reqId, result: { kind: "reject", feedback: "Do not delete x; move it to old/." }, settled: true },
+    { requestId: blank.card.reqId, result: { kind: "reject" }, settled: true },
+  ]);
+  assert.deepEqual(completed(s, why.card.reqId).data.result, { kind: "denied-interactively-by-user", feedback: "Do not delete x; move it to old/." });
+  assert.deepEqual(completed(s, blank.card.reqId).data.result, { kind: "denied-interactively-by-user" });
+});
+
 test("a card answered twice, an option it did not offer, and one the runtime completed first", async (t) => {
   const s = await setup(t);
   const { handle, rec } = await created(t, s);
@@ -732,10 +752,11 @@ test("a caller's deadline bounds the create", async (t) => {
 test("every member is built: the capabilities say so and main's delete is not refused", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
-  // the model is not known before the first turn here (no model option): the tier changes by a reopen
   // commands and compaction (3.9a, 3.15, sdk-backend-commands.test.mjs), fork, truncate and delete (3.22 to 3.25,
-  // sdk-backend-history.test.mjs) are built: only the tier still changes by a reopen here
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true });
-  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
+  // sdk-backend-history.test.mjs) are built; the tier switches live also while the model is not known (no model option
+  // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs)
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: false, commands: true });
+  assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "long_context");
   assert.equal(s.backend.unbuilt, undefined, "no refusal of main's delete");
 });

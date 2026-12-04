@@ -83,11 +83,30 @@ test("a fork is named after the title the window shows, and gets the source's fo
 });
 
 test("the context tier: the handle reads main's stored tier, the Context select shows its live tier, a live set that turns into a reopen is refused", () => {
-  assert.match(main, /const viewConfig = \(sessionId, configOptions\) => withContextOption\(configOptions, tiers\.get\(sessionId\), loadSettings\(\)\.contextTier, open\.get\(sessionId\)\?\.handle\?\.liveTier\);/);
+  const view = body("const viewConfig = ");
+  assert.match(view, /const handle = open\.get\(sessionId\)\?\.handle;/);
+  assert.match(view, /withContextOption\(configOptions, tiers\.get\(sessionId\), loadSettings\(\)\.contextTier, handle\?\.liveTier, /);
   assert.match(body("async function createSession("), /tierOf: sessionTier,/);
   assert.match(body("async function openSession("), /tierOf: sessionTier,/);
   const live = body("function liveTierSwitch(");
   assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(res\.reopen \|\| !Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
+});
+
+test("the Context select of an SDK session always switches live (task 4.2): no reopen, and no restart in its wording", () => {
+  // the handle's capability decides the select's wording (context-tier.mjs contextOption) and its _meta.liveSwitch
+  assert.match(body("const viewConfig = "), /handle\?\.liveTier, handle\?\.capabilities\?\.liveContextTier === true\);/);
+  // the SDK handle has no canSetContextTier: its capability (always true) makes the switch live, so switchTier never
+  // takes the reopen for an open SDK session
+  const live = body("function liveTierSwitch(");
+  assert.match(live, /const live = entry && \(entry\.handle\.canSetContextTier \? entry\.handle\.canSetContextTier\(tier\) : entry\.handle\.capabilities\.liveContextTier\);\n\s+if \(!live\) return null;/);
+  assert.match(body('handle("sessions:setContextTier"'), /live: liveTierSwitch\(sessionId, value\)/);
+  // the window: the select's flag goes to switchContext, whose line after a live change then names no restart
+  assert.match(appJs, /if \(c\.id === "context_tier"\) return this\.switchContext\(sel, c\.currentValue, c\._meta\?\.liveSwitch === true\);/);
+  const at = appJs.indexOf("  async switchContext(sel, previous, live = false) {");
+  assert.notEqual(at, -1, "switchContext takes the flag");
+  const fn = appJs.slice(at, appJs.indexOf("\n  }\n", at));
+  assert.match(fn, /this\.statusEl\.textContent = live \? "Context window changed\." : "Context window changed \(no restart needed\)\.";/);
+  assert.deepEqual(fn.match(/"[^"\n]*restart[^"\n]*"/g), ['"Context window changed (no restart needed)."'], "the only restart wording is the ACP line");
 });
 
 test("a new prompt alone goes to the open session live; the restart stays for the rest", () => {
@@ -191,4 +210,28 @@ test("a close while the session's open waits for Copilot's resume drops that ope
   // the count lives as long as an open of the session is in flight
   const resume = body("async function resumeSession(");
   assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
+});
+
+test("reject with feedback (task 4.6): the window's text reaches the handle; main's own answers carry none", () => {
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(preload, /\n  answerPermission: \(sessionId, reqId, optionId, feedback\) => call\("permission:answer", sessionId, reqId, optionId, feedback\),\n/);
+  // the handle decides what the text goes with (resultFor: a reject only), so main hands it on as it came
+  assert.match(main, /\nhandle\("permission:answer", async \(sessionId, reqId, optionId, feedback\) => \{\n  return getOpen\(sessionId\)\.handle\.answerPermission\(reqId, optionId \|\| null, feedback\);/);
+  // the keeper's refusal and the relay's approval are main's answers, never the user's: no feedback
+  const permission = main.slice(main.indexOf('handle.on("permission", (card) => {'), main.indexOf('handle.on("exit"'));
+  assert.match(permission, /handle\.answerPermission\(reqId, null\);/);
+  assert.match(permission, /handle\.answerPermission\(reqId, route\.optionId\)/);
+  assert.equal((permission.match(/answerPermission\(/g) ?? []).length, 2);
+  // the card: the choice sends the card's reject option with the text; Enter sends, Escape goes back to the choices
+  const card = appJs.slice(appJs.indexOf("  permission({ reqId, toolCall, options }) {"), appJs.indexOf("  /** This session asks for a new session."));
+  assert.match(card, /const answer = ToolCalls\.rejectWithFeedback\(options, input\.value\);\n\s+await api\.answerPermission\(this\.sessionId, reqId, answer\.optionId, answer\.feedback\)/);
+  assert.match(card, /if \(e\.key === "Enter"\) \{\n\s+e\.preventDefault\(\);\n\s+send\(\);\n\s+\} else if \(e\.key === "Escape"\) \{\n\s+e\.preventDefault\(\);\n\s+e\.stopPropagation\(\);\n\s+back\(\);/);
+  assert.match(card, /const back = \(\) => \{\n\s+opts\.replaceChildren\(\.\.\.choices\);/);
+  // one word on the card: the button, the field's send button and the answered line take the reject option's name
+  assert.match(card, /const why = ToolCalls\.rejectWithFeedback\(options, ""\);/);
+  assert.match(card, /const whyBtn = why \? h\("button", \{ class: "perm-why", onclick: askWhy \}, `\$\{why\.name\} with feedback…`\) : null;/);
+  assert.match(card, /h\("button", \{ onclick: send \}, why\.name\)/);
+  assert.doesNotMatch(card, /"Reject with feedback…"|\{ onclick: send \}, "Reject"\)/);
+  // the other choices answer as before: their option, no text
+  assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
 });
