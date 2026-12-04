@@ -132,6 +132,9 @@ class SdkSession extends EventEmitter {
   #translator = createTranslator();
   #turns;
   #busy = false;
+  // the sub-agents that run (agentId): live `subagent.started`, until its `subagent.completed` or `subagent.failed`.
+  // A root `session.idle` comes only when nothing runs in the background (design 3.5): it clears one that lost its end
+  #agents = new Set();
   #held = []; // before start(), and while an open replays: { event } or { notice }, in order
   #holding = true;
   #started = null;
@@ -293,6 +296,7 @@ class SdkSession extends EventEmitter {
     const { updates, signals } = this.#translator.push(event);
     if (!shown) for (const u of updates) this.#emit("update", u);
     this.#track(event);
+    this.#trackAgents(event);
     // Every live event goes to the turn rules: they read tool.execution_start for `busy` too (section 3.5), which
     // the translator gives no `turn` signal; the rules ignore what they do not read, and every sub-agent event
     this.#turns.event(event);
@@ -1086,6 +1090,17 @@ class SdkSession extends EventEmitter {
   #refuseCut() {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
+    // the session stays open after a cut (task 4.3): a sub-agent started in a cut turn would go on, and its events and
+    // its result would come back to a view and a model that no longer know its task. `busy` does not see it: the turn
+    // rules ignore every sub-agent event, and a background task's turn ends while it runs
+    if (this.#agents.size) throw new Error("Wait until Copilot's sub-agents have finished.");
+  }
+
+  /** The running sub-agents (#agents), from the live events. */
+  #trackAgents(event) {
+    if (event?.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
+    else if ((event?.type === "subagent.completed" || event?.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
+    else if (event?.type === "session.idle" && !event.agentId) this.#agents.clear();
   }
 
   /**

@@ -1073,6 +1073,31 @@ test("after a cut the session goes on: the next prompt is sent on the same SDK s
   assert.equal(s.rt.leases[0].released, 0, "the handle keeps its lease");
 });
 
+test("a cut is refused while a sub-agent runs, also after the turn that started it ended; its end, or a root session.idle, lets it through", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session } = await created(t, s);
+  // a background task's sub-agent: its events carry its agentId, and the turn rules ignore them (design 3.3, 3.5)
+  const agent = (type, agentId) => ({ id: `e${++ids}`, type, agentId, data: { toolCallId: `task-${agentId}`, agentName: "explore" } });
+  const WAIT = (e) => e.message === "Wait until Copilot's sub-agents have finished.";
+  session.emit(agent("subagent.started", "A"));
+  session.emit(agent("subagent.started", "B"));
+  assert.equal(handle.busy, false, "not busy: no turn runs");
+  await assert.rejects(handle.truncate(CUT), WAIT);
+  session.emit(agent("subagent.completed", "A"));
+  await assert.rejects(handle.truncate(CUT), WAIT, "B still runs");
+  session.emit(agent("subagent.failed", "B"));
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  // one whose end never came: a root session.idle comes only when nothing runs in the background
+  session.emit(agent("subagent.started", "C"));
+  session.emit({ ...sessionIdle(), agentId: "C" });
+  await assert.rejects(handle.truncate(CUT), WAIT, "a sub-agent's own idle says nothing of the others");
+  session.emit(sessionIdle());
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  assert.equal(session.reads["history.truncate"], 2, "a refused cut sends nothing");
+  assert.equal(handle.exited, false);
+});
+
 test("a cut call that does not answer within the bound closes the session and throws: the history may be cut or not", async (t) => {
   const s = setup(t, { startTimeoutMs: 100 });
   storedAll(s);
