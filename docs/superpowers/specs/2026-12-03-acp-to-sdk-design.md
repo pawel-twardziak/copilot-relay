@@ -78,7 +78,7 @@ turn; the others are session state. The fields below are all the fields any cons
 | `config_option_update` | `configOptions[]` (section 6) | main (stores, rewrites with the Context select), renderer |
 | `available_commands_update` | `availableCommands[] { name, description, input?: { hint } }` | renderer (command popup) |
 | `usage_update` | `used`, `size` | main only (context meter, keeper) |
-| `mcp_servers_update` | `servers[] { name, status, error?, toolCount?, source?, displayName?, reconnect?, own? }`, the whole list (section 3.7) | main (keeps the last for a window that reloads), renderer (the MCP chip of the header). SDK backend only (task 4.7) |
+| `mcp_servers_update` | `servers[] { name, status, error?, toolCount?, source?, displayName?, reconnect?, own? }`, the whole list; `status` is the runtime's or the app's own `not_started` (section 3.7) | main (keeps the last for a window that reloads), renderer (the MCP chip of the header). SDK backend only (task 4.7) |
 
 Rules that are part of the contract:
 
@@ -536,12 +536,20 @@ MCP event is ephemeral **[run]**: a replay has none, so the list is read after i
 | `session.mcp_servers_loaded { servers[] { name, status, source?, error? } }` | `mcp`: a snapshot of the whole set; a server it does not name is gone |
 | `session.mcp_server_removed { serverName }` | `mcp`: the server is gone |
 | `session.mcp_server_needs_reconnect { serverName }` | `mcp`: a known server gets `reconnect: true` until its next status event **[types]** |
-| `rpc.mcp.list()` → `{ servers[] { name, status, source?, displayName?, error?, … }, host }` | read once `start()` has played what it held (a new session) or after the replay (an opened one), and after a reload; a snapshot as above |
+| `rpc.mcp.list()` → `{ servers[] { name, status, source?, displayName?, error?, … }, host }` | starts the servers that are not running and answers once they loaded. Read once a new session's `start()` has played what it held; for an opened session at its first MCP event or root `user.message` (the runtime is starting them: a prompt, a turn from elsewhere); and after a reload. A snapshot as above. Nothing waits for it |
+| `rpc.mcp.listConfigured()` → `{ servers[] { name, enabled, source?, displayName?, live?: { status, error?, toolsLoaded? } } }` | an opened session only, after the replay and the held events, unless the list was asked for already: starts nothing. Each server is `not_started` (the app's own status) while `live` is missing or `not_configured`, `disabled` when `enabled` is false, else its `live.status`. A snapshot as above; a server named without a status gets none made up |
 | `rpc.mcp.reload()` → `{}` | the window's Reload (IPC `sessions:mcpReload`, main refuses it during a turn), then `mcp.list()` |
 
 The state is pure (`backend/sdk-mcp.mjs`). The backend sends `mcp_servers_update` with the whole list when it changed
 (a summary that repeats what is known sends nothing): the app's own server first, then by name. A tool count belongs
 to a connection: it goes when the server leaves `connected` or fails.
+
+**An opened session starts no server** (decision of the migration's coordinator on the review of 2026-12-04, the
+owner may revisit it): a session opened only to read it does not start the user's MCP servers (a process per stdio
+server, up to 14 s of the runtime's work). It shows them `not_started` from `mcp.listConfigured()` (measured by the
+review: 8 ms, no event, nothing started) until its first prompt starts them. A new session keeps `mcp.list()` at
+start: a prompt comes soon, and the relay's line comes before it. Neither read is awaited by `start()` (measured by the
+review: `start()`'s own reads answered in 2 to 3 ms beside a list of 14.4 s).
 
 Measured on CLI 1.0.119 **[run]** (free calls only, on sessions created for the look and deleted again):
 
@@ -554,9 +562,8 @@ Measured on CLI 1.0.119 **[run]** (free calls only, on sessions created for the 
   relay that had failed and listens again connects at the reload.
 - The list answer has no tool count, and the relay's entry no `source` (its events say `configSource: "user"`).
   In the fixtures a prompt's `user.message` follows a `session.mcp_servers_loaded`.
-
-The list at start is the only way to know the servers before the first prompt, and the first send waits on the same
-load anyway. Its cost: an opened session that is only looked at starts its servers (backlog).
+- (The review's look) During a load the runtime retries a refused relay port: a listener started 2 s late got its
+  request 40 ms after it came up. The servers load one after another.
 
 **The relay's line.** With the relay on, the server named `relay` is the app's own (`own: true`). When it is `failed`
 or `needs-auth`, the conversation gets one notice: "The relay's MCP server failed: <error, at most 300 characters>.
@@ -566,10 +573,13 @@ Another server's failure is shown only in the window.
 
 **The window.** A chip before the header's selects: "MCP 4/5" (connected, of the servers not `disabled` or
 `not_configured`), with a warning look when one failed, needs a sign-in or a reconnect, a muted dot while one
-connects. A click opens the list: the name (the display name when there is one), "app's own" for the relay, the
-status in words, the tool count, the error text, and Reload (off during a turn). ACP sends no `mcp_servers_update`,
-so nothing is shown there. Main keeps the last update of each open session and sends it again when a reloaded window
-opens a session that is still open, since it comes only when the list changes.
+connects, a hollow one while servers are not started (with the line "not started yet: they start at the first prompt,
+or with Reload"). A click opens the list and moves the focus into it (Esc, Tab out or a click elsewhere close it; it
+is kept inside the window): the name (the display name when there is one), "app's own" for the relay, the status in
+words, the tool count, the error text, and Reload (off during a turn, in a dead view and while one runs). ACP sends no
+`mcp_servers_update`, so nothing is shown there (not even an empty slot). Main keeps the last update of each open
+session and sends it again when a reloaded window opens a session that is still open, since it comes only when the
+list changes. A list or a notice that comes for a view closed in this run is not kept for a later view of the id.
 
 ---
 

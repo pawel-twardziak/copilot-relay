@@ -4,20 +4,26 @@ Branch `feat/sdk-mcp-status`, on `feat/sdk-backend` (b5bbb73). Task 4.7, the par
 MCP servers and their status (design section 3.7).
 
 Built here:
-- `electron/backend/sdk-mcp.mjs` (pure): the servers from the MCP events and the `mcp.list()` answers, the
+- `electron/backend/sdk-mcp.mjs` (pure): the servers from the MCP events, the `mcp.list()` answers and the
+  `mcp.listConfigured()` answers (`configured`, ~126: the app's own status `not_started`, `NOT_STARTED` ~15), the
   `mcp_servers_update`, the relay's line once per failure.
 - `sdk-events.mjs`: the five `session.mcp_*` events are the root-only signal `mcp` (none in a replay).
-- `sdk-backend.mjs`: `#readMcp` (`mcp.list()`, coalesced) after `start()` has played what it held (new session,
-  `#start` ~392) and after the replay (~434); `#showMcp` (~542); `reloadMcp()` (~1043).
+- `sdk-backend.mjs`: `#readMcp` (`mcp.list()`, coalesced, ~193) once a new session's `start()` has played what it
+  held (~416), at an opened session's first MCP event or root `user.message` (`#live` ~351), and after a reload;
+  `#peekMcp` (`mcp.listConfigured()`, ~210) after an opened session's replay and held events (~458); `#showMcp`
+  (~566); `reloadMcp()` (~1067). `start()` waits for neither.
 - `session-updates.mjs`: `mcp_servers_update` is session state.
 - `main.mjs`: `entry.mcp` (the last update, ~513), sent again to a reloaded window (`resumeSession`, alreadyOpen,
   ~713), IPC `sessions:mcpReload` (~1692: waits for the keeper, refused during a turn and on a handle without
   `reloadMcp`); `preload.cjs` `mcpReload`.
-- Window: `renderer/mcp-status.js` (pure: the chip's text, look, tooltip, the rows), the chip and its list in
-  `app.js` (`setMcp`, `toggleMcp`, `renderMcp`, `reloadMcp`, ~2958 to ~3020; `lastMcp` for a view not built yet;
-  `onNotice` now waits for its view through `forView`), styles in `style.css` (`.mcp-chip`, `.mcp-pop`, `.mcp-row`).
+- Window: `renderer/mcp-status.js` (pure, one function scope: the chip's text, look, tooltip, the rows, the note for
+  servers not started, `canReload`, `shiftInto`), the chip and its list in `app.js` (`mcpBox` ~422, `setMcp`,
+  `mcpCanReload`, `toggleMcp`, `placeMcp`, `renderMcp`, `reloadMcp`, ~2965 to ~3045; `lastMcp` for a view not built
+  yet, `closedIds` ~4702 for views closed in this run; `onNotice` waits for its view through `forView`), styles in
+  `style.css` (`.mcp`, `.mcp-chip`, `.mcp-pop`, `.mcp-row`, `.mcp-note`).
 - The double (`fixtures/sdk/scripted-runtime.mjs`, additive): the scenario option `mcp: { servers: [...] }`, the step
-  `{ mcp: change }`, `mcp.list` and `mcp.reload`; without the option nothing changes for older scenarios.
+  `{ mcp: change }`, `mcp.list`, `mcp.listConfigured` (~1108, no load, no event) and `mcp.reload`; without the option
+  nothing changes for older scenarios.
 
 Live look (free calls only, two sessions per run created for it and deleted again; `session-state` 15 folders before
 and after, none left; no prompt sent): the figures are in design 3.7.
@@ -31,17 +37,20 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
 
 ## A. Worth doing first
 
-1. **The list at start starts the servers of a session that is only looked at.**
-   `#readMcp()` in `start()` (sdk-backend.mjs ~392 new, ~434 opened). The runtime loads a session's MCP servers
-   lazily, at the first `send()` or the first `mcp.list()` **[run]**. The list at start makes the chip right before
-   the first prompt, and the first send would wait on the same load anyway. But an opened session the user only reads
-   now starts every configured server: a process per stdio server, 0.6 s to 14 s of the runtime's work (14 s when
-   the relay's port refuses), on a company PC with many servers perhaps more.
-   Proposal: read `mcp.listConfigured()` at start instead (measured: it answers `not_configured` per server before
-   the load and does not start one; its `live` field has the status after it). Show the chip as "MCP 0/n" with a
-   muted look until the first send, then read `mcp.list()` (or on a click on the chip). Or keep the list for a new
-   session (a prompt comes soon) and use `listConfigured` for an opened one. Needs the owner's choice; with either,
-   the relay's line comes only at the first prompt.
+1. **Decided, for the owner to revisit: an opened session starts no MCP server** (the coordinator's decision on the
+   review's recommendation, 2026-12-04; design 3.7). A new session keeps `mcp.list()` at start (a prompt comes soon,
+   and the relay's line comes before it). An opened one reads `mcp.listConfigured()` after its replay (the review
+   measured 8 ms, no event, nothing started) and shows its servers "not started" (○ "MCP 0/n", the list's note
+   "not started yet: they start at the first prompt, or with Reload") until the runtime starts them; `mcp.list()`
+   follows at its first MCP event or root `user.message`. What follows from it:
+   - An opened session's relay failure is told only at its first prompt (the load fails then), not when it opens.
+   - Opening the list does not start the servers (only Reload or a prompt does): looking is not starting.
+   - Whether `mcp.reload()` starts servers that were never started was not measured; the `mcp.list()` after it
+     starts them either way.
+   - The alternative the owner may prefer: `mcp.list()` for an opened session too (the chip right before the first
+     prompt, the relay's line at once), at the cost of starting every configured server (a process per stdio
+     server, up to 14 s of the runtime's work) for a session that is only read. It is one line (`#peekMcp()` ~458 →
+     `#readMcp()`), and the tests say which.
 
 2. **A broker restart and the relay's connection.** The relay restarter (`main.mjs` `restarter` ~1861) restarts the
    broker; whether a session's HTTP MCP client to `relay` fails then, reconnects by itself or says
@@ -57,18 +66,21 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
 
 1. **Not seen in a window.** No UI check ran (task 3.31's checks are built in parallel); the chip's and the list's
    CSS were written against the header's chips (`.usage-chip`, `.more-menu`) without a look. Check: the chip's
-   height beside the selects, the list near the right edge of a narrow window (`left: 0`,
-   `max-width: min(460px, 80vw)`), long names, a long error (scroll box of 8 lines).
+   height beside the selects, the list near the right and the left edge of a narrow window (`placeMcp` moves it
+   inside: `shiftInto`, 8 px; `max-width: min(460px, 80vw)`), long names, a long error (scroll box of 8 lines), the
+   hollow dot of servers not started, the focus moving into the list.
 2. **The runtime's error text is long and technical** ("failed to initialize MCP client: transport failure during
    send initialize request: Client error: request failed: error sending request for url (http://127.0.0.1:...)").
    The list shows all of it, the relay's line the first 300 characters. Proposal: a short sentence by
    `errorClassification` (`os_connection_refused` → "the relay broker does not answer"), the raw text in the list.
    The update does not carry `errorClassification` yet. The URL in it is the broker's (`<url>/mcp?peer=<alias>`), no
    token.
-3. **Wording to confirm:** "connecting" for `pending`, "needs sign-in" for `needs-auth`, "app's own" as the relay's
-   mark, the line's pointer "(MCP in the header: Reload)" instead of a button in the line.
-4. **The list is a small popover**, closed by a click outside, Esc or a click on the chip; focus is not kept inside
-   it. A server without a status change (no `tools_loaded`) shows no tool count.
+3. **Wording to confirm:** "connecting" for `pending`, "needs sign-in" for `needs-auth`, "not started" and its note,
+   "app's own" as the relay's mark, the line's pointer "(MCP in the header: Reload)" instead of a button in the line;
+   "MCP 0/3" for servers not started may read as a failure at a glance (the look is muted, the tooltip says why).
+4. **The list is a small popover**: the focus moves into it on open (Reload, or the list itself when Reload is off);
+   Esc, Tab out (`focusout`), a click outside or on the chip close it. It has no arrow-key walk (it has one button).
+   A server without a status change (no `tools_loaded`) shows no tool count.
 
 ## C. Small behaviour
 
@@ -88,6 +100,15 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
 6. **The double** marks the relay of the session options as connected with one tool when the `mcp` option is on,
    and has no servers without it (so no older scenario shows a chip). A reload of a server without `reload` in its
    scenario entry ends in the status it had (a failed one fails again).
+7. **`not_configured` read as "not started"** in a `listConfigured` answer (what it said for every server before the
+   load **[run]**). A server the runtime really cannot configure would show "not started" in an opened session until
+   its first prompt, then its real status.
+8. **Notices kept for a view:** a view closed in this run drops its old handle's late notices and MCP list
+   (`closedIds`, cleared when the id is opened again). After a window reload, the notices of sessions main still has
+   open but the window has not opened again are kept in `early` and shown when one is opened: they are that open
+   session's lines, not an old handle's, so they were left as they are.
+9. **The first-load hook** (`#live` ~351) reads the list at the first root `user.message` too, also for a session
+   whose configured list is empty (one `mcp.list()` that answers none).
 
 ## D. Tests and housekeeping
 
@@ -97,13 +118,56 @@ the count of main's "Wait until Copilot finishes" refusals that read `turnRunnin
    `{ mcp: { name: "relay", status: "failed", error: "connection refused" } }`. Check: the chip shows "MCP 1/2" with
    the warning look before the prompt; the list shows the error of `files` and the relay as the app's own; the prompt
    gives one notice line for the relay, a second prompt none; Reload makes `files` connected (the relay stays
-   failed: the step's change is the double's state).
+   failed: the step's change is the double's state). Then close the session and open it again: the chip shows the
+   hollow dot and "MCP 0/3", the list says "not started", no notice; its first prompt connects them (the scenario's
+   statuses again: a resume starts with nothing loaded).
 2. **Not measured:** a server failing in a real session (only the relay's refused port was looked at); a stdio
    server's error text; `session.mcp_server_needs_reconnect` (never seen: the rule is from the types); `needs-auth`
-   and OAuth/login servers (V14); whether a resume loads the servers or only the first send or list does (the code
-   reads the list after the replay either way); `session.mcp_server_removed` (never seen); the company PC with many
-   configured servers (load time, the chip during a long load).
-3. **The window's DOM code** (`setMcp`, `toggleMcp`, `renderMcp`, `reloadMcp` in `app.js`) has no unit test: its
-   pure parts (`mcp-status.js`) are tested, the wiring by text tests (`main-sdk-backend.test.mjs`). D1 covers it.
+   and OAuth/login servers (V14); a resume: whether it loads the servers by itself and what `listConfigured` answers
+   after it (a resume needs a stored session, which needs a prompt: not run here; the code shows whatever `live`
+   says, and reads the list at the first MCP event); `mcp.reload()` on servers never started;
+   `session.mcp_server_removed` (never seen); the company PC with many configured servers (load time, the chip during
+   a long load).
+3. **The window's DOM code** (`setMcp`, `toggleMcp`, `placeMcp`, `renderMcp`, `reloadMcp` in `app.js`) has no unit
+   test: its pure parts (`mcp-status.js`: `summary`, `rows`, `note`, `canReload`, `shiftInto`) are tested, the
+   wiring by text tests (`main-sdk-backend.test.mjs`). D1 covers it.
 4. **The live look is not a test.** A `COPILOT_LIVE_TEST` case could pin the measured order (lazy load, the events
-   before the list's answer, the reload's pending-then-status) for the next CLI version.
+   before the list's answer, the reload's pending-then-status, `listConfigured` starting nothing) for the next CLI
+   version.
+5. **`backend-seam.test.mjs` counts main's "Wait until Copilot finishes this turn." refusals** (now 4, with
+   `sessions:mcpReload`). Another branch that adds a refusal changes the same number: the merge has to add both.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Nothing must-fix. What the review verified:
+- The list blocks nothing (measured live): `start()`'s own reads answered in 2 to 3 ms beside a `mcp.list()` of
+  14.4 s (the relay's port refused).
+- The runtime retries a refused relay port during the load: a listener started 2 s late got its request 40 ms after
+  it came up. The servers load one after another.
+- `mcp.listConfigured()` answered in 8 ms, sent no event and started nothing.
+- The event translation matches the SDK's types; the relay's line comes once per failure; no injection (the window
+  builds the list with `h()` and `textContent`); nothing new is logged beyond a failed read; Reload is refused during
+  a turn; `backend-seam` 3 → 4 is right (D5).
+- Its seeded faults: 29 of 36 caught.
+
+The fix round (this file's state; the decision of A1 is the coordinator's on the review's recommendation):
+1. An opened session reads `mcp.listConfigured()` and starts nothing; `mcp.list()` at its first MCP event or root
+   `user.message`; a new session keeps the list at start. The app's own status `not_started` (chip, rows, note; no
+   relay line for it); a snapshot no longer makes up `pending` for a server named without a status.
+2. Tests that `start()` waits for neither read (a `mcp.list()` and a `mcp.listConfigured()` that never answer: the
+   create, the open and a prompt still go on), on the double and on the hand-made fake.
+3. A late notice or MCP list of a view closed in this run is not kept for a later view of the id (`closedIds`).
+4. The list takes the focus when it opens and closes on `focusout`, as the ⋯ menu does.
+5. The list is kept inside the window (`placeMcp`, `shiftInto`); the empty `.mcp` box is hidden over ACP.
+6. Tests for the seeds the review missed: `reloadMcp()` without its list; the reads before the held events, on the
+   new-session and the opened path (call order against a held title event, `sdk-backend-orders.test.mjs`); the
+   window's Reload guard and its disabling (`canReload` in `mcp-status.js`, used in `setBusy`, `renderMcp` and
+   `reloadMcp`); an error kept for any status.
+
+Seeded faults of the fix round: 62 of 62 caught (the earlier 33, adjusted where the code moved, and 29 new ones: a
+start that awaits the list, the reads before the held events, an opened session that lists, no list at the first
+load, a list at every `user.message`, a configured read after the list was asked for, the reload without its list,
+`not_configured` and `enabled: false` not mapped, a status made up, the error kept as given, the double's
+`listConfigured` loading, the window's not-started look and note, `canReload`, `shiftInto`, each `closedIds` step, the
+focus, `focusout`, the placement, the hidden box, the guard and the disabling in `app.js`, and `mcp-status.js`
+without its function scope).
