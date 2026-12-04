@@ -166,21 +166,67 @@ model catalog is not resolved until `session.rpc.model.list({})` (measured free 
 `fix/sdk-model-catalog`; the test runs again after that fix is merged. The guard worked as written: no prompt was
 sent, the session was deleted, the session-state folder count was the same before and after (14).
 
-To be filled in after the run that gets through:
+**Run 2 (2026-12-04, dev PC, Windows 11 ARM64, CLI 1.0.119, SDK 2.0.1, Copilot Pro; branch with
+`fix/sdk-model-catalog` merged; 28.8 s): 17 of 17 passed.** The session-state folder count was 14 before and after;
+no runtime process was left; the user's Copilot settings were unchanged.
 
-- Date, machine, CLI and SDK versions, and the run's duration:
-- The quota difference (both lines) and the per-step usage lines:
-- Each subtest (pass, fail or skip, with the reason):
-- The cards of turns A and B (prompt kind, offered options, Copilot's result):
-- The outside read (A and B):
-- The Stop (time to first text, settle time, aborts) and P:
-- `/usage` and `/context` result kinds:
-- Replay counts, and whether the thoughts matched:
-- The compaction (start, answer, complete, events after the Stop), and whether `abort()` affected it:
-- "After a model switch, before the first turn, Copilot … the session" (turnless backlog A4):
-- The cut (4.3): the app's cut and `eventsRemoved`, what the runtime sent, the table "before / after cut / after
-  resume", the getEvents types and snapshot keys that changed, and the step's model calls:
-- The settings check (key names, if any):
+- **Spent:** 5 model requests as planned (A, B, S, P, C); `assistant.usage` counted 11 model calls, all on
+  `claude-haiku-5.5`, "cost 11", tokens in 270 873 (cached 245 679), out 1 140. Per step: A 5 calls (6.5 s), B 5
+  calls (4.2 s), S 0 (cut off at its first text: no `assistant.usage` for a call that did not finish), P 1, the
+  compaction 0 in `assistant.usage` (its model call is not reported there).
+- **The quota did not move:** every numeric field of `chat`, `completions` and `premium_interactions` +0, also the
+  app's quota line ("used +0, left +0 %"). Either the counters lag or token-priced models do not count in
+  `usedRequests`; the app's quota line cannot show such spending (A1 below).
+- **Session approvals (design 5, task 3.11): verified.** In turn A each in-folder read, the write and the MCP call
+  came with a tool prompt (`read`, `write`, `mcp`) offering allow_once, allow_session, reject_once; "Allow for this
+  session" was taken and Copilot recorded `approved-for-session (read)`, `(write)`, `(mcp relay probe_echo)`. In turn
+  B none of the three asked again and each call ran (notes2.txt read, w2.txt written, the stub got ping-2). The MCP
+  card of the stub on the server named "relay" was not marked `relay`.
+- **The outside read (V25): a read approval for the session covers reads OUTSIDE the working folder.** In turn A the
+  read of `o1.txt` outside the folder came as a `read` tool prompt (not a `path` prompt) and offered
+  allow_session; it was answered allow_once. In turn B the read of `o2.txt`, also outside the folder, asked nothing
+  and ran: the `{ kind: "read" }` session approval given for `notes.txt` in the folder covered it. So "Allow for
+  this session" on any read lets the model read any file the process can read, for the rest of the session,
+  without a card; the app's guard (no session option for `path`/`url` prompts) does not apply, because Copilot
+  sends a `read` prompt. Whether a write approval also covers writes outside the folder was not measured. See A7.
+- **Stop and P:** S's first text after 1 437 ms; it settled `cancelled` 7 ms after the Stop; the runtime sent
+  `abort { user_initiated }`; one cancellation line; P ended `end_turn` in 3.7 s and answered.
+- **`/usage` and `/context`:** both `commands.invoke` results are of kind `text` (keys `kind, text, preserveAnsi`),
+  no model call, no user message.
+- **Replay after close and open:** live 4 user messages, 4 agent messages, 8 tool calls, 1 cancellation line;
+  replay 4 / 3 / 8 / 1 — the text of the stopped turn is not stored (as designed). Thoughts differ (629 characters
+  live, 539 replayed, another text): measured only.
+- **The keeper's compaction with a Stop as soon as it started: `abort()` does not stop `history.compact`.**
+  `compaction_start` 58 ms after the call (`currentTokens` 11 034); `cancel()` at once; `compact()` still answered
+  success ("Compacted conversation history and removed 22 messages.") 5.4 s after the Stop;
+  `compaction_complete { success: true, outcome: "applied", messagesRemoved: 22, preCompactionTokens: 11 034,
+  postCompactionTokens: 10 604, tokensRemoved: 430 }`; no abort and no cancellation line after the Stop; `busy`
+  stayed off. The replay after it still shows the history from before (1 cancellation line before and after). See
+  A8.
+- **After a model switch, before the first turn, Copilot does not store the session** (turnless backlog A4).
+- **The cut (task 4.3), measured on the reopened session, no model request:** the app's cut before P's message
+  removes 1 user message and 12 stored events (`backend.countFrom` 1 / 12); `history.truncate` answered
+  `eventsRemoved: 12`, the runtime sent `session.indexed_search` ×2 and `session.snapshot_rewind` ×1.
+
+  | reading | before | after the cut | after a resume |
+  |---|---|---|---|
+  | `recomputeContextTokens`: total / messages / system | 10 608 / 1 768 / 8 840 | 10 585 / 1 745 / 8 840 | 10 585 / 1 745 / 8 840 |
+  | `plan.readSqlTodos` rows | 0 | 0 | 0 |
+  | mode / permissions / agent | interactive / manual / none | same | same |
+  | `metadata.snapshot` keys (18), model / mode | claude-haiku-5.5 / interactive | same | same |
+  | `model.getCurrent`: model / effort / tier | claude-haiku-5.5 / - / default | same | same |
+  | `events.jsonl` bytes / lines | 141 348 / 90 | 101 099 / 78 | 101 099 / 78 |
+  | `getEvents()` count | 79 | 67 | 68 (+ its `session.resume`) |
+  | replay users / agents / tools / cancels | 4 / 3 / 8 / 1 | (not opened) | 3 / 2 / 8 / 1 |
+
+  The cut rewrites `events.jsonl` and the live state after it equals the state after a resume in every reading:
+  "in place = reload" holds for what was measured (the model's context follows, as the `history` fixture showed).
+  The cut also removed what was stored after P (the compaction's two events, the resumes and shutdowns, two usage
+  checkpoints). `metadata.contextInfo` answered null with the parameters used and `getContextHeaviestMessages`
+  0 / 0 (parameters to check); `config.read` is no call of SDK 2.0.1. Not covered: to-do rows (P made none), a
+  model change inside the cut part, files.
+- **Settings check:** no key of `config.json`, `settings.json` or `permissions-config.json` changed.
+- **Built-in commands:** the same 34 as listed in the commands backlog A3.
 
 ## A. Worth doing first
 
@@ -239,6 +285,27 @@ To be filled in after the run that gets through:
        line shows whether a model call came.
      - The cut runs on a session that was resumed and compacted, so the stored list has `session.resume` and
        compaction events after P; the cut removes them too.
+
+7. **A session approval for a read covers every read, outside the working folder too (measured, run 2).**
+   - Where: `electron/backend/sdk-permissions.mjs` `sessionApproval` (read → `{ kind: "read" }`), the card's option
+     names (`OPTIONS`), design section 5 and V25.
+   - Analysis: the user approves "Allow for this session" on a read of a file in the project; from then on the model
+     can read any file the process can read (`~/.ssh`, other projects) without a card. Copilot asks for a read outside
+     the folder with a `read` tool prompt that offers the session option itself, so the app's guard for `path`/`url`
+     prompts never applies. ACP's "Allow always" for a read was probably the same (not measured).
+   - Proposal (an owner decision): either name the scope honestly on read cards ("Allow all file reads this
+     session") or stop offering the session option for reads (allow once and deny only), and measure whether a
+     write approval also covers writes outside the folder (one more paid turn).
+8. **`abort()` does not stop the keeper's compaction (measured, run 2).**
+   - Where: `sdk-backend.mjs` `compact()` / `cancel()`; the keeper (design 4.4).
+   - Analysis: a Stop during `history.compact` sends no abort and the compaction finishes (5.4 s later here). The
+     window's Stop during a keeper compaction therefore stops nothing; a user turn sent meanwhile waits for it.
+   - Proposal: document it in design 4.4; if a real cancel is needed, look for a compaction cancel in the types
+     (none was found by the commands work); otherwise refuse the Stop's promise of stopping while only a compaction
+     runs, and say "Copilot is compacting the history" in the status.
+9. **The quota line does not see token-priced spending (measured, run 2).** 11 model calls left every
+   `account.getQuota` counter at +0. Proposal: measure again a few minutes later (lag) and, if it stays, show
+   spending from `assistant.usage` (`cost`, tokens) in the usage meter instead of the request quota.
 
 ## B. Window and wording
 
