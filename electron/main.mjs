@@ -688,6 +688,11 @@ handle("sessions:new", async (cwd, own = "", command = "") => {
 // sessions being opened (id -> number of opens in flight) / deleted: a delete must not race a resume that hasn't
 // registered the session in `open` yet
 const opening = new Map();
+// closes the window asked for while opens of the session were in flight (id -> count, dropped with the last open). An
+// SDK open has no handle until Copilot answers its resume (sdk-backend.mjs, resume), so such a close finds no entry to
+// end: the open that started before it drops its handle when the answer comes, instead of attaching it (where it
+// would replay into the next open's view and its entry would be overwritten, its handle never closed)
+const closedWhileOpening = new Map();
 const deleting = new Set();
 const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
 
@@ -719,14 +724,22 @@ async function resumeSession(sessionId, cwd) {
   } finally {
     const n = opening.get(sessionId) - 1;
     if (n > 0) opening.set(sessionId, n);
-    else opening.delete(sessionId);
+    else {
+      opening.delete(sessionId);
+      closedWhileOpening.delete(sessionId);
+    }
   }
 }
 
 async function openSession(sessionId, cwd) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
+  const closes = closedWhileOpening.get(sessionId) ?? 0;
   const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
+  if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
+    stopHandle(handle); // not attached: no relay client, no entry
+    throw new Error("The session was closed while it was opening.");
+  }
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
@@ -1054,6 +1067,7 @@ async function closeEntry(sessionId, { wait = false } = {}) {
 }
 
 handle("sessions:close", async (sessionId) => {
+  if (opening.has(sessionId)) closedWhileOpening.set(sessionId, (closedWhileOpening.get(sessionId) ?? 0) + 1);
   const e = open.get(sessionId);
   if (e?.keeping) cancelTurn(sessionId, e); // a ping or compaction is cancelled, as delete cancels a turn
   await closeEntry(sessionId);

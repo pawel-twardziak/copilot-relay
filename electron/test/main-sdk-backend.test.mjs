@@ -179,3 +179,16 @@ test("a delegated child discarded before its task prompt is deleted once its han
   assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
   assert.doesNotMatch(del, /\bthrow\b/);
 });
+
+test("a close while the session's open waits for Copilot's resume drops that open's handle when the answer comes (no entry, no replay)", () => {
+  // an SDK open has no handle (so no entry a close could end) until the resume answers: the window's close of a view
+  // that is still resuming is counted, and an open that started before it stops its handle instead of attaching it
+  const close = body('handle("sessions:close"');
+  assert.match(close, /^handle\("sessions:close", async \(sessionId\) => \{\n  if \(opening\.has\(sessionId\)\) closedWhileOpening\.set\(sessionId, \(closedWhileOpening\.get\(sessionId\) \?\? 0\) \+ 1\);/);
+  const openFn = body("async function openSession(");
+  const order = ["const closes = closedWhileOpening.get(sessionId) ?? 0;", "await backend.openSession(", "if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {", "stopHandle(handle);", "throw new Error(", "attach(sessionId, handle, cwd, relay)"].map((s) => openFn.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  // the count lives as long as an open of the session is in flight
+  const resume = body("async function resumeSession(");
+  assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
+});
