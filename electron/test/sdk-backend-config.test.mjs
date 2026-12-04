@@ -147,6 +147,36 @@ test("a set answers the options after it and tells the window once; a model swit
   await assert.rejects(handle.setConfigOption("nope", "x"), /Unknown option: nope/);
 });
 
+test("currentAgent: the agent Copilot answers with its tools (no list: all tools), none for the default agent; a resumed session's from agent.getCurrent()", async (t) => {
+  // main's reply fallback reads it: the history of a session Copilot does not store yet holds no subagent.selected
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  assert.equal(handle.currentAgent, null, "the default agent");
+  await handle.setConfigOption("agent", "limited");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] });
+  await handle.setConfigOption("agent", "open");
+  assert.deepEqual(handle.currentAgent, { name: "open", tools: null }, "an agent without a tools list has all tools");
+  await handle.setConfigOption("agent", "");
+  assert.equal(handle.currentAgent, null, "deselected");
+  await handle.setConfigOption("agent", "limited");
+  await handle.prompt(text("x")); // stored: its next open is a resume
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd: handle.cwd, sessionId: handle.sessionId }));
+  await again.start();
+  assert.deepEqual(again.currentAgent, { name: "limited", tools: ["read"] }, "from agent.getCurrent()");
+  await again.close();
+});
+
+test("currentAgent: when agent.getCurrent() answers no tools list, agent.select's answer for the same agent gives it", async (t) => {
+  const strip = (v) => (v?.agent ? { agent: { ...v.agent, tools: undefined } } : v);
+  const s = await setup(t, { impl: { "agent.getCurrent": (p, call) => Promise.resolve(call(p)).then(strip) } });
+  const { handle } = await created(t, s);
+  await handle.setConfigOption("agent", "limited");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] });
+  await handle.setConfigOption("agent", "open");
+  assert.deepEqual(handle.currentAgent, { name: "open", tools: null });
+});
+
 test("a switch during a turn is shown at once, each next one builds on it, and the drain's model_change ends it: nothing is sent again", async (t) => {
   const s = await setup(t);
   const { handle, rec } = await created(t, s);

@@ -7,6 +7,7 @@ import {
   agentSlug,
   fallbackNote,
   isRelayCall,
+  listRelayTools,
   neededTool,
   NOTE_MARK,
   RELAY_TOOLS,
@@ -21,6 +22,18 @@ test("default agent has both", () => {
   assert.deepEqual(RELAY_TOOLS, ["report_result", "send_message"]);
   assert.deepEqual(agentRelayTools("", []), both);
   assert.deepEqual(agentRelayTools(undefined, []), both);
+});
+
+test("listRelayTools: an agent's tools list as Copilot answers it (AgentInfo.tools), the names agentRelayTools reads; no list means all", () => {
+  assert.deepEqual(listRelayTools(null), both);
+  assert.deepEqual(listRelayTools(undefined), both);
+  assert.deepEqual(listRelayTools([]), none, "an empty list: none");
+  assert.deepEqual(listRelayTools(["read"]), none);
+  assert.deepEqual(listRelayTools(["*"]), both);
+  assert.deepEqual(listRelayTools(["view", "relay/*"]), both);
+  assert.deepEqual(listRelayTools(["view", "relay/send_message"]), { report_result: false, send_message: true });
+  assert.deepEqual(listRelayTools(["relay-report_result"]), { report_result: true, send_message: false });
+  assert.deepEqual(listRelayTools(["relay_send_message"]), { report_result: false, send_message: true });
 });
 
 test("limited from subagent.selected", () => {

@@ -1348,7 +1348,6 @@ const commsChecks = [
 const FALLBACK_SCENARIO = path.join(SCENARIOS, "fallback-scenario.mjs");
 /** Known failure on the SDK path: a delegated child's first prompt gets no note, as main reads the agent's tools from
  *  events.jsonl, which Copilot writes only from the first turn on (or the disconnect of a named session). */
-const KNOWN_FIRST_NOTE = "docs/superpowers/backlog/2026-12-04-sdk-ui-checks-deferred.md A1";
 /** The prompts the scripted runtime took for the session (as sent: with the note, the wrapper). A delegated child's
  *  final name goes through name.set, not as a /rename prompt. */
 const promptsIn = (app, id) => promptsOf(app, id);
@@ -1423,7 +1422,6 @@ const fallbackChecks = [
     // a child without relay tools: its prompt carries the note (its bubble does not show it), its reply waits on a
     // card, the "Forwarded replies" switch shows; Send forwards it to the parent as its report
     name: "fallback-card",
-    knownFailure: KNOWN_FIRST_NOTE,
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true },
@@ -1445,7 +1443,6 @@ const fallbackChecks = [
   {
     // the child's own switch off (during its turn): the reply goes to the parent at once, no card, a sent line
     name: "fallback-off",
-    knownFailure: KNOWN_FIRST_NOTE,
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true },
@@ -1574,7 +1571,6 @@ const fallbackChecks = [
     // the queue on: a message of another session delivered mid-turn joins the chain; one card, to the parent (the
     // sender of the chain's first message), with the continue prompt's reply; the other session gets nothing
     name: "fallback-midturn",
-    knownFailure: KNOWN_FIRST_NOTE,
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true, queueMidTurn: true },
@@ -1591,7 +1587,6 @@ const fallbackChecks = [
     // the child reopened with a card pending: the replayed bubbles show no note and no wrapper, the card is back and
     // Send still forwards it
     name: "fallback-replay",
-    knownFailure: KNOWN_FIRST_NOTE,
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true, queueMidTurn: true },
@@ -1717,7 +1712,6 @@ const fallbackChecks = [
   {
     // Settings → Sessions: the approval off by default, saved; a new child's reply goes at once, without a card
     name: "fallback-settings",
-    knownFailure: KNOWN_FIRST_NOTE,
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true },

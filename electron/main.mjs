@@ -28,7 +28,7 @@ import { scheduleInfo } from "./jobs.mjs";
 import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, reloadWarning, resolveConfig, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
-import { fallbackNote, neededTool } from "./relay-tools.mjs";
+import { fallbackNote, listRelayTools, neededTool } from "./relay-tools.mjs";
 import { createHeldCache, createHoldStore, HELD_KINDS, heldKind } from "./held-replies.mjs";
 import { readLinksCache, writeLinksCache } from "./links-cache.mjs";
 import { beginPrompt, endPrompt } from "./prompt-count.mjs";
@@ -1417,7 +1417,17 @@ const parentKeyOf = (entry) => (entry.parentSessionId ? `cli:${entry.parentSessi
 /** The relay tools of the session's current agent, read now: no cache an agent change could leave stale. */
 function relayToolsOf(sessionId, entry) {
   const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue;
-  return relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
+  return handleRelayTools(entry, agent) ?? relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
+}
+
+/** The relay tools of `agent` as the SDK handle knows them (its currentAgent: agent.select's answer, agent.getCurrent()),
+ *  null when it cannot say (an ACP handle, or another agent than the one shown) and the history is read instead.
+ *  Copilot stores nothing of a session before its first turn (design 4.6), so a delegated child's history has no
+ *  subagent.selected when its first prompt asks for the note. */
+function handleRelayTools(entry, agent) {
+  if (!agent || !("currentAgent" in entry.handle)) return null;
+  const current = entry.handle.currentAgent;
+  return current?.name === agent ? listRelayTools(current.tools) : null;
 }
 
 /** The recipient's name for the note and the card: the sender's, else the parent's relay name, else its id. */
@@ -1451,7 +1461,8 @@ async function sendForward(sessionId, entry, f) {
 
 // The note the window appends to a chain's first prompt when the session cannot answer with the relay tool; null
 // when it can (every text stays unchanged) or the relay is off.
-// Right after the app set the agent, its tools are waited for briefly (relayToolsAfterSet).
+// Right after the app set the agent, its tools are waited for briefly (relayToolsAfterSet); an SDK handle knows them
+// from Copilot's answers (handleRelayTools).
 handle("fallback:note", async (sessionId, origin) => {
   const entry = open.get(checkedSessionId(sessionId));
   if (!entry?.relay) return null;
@@ -1459,7 +1470,7 @@ handle("fallback:note", async (sessionId, origin) => {
   const tool = neededTool({ origin: o, parentKey: parentKeyOf(entry), reported: entry.reported });
   if (!tool) return null;
   const agent = entry.configOptions?.find((c) => c.id === "agent")?.currentValue;
-  const tools = await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt });
+  const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
   if (tools[tool] !== false) return null;
   return fallbackNote({ toName: recipientName(entry, o), kind: tool === "report_result" ? "report" : "message" });
 });

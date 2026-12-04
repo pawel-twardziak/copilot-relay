@@ -235,3 +235,14 @@ test("reject with feedback (task 4.6): the window's text reaches the handle; mai
   // the other choices answer as before: their option, no text
   assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
 });
+
+test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools come from its handle (currentAgent), the history only when the handle cannot say", () => {
+  // Copilot stores nothing of a session before its first turn, so a delegated child's history has no subagent.selected
+  // when its first prompt asks for the note: the handle knows the tools from agent.select's answer and agent.getCurrent()
+  const helper = body("function handleRelayTools(");
+  assert.match(helper, /if \(!agent \|\| !\("currentAgent" in entry\.handle\)\) return null;/, "an ACP handle has none: the history is read");
+  assert.match(helper, /return current\?\.name === agent \? listRelayTools\(current\.tools\) : null;/, "only for the agent the header shows");
+  assert.match(body("function relayToolsOf("), /return handleRelayTools\(entry, agent\) \?\? relayToolsFor\(/);
+  const note = main.slice(main.indexOf('handle("fallback:note"'), main.indexOf('handle("fallback:chainEnded"'));
+  assert.match(note, /const tools = handleRelayTools\(entry, agent\) \?\? \(await relayToolsAfterSet\(/);
+});

@@ -155,6 +155,7 @@ class SdkSession extends EventEmitter {
     pending: null,
   };
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
+  #selected = null; // the AgentInfo of the last agent.select's answer (currentAgent); null after a deselect
   #shown = null; // the options and the live tier the window was last given, as JSON
   #resending = false; // the switch still pending at an idle is being sent again
   #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
@@ -256,6 +257,20 @@ class SdkSession extends EventEmitter {
 
   get pendingPermissions() {
     return this.#perms.size;
+  }
+
+  /** The session's current agent as Copilot last answered it: { name, tools }, null for the default agent or none
+   *  known. `tools`: the agent's allowed tool names (its file's `tools:`), null when Copilot gave none (all tools).
+   *  From agent.getCurrent() (start, after every set) and, when that carries no list, from the answer of the
+   *  app's own agent.select for the same agent. Main's reply fallback reads it (relay-tools.mjs listRelayTools):
+   *  the history file of a session Copilot does not store yet (a delegated child before its first turn, design 4.6)
+   *  holds no subagent.selected to read them from. */
+  get currentAgent() {
+    const current = this.#cfg.agent;
+    if (!current || typeof current.name !== "string" || !current.name) return null;
+    const selected = this.#selected?.name === current.name ? this.#selected : null;
+    const tools = Array.isArray(current.tools) ? current.tools : Array.isArray(selected?.tools) ? selected.tools : null;
+    return { name: current.name, tools: tools ? tools.map(String) : null };
   }
 
   get busy() {
@@ -839,6 +854,8 @@ class SdkSession extends EventEmitter {
       throw e;
     }
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (call.method === "agent.select") this.#selected = result?.agent && typeof result.agent === "object" ? result.agent : null;
+    else if (call.method === "agent.deselect") this.#selected = null;
     const outcome = outcomeOf(id, result);
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
     const kept = outcome.status === "applied" ? this.#tierKept(call, result) : null;
