@@ -67,8 +67,12 @@ script was in the session's scratchpad and is not kept. The seeds:
 - the description always naming the restart;
 - the option without the flag.
 
-Tests: the touched files pass (`sdk-config`, `sdk-backend`, `sdk-backend-config`, `sdk-backend-orders`,
-`main-sdk-backend`, `context-tier`). The whole suite (see D1) has only the known symlink failures.
+Tests:
+- The touched files and the double's own tests (`sdk-config`, `sdk-backend`, `sdk-backend-config`,
+  `sdk-backend-orders`, `main-sdk-backend`, `context-tier`, `sdk-backend-live` without the variable,
+  `scripted-runtime`): 251 tests, 248 passed, 3 skipped, none failed.
+- The whole suite, once: 2119 tests, 2092 passed, 20 skipped (the two live tests among them), 7 failed. All 7 are
+  the known symlink EPERM tests of `file-access.test.mjs` (5) and `history.test.mjs` (2).
 
 ## A. Worth doing first
 
