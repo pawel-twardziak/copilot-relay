@@ -161,6 +161,7 @@ class SdkSession extends EventEmitter {
     mode: null,
     agents: [],
     agent: null,
+    agentRead: false, // the last agent.getCurrent() answered (currentAgent)
     permissionMode: null,
     permissionCapabilities: null,
     pending: null,
@@ -353,16 +354,16 @@ class SdkSession extends EventEmitter {
 
   /** The session's current agent as Copilot last answered it: { name, tools }, null for the default agent or none
    *  known. `tools`: the agent's allowed tool names (its file's `tools:`), null when Copilot gave none (all tools).
-   *  From agent.getCurrent() (start, after every set) and, when that carries no list, from the answer of the
-   *  app's own agent.select for the same agent. Main's reply fallback reads it (relay-tools.mjs listRelayTools):
-   *  the history file of a session Copilot does not store yet (a delegated child before its first turn, design 4.6)
-   *  holds no subagent.selected to read them from. */
+   *  From the last answer of agent.getCurrent() (start, after every set), trusted as it is, a missing list too: it
+   *  carries the file's list as select does [run]. Only while that read fails, from the answer of the app's own last
+   *  agent.select (after a deselect, the last getCurrent's agent). Main's reply fallback reads it (relay-tools.mjs
+   *  listRelayTools): the history file of a session Copilot does not store yet (a delegated child before its first
+   *  turn, design 4.6) holds no subagent.selected to read them from. */
   get currentAgent() {
-    const current = this.#cfg.agent;
-    if (!current || typeof current.name !== "string" || !current.name) return null;
-    const selected = this.#selected?.name === current.name ? this.#selected : null;
-    const tools = Array.isArray(current.tools) ? current.tools : Array.isArray(selected?.tools) ? selected.tools : null;
-    return { name: current.name, tools: tools ? tools.map(String) : null };
+    const c = this.#cfg;
+    const agent = c.agentRead ? c.agent : (this.#selected ?? c.agent);
+    if (!agent || typeof agent.name !== "string" || !agent.name) return null;
+    return { name: agent.name, tools: Array.isArray(agent.tools) ? agent.tools.map(String) : null };
   }
 
   /** The questions of the agent asked and not answered (design 5.1); main's "busy" facts read it. */
@@ -843,7 +844,14 @@ class SdkSession extends EventEmitter {
         if (typeof mode === "string" && mode) c.mode = mode;
       }),
       read("agent.list", () => session.rpc.agent.list({ includeBuiltInAgents: false }), (v) => Array.isArray(v?.agents) && (c.agents = v.agents)),
-      read("agent.getCurrent", () => session.rpc.agent.getCurrent(), (v) => (c.agent = v?.agent ?? null)),
+      read(
+        "agent.getCurrent",
+        () => ((c.agentRead = false), session.rpc.agent.getCurrent()),
+        (v) => {
+          c.agent = v?.agent ?? null;
+          c.agentRead = true;
+        },
+      ),
       read("permissions.getMode", () => session.rpc.permissions.getMode(), (v) => typeof v?.mode === "string" && (c.permissionMode = v.mode)),
       read("permissions.getCapabilities", () => session.rpc.permissions.getCapabilities(), (v) => (c.permissionCapabilities = v && typeof v === "object" ? v : null)),
     ]);

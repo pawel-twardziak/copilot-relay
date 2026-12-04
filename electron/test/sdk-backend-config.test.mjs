@@ -167,14 +167,23 @@ test("currentAgent: the agent Copilot answers with its tools (no list: all tools
   await again.close();
 });
 
-test("currentAgent: when agent.getCurrent() answers no tools list, agent.select's answer for the same agent gives it", async (t) => {
+test("currentAgent: agent.getCurrent()'s answer is trusted, no tools list too (all tools); agent.select's answer counts only while that read fails", async (t) => {
+  // re-review of the UI checks' fix round: a select's list could outlive a getCurrent() that says there is none
   const strip = (v) => (v?.agent ? { agent: { ...v.agent, tools: undefined } } : v);
-  const s = await setup(t, { impl: { "agent.getCurrent": (p, call) => Promise.resolve(call(p)).then(strip) } });
+  let failing = false;
+  const s = await setup(t, {
+    impl: { "agent.getCurrent": (p, call) => (failing ? Promise.reject(new Error("scripted getCurrent failure")) : Promise.resolve(call(p)).then(strip)) },
+  });
+  const warn = t.mock.method(console, "warn", () => {});
   const { handle } = await created(t, s);
   await handle.setConfigOption("agent", "limited");
-  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] });
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: null }, "Copilot's answer: no list, all tools");
   await handle.setConfigOption("agent", "open");
   assert.deepEqual(handle.currentAgent, { name: "open", tools: null });
+  failing = true;
+  await handle.setConfigOption("agent", "limited");
+  assert.ok(warn.mock.calls.some((c) => /agent\.getCurrent: scripted getCurrent failure/.test(String(c.arguments[0]))), "the read failed");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] }, "from the select's answer");
 });
 
 test("a switch during a turn is shown at once, each next one builds on it, and the drain's model_change ends it: nothing is sent again", async (t) => {
