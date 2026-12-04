@@ -65,12 +65,15 @@ function workingText(decision, confirm) {
  */
 function outcome(res, confirm, decision) {
   const name = nameOf(confirm);
-  if (!res) return { error: `The switch to ${name} is no longer open: choose the model again.` };
+  // a question no longer open: a cancel wanted no switch, and none comes of it (a pick made right after the dialog
+  // closed went to the handle first and replaced it: that pick's own answer speaks); any other answer was not sent
+  if (!res) return decision === "cancel" ? {} : { error: `The switch to ${name} is no longer open: choose the model again.` };
   if (res.confirm) return { again: res.confirm };
   if (res.refused) return { error: `Could not change Model: ${res.refused}` };
   if (res.stopped) return { line: `Stopped waiting. Copilot may still finish the compaction and switch to ${name}: a line here says so when it does.` };
   if (res.applied) {
     const when = res.deferred ? " It applies when this turn ends." : "";
+    if (decision === "long_context" && res.tierKept) return { line: `Model: ${name}.${when}` }; // a notice says the tier
     if (decision === "long_context") {
       const long = figure(confirm?.longContextLimit) ? ` (${tokens(confirm.longContextLimit)})` : "";
       return { line: `Model: ${name}, with the long context window${long}.${when}` };

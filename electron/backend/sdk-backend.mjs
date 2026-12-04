@@ -64,6 +64,9 @@ export const needsLogin = (err) => err?.needsLogin === true || /\bcopilot login\
 
 export const IN_USE_TEXT = "This session is also open in another Copilot. Changes made there are not shown here.";
 const CLOSED_TEXT = "The session was closed.";
+// Copilot compacts the conversation for a model switch (confirmModelSwitch "compact"), also after a Stop ended the
+// wait for it: a cut, a switch and a command are refused until it answers (a prompt waits in the send chain)
+const COMPACTING_TEXT = "Wait until Copilot finishes compacting the conversation.";
 
 /** The line for a message sent to Copilot's own queue during a turn (steering, design 4.2) that ended "cancelled"
  *  before Copilot took it: the Stop's queue.clear() settled it while it waited (or cut its send off). Hedged: that the
@@ -528,6 +531,13 @@ class SdkSession extends EventEmitter {
    *  ended the wait for it): main refuses a cut meanwhile. */
   get busy() {
     return this.#busy || this.#compacting !== null;
+  }
+
+  /** The model switch question Copilot asked and nobody answered yet (task 4.1: setConfigOption with `confirm`), a
+   *  copy, else null. Main counts it as waiting for the user (the keeper stays away), and answers it "cancel" when a
+   *  reloaded window has lost its dialog. */
+  get modelQuestion() {
+    return this.#confirm ? { ...this.#confirm } : null;
   }
 
   /** The tier the session runs with as Copilot last reported it (a switch still queued shows its own), null while
@@ -1299,6 +1309,9 @@ class SdkSession extends EventEmitter {
     let call = build();
     if (call.unchanged) return this.configOptions;
     if (call.refused) throw new Error(call.refused);
+    // a switch would wait in the handle's switches behind the compaction's, for as long as it takes (unmeasured): the
+    // window says why at once and puts the select back
+    if (call.method === "model.switchTo" && this.#compacting) throw new Error(COMPACTING_TEXT);
     if (call.method === "model.switchTo") this.#dropConfirm(); // asked first: it goes out before this switch
     let result;
     try {
@@ -1362,6 +1375,7 @@ class SdkSession extends EventEmitter {
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (this.#compacting) return { refused: COMPACTING_TEXT }; // as a model switch (setConfigOption)
     this.#dropConfirm(); // a model switch's question still open is cancelled first (task 4.1)
     const asked = (this.#tierAsked = { tier: normalizeTier(tier) });
     try {
@@ -1474,7 +1488,8 @@ class SdkSession extends EventEmitter {
    *   no decision ([run]: "long_context" is no decision value). Main stores the tier before it asks, as for a live tier
    *   switch (switchTier), and puts the old one back unless the answer is `applied`; until then a switch made after
    *   this one names the tier the session runs with (#tierAsked, #switchTier).
-   * Resolves { applied: true, configOptions, compacted? } (`compacted`: { before, after } tokens of the compaction),
+   * Resolves { applied: true, configOptions, compacted?, tierKept? } (`compacted`: { before, after } tokens of the
+   * compaction; `tierKept`: a long context switch Copilot applied with another tier, a notice says which),
    * { cancelled: true, configOptions }, { refused, configOptions } (Copilot did not switch: why), { confirm,
    * configOptions } (Copilot asks again: a new question), { stopped: true, configOptions }, or null when the question
    * is not open (answered already, or a later switch replaced it). Throws for an answer that is none of these or a
@@ -1585,16 +1600,22 @@ class SdkSession extends EventEmitter {
       return reply({ refused: words });
     }
     if (outcome.notice) this.#emit("notice", { text: outcome.notice });
+    // the model switched with another tier than the long window asked for: applied, the line says which (main puts
+    // the stored tier back: `tierKept`)
     const kept = this.#tierKept(call, result);
-    if (kept && decision === "long_context") return reply({ refused: kept });
     if (kept) this.#emit("notice", { text: kept });
-    if (decision === "long_context") this.#knownTier = "long_context";
+    if (decision === "long_context" && !kept) this.#knownTier = "long_context";
     // carried to a recreate (design 4.6), as a select the app set
     this.#carry.sets.delete("model");
     this.#carry.sets.set("model", open.modelId);
     const compacted = decision === "compact" ? this.#switchCompacted : null;
     // a switch during a turn is queued (O5): the options show it at once, as for a select
-    return reply({ applied: true, ...(outcome.status === "deferred" ? { deferred: true } : {}), ...(compacted ? { compacted: { ...compacted } } : {}) });
+    return reply({
+      applied: true,
+      ...(outcome.status === "deferred" ? { deferred: true } : {}),
+      ...(compacted ? { compacted: { ...compacted } } : {}),
+      ...(kept && decision === "long_context" ? { tierKept: true } : {}),
+    });
   }
 
   /** The outcome of a compaction whose wait a Stop ended: nobody waits for it, so it is a notice (a new question is
@@ -1605,14 +1626,17 @@ class SdkSession extends EventEmitter {
       return this.#emit("notice", { text: `Copilot compacted the conversation${figures} and switched to ${open.name}.` });
     }
     if (out.confirm) {
-      this.#dropConfirm();
+      // only its own question: one asked meanwhile (a switch made while the options were read again) is the window's
+      if (this.#confirm?.id === out.confirm.id) this.#dropConfirm();
       return this.#emit("notice", { text: `Copilot did not switch to ${open.name}: ${overflowText(out.confirm, open.name)}.` });
     }
     if (out.refused) this.#emit("notice", { text: `Copilot did not switch to ${open.name}: ${out.refused}` });
   }
 
-  /** The question of a switch to `modelId` (confirmationOf's answer), kept open; a copy goes to the window. */
+  /** The question of a switch to `modelId` (confirmationOf's answer), kept open; a copy goes to the window. One still
+   *  open (asked again by a compaction whose wait a Stop ended, then replaced) is answered "cancel" first. */
   #askSwitch(modelId, asked) {
+    this.#dropConfirm();
     const { name, currentTokens, targetLimit, longContextLimit } = asked;
     this.#confirm = { id: randomUUID(), modelId, name: name ?? this.#modelName(modelId), currentTokens, targetLimit, longContextLimit };
     return { ...this.#confirm };
@@ -1691,6 +1715,9 @@ class SdkSession extends EventEmitter {
    */
   async command(name, input = "") {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    // commands.invoke goes out at once, outside the send chain: a /compact now would be a second model call racing the
+    // one Copilot runs for a model switch (also after a Stop ended the wait for it)
+    if (this.#compacting) throw new Error(COMPACTING_TEXT);
     const typed = typeof input === "string" ? input : "";
     const stops = this.#stops;
     let result;
@@ -1831,7 +1858,10 @@ class SdkSession extends EventEmitter {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
     // Copilot compacts the history for a model switch (confirmModelSwitch), also after a Stop ended the wait for it
-    if (this.#compacting) throw new Error("Wait until Copilot finishes compacting this session.");
+    if (this.#compacting) throw new Error(COMPACTING_TEXT);
+    // a model switch question still open: its answer (a "cancel" too) names the target, and a cut that made the
+    // conversation fit might let that switch apply (not run); the window's dialog is modal, so this is another caller
+    if (this.#confirm) throw new Error(`Answer the question about the switch to ${this.#confirm.name} first.`);
     // the session stays open after a cut (task 4.3): a sub-agent started in a cut turn would go on, and its events and
     // its result would come back to a view and a model that no longer know its task. `busy` does not see it: the turn
     // rules ignore every sub-agent event, and a background task's turn ends while it runs

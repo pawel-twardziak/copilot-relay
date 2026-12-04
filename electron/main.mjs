@@ -435,8 +435,10 @@ function keeperTestTimes(env = process.env) {
 }
 
 /** Whether a session's Copilot waits for the user's answer: a permission request, a question of the agent (design
- *  5.1) or a plan-mode exit request (5.2) not answered. A subagent's may outlive its turn. */
-const waitsForUser = (handle) => Boolean(handle) && (handle.pendingPermissions > 0 || handle.pendingQuestions > 0 || handle.pendingPlanExits > 0);
+ *  5.1), a plan-mode exit request (5.2) or a model switch question (task 4.1, the SDK handle's modelQuestion) not
+ *  answered. A subagent's may outlive its turn. */
+const waitsForUser = (handle) =>
+  Boolean(handle) && (handle.pendingPermissions > 0 || handle.pendingQuestions > 0 || handle.pendingPlanExits > 0 || Boolean(handle.modelQuestion));
 
 /** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it.
  *  So does one whose history is being cut (historyBusy): a ping during the truncate's read would run under the cut. */
@@ -770,6 +772,11 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
+    // a model switch question (task 4.1): the window opens a session it has no live view of, so the dialog is gone
+    // with the old view; the handle's question is answered "cancel" (the model stays, the new view shows it)
+    const handle = open.get(sessionId).handle;
+    const asked = handle.modelQuestion;
+    if (asked) handle.confirmModelSwitch(asked.id, "cancel").catch((e) => console.warn(`[sessions] the cancel of a model switch question: ${e?.message ?? e}`));
     // the MCP servers come only when they change: the new view gets the last list (design 3.7)
     const mcp = open.get(sessionId).mcp;
     if (mcp) send("session:update", { sessionId, update: mcp });

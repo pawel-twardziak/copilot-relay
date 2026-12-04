@@ -5,26 +5,33 @@ model switch Copilot asks to confirm (the conversation is larger than the target
 with "Compact and switch", "Use the long context window (<n>)" when offered, and "Cancel"; it replaces the "not
 changed" line (`configNotApplied`) on the SDK path. The flow is design section 4.5, "A model switch the conversation
 does not fit", and section 6, "Set results" (`docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`). Line numbers
-are as of this branch.
+are as of this branch after its merge of `feat/sdk-backend` 364f963 (the UI checks on the double, task 3.31) and
+the fixes of the first review (section "Review" below).
 
 What was built:
 - `electron/backend/sdk-config.mjs` (pure): `DECISIONS` (~383), `confirmationOf` (~396), `tokensText` (~411, the
   meter's `formatTokens`), `overflowText` (~419), `decisionCall` (~435).
-- `electron/backend/sdk-backend.mjs`: `setConfigOption(id, value, { confirm })` (~1110) keeps the question and
+- `electron/backend/sdk-backend.mjs`: `setConfigOption(id, value, { confirm })` (~1306) keeps the question and
   answers `{ configOptions, confirm }`, or without `confirm` answers it "cancel" and throws the reason;
-  `confirmModelSwitch(confirmId, decision)` (~1296) with `#compactSwitch` (~1317), `#longContextSwitch` (~1358),
-  `#decided` (~1373), `#lateOutcome` (~1414), `#ask` (~1427), `#dropConfirm` (~1435); the send chain waits for a
-  compaction (`#link` ~685), a cut is refused meanwhile (`#refuseCut` ~1624), `busy` includes it (~389), Stop ends the
-  wait (`cancel` ~759), `close()` answers an open question "cancel" before the disconnect (~1648);
-  `capabilities.modelConfirmation: true`.
-- `electron/context-tier.mjs`: `longContextSwitch` (~227). `electron/main.mjs`: `viewSet` (~136),
-  `setConfigFollowing(…, opts)` (~1231), `sessions:setConfig` passes `{ confirm: true }` (~1773),
-  `sessions:confirmModelSwitch` (~1791). `electron/preload.cjs`: `confirmModelSwitch`.
+  `confirmModelSwitch(confirmId, decision)` (~1499) with `#compactSwitch` (~1520), `#longContextSwitch` (~1561),
+  `#decided` (~1576), `#lateOutcome` (~1623), `#askSwitch` (~1638), `#dropConfirm` (~1647); the send chain waits for
+  a compaction (`#link` ~866); a cut (`#refuseCut` ~1857), a model, effort or tier switch (`setConfigOption`,
+  `setContextTier` ~1376) and a command (`command` ~1716) are refused meanwhile (`COMPACTING_TEXT` ~69), a cut also
+  while a question is open; `busy` includes the compaction (~532), `modelQuestion` (~539) shows the open question;
+  Stop ends the wait (`cancel` ~944), `close()` answers an open question "cancel" before the disconnect, or before the
+  hand-over to a handle that holds the session too (~1892); `capabilities.modelConfirmation: true`.
+- `electron/context-tier.mjs`: `longContextSwitch` (~227). `electron/main.mjs`: `viewSet` (~136), `waitsForUser`
+  counts an open question (~440, read by `keeperFacts` ~445, the delete and broker:status), `resumeSession` answers
+  it "cancel" for a window that opens the session again (~769), `setConfigFollowing(…, opts)` (~1292),
+  `sessions:setConfig` passes `{ confirm: true }` (~1856), `sessions:confirmModelSwitch` (~1874).
+  `electron/preload.cjs`: `confirmModelSwitch`.
 - The window: `electron/renderer/model-switch.js` (pure), the `#model-switch` dialog in `index.html`,
-  `confirmModelSwitch` in `renderer/app.js` (~3093) and its call in the select handler (~3068), `goDead` closes it.
+  `confirmModelSwitch` in `renderer/app.js` (~3263) and its call in the select handler (~3238), `goDead` closes it.
 - The double (`electron/test/fixtures/sdk/scripted-runtime.mjs`, additive): the scenario's `overflow` (header),
-  `overflowOf` (~865), `switchCompaction` (~877), the decisions in `"model.switchTo"` (~1023), and every switchTo
+  `overflowOf` (~1140), `switchCompaction` (~1152), the decisions in `"model.switchTo"` (~1306), and every switchTo
   recorded in `scripted-runtime.json` `switches`.
+- The UI check `model-switch-dialog` (`scripts/ui-check/checks.mjs` ~5246, scenario
+  `electron/test/fixtures/scenarios/model-switch-scenario.mjs`), which replaced `header-model-not-changed` (below, B1).
 
 **No run of this code against the real runtime.** The facts it rests on are from the company PC's probe run of
 2026-11-30 (CLI 1.0.117, `model-overflow`; the report stays on that machine, there is no fixture in the repo); no
@@ -70,36 +77,40 @@ the target's `maxPromptTokens` from the model list and ask itself before it send
 
 ### A3. After a Stop the window shows the session idle while Copilot still compacts
 
-`#compactSwitch` (sdk-backend.mjs ~1317): a Stop ends the wait at once (`{ stopped }`), main's `endPrompt` sets the
+`#compactSwitch` (sdk-backend.mjs ~1520): a Stop ends the wait at once (`{ stopped }`), main's `endPrompt` sets the
 window idle, but the handle stays `busy` until Copilot answers the switch, and a prompt sent then waits in the send
-chain without a word. Analysis: the window has no state for "Copilot works on something the app no longer waits
-for"; the handle emits no `busy` event for it (main's keeper and meter would read it as a turn). Proposal: emit a
-`notice` at the Stop ("Copilot goes on compacting; a message waits until it has switched"), or a `busy` event with a
-kind main can tell apart, once A1 shows how long a compaction takes.
+chain without a word (a switch or a command meanwhile is refused with "Wait until Copilot finishes compacting the
+conversation."). Analysis: the window has no state for "Copilot works on something the app no longer waits for";
+the handle emits no `busy` event for it (main's keeper and meter would read it as a turn). The review (item R6 below)
+adds what main misses at its end. Proposal: emit a `notice` at the Stop ("Copilot goes on compacting; a message
+waits until it has switched"), and a `busy` event with a kind main can tell apart (R6), once A1 shows how long a
+compaction takes.
 
 ## B. Window and wording
 
-1. **UI check to add after 3.31 lands** (the UI checks on the double; `scripts/ui-check/*` is 3.31's on another
-   branch and was not touched here). The checks still run the ACP scripted agent, where `header-model-not-changed`
-   (`checks.mjs` ~5103, scenario `electron/test/fixtures/scenarios/header-scenario.mjs`, `refuse.model:
-   ["small-128k"]`) keeps passing: the ACP handle answers `modelConfirmation: false`. On the SDK double the same pick
-   opens the dialog instead, so that check must become ACP-only (until 3.33) and a new one cover the dialog:
-   `header-model-switch-dialog` with `overflow: { longContext: { "small-128k": 1000000 }, compactMs: 300 }`: pick
-   the model; the dialog's title and text, Cancel focused, the long context button shown; Esc → no line, the select
-   on the old model; pick again → "Use the long context window (1M)" → the Context select on 1M; pick a third time
-   on a model without the offer → "Compact and switch" → the view busy with "Compacting the conversation for …",
-   then the line "Model: …. Copilot compacted the conversation first (150k → 22k tokens)."; and Stop during the
-   compaction (the "Stopped waiting" line, then the notice). The double records every switchTo in
-   `scripted-runtime.json` `switches` for the check to read.
+1. **The UI check (done after the merge of 3.31).** The UI checks run on the SDK double since 3.31, so
+   `header-model-not-changed` (the ACP "not changed" line) opened the dialog and failed. No model switch on the SDK
+   path ends in that line any more (a refusal throws, "Could not change Model: …"; a deferred switch shows the asked
+   value), so the check was replaced by `model-switch-dialog`: the dialog's words, Cancel focused, Esc and Cancel
+   (the select stays, no line), the long context window (the Context select follows, stored for the next start), an
+   applied switch without a line, Compact and switch (busy with the status, then the line with 150k → 22k and the new
+   model), the compacted conversation fitting (the next switch asks nothing), and Stop during a compaction (the
+   "Stopped waiting" line, a pick meanwhile refused with the select back, then the late outcome's line); at the end
+   the double's record of every `switchTo`, read once when all is quiet (the double writes its record by a rename,
+   which a read at the same moment makes fail on Windows: an early version of the check that polled it broke the
+   double's `switchTo` with EPERM). Two seeded faults were caught by it (main without `longContextSwitch`; Compact
+   answered as Cancel). `configNotApplied` and its unit tests stay for the ACP path until 3.33 (and for an SDK
+   answer with an unknown status); the header scenario lost its `refuse.model`, which only that check used. Open:
+   the dialog's look (no screenshot baseline), and a check of the dialog when the view dies while it is open.
 2. **No line for a cancel.** `ModelSwitch.outcome` says nothing for `{ cancelled }`: the select went back and the
    person chose it. A line ("Model not changed.") would match the ACP path's habit of saying so; left out as noise.
 3. **The dialog's hint** ("Copilot first summarizes the earlier messages with a model request, which takes a while
    and cannot be undone. Cancel keeps the current model.") says nothing of the long window's price; the model list's
    `_meta.copilotUsage` names a model's multiplier but not a tier's. Proposal: add the long tier's cost once the
    catalog gives it (see `2026-12-04-sdk-model-catalog-deferred.md`).
-4. **"Could not change Model: Copilot did not set the long context window for <id>: …"** names the model's id, not
-   its name (`#tierKept` uses the snapshot's id, as for a tier switch). Cosmetic, and a case no run produced (an
-   applied long context switch that kept another tier: the runtime would rather have asked again).
+4. **"Copilot did not set the long context window for <id>: …"** (the notice of a long context switch Copilot
+   applied with another tier; the window's line is then "Model: <name>.") names the model's id, not its name
+   (`#tierKept` uses the snapshot's id, as for a tier switch). Cosmetic, and a case no run produced.
 5. **Default focus is Cancel** (the dialog's `autofocus`): the other two answers cost something that cannot be taken
    back (a compaction is a model request that replaces the earlier messages with a summary; a long window may count
    more per request), so a stray Enter must not choose one. It is also the delete dialog's choice. If people find it
@@ -129,15 +140,78 @@ kind main can tell apart, once A1 shows how long a compaction takes.
 7. **The carry to a recreate and a delegated child's sets** never see a question (their session has no conversation);
    they answer it "cancel" and fail with the reason if one comes. `setCarried` turns that into its notice; a child's
    setup fails and is discarded.
+8. **Two model picks in quick succession say "Model was not changed" falsely** (found by the UI check). The first
+   pick's set reads the options again (`#refresh`) after its switch; when the second pick's switch has gone out by
+   then, the answer carries the second model, and the window's `configNotApplied` compares it with the first pick's
+   value: "Model was not changed: Copilot kept <second>. The session's context is probably too large…". Not new with
+   this task (the same happens without a question, and on the ACP path), and it needs two picks within one switch's
+   round trip; the catalog backlog's B4 (two quick selects flicker) is the same cause. Proposal: the renderer counts
+   its select changes and skips the not-changed line (and the options) of an answer older than the last change; or
+   the handle's set answers with the state its own switch left (the switch's `modelState`), not a later read. The UI
+   check makes its picks one at a time (a turn between them).
 
 ## D. Tests and housekeeping
 
-1. **Seeded faults**: each new test was checked by undoing its code (36 seeds, all caught; the script and the list
-   were scratch files of the session).
-2. **`sdk-backend-live.test.mjs`** asserts `modelConfirmation: true` now; it needs the real runtime and was not run
-   here (no model request was allowed; the live smoke makes none, but it was not run on this branch).
+1. **Seeded faults**: each new test was checked by undoing its code (36 seeds, all caught; then 15 for the review's
+   fixes, 14 caught, and 2 for the UI check, both caught; the script and the lists were scratch files of the
+   session). Not caught: `#askSwitch` answering a question still open "cancel" before it keeps a new one (R1 below):
+   defensive, no path reaches it now that a switch is refused while Copilot compacts (every other caller cancels the
+   open question first).
+2. **`sdk-backend-live.test.mjs`** asserts `modelConfirmation: true` (and `steering: true`, which the merged branch's
+   copy lacked); it ran once on this machine after the merge (CLI 1.0.119, no model request): passed, and
+   `~/.copilot/session-state` had 15 folders before and after.
 3. **The double's guesses** (its header): the status of a `"cancel"` answer (`cancelled`), an unknown decision failing,
    the compaction's events for a switch and that an abort does not end them, and that a long window is offered only
    when it holds the conversation.
 4. **The ACP path's line** (`configNotApplied`) and its tests stay until task 3.33 deletes ACP; its comment now says
    so.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+The review of 28936f2 and 350366d: no must-fix; nothing starts a compaction without the user's click
+(`compactionDecision: "compact"` only from `#compactSwitch`, from `confirmModelSwitch(…, "compact")`, from the
+dialog's button; `pendingAfter` keeps only `SWITCH_FIELDS`; `#setCarried`, a child's sets and the setup's sets call
+without `confirm`; `#lateOutcome` cancels a question after a Stop). Fixed on this branch:
+- R1. A stopped compaction's late outcome cancelled the question the window showed: `#lateOutcome` drops only its
+  own question (`this.#confirm?.id === out.confirm.id`), and `#askSwitch` answers a different open question
+  "cancel" before it keeps a new one. Test: "a compaction whose wait a Stop ended is asked again while the options
+  are read" (sdk-backend-orders.test.mjs).
+- R2. While Copilot compacts for a switch, a model, effort or tier switch waited in `#switches` without a bound (the
+  window's set hung without a line, a tier switch held `historyBusy`): now refused at once with "Wait until Copilot
+  finishes compacting the conversation." (the select goes back). Test: "while Copilot compacts for a switch".
+- R3. A slash command went out during that compaction (`command()` calls `commands.invoke` outside the send chain):
+  a `/compact` after a Stop was a second model call. Now refused with the same words (a prompt still waits in the
+  send chain). Same test.
+- R4. An open question was invisible to the keeper (it could ping, or compact on its own, while the dialog was
+  open): `waitsForUser` counts the handle's `modelQuestion`. Text test in main-sdk-backend.test.mjs.
+- R5. A reloaded window lost the dialog while the handle kept the question: `resumeSession`'s `alreadyOpen` answers
+  it "cancel"; and a cut is refused while a question is open ("Answer the question about the switch to <name>
+  first."): a cut that shrank the conversation, then the later "cancel" `switchTo` naming the target, might apply
+  the switch (not run). Tests in sdk-backend-config.test.mjs and main-sdk-backend.test.mjs.
+- R7 (of the deferred list). An applied long context switch that kept another tier was reported `{ refused }`: now
+  `{ applied, tierKept }`, the notice says which tier runs, the model is carried, main puts its stored tier back,
+  the window says "Model: <name>.". Tests in sdk-backend-orders, context-tier and model-switch tests.
+- The carry to a recreate after an applied "compact" or "long_context" answer had no test: added ("an applied answer
+  is carried to a recreate as a select the app set").
+
+Deferred:
+
+1. **R6. After a Stop, main never sees the compaction end.** At the Stop main's `finally` in
+   `sessions:confirmModelSwitch` runs `endPrompt`, `usage.refresh` and `keeper.replan` while the handle is still busy;
+   nothing calls `replan` when the compaction ends (the handle emits no `busy` event), so the keeper stays idle until
+   the next turn; `broker:status`'s `working` count leaves out `handle.busy`; a delete during it closes and deletes
+   while the runtime may still compact. Extends A3. Proposal: the handle emits `busy` (with a kind, `compaction`) at
+   the start and the end of `#compacting`; main's listener replans the keeper and refreshes the meter at its end,
+   and `broker:status` and the delete count it as working.
+2. **R8. A decision answered `deferred: true`** is unmeasured: `pendingAfter` queues the target without its decision,
+   the resend at the idle would ask again, and a deferred "compact" says "compacted first" before any compaction ran.
+   With C1 and A1: measure whether a decision can be deferred at all (no question comes during a turn).
+3. **R9. The window.** A slow set can open the shared modal dialog over another session's view (the active view
+   changed while the set was on its way), and the dialog does not name the session; after the answer, `setBusy(false)`
+   may clear a busy state that a turn the relay started meanwhile set. Proposal: the dialog's title names the
+   session when it is not the active view (or the view is activated first), and the view restores the busy state it
+   found instead of clearing it.
+4. **R10. Main's and the window's wiring is checked by source regexes only** (main-sdk-backend.test.mjs,
+   model-switch.test.mjs's index.html part); the UI check `model-switch-dialog` now covers the main path end to end
+   on the double (question, cancel, long context, compact, Stop, the refusal while compacting), not the reload's
+   cancel (R5) or the keeper (R4).

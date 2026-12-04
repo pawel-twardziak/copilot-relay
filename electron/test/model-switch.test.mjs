@@ -67,6 +67,8 @@ test("the line after main's answer", () => {
   });
   assert.deepEqual(ModelSwitch.outcome({ applied: true, configOptions: opts }, asked, "compact"), { line: "Model: GPT-5 mini. Copilot compacted the conversation first." });
   assert.deepEqual(ModelSwitch.outcome({ applied: true, configOptions: opts }, offered, "long_context"), { line: "Model: GPT-5 mini, with the long context window (1M)." });
+  // Copilot switched and kept another tier: the model only (the handle's notice says which tier runs)
+  assert.deepEqual(ModelSwitch.outcome({ applied: true, tierKept: true, configOptions: opts }, offered, "long_context"), { line: "Model: GPT-5 mini." });
   assert.deepEqual(ModelSwitch.outcome({ applied: true, deferred: true, configOptions: opts }, offered, "long_context"), {
     line: "Model: GPT-5 mini, with the long context window (1M). It applies when this turn ends.",
   });
@@ -77,6 +79,9 @@ test("the line after main's answer", () => {
   assert.match(ModelSwitch.outcome({ stopped: true, configOptions: opts }, asked, "compact").line, /^Stopped waiting\. Copilot may still finish the compaction and switch to GPT-5 mini/);
   assert.deepEqual(ModelSwitch.outcome({ confirm: offered, configOptions: opts }, asked, "compact"), { again: offered });
   assert.deepEqual(ModelSwitch.outcome(null, asked, "compact"), { error: "The switch to GPT-5 mini is no longer open: choose the model again." });
+  // a cancel of a question a new pick replaced (the UI check's Esc, then a pick before the dialog's close event): the
+  // switch it cancelled does not happen all the same, so nothing to say
+  assert.deepEqual(ModelSwitch.outcome(null, asked, "cancel"), {});
 });
 
 // ---- the dialog in app.js and index.html (no DOM harness: their text, as question-card.test.mjs reads app.js) -----

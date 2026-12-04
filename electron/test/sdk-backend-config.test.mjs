@@ -339,7 +339,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const isChunk = (text) => (k, u) => k === "update" && u.sessionUpdate === "agent_message_chunk" && u.content?.text === text;
 const modelShown = (rec, model) => rec.seen.findIndex(([k, u]) => k === "update" && u.sessionUpdate === "config_option_update" && cur(u.configOptions).model === model);
 
-test("a switch Copilot asks to confirm: the window gets the question and the options as they are; cancel leaves the model; a stale or unknown answer", async (t) => {
+test("a switch Copilot asks to confirm: the window gets the question and the options as they are; cancel leaves the model; a stale or unknown answer; a cut waits for the answer", async (t) => {
   const s = await setup(t, { scenario: overflowing({ longContext: { small: 1000000 } }) });
   const { handle, rec } = await created(t, s);
   const res = await handle.setConfigOption("model", "small", { confirm: true });
@@ -350,9 +350,12 @@ test("a switch Copilot asks to confirm: the window gets the question and the opt
   assert.deepEqual(question, { modelId: "small", name: "SMALL", currentTokens: 150000, targetLimit: 128000, longContextLimit: 1000000 });
   assert.equal(await handle.confirmModelSwitch("another", "cancel"), null, "not the open question");
   await assert.rejects(handle.confirmModelSwitch(id, "later"), { message: "Unknown answer to a model switch: later" });
+  assert.deepEqual(handle.modelQuestion, res.confirm, "main reads it (the keeper, a reloaded window)");
+  await assert.rejects(handle.truncate({ turn: 1 }), { message: "Answer the question about the switch to SMALL first." });
   const n = switches(s.calls).length;
 
   assert.deepEqual(await handle.confirmModelSwitch(id, "cancel"), { cancelled: true, configOptions: handle.configOptions });
+  assert.equal(handle.modelQuestion, null);
   assert.deepEqual(switches(s.calls).slice(n - 1), [
     { modelId: "small", contextTier: "default", requireAvailable: true },
     { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
@@ -374,7 +377,7 @@ test("compact: Copilot compacts, then switches; the figures come back; busy mean
 
   const compacting = handle.confirmModelSwitch(confirm.id, "compact"); // the question stayed open
   await until(() => handle.busy, 5000, "the compaction");
-  await assert.rejects(handle.truncate({ turn: 1 }), { message: "Wait until Copilot finishes compacting this session." });
+  await assert.rejects(handle.truncate({ turn: 1 }), { message: "Wait until Copilot finishes compacting the conversation." });
   const prompted = handle.prompt(text("after"));
   const res = await compacting;
   assert.deepEqual(res, { applied: true, compacted: { before: 150000, after: 22000 }, configOptions: handle.configOptions });

@@ -354,8 +354,9 @@ test("longContextSwitch (task 4.1): the tier is stored while the switch is asked
   assert.deepEqual(applied, { applied: true, configOptions: [] });
   assert.deepEqual(seen, ["long_context"], "stored before the switch is asked for");
   assert.equal(store.get("s1"), "long_context");
-  // a refusal, a new question, a Stop, a stale question: the old tier again (none before: none after)
-  for (const res of [{ refused: "no", configOptions: [] }, { confirm: { id: "q" }, configOptions: [] }, { stopped: true }, null]) {
+  // a refusal, a new question, a Stop, a stale question, a switch applied with another tier (tierKept): the old tier
+  // again (none before: none after)
+  for (const res of [{ refused: "no", configOptions: [] }, { confirm: { id: "q" }, configOptions: [] }, { stopped: true }, null, { applied: true, tierKept: true, configOptions: [] }]) {
     store.set("s1", "default");
     assert.deepEqual(await longContextSwitch({ sessionId: "s1", tiers: store, run: async () => res, cancel: async () => assert.fail("no cancel") }), res);
     assert.equal(store.get("s1"), "default", JSON.stringify(res));

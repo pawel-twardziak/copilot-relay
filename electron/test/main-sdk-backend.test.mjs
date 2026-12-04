@@ -380,9 +380,12 @@ test("a question of the agent (design 5.1): refused at once in a keeper turn and
 });
 
 /** keeperFacts, the delete and broker:status read what waits for the user's answer through waitsForUser: permission
- *  requests, questions of the agent (design 5.1) and plan-mode exit requests (5.2). */
+ *  requests, questions of the agent (design 5.1), plan-mode exit requests (5.2) and a model switch question (4.1). */
 function assertWaitsForUser() {
-  assert.match(main, /\nconst waitsForUser = \(handle\) => Boolean\(handle\) && \(handle\.pendingPermissions > 0 \|\| handle\.pendingQuestions > 0 \|\| handle\.pendingPlanExits > 0\);\n/);
+  assert.match(
+    main,
+    /\nconst waitsForUser = \(handle\) =>\n\s+Boolean\(handle\) && \(handle\.pendingPermissions > 0 \|\| handle\.pendingQuestions > 0 \|\| handle\.pendingPlanExits > 0 \|\| Boolean\(handle\.modelQuestion\)\);\n/,
+  );
   assert.match(body("function keeperFacts("), /busy: Boolean\(e\.prompting\) \|\| Boolean\(e\.handle\.busy\) \|\| waitsForUser\(e\.handle\) \|\|/);
   assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{/);
   assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| waitsForUser\(e\.handle\)\)/);
@@ -588,6 +591,12 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   assert.ok(answer.indexOf('if (decision !== "compact") return viewSet(sessionId, await ask(decision));') < answer.indexOf("beginPrompt(entry)"), "a cancel is no prompt");
   // a Stop reaches the handle's cancel(), which ends the wait for the compaction
   assert.match(body('handle("sessions:cancel"'), /cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
+  // an open question waits for the user (the keeper stays away: assertWaitsForUser); a window that opens the session
+  // again has lost the dialog with its old view: the question is answered "cancel"
+  assertWaitsForUser();
+  const again = body("async function resumeSession(");
+  assert.match(again, /const asked = handle\.modelQuestion;\n\s+if \(asked\) handle\.confirmModelSwitch\(asked\.id, "cancel"\)\.catch\(/);
+  assert.ok(again.indexOf("handle.confirmModelSwitch(asked.id") < again.indexOf("alreadyOpen: true"), "before the answer to the window");
 });
 
 test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools come from its handle (currentAgent), the history only when the handle cannot say", () => {

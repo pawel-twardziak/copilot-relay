@@ -218,7 +218,8 @@ export async function switchTier({ sessionId, value, tiers, refusal, close, live
  * A model switch with the target's long context window (task 4.1: the answer "long_context" to a switch Copilot asked
  * to confirm, the handle's confirmModelSwitch). The session's stored tier is long_context while `run()` asks for it,
  * as for a live tier switch (switchTier: the handle's switches read the store), and goes back to what it was unless
- * `run()` answers `applied`: a refusal, a cancel, a new question, a Stop or a throw leave the session on its old tier.
+ * `run()` answers `applied` with the long window (no `tierKept`: Copilot switched the model and kept another tier): a
+ * refusal, a cancel, a new question, a Stop or a throw leave the session on its old tier.
  * A tier that cannot be stored asks nothing: the question is answered with `cancel()` (the model stays), and the
  * answer is { refused, configOptions? } with the options cancel() gave.
  * @param {{ sessionId: string, tiers: ReturnType<typeof createTierStore>, run: () => Promise<any>,
@@ -247,6 +248,6 @@ export async function longContextSwitch({ sessionId, tiers, run, cancel }) {
     restore();
     throw e;
   }
-  if (!res?.applied) restore();
+  if (!res?.applied || res.tierKept) restore();
   return res;
 }

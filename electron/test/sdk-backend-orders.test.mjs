@@ -2387,9 +2387,9 @@ const ASKED = { status: "confirmation_required", modelId: "m-b", confirmation: {
 /** A session on m-a with its catalog whose switch to m-b without a decision asks (ASKED), as the runtime does; a
  *  "cancel" decision answers `cancelled` with the state as it is; `c.decide(p)`, when set, answers the other
  *  switches (else applied). Every switch is in the runtime's log too, in its order with the disconnect. */
-async function onAsking(t, extra) {
+async function onAsking(t, extra, models = MODELS) {
   const s = setup(t);
-  s.rt.impl.listModels = async () => MODELS;
+  s.rt.impl.listModels = async () => models;
   const c = await created(t, s, extra);
   c.s = s;
   c.session.catalog = true;
@@ -2461,7 +2461,7 @@ test("compact: a prompt waits for it; a Stop ends the wait once and cancels the 
   assert.equal(notices(c.seen).length, 1, "once");
 });
 
-test("long_context: a switch asked while it runs does not take main's stored tier; Copilot's refusal and a kept tier are refusals", async (t) => {
+test("long_context: a switch asked while it runs does not take main's stored tier; Copilot's refusal is one, a kept tier is applied and said", async (t) => {
   let stored = "default";
   const c = await onAsking(t, { tierOf: () => stored });
   let q = await c.ask();
@@ -2483,11 +2483,16 @@ test("long_context: a switch asked while it runs does not take main's stored tie
   ]);
   assert.equal(c.handle.liveTier, "default");
 
-  // applied with another tier (the target has no long window after all): refused, main puts its tier back
-  q = await c.ask();
-  c.decide = (p) => ({ status: "applied", deferred: false, modelId: p.modelId, modelState: { modelId: p.modelId } });
-  assert.match((await c.handle.confirmModelSwitch(q.id, "long_context")).refused, /^Copilot did not set the long context window for m-b: the session runs with the default context window\.$/);
+  // applied with another tier (the target has no long window after all): the model switched, so applied, with
+  // `tierKept` (main puts its tier back) and the line that says which tier runs; carried to a recreate as applied
   assert.deepEqual(notices(c.seen), []);
+  q = await c.ask();
+  c.decide = (p) => ((c.live = { modelId: p.modelId, contextTier: "default" }), { status: "applied", deferred: false, modelId: p.modelId, modelState: { modelId: p.modelId } });
+  const kept = await c.handle.confirmModelSwitch(q.id, "long_context");
+  assert.deepEqual(kept, { applied: true, tierKept: true, configOptions: kept.configOptions });
+  assert.equal(kept.configOptions.find((o) => o.id === "model").currentValue, "m-b");
+  assert.deepEqual(notices(c.seen), ["Copilot did not set the long context window for m-b: the session runs with the default context window."]);
+  assert.equal(c.handle.liveTier, "default");
 });
 
 test("a question left open is answered cancel at the close, before the disconnect; after the runtime's end nothing is sent", async (t) => {
@@ -2521,6 +2526,72 @@ test("a question's answer is no snapshot of a switch: a switch made right after 
   assert.ok((await asking).confirm);
   await effort;
   assert.deepEqual(switched(c.session).at(-1), { modelId: "m-a", reasoningEffort: "low", contextTier: "default", requireAvailable: true });
+});
+
+test("a compaction whose wait a Stop ended is asked again while the options are read: only its own question is cancelled, the one the window shows stays open", async (t) => {
+  const c = await onAsking(t);
+  const q = await c.ask();
+  const held = deferred();
+  c.decide = () => held.promise.then(() => structuredClone(ASKED)); // the compaction did not make it fit
+  const answer = c.handle.confirmModelSwitch(q.id, "compact");
+  await until(() => c.session.reads["model.switchTo"] === 2);
+  await c.handle.cancel();
+  assert.equal((await answer).stopped, true);
+  const reading = deferred();
+  c.session.impl["model.getCurrent"] = () => reading.promise.then(() => ({ ...c.live })); // the read after it waits
+  held.resolve();
+  await until(() => !c.handle.busy);
+  const again = c.handle.modelQuestion; // Copilot's new question, nobody sees it
+  assert.ok(again && again.id !== q.id);
+  // the user picks the model again meanwhile: the new question cancels the old one first, then asks
+  const picked = c.handle.setConfigOption("model", "m-b", { confirm: true });
+  await until(() => c.session.reads["model.switchTo"] === 4);
+  reading.resolve();
+  const shown = (await picked).confirm;
+  await until(() => notices(c.seen).length === 1);
+  await sleep(20);
+  assert.equal(c.handle.modelQuestion?.id, shown.id, "the window's question is open");
+  assert.deepEqual(c.s.rt.log.filter((l) => l.startsWith("switchTo")).slice(-4), ["switchTo m-b default", "switchTo m-b compact", "switchTo m-b cancel", "switchTo m-b default"]);
+  assert.deepEqual(await c.handle.confirmModelSwitch(shown.id, "cancel"), { cancelled: true, configOptions: c.handle.configOptions });
+});
+
+test("while Copilot compacts for a switch (also after a Stop): a model, effort or tier switch and a command are refused at once; after it they go out", async (t) => {
+  const c = await onAsking(t, undefined, EFFORTS_ON_B);
+  const q = await c.ask();
+  const held = deferred();
+  c.decide = (p) => (p.compactionDecision === "compact" ? held.promise.then(() => null) : null);
+  const answer = c.handle.confirmModelSwitch(q.id, "compact");
+  await until(() => c.session.reads["model.switchTo"] === 2);
+  const words = { message: "Wait until Copilot finishes compacting the conversation." };
+  const refused = async () => {
+    await assert.rejects(c.handle.setConfigOption("model", "m-c", { confirm: true }), words);
+    await assert.rejects(c.handle.setConfigOption("reasoning_effort", "high"), words);
+    assert.deepEqual(await c.handle.setContextTier("long_context"), { refused: words.message });
+    await assert.rejects(c.handle.command("compact"), words);
+  };
+  await refused();
+  await c.handle.cancel();
+  assert.equal((await answer).stopped, true);
+  await refused();
+  assert.equal(c.session.reads["model.switchTo"], 2, "no switch waits behind the compaction");
+  assert.equal(c.session.reads["commands.invoke"] ?? 0, 0, "no second compaction");
+  held.resolve();
+  await until(() => !c.handle.busy);
+  await c.handle.setConfigOption("reasoning_effort", "high");
+  assert.deepEqual(switched(c.session).at(-1), { modelId: "m-b", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
+});
+
+test("an applied answer is carried to a recreate as a select the app set: the model of a compacted switch, of a long context window", async (t) => {
+  for (const decision of ["compact", "long_context"]) {
+    const c = await onAsking(t);
+    const q = await c.ask();
+    assert.equal((await c.handle.confirmModelSwitch(q.id, decision)).applied, true, decision);
+    await c.handle.close(); // before the first turn: the next open creates the session again, with what was set
+    const handle = await c.s.backend.openSession(c.s.params({ sessionId: c.session.sessionId }));
+    await handle.start();
+    assert.deepEqual(switched(c.s.rt.sessions.at(-1)).map((p) => p.modelId), ["m-b"], decision);
+    await handle.close();
+  }
 });
 
 // ---- Plan-mode exit requests (design 5.2) ----------------------------------------------------------------------

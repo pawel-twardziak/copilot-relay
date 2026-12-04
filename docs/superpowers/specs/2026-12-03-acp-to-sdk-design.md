@@ -167,7 +167,7 @@ sketch in section 4 of the master plan.
 | `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
 | `answerQuestion(reqId, answer)` | boolean | SDK handle only: `answer` is `{ answer, wasFreeform }`, or `null` to cancel; false when the question is not open or the answer is none it takes (section 5.1) |
 | `setConfigOption(id, value, { confirm }?)` | `configOptions` or `null`; with `confirm` on the SDK handle also `{ configOptions, confirm }` | `confirm`: the caller can show a model switch's question (the window, task 4.1, section 4.5); `confirm` in the answer is that question, `{ id, modelId, name, currentTokens, targetLimit, longContextLimit }`; without `confirm` such a switch is answered "cancel" and refused with the reason |
-| `confirmModelSwitch(confirmId, decision)` | `{ applied, compacted?, deferred? }`, `{ cancelled }`, `{ refused }`, `{ confirm }` (asked again) or `{ stopped }`, each with `configOptions`; `null` when the question is not open | SDK handle only: `decision` is `"compact"`, `"long_context"` (only when offered) or `"cancel"` (section 4.5, task 4.1) |
+| `confirmModelSwitch(confirmId, decision)` | `{ applied, compacted?, deferred?, tierKept? }`, `{ cancelled }`, `{ refused }`, `{ confirm }` (asked again) or `{ stopped }`, each with `configOptions`; `null` when the question is not open | SDK handle only: `decision` is `"compact"`, `"long_context"` (only when offered) or `"cancel"` (section 4.5, task 4.1) |
 | `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | the SDK handle never answers `reopen` (section 4.5, task 4.2) |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
@@ -1020,23 +1020,31 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     the figures of the root `session.compaction_complete` with trigger `model_switch`). An applied answer is carried
     to a recreate as any select is. A switch or a tier switch asked for while a question is open answers it
     `"cancel"` first; `close()` answers it `"cancel"` on the connection before the disconnect, without waiting; after
-    the runtime's end there is nobody to answer. A question id that is not open answers `null`.
+    the runtime's end there is nobody to answer. A question id that is not open answers `null`. While a question is
+    open (`modelQuestion`, a copy) main counts the session as waiting for the user (`waitsForUser`: the keeper pings
+    and compacts nothing, broker:status counts it working), a cut is refused ("Answer the question about the switch
+    to <name> first."), and a window that opens the session again (it has no live view, so the dialog went with the
+    old one: a reload) gets it answered `"cancel"` (`resumeSession`'s `alreadyOpen`).
   - **The compaction takes a while and is a model call.** While its switch is unanswered (`#compacting`) the handle
-    is `busy`, a cut is refused ("Wait until Copilot finishes compacting this session."), and a prompt sent meanwhile
+    is `busy`, a cut, a model, effort or tier switch and a command are refused ("Wait until Copilot finishes
+    compacting the conversation.": a switch would wait in the handle's switches for as long as the compaction takes,
+    and a `/compact` goes out at once, outside the send chain, as a second model call), and a prompt sent meanwhile
     waits in the send chain until Copilot answered the switch: what the runtime does with a message sent during a
     compaction for a switch was not run. Main counts the call as a prompt (`beginPrompt`, as the keeper's own
     compaction), so the window and main's refusals see the session working. **Stop** ends the wait at once
     (`{ stopped }`), not the compaction: an `abort()` does not stop `history.compact` **[run, live turns run 2]**, and
     nothing says it stops a compaction for a switch either, so the handle does not pretend it does. It stays `busy`,
     the prompt waits (a Stop cancels a prompt that waited, as any queued one), and the switch's outcome, when it
-    comes, is a `notice` (a question Copilot asks then is answered `"cancel"`, nobody sees it). A close or the
+    comes, is a `notice` (a question Copilot asks then is answered `"cancel"`, nobody sees it; only that question:
+    one the window asked meanwhile stays open). A close or the
     runtime's end rejects the wait with the end's words (a connection lost before the exit is seen answers
     `{ refused }` with its words, as a live tier switch does). The wait settles once.
   - **The long context window** follows the live tier switch: main stores `long_context` for the session before it
     asks and puts the old tier back unless the answer is `applied` (`longContextSwitch`, context-tier.mjs), so the
     Context select follows it; while the switch runs and until a macrotask after, a switch asked after it names the
-    tier the session runs with (`#tierAsked`, as for `setContextTier`). An applied switch that kept another tier is a
-    refusal (`#tierKept`). The handle learns the tier (`#knownTier`).
+    tier the session runs with (`#tierAsked`, as for `setContextTier`). A switch Copilot applied with another tier
+    (`#tierKept`) is applied, with `tierKept` and the notice that says which tier runs: the model is carried, main
+    puts its stored tier back, the window says "Model: <name>.". Otherwise the handle learns the tier (`#knownTier`).
   - Effort, tier and mode switches answered `confirmation_required` keep their notice "… was not changed: Copilot
     asks for a confirmation that this window cannot show yet." (never seen; backlog).
 
