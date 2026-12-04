@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_MODEL,
   buildConfigOptions,
+  cancelledText,
   currentModelId,
   observe,
   observeCurrent,
@@ -531,6 +532,21 @@ describe("what a set's answer means", () => {
     // an answer without a status: the call succeeded, the rebuild shows the truth
     assert.deepEqual(outcomeOf("model", {}), { status: "applied" });
     assert.deepEqual(outcomeOf("model", undefined), { status: "applied" });
+  });
+
+  test("switchTo cancelled (a model the session's catalog does not have, or no catalog yet): refused with words for the window", () => {
+    // [run] CLI 1.0.119: no message; the answer's modelId is the model that still runs, so the words name the requested one
+    const cancelled = { status: "cancelled", deferred: false, modelId: "claude-haiku-5.5", modelState: { modelId: "claude-haiku-5.5" } };
+    const refused = "gpt-6-luna is not available to this session (Copilot cancelled the switch).";
+    assert.deepEqual(outcomeOf("model", cancelled, { modelId: "gpt-6-luna", requireAvailable: true }), { status: "not_applied", refused });
+    assert.deepEqual(outcomeOf("reasoning_effort", cancelled, { modelId: "gpt-6-luna", reasoningEffort: "high" }), { status: "not_applied", refused });
+    assert.deepEqual(outcomeOf("context_tier", { status: "cancelled", deferred: false, modelState: {} }, { modelId: "gpt-6-luna" }), { status: "not_applied", refused });
+    // Copilot's own words win; without the parameters the words still read
+    assert.deepEqual(outcomeOf("model", { status: "cancelled", message: "Not today." }), { status: "not_applied", refused: "Not today." });
+    assert.deepEqual(outcomeOf("model", { status: "cancelled" }), { status: "not_applied", refused: "The model is not available to this session (Copilot cancelled the switch)." });
+    assert.equal(cancelledText("m-b"), "m-b is not available to this session (Copilot cancelled the switch).");
+    // other options know no cancelled switch
+    assert.deepEqual(outcomeOf("mode", { status: "cancelled", modeApplied: true }), { status: "applied" });
   });
 
   test("the status decides: a confirmation object with another status, and the status without the object", () => {
