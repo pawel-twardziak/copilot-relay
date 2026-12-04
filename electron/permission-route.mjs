@@ -1,6 +1,21 @@
-// What main does with a session's permission request before the window sees it (design section 5, rules 2 and 3).
-// Pure, so the order is tested without Electron.
+// What main does with a session's permission request (design section 5, rules 2 and 3), and with a question of the
+// agent (section 5.1), before the window sees it. Pure, so the order is tested without Electron.
 import { isRelayTool } from "./delegation.mjs";
+
+/** The answer a question of the agent gets in a keeper turn (design 5.1): nobody is there to answer it. Words, so the
+ *  model reads them whatever the question offered. */
+export const KEEPER_QUESTION_ANSWER = Object.freeze({
+  answer: "Nobody can answer now: this is an automatic keep-alive turn and the user is away. Do not ask questions in it; end the turn.",
+  wasFreeform: true,
+});
+
+/**
+ * `keeping`: a keeper turn runs (the user is away). Returns { action: "refuse", answer } (answered at once with
+ * KEEPER_QUESTION_ANSWER, no card, and the keeper turn is stopped, as for a permission request) or { action: "show" }.
+ */
+export function routeQuestion({ keeping = false } = {}) {
+  return keeping ? { action: "refuse", answer: { ...KEEPER_QUESTION_ANSWER } } : { action: "show" };
+}
 
 /**
  * `keeping`: a keeper turn runs (the user is away). `relayOn`: the session is connected to the relay. `card`: the

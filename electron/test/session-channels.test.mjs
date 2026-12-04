@@ -50,7 +50,7 @@ test("the preload listens on every channel the main process sends on", () => {
   // a send is send("session:x", …) in main, emit("session:x", …) in a module that gets the sender handed in
   const sent = new Set();
   for (const file of sources(ELECTRON).filter((f) => !f.includes(`${path.sep}renderer${path.sep}`))) {
-    for (const m of readFileSync(file, "utf8").matchAll(/\b(?:send|emit)\(\s*["'`](session:[a-z]+)["'`]/g)) sent.add(m[1]);
+    for (const m of readFileSync(file, "utf8").matchAll(/\b(?:send|emit)\(\s*["'`](session:[A-Za-z]+)["'`]/g)) sent.add(m[1]);
   }
   for (const name of CHANNELS) assert.ok(sent.has(`session:${name}`), `nothing sends session:${name}`);
   for (const channel of sent) assert.ok(preload.includes(`on("${channel}")`), `preload.cjs has no listener for ${channel}`);

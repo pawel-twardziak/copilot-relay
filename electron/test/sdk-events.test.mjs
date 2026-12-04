@@ -664,6 +664,20 @@ describe("3.4 session state", () => {
     assert.deepEqual(permissions, ["permission.requested", "permission.completed"]);
   });
 
+  test("question signals (design 5.1): a question asked and ended, also a sub-agent's; no update, nothing in a replay", () => {
+    // hand-written: no run asked a question (it needs a model turn); the shapes are session-events.d.ts's
+    const events = [
+      { id: "q1", type: "user_input.requested", ephemeral: true, data: { requestId: "r1", question: "Which?", choices: ["a", "b"], toolCallId: "call_1" } },
+      { id: "q2", type: "user_input.completed", ephemeral: true, data: { requestId: "r1", answer: "a", wasFreeform: false } },
+      { id: "q3", type: "user_input.requested", agentId: "sub-1", ephemeral: true, data: { requestId: "r2", question: "Name?" } },
+      { id: "q4", type: "user_input.completed", agentId: "sub-1", ephemeral: true, data: { requestId: "r2" } },
+    ];
+    const live = run(events);
+    assert.deepEqual(live.updates, []);
+    assert.deepEqual(live.signals.map((s) => [s.type, s.event.id]), [["question", "q1"], ["question", "q2"], ["question", "q3"], ["question", "q4"]]);
+    assert.deepEqual(run(events, { replay: true }).signals, []);
+  });
+
   test("commandsUpdate: name, description, the input hint and the aliases; the rest is left out", () => {
     const list = [
       { name: "compact", aliases: ["c"], description: "Compact the conversation", kind: "builtin", allowDuringAgentExecution: false },

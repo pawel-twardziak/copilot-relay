@@ -67,6 +67,8 @@ What is open:
    `renderer/app.js`, pinned by `checks.mjs` 27, 4580 and 4603) says "Saving restarts this session's Copilot." A
    prompt-only change no longer restarts on this path. The status during the save is still "Restarting Copilot with
    the new setup…". When it is applied live it becomes "Session prompt changed (no restart needed)."
+   Settled on `feat/sdk-setup-in-place` (task 4.7, 2026-12-04): "Save", a note that names what restarts, a status that
+   names a restart only for a new command; what is left is in `2026-12-04-sdk-setup-in-place-deferred.md`.
 2. New lines of this wave, for a wording pass:
    - "Copilot did not set the long context window for X: the session runs with the default context window."
      (`#tierKept`)

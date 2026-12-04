@@ -1424,3 +1424,181 @@ test("unreadText: the message on one line, cut at 80 characters", () => {
   const long = unreadText("x".repeat(200));
   assert.ok(long.includes(`"${"x".repeat(79)}…"`), long);
 });
+
+// ---- Questions of the agent (design 5.1) -----------------------------------------------------------------------
+
+/** The handler the backend gave the SDK, and what the handle emits for questions: [kind, payload]. */
+function asking(handle, session) {
+  const told = [];
+  handle.on("question", (c) => told.push(["question", c]));
+  handle.on("questionDone", (d) => told.push(["questionDone", d]));
+  const ask = (request) => session.options.interaction.onUserInputRequest(request, { sessionId: session.sessionId });
+  return { told, ask };
+}
+const CANCELLED = { answer: "", wasFreeform: false };
+
+test("a question: the handler is given at create, open and recreate; its card is held until start(), its answer goes back; one the card cannot take keeps it open", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, ask } = asking(handle, session);
+  assert.equal(typeof session.options.interaction?.onUserInputRequest, "function");
+  const answer = ask({ question: "Which?", choices: ["a", "b"], allowFreeform: false, requestId: "q1" });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  assert.equal(handle.pendingQuestions, 1);
+  await handle.start();
+  assert.deepEqual(told, [["question", { reqId: "q1", question: "Which?", choices: ["a", "b"], allowFreeform: false, toolCall: { toolCallId: null } }]]);
+  assert.equal(handle.answerQuestion("q1", { answer: "c", wasFreeform: false }), false, "not one of the choices");
+  assert.equal(handle.answerQuestion("q1", { answer: "c", wasFreeform: true }), true, "words are taken, also where the card offered none");
+  assert.deepEqual(await answer, { answer: "c", wasFreeform: true });
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q1", { answer: "a", wasFreeform: false }), false, "answered already");
+  // no requestId, or one in use: an id of its own; null cancels
+  const plain = ask({ question: "Name?" });
+  const twin = ask({ question: "Again?", requestId: "q1" });
+  const busy = ask({ question: "And?", requestId: "q1" });
+  await tick();
+  const ids = told.slice(1).map(([, c]) => c.reqId);
+  assert.equal(ids[1], "q1");
+  assert.match(ids[0], /^question-[0-9a-f-]{36}$/);
+  assert.match(ids[2], /^question-[0-9a-f-]{36}$/);
+  assert.deepEqual(told[1][1], { reqId: ids[0], question: "Name?", choices: [], allowFreeform: true, toolCall: { toolCallId: null } });
+  assert.equal(handle.answerQuestion(ids[0], { answer: "  ", wasFreeform: true }), false, "blank words");
+  assert.equal(handle.answerQuestion(ids[0], null), true);
+  assert.deepEqual(await plain, CANCELLED);
+  assert.equal(handle.answerQuestion("q1", { answer: "yes", wasFreeform: true }), true);
+  assert.equal(handle.answerQuestion(ids[2], { answer: "no", wasFreeform: true }), true);
+  assert.deepEqual([await twin, await busy], [{ answer: "yes", wasFreeform: true }, { answer: "no", wasFreeform: true }]);
+  assert.deepEqual(told.filter(([k]) => k === "questionDone"), []);
+  // a resume and a recreate are given the handler too
+  await handle.close();
+  const reopened = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  assert.equal(s.rt.log.at(-1), "createSession s1");
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onUserInputRequest, "function", "recreate");
+  await reopened.close();
+  await (await s.backend.openSession(s.params({ sessionId: "stored-1" }))).close();
+  assert.ok(s.rt.log.includes("resumeSession stored-1"));
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onUserInputRequest, "function", "resume");
+});
+
+test("a question's event names its tool call and owner for the request after it; Copilot's end of a question takes its card away", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, ask } = asking(handle, session);
+  session.emit({ id: "u1", type: "user_input.requested", data: { requestId: "q2", question: "Which?", toolCallId: "t9" }, agentId: "sub-1", ephemeral: true });
+  await tick();
+  const answer = ask({ question: "Which?", requestId: "q2" });
+  await tick();
+  assert.deepEqual(told, [["question", { reqId: "q2", question: "Which?", choices: [], allowFreeform: true, toolCall: { toolCallId: "t9", _meta: { "github.com/copilot": { agentId: "sub-1" } } } }]]);
+  session.emit({ id: "u2", type: "user_input.completed", data: { requestId: "q2", answer: "from elsewhere", wasFreeform: true }, ephemeral: true });
+  await tick();
+  assert.deepEqual(await answer, CANCELLED, "the runtime has its answer already");
+  assert.deepEqual(told.at(-1), ["questionDone", { reqId: "q2", reason: "ended" }]);
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q2", { answer: "late", wasFreeform: true }), false);
+  // the end of a question this handle never had, and the request event after its request, change nothing
+  const later = ask({ question: "Then?", requestId: "q3" });
+  await tick();
+  session.emit({ id: "u3", type: "user_input.requested", data: { requestId: "q3", question: "Then?", toolCallId: "t10" }, ephemeral: true });
+  session.emit({ id: "u4", type: "user_input.completed", data: { requestId: "zz" }, ephemeral: true });
+  await tick();
+  assert.equal(handle.pendingQuestions, 1);
+  assert.deepEqual(told.at(-1)[1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerQuestion("q3", { answer: "ok", wasFreeform: true }), true);
+  assert.deepEqual(await later, { answer: "ok", wasFreeform: true });
+});
+
+test("Stop: an open question's card goes at once, before the clear; its answer, cancelled, waits for the abort; a question during the gate gets no card and the same answer", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, ask } = asking(handle, session);
+  const answer = ask({ question: "Go on?", choices: ["yes", "no"], requestId: "q4" });
+  answer.then(() => s.rt.log.push("answered q4"));
+  handle.on("questionDone", () => s.rt.log.push("questionDone"));
+  await tick();
+  const clear = deferred();
+  const abort = deferred();
+  session.impl.clear = () => (s.rt.log.push(`open at the clear: ${handle.pendingQuestions}`), clear.promise);
+  session.impl.abort = () => abort.promise;
+  const stopping = handle.cancel();
+  assert.deepEqual(told.at(-1), ["questionDone", { reqId: "q4", reason: "cancelled" }]);
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q4", { answer: "yes", wasFreeform: false }), false, "no longer open");
+  // the gate is shut until the abort: a question now gets no card, and waits with the first
+  const during = ask({ question: "Now?", requestId: "q5" });
+  during.then(() => s.rt.log.push("answered q5"));
+  await tick();
+  assert.equal(await state(answer), "pending", "not before the abort (this pins the wait, not the order of the abort call and the answer: on the wire the abort comes first either way)");
+  assert.equal(await state(during), "pending");
+  clear.resolve();
+  await until(() => s.rt.log.includes("abort"));
+  assert.deepEqual(await answer, CANCELLED, "answered while the abort's answer is still awaited");
+  assert.deepEqual(await during, CANCELLED);
+  const at = (l) => s.rt.log.indexOf(l);
+  assert.ok(at("questionDone") < at("clear") && at("clear") < at("abort") && at("abort") < at("answered q4") && at("abort") < at("answered q5"), s.rt.log.join(", "));
+  assert.ok(s.rt.log.includes("open at the clear: 0"), s.rt.log.join(", "));
+  // after the abort went out, a question in the gate is answered at once
+  assert.deepEqual(await ask({ question: "Still?", requestId: "q5b" }), CANCELLED);
+  abort.resolve();
+  await stopping;
+  assert.deepEqual(told.filter(([k, c]) => k === "question" && c.reqId !== "q4"), [], "no card during the gate");
+  // after the gate a question has its card again
+  const after = ask({ question: "Later?", requestId: "q6" });
+  await tick();
+  assert.equal(told.at(-1)[1].reqId, "q6");
+  assert.equal(handle.answerQuestion("q6", { answer: "fine", wasFreeform: true }), true);
+  assert.deepEqual(await after, { answer: "fine", wasFreeform: true });
+});
+
+test("a Stop whose gate ends without an abort (the runtime ended) still answers the questions it took", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const { handle, session, lease } = await created(t, s);
+  const { ask } = asking(handle, session);
+  session.impl.send = () => new Promise(() => {});
+  const p = handle.prompt([{ type: "text", text: "one" }]);
+  p.catch(() => {});
+  await tick();
+  const answer = ask({ question: "Go on?", requestId: "q4" });
+  await tick();
+  const stopping = handle.cancel();
+  lease.exit({ code: 3, signal: null, stderr: "" });
+  await stopping;
+  assert.deepEqual(await answer, CANCELLED);
+  assert.equal(s.rt.log.includes("abort"), false);
+});
+
+test("close and the runtime's end answer an open question as cancelled, without a card's end; a question after them is cancelled at once", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const one = asking(a.handle, a.session);
+  const closing = one.ask({ question: "Keep?", requestId: "q7" });
+  await tick();
+  await a.handle.close();
+  assert.deepEqual(await closing, CANCELLED);
+  assert.deepEqual(await one.ask({ question: "Still?" }), CANCELLED);
+  assert.equal(a.handle.answerQuestion("q7", { answer: "x", wasFreeform: true }), false);
+  assert.deepEqual(one.told.map(([k]) => k), ["question"]);
+
+  const b = await created(t, s);
+  const two = asking(b.handle, b.session);
+  const ending = two.ask({ question: "Keep?", requestId: "q8" });
+  await tick();
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  assert.deepEqual(await ending, CANCELLED);
+  assert.equal(b.handle.pendingQuestions, 0);
+  assert.deepEqual(await two.ask({ question: "Still?" }), CANCELLED);
+  assert.deepEqual(two.told.map(([k]) => k), ["question"]);
+});
+
+test("a question held before start() that a Stop answered meanwhile is not shown", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, ask } = asking(handle, session);
+  const answer = ask({ question: "Early?", requestId: "q9" });
+  await handle.cancel();
+  assert.deepEqual(await answer, CANCELLED);
+  await handle.start();
+  assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
+});

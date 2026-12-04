@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SESSION_STATE, TURN_CONTENT } from "../session-updates.mjs";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const main = readFileSync(path.join(ROOT, "main.mjs"), "utf8").replace(/\r\n/g, "\n");
@@ -16,6 +17,14 @@ function body(start) {
   assert.notEqual(at, -1, `not found: ${start}`);
   const end = main.slice(at).search(/\n\}\)?;?\n/);
   return main.slice(at, at + end);
+}
+
+/** The text of a method of the window's SessionView, from its first line to its closing "  }". */
+function method(start) {
+  const at = appJs.indexOf(start);
+  assert.notEqual(at, -1, `not found: ${start}`);
+  const end = appJs.slice(at).search(/\n {2}\}\n/);
+  return appJs.slice(at, at + end);
 }
 
 test("a failed create or open takes the session out of `open` itself: an SDK close() gives no exit", () => {
@@ -39,7 +48,7 @@ test("a delete cancels a running turn, also one the app did not start, closes th
   // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
   assert.match(
     del,
-    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
   );
   assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
   const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
@@ -114,7 +123,50 @@ test("a new prompt alone goes to the open session live; the restart stays for th
   assert.match(set, /const entry = open\.get\(sessionId\);/);
   assert.match(set, /await entry\.handle\.setPrompt\(promptFor\(sessionId\)\)/, "the prompt as saved, as a reopen builds it");
   assert.match(set, /if \(res\?\.applied\) keeper\.activity\(sessionId\);/);
-  assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live \}\)/);
+  assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live, reopen \}\)/);
+});
+
+test("Setup's restart of an open session opens it again in main for the view the window keeps: the replay's turns stay out of it (design 4.5)", () => {
+  const set = body('handle("sessions:setPrompt"');
+  // only an open session: one that is not open (a dead view) is opened by the window, which builds its view again
+  assert.match(set, /const reopen = entry \? \(\) => reopenInPlace\(sessionId, entry\.cwd\) : null;/);
+  const again = body("async function reopenInPlace(");
+  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards");
+  assert.match(again, /throw new Error\(friendly\(e\)\);/, "a failure in the window's words (the login hint)");
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace \}\);/);
+  assert.match(body("async function openSession("), /entry\.replayFilter = inPlace \? STATE_ONLY : createReplayFilter\(\);/);
+  // the window's own open builds a new view: it gets the whole replay
+  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd\);/);
+  // the filter itself, run: no turn content (the to-do rows included), the session's state through
+  const src = main.match(/\nconst STATE_ONLY = (\{ pass: .*\});\n/)?.[1];
+  assert.ok(src, "STATE_ONLY");
+  const filter = new Function("TURN_CONTENT", `return ${src};`)(TURN_CONTENT);
+  for (const kind of TURN_CONTENT) assert.equal(filter.pass({ sessionUpdate: kind }), false, kind);
+  for (const kind of SESSION_STATE) assert.equal(filter.pass({ sessionUpdate: kind }), true, kind);
+});
+
+test("Setup in the window: Save, a status that names a restart only for a new command; a restarted session keeps its view", () => {
+  assert.doesNotMatch(appJs, /RESTART_NOTE|Save and restart|Restarting Copilot with the new setup/);
+  const edit = method("  async editPrompt() {");
+  assert.match(edit, /okLabel: PromptEditor\.SETUP_OK, note: PromptEditor\.SETUP_NOTE/);
+  assert.match(edit, /this\.statusEl\.textContent = PromptEditor\.setupSaving\(p\.command, command\);/);
+  assert.match(edit, /const next = PromptEditor\.setupOutcome\(res, \{ dead \}\);/);
+  assert.match(edit, /if \(next\.rebuild\) return void \(rebuild = true\);/);
+  assert.match(edit, /if \(next\.dead\) return void this\.goDead\(next\.dead\);/);
+  assert.match(edit, /if \(next\.moved\) this\.moved\(next\.configOptions\);\n\s+if \(!dead \|\| next\.moved\) this\.setBusy\(false\);/);
+  assert.match(edit, /if \(rebuild\) await this\.restarted\(failure, "the setup"\);/);
+  // nothing in moved() builds a view or replays: the messages, the scroll position, the to-do rows and the meter stay
+  const moved = method("  moved(configOptions) {");
+  assert.doesNotMatch(moved, /reopenView|openSession|toBottom|replaceChildren/);
+  for (const call of ["this.dismissPermissions();", "card._gone?.()", "this.settleGroups();", "this.setConfig(configOptions);", "this.keeperHeldSent = null;", "this.reportKeeperHeld();"]) assert.ok(moved.includes(call), call);
+  assert.match(moved, /if \(this\.dead\) \{\n\s+this\.dead = false;/, "a view that died during the save is alive again");
+  // dead in place: after an exit, and when the restart could not open the session again
+  assert.match(method("  markDead({ code, signal, stderr }) {"), /this\.goDead\(`Copilot process exited/);
+  assert.ok(method("  goDead(text) {").includes("card._gone?.()"), "the delegation cards whose requests main dropped end");
+  // a delegation card can end that way, but not by _dismiss: a turn's end must leave it open
+  const card = appJs.slice(appJs.indexOf("  delegationCard({"), appJs.indexOf("  /** A relative of this session sent a message"));
+  assert.match(card, /card\._gone = \(\) => \{\n\s+this\.closeCard\(card\);\n\s+card\.classList\.add\("done"\);\n\s+opts\.replaceChildren\(h\("span", \{\}, "This request is no longer open\."\)\);/);
+  assert.doesNotMatch(card, /card\._dismiss/);
 });
 
 test("a slash command of the session's list that the owner typed runs as Copilot's command; anything else is a prompt", () => {
@@ -160,6 +212,32 @@ test("the keeper and the meter follow a turn the app did not start (the handle's
   assert.ok(on.length > 0, "attach listens to busy");
   assert.match(on, /if \(open\.get\(sessionId\) !== entry\) return;/);
   assert.match(on, /if \(busy\) \{\n\s+keeper\.activity\(sessionId\);\n\s+if \(keeperOn\(sessionId\)\) keeper\.turnStarted\(sessionId\);\n\s+\} else \{\n\s+usage\.refresh\(sessionId\);\n\s+keeper\.turnEnded\(sessionId\);/);
+});
+
+test("a question of the agent (design 5.1): refused at once in a keeper turn and the turn stopped, else a card; the answer goes to the handle", () => {
+  const attach = body("function attach(");
+  const from = attach.indexOf('handle.on("question"');
+  assert.notEqual(from, -1, "attach listens to question");
+  const on = attach.slice(from, attach.indexOf("\n  });", from));
+  assert.match(
+    on,
+    /const route = routeQuestion\(\{ keeping: Boolean\(entry\.keeping\) \}\);\n\s+if \(route\.action === "refuse"\) \{\n\s+handle\.answerQuestion\(card\.reqId, route\.answer\);\n\s+return stopKeeperTurn\(sessionId, entry, entry\.keeping\);\n\s+\}/,
+  );
+  // nothing reaches the window, the keeper or a notification before the keeper's refusal
+  for (const later of ['send("session:question"', "keeper.activity(sessionId)", "notifyIfUnfocused("]) assert.ok(on.indexOf("routeQuestion(") < on.indexOf(later), later);
+  assert.match(on, /\n\s+send\("session:question", \{ sessionId, \.\.\.card \}\);$/);
+  assert.match(attach, /handle\.on\("questionDone", \(\{ reqId, reason \}\) => send\("session:questionDone", \{ sessionId, reqId, reason \}\)\);/);
+  const answer = body('handle("question:answer"');
+  assert.match(answer, /if \(typeof session\.answerQuestion !== "function"\) return false;/, "an ACP handle asks none");
+  assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
+  // the keeper does not ping while a question waits for its answer; a delete cancels first (a subagent's question
+  // outlives its turn: no queue.clear or abort would go out otherwise); the broker counts the session as working
+  assert.match(body("function keeperFacts("), /\|\| e\.handle\.pendingQuestions > 0 \|\|/);
+  assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{/);
+  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| e\.handle\.pendingPermissions \|\| e\.handle\.pendingQuestions\)/);
+  // the window: the card, and its end
+  assert.match(appJs, /\napi\.onQuestion\(\(p\) => views\.get\(p\.sessionId\)\?\.question\(p\)\);\n/);
+  assert.match(appJs, /\napi\.onQuestionDone\(\(p\) => views\.get\(p\.sessionId\)\?\.questionDone\(p\)\);\n/);
 });
 
 test("a slash command a person types in the relay page waits for the end of the turn, as a typed one does", () => {

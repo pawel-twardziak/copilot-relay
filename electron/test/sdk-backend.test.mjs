@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { IN_USE_TEXT, LOGIN_HINT, needsLogin } from "../backend/sdk-backend.mjs";
 import { CANCELLED_TEXT, createTranslator } from "../backend/sdk-events.mjs";
+import { SESSION_STATE, TURN_CONTENT } from "../session-updates.mjs";
 import { alive, command, created, fresh, record, scenarioFile, settledState, setup as setupWith, sleep, textOf, tmp, until } from "./sdk-backend-helper.mjs";
 
 // The prompts by their text (the n-th send of a session plays prompts(text, n)):
@@ -464,6 +465,31 @@ test("open: live events during the open are held and come after the replay, afte
   assert.deepEqual(titles.at(-1), [resolvedAt, "Live title"], "the live event follows the whole replay and the start");
   assert.ok(titles.slice(0, -1).every(([i]) => i < resolvedAt));
   assert.equal(rec.updates().filter((u) => u.sessionUpdate === "user_message_chunk").length, 2);
+});
+
+// Setup's restart for a new command (design 4.5): main closes the handle and opens the session again on the new
+// command, for the view the window keeps; of that open's replay main passes only the session's state (STATE_ONLY)
+test("a session with turns opened again on another command: that runtime, its history replayed as turn content and session state only, its options; a prompt runs there", async (t) => {
+  const s = await setup(t);
+  const cwd = fresh();
+  const first = await created(t, s, { cwd });
+  const sessionId = first.handle.sessionId;
+  await first.handle.prompt([{ type: "text", text: "first" }]);
+  const firstPid = (await s.leases.at(-1).client.getStatus()).pid;
+  await first.handle.close();
+
+  const handle = await s.backend.openSession(s.params({ cwd, sessionId, command: { command: command("--own"), source: "session" } }));
+  const rec = record(handle);
+  const res = await handle.start();
+  assert.notEqual((await s.leases.at(-1).client.getStatus()).pid, firstPid, "on the runtime of the new command");
+  assert.deepEqual(res.configOptions.map((o) => o.id), ["mode", "model", "allow_all"], "the header's options come from the new handle");
+  const kinds = rec.updates().map((u) => u.sessionUpdate);
+  assert.ok(kinds.every((k) => TURN_CONTENT.has(k) || SESSION_STATE.has(k)), `only the contract's kinds: ${kinds}`);
+  assert.equal(textOf(rec.updates()), "Answer to first.", "the history is replayed (main keeps it out of the kept view)");
+  assert.deepEqual(kinds.filter((k) => SESSION_STATE.has(k)), ["session_info_update", "available_commands_update"], "what reaches the kept view");
+  assert.equal(await handle.prompt([{ type: "text", text: "second" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to second\.$/);
+  assert.equal(handle.sessionId, sessionId);
 });
 
 test("open of a session in use elsewhere: a notice first, and the open goes on", async (t) => {

@@ -447,6 +447,86 @@ test("Stop during a permission request: cancelled request, abort, cancellation i
   assert.ok(!rec.events.some(isType("tool.execution_complete")), "a step after the abort was played");
 });
 
+const ASK = { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, toolCallId: "q1" };
+const ASKING = [{ ask: ASK }, { u: text("m9", "thanks") }, { end: "end_turn" }];
+const answersOf = (home, id) => JSON.parse(readFileSync(path.join(home, "session-state", id, "scripted-runtime.json"), "utf8")).answers;
+
+test("an ask step: ask_user, user_input.requested, the handler gets the request as the SDK gives it; its answer completes the question and the tool, and is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING] }) });
+  const asked = [];
+  const answer = (request, invocation) => (asked.push({ request, invocation }), { answer: "b.ts", wasFreeform: false });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onUserInputRequest: answer } });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("session.idle"));
+  // the tool's request is the model's message (as for the relay tool)
+  assert.deepEqual(rec.types(0, i + 1).slice(-12), [
+    "assistant.turn_start", "assistant.message", "tool.execution_start", "user_input.requested", "user_input.completed", "tool.execution_complete",
+    "assistant.turn_end", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const at = (type) => rec.events.find(isType(type));
+  assert.deepEqual(at("tool.execution_start").data, { toolCallId: "q1", toolName: "ask_user", arguments: { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true }, turnId: "0" });
+  const requested = at("user_input.requested");
+  assert.equal(requested.ephemeral, true);
+  const { requestId } = requested.data;
+  assert.deepEqual(requested.data, { requestId, question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, toolCallId: "q1" });
+  assert.deepEqual(asked, [{ request: { question: "Which file?", choices: ["a.ts", "b.ts"], allowFreeform: true, requestId }, invocation: { sessionId: session.sessionId } }]);
+  assert.deepEqual(at("user_input.completed").data, { requestId, answer: "b.ts", wasFreeform: false });
+  assert.equal(at("user_input.completed").ephemeral, true);
+  const done = at("tool.execution_complete").data;
+  assert.equal(done.success, true);
+  assert.equal(done.result.content, "User answered: b.ts");
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, question: "Which file?", result: { answer: "b.ts", wasFreeform: false } }]);
+  const starts = JSON.parse(readFileSync(path.join(rt.home, "session-state", session.sessionId, "scripted-runtime.json"), "utf8")).starts;
+  assert.deepEqual(starts[0].options.interaction, { requestUserInput: true });
+});
+
+test("Stop during a question: user_input.completed without an answer, then the abort as for a permission; nothing more plays, a late answer is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING] }) });
+  let answer;
+  const waiting = new Promise((r) => (answer = r));
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onUserInputRequest: () => waiting } });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("user_input.requested"));
+  const { requestId } = rec.events[i].data;
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "the step after ask came before the answer");
+  await session.abort();
+  await rec.waitFor(isType("session.idle"), i);
+  assert.deepEqual(rec.types(i), [
+    "user_input.requested", "user_input.completed", "abort", "session.info", "agent.interrupted", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.deepEqual(rec.events.slice(i).find(isType("user_input.completed")).data, { requestId });
+  answer({ answer: "", wasFreeform: false });
+  for (const end = Date.now() + 5000; answersOf(rt.home, session.sessionId)?.length !== 1 && Date.now() < end; ) await sleep(20);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, question: "Which file?", result: { answer: "", wasFreeform: false } }]);
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("tool.execution_complete")), "the answer after the Stop completed the tool");
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "a step after the abort was played");
+});
+
+test("an ask step for a session without a user-input handler plays nothing; a handler that throws fails the tool", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [ASKING, ASKING] }) });
+  const client = await rt.connect();
+  const bare = await newSession(client, freshDir());
+  await bare.session.send({ prompt: "go" });
+  await bare.rec.waitFor(isType("session.idle"));
+  assert.ok(!bare.rec.events.some((e) => e.type.startsWith("user_input.") || e.type.startsWith("tool.")), bare.rec.types().join(", "));
+  assert.ok(bare.rec.events.some(isType("assistant.message")));
+  const starts = JSON.parse(readFileSync(path.join(rt.home, "session-state", bare.session.sessionId, "scripted-runtime.json"), "utf8")).starts;
+  assert.equal(starts[0].options.interaction, undefined);
+
+  const failing = await newSession(client, freshDir(), { interaction: { onUserInputRequest: () => { throw new Error("nope"); } } });
+  await failing.session.send({ prompt: "go" });
+  await failing.rec.waitFor(isType("session.idle"));
+  const completed = failing.rec.events.find(isType("user_input.completed")).data;
+  assert.deepEqual(Object.keys(completed), ["requestId"]);
+  const tool = failing.rec.events.find(isType("tool.execution_complete")).data;
+  assert.equal(tool.success, false);
+  assert.match(tool.error.message, /Request userInput\.request failed with message: nope/);
+  const [recorded] = answersOf(rt.home, failing.session.sessionId);
+  assert.match(recorded.error, /Request userInput\.request failed with message: nope/);
+});
+
 test("Stop during a message stores no partial message (fixture abort 45-61)", async (t) => {
   const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [[{ u: text("m1", "before") }, { wait: 5000 }, { u: text("m1", "after") }]] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
