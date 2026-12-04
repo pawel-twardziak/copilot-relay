@@ -35,6 +35,17 @@ test("every job of the Test workflow has a timeout of at most an hour", () => {
   }
 });
 
+const desktop = readFileSync(path.join(ROOT, ".github", "workflows", "desktop.yml"), "utf8").replace(/\r\n/g, "\n");
+
+test("a release waits for the tests: the Desktop app workflow calls the Test workflow and release needs it", () => {
+  assert.match(yml, /^on:\n(?: {2}.*\n)*? {2}workflow_call:/m, "test.yml can be called");
+  const all = jobs(desktop);
+  assert.ok(all.test, "desktop.yml has a test job");
+  assert.ok(all.test.some((l) => l.trim() === "uses: ./.github/workflows/test.yml"), "the test job is the Test workflow");
+  const needs = all.release.map((l) => /^ {4}needs: (.+)$/.exec(l)).find(Boolean);
+  assert.ok(needs && /\btest\b/.test(needs[1]) && /\bbuild\b/.test(needs[1]), `release needs: ${needs?.[1]}`);
+});
+
 test("the check finds a job without a timeout", () => {
   const two = "jobs:\n  a:\n    runs-on: x\n    timeout-minutes: 20\n  b:\n    runs-on: y\n    steps:\n      - run: z\n";
   assert.deepEqual(Object.keys(jobs(two)), ["a", "b"]);
