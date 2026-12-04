@@ -31,19 +31,23 @@ function deferred() {
 
 /** A fake SDK session: `impl.send(o)`, `impl.getEvents()`, `impl.disconnect()` ... replace the defaults. The calls the
  *  config options are read with answer a session on no named model with the default permissions; `impl[path]`
- *  ("model.getCurrent", ...) replaces one, and `reads` counts them by path. */
+ *  ("model.getCurrent", ...) replaces one (it gets the params and the default answer's function), and `reads` counts
+ *  them by path. The model catalog as measured (design 4.5, [run]): `catalog` false until model.list; until then a
+ *  switchTo with requireAvailable answers `cancelled`. */
 function fakeSession(id, options, log, noJournal = new Set()) {
   const reads = {};
   const calls = []; // every rpc call of the session as [path, params]
   const call = (p, fallback) => async (params) => {
     reads[p] = (reads[p] ?? 0) + 1;
     calls.push([p, params]);
-    return s.impl[p] ? s.impl[p](params) : fallback;
+    const original = () => (typeof fallback === "function" ? fallback(params) : fallback);
+    return s.impl[p] ? s.impl[p](params, original) : original();
   };
   const s = {
     sessionId: id,
     options,
     impl: {},
+    catalog: false, // the session's model catalog is resolved
     emit: (e) => {
       if (e?.type === "user.message" && !e.agentId) noJournal.delete(id); // a turn stores the session [run]
       return options.events.onEvent(e);
@@ -82,7 +86,12 @@ function fakeSession(id, options, log, noJournal = new Set()) {
         getCapabilities: call("permissions.getCapabilities", { assistedApproval: false }),
         setMode: call("permissions.setMode", { success: true }),
       },
-      model: { getCurrent: call("model.getCurrent", {}), switchTo: call("model.switchTo", { status: "applied" }) },
+      model: {
+        getCurrent: call("model.getCurrent", {}),
+        startupAdmission: call("model.startupAdmission", () => ({ catalogReady: s.catalog, requiresEnablement: false, claimedEnablement: false })),
+        list: call("model.list", () => ((s.catalog = true), { list: [], modelPriceCategories: [], quotaSnapshots: {}, resolvedAuthLogin: "fake", auto: { tiers: [] }, providers: [] })),
+        switchTo: call("model.switchTo", (p) => (p?.requireAvailable && !s.catalog ? { status: "cancelled", deferred: false, modelState: {} } : { status: "applied" })),
+      },
       mode: { get: call("mode.get", "interactive"), set: call("mode.set", { status: "unchanged", modeApplied: true }) },
       agent: { list: call("agent.list", { agents: [] }), getCurrent: call("agent.getCurrent", { agent: null }), select: call("agent.select", {}), deselect: call("agent.deselect", null) },
       name: { get: call("name.get", { name: null }), set: call("name.set", undefined) },
@@ -533,11 +542,12 @@ test("a carried select Copilot refuses at the recreate is a notice; the others a
   await first.handle.setConfigOption("mode", "plan");
   await first.handle.rename("N");
   await first.handle.close();
-  s.rt.impl.create = (session) => ((session.impl["model.switchTo"] = () => Promise.reject(new Error('Model "m-b" is not available.'))), session);
+  // the measured answer to a model the session's catalog does not have (design 4.5, [run])
+  s.rt.impl.create = (session) => ((session.impl["model.switchTo"] = () => ({ status: "cancelled", deferred: false, modelState: {} })), session);
   const handle = await s.backend.openSession(s.params({ sessionId: "s1" }));
   const seen = record(handle);
   await handle.start();
-  assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), ['Copilot did not set Model to M-B again after the restart: Model "m-b" is not available.']);
+  assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), ["Copilot did not set Model to M-B again after the restart: m-b is not available to this session (Copilot cancelled the switch)."]);
   assert.deepEqual(s.rt.sessions.at(-1).calls.filter(([p]) => ["mode.set", "name.set"].includes(p)).map(([p]) => p), ["mode.set", "name.set"]);
 });
 
@@ -928,6 +938,114 @@ test("a switch sent again at the idle is deferred once more (a new turn began): 
   session.emit(modelChange({ source: "sdk", previousModel: "m-b", newModel: "m-a" }, { agentId: "sub" }));
   await sleep(20);
   assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
+});
+
+// ---- the session's model catalog before a switch (design 4.5) ---------------------------------------------------
+
+const catalogCalls = (session) => session.calls.map(([p]) => p).filter((p) => ["model.startupAdmission", "model.list", "model.switchTo"].includes(p));
+/** The fake's switches answered as the runtime answers them ([run]): an applied one with the new state, which
+ *  getCurrent() then reads; any other with the state as it is. `modelId`: the model the session runs on at first. */
+function followSwitches(session, modelId = null) {
+  let current = modelId ? { modelId } : {};
+  session.impl["model.getCurrent"] = () => ({ ...current });
+  session.impl["model.switchTo"] = (p, original) => {
+    const r = original();
+    if (r.status === "applied") current = { modelId: p.modelId, ...(p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}), ...(p.contextTier ? { contextTier: p.contextTier } : {}) };
+    return { ...r, ...(current.modelId ? { modelId: current.modelId } : {}), modelState: { ...current } };
+  };
+}
+
+test("the model, effort and tier switches wait for the session's model catalog: one startupAdmission and one model.list, shared while it runs, kept after", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  followSwitches(session, "m-a");
+  await handle.setConfigOption("mode", "plan"); // reads the model: m-a (a mode change needs no catalog)
+  assert.deepEqual(catalogCalls(session), []);
+  const listed = deferred();
+  session.impl["model.list"] = (p, original) => listed.promise.then(original);
+  const model = handle.setConfigOption("model", "m-b");
+  const effort = handle.setConfigOption("reasoning_effort", "high");
+  const tier = handle.setContextTier("long_context");
+  await until(() => session.reads["model.list"] === 1);
+  await sleep(20);
+  assert.deepEqual(catalogCalls(session), ["model.startupAdmission", "model.list"], "nothing is sent before the catalog");
+  listed.resolve();
+  await Promise.all([model, effort, tier]);
+  assert.deepEqual(catalogCalls(session), ["model.startupAdmission", "model.list", "model.switchTo", "model.switchTo", "model.switchTo"], "the three switches shared one list");
+  // resolved: later switches go at once
+  await handle.setConfigOption("model", "m-a");
+  assert.deepEqual(catalogCalls(session).slice(5), ["model.switchTo"]);
+  assert.equal(s.rt.leases[0].lostCalls, 0);
+
+  // a session that has its catalog (a turn resolved it): the read says so, nothing is listed
+  const other = await created(t, s);
+  other.session.catalog = true;
+  await other.handle.setConfigOption("model", "m-b");
+  assert.deepEqual(catalogCalls(other.session), ["model.startupAdmission", "model.switchTo"]);
+});
+
+test("a model.list that fails refuses the switch with its reason and sends nothing; the next switch lists again; a lost connection is told", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session, lease } = await created(t, s);
+  followSwitches(session, "m-a");
+  await handle.setConfigOption("mode", "plan");
+  session.impl["model.list"] = () => Promise.reject(new Error("Request session.model.list failed with message: offline"));
+  await assert.rejects(handle.setConfigOption("model", "m-b"), /^Error: Copilot could not list the models of this session: Request session\.model\.list failed with message: offline$/);
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot could not list the models of this session: Request session.model.list failed with message: offline" });
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "high"), /could not list the models/);
+  assert.equal(session.reads["model.list"], 3, "each switch tried again");
+  assert.equal(session.reads["model.switchTo"], undefined, "nothing was sent");
+  assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-a");
+  assert.equal(lease.lostCalls, 0, "a refusal is no lost connection");
+  session.impl["model.list"] = () => Promise.reject(new Error("Connection is disposed."));
+  await assert.rejects(handle.setConfigOption("model", "m-b"), /Connection is disposed/);
+  assert.equal(lease.lostCalls, 1);
+  delete session.impl["model.list"];
+  assert.equal((await handle.setConfigOption("model", "m-b")).find((o) => o.id === "model").currentValue, "m-b");
+  assert.deepEqual(catalogCalls(session).slice(-2), ["model.list", "model.switchTo"]);
+});
+
+test("a close while the catalog is resolved rejects the switch closed and sends nothing", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  followSwitches(session, "m-a");
+  await handle.setConfigOption("mode", "plan");
+  session.impl["model.list"] = () => new Promise(() => {}); // never answers
+  const model = handle.setConfigOption("model", "m-b");
+  const tier = handle.setContextTier("long_context");
+  await until(() => session.reads["model.list"] === 1);
+  await handle.close();
+  await assert.rejects(model, /The session was closed/);
+  await assert.rejects(tier, /The session was closed/);
+  await assert.rejects(handle.setConfigOption("model", "m-b"), /The session was closed/);
+  assert.equal(session.reads["model.switchTo"], undefined);
+});
+
+test("a startupAdmission that fails leads to the list; a runtime without model.list leaves the switch to answer, and Copilot's `cancelled` is refused with the reason", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const warn = t.mock.method(console, "warn", () => {});
+  const { handle, session } = await created(t, s);
+  followSwitches(session);
+  session.impl["model.startupAdmission"] = () => Promise.reject(new Error("Request session.model.startupAdmission failed with message: busy"));
+  assert.equal((await handle.setConfigOption("model", "m-b")).find((o) => o.id === "model").currentValue, "m-b");
+  assert.deepEqual(catalogCalls(session), ["model.startupAdmission", "model.list", "model.switchTo"]);
+  assert.ok(warn.mock.calls.some((c) => /model\.startupAdmission: .*busy/.test(c.arguments[0])));
+
+  // an older runtime: no session.model.list (method not found); the switch goes out all the same, and the measured
+  // answer of a session whose catalog is not resolved is refused with words for the window, nothing carried
+  const other = await created(t, s);
+  other.session.impl["model.list"] = () => Promise.reject(Object.assign(new Error("Unhandled method session.model.list"), { code: -32601 }));
+  await assert.rejects(other.handle.setConfigOption("model", "m-b"), /^Error: m-b is not available to this session \(Copilot cancelled the switch\)\.$/);
+  assert.deepEqual(catalogCalls(other.session), ["model.startupAdmission", "model.list", "model.switchTo"]);
+  assert.equal(other.handle.configOptions.find((o) => o.id === "model").currentValue, "", "the header shows what runs: no model yet");
+  assert.deepEqual(other.seen.filter(([k]) => k === "notice"), [], "the refusal is the caller's error, no notice");
+  await other.handle.close();
+  await (await s.backend.openSession(s.params({ sessionId: other.session.sessionId }))).start();
+  assert.deepEqual(s.rt.sessions.at(-1).calls.filter(([p]) => p === "model.switchTo"), [], "a refused model is not carried to the recreate");
 });
 
 // ---- the state after a replay (3.6) -----------------------------------------------------------------------------

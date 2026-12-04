@@ -147,6 +147,44 @@ test("a set answers the options after it and tells the window once; a model swit
   await assert.rejects(handle.setConfigOption("nope", "x"), /Unknown option: nope/);
 });
 
+test("a switch on a new session resolves its model catalog first, once (Copilot cancels every switch before it); a model Copilot does not have is refused with the reason; after a turn nothing is listed, after an open again", async (t) => {
+  const impl = {};
+  const s = await setup(t, { impl });
+  const cwd = fresh();
+  const { handle, rec } = await created(t, s, { cwd });
+  const catalog = (from = 0) => s.calls.slice(from).map(([c]) => c).filter((c) => ["model.startupAdmission", "model.list", "model.switchTo"].includes(c));
+  assert.deepEqual(catalog(), [], "nothing at the open");
+  assert.equal(cur(await handle.setConfigOption("model", "m-b")).model, "m-b", "applied ([run]: cancelled without the list)");
+  assert.equal(cur(await handle.setConfigOption("reasoning_effort", "high")).reasoning_effort, "high");
+  assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
+  assert.deepEqual(catalog(), ["model.startupAdmission", "model.list", "model.switchTo", "model.switchTo", "model.switchTo"], "one list for the model, the effort and the tier");
+  // a model the session's catalog does not have: Copilot cancels it without a word ([run]); the window gets the
+  // reason (the caller's error), not its own line about the context size
+  await assert.rejects(handle.setConfigOption("model", "nope"), /^Error: nope is not available to this session \(Copilot cancelled the switch\)\.$/);
+  assert.equal(cur(handle.configOptions).model, "m-b");
+  // the tier, on a model Copilot no longer has (the runtime's answer to an id its catalog lacks)
+  impl["model.switchTo"] = (p, original) => original({ ...p, modelId: "withdrawn" });
+  assert.deepEqual(await handle.setContextTier("default"), { refused: "m-b is not available to this session (Copilot cancelled the switch)." });
+  assert.equal(handle.liveTier, "long_context");
+  delete impl["model.switchTo"];
+  assert.deepEqual(rec.of("notice"), []);
+
+  // a turn resolves the catalog: the read says so, nothing is listed
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  await handle.close();
+  const other = await created(t, s);
+  assert.equal(await other.handle.prompt(text("hi")), "end_turn");
+  let from = s.calls.length;
+  await other.handle.setConfigOption("model", "m-b");
+  assert.deepEqual(catalog(from), ["model.startupAdmission", "model.switchTo"]);
+  // an opened session: the runtime holds no catalog for it until it lists (measured on a fresh runtime)
+  const opened = await s.backend.openSession(s.params({ cwd, sessionId: handle.sessionId }));
+  await opened.start();
+  from = s.calls.length;
+  assert.equal(cur(await opened.setConfigOption("model", "m-a")).model, "m-a");
+  assert.deepEqual(catalog(from), ["model.startupAdmission", "model.list", "model.switchTo"]);
+});
+
 test("a switch during a turn is shown at once, each next one builds on it, and the drain's model_change ends it: nothing is sent again", async (t) => {
   const s = await setup(t);
   const { handle, rec } = await created(t, s);
