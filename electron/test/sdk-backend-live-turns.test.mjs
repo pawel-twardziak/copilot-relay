@@ -23,8 +23,8 @@
 //
 // Free calls (no prompt, no model request): the session list, a create, the model set (model.switchTo), a rename, the
 // command list (also the runtime's own, for the built-in names), /usage and /context (commands.invoke), getQuota, the
-// check whether Copilot stores the session (readPersistedEvents), two closes and opens (resume) with their replays,
-// the delete.
+// check whether Copilot stores the session (readPersistedEvents), four closes and opens (resume) with their replays,
+// the cut (history.truncate) and the reads around it (below, 4.3), the delete.
 //
 // What it checks, by section of the design:
 // - 5 (task 3.11 is done only with this): a read in the working folder, a write and an MCP tool each ask, their card
@@ -47,6 +47,16 @@
 // - 4.4 (commands backlog A2): the keeper's compaction on the resumed session, with a Stop as soon as it has started:
 //   whether compact() answers and how, what session.compaction_complete says, and that `busy` stays off (a
 //   compaction is no turn). Then a second close and open: the replay after the compaction equals the one before.
+// - 4.3 (measured only, no model request; after every check that needs turn P): a cut of the history while the
+//   session stays open. On the resumed session, the runtime's state is read (free calls, counts and shapes only):
+//   metadata.contextInfo, metadata.getContextHeaviestMessages (count), metadata.recomputeContextTokens,
+//   plan.readSqlTodos (count), config.read where the SDK has it (key names; SDK 2.0.1 has none, so the session's
+//   config is read as the app reads it: mode.get, permissions.getMode, agent.getCurrent), metadata.snapshot (keys,
+//   model, mode), model.getCurrent (model, effort, tier), events.jsonl (bytes, lines) and getEvents() (count by
+//   type). Then history.truncate cuts before turn P's user message, at the event id the app's own cut computes
+//   (history-cut.mjs cutAt, as handle.truncate does; the raw call, because the handle closes after a cut until task
+//   4.3), the state is read again, and once more after a close and open (resume), with the replay's counts. Printed
+//   as a table "before / after cut / after resume"; asserted only: a free call answers after the cut.
 // - 6: the model set applies on the test's session (the select shows it before the first turn, and every model call
 //   ran on it) and persists nothing: the per-key hashes of config.json, settings.json and permissions-config.json in
 //   Copilot's home are compared right after the set (a change fails the test before any turn) and after the stop.
@@ -63,8 +73,8 @@
 // is a stub inside this test (no relay is started): it is passed as the app passes its relay, so it is named "relay".
 //
 // Not checked here (each in docs/superpowers/backlog/2026-12-04-sdk-live-turns-deferred.md): a shell session
-// approval, a mid-turn send, a skill's agent-prompt, the relay's own tools, fork and truncate, a sub-agent, the
-// window, the packaged app, other platforms and accounts.
+// approval, a mid-turn send, a skill's agent-prompt, the relay's own tools, a fork, a truncate through the window (the
+// cut above is measured only), a sub-agent, the window, the packaged app, other platforms and accounts.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -74,6 +84,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { completeSnapshot, cutAt } from "../backend/history-cut.mjs";
 import { createBackend } from "../backend/index.mjs";
 import { invokeOutcome } from "../backend/sdk-commands.mjs";
 import { CANCELLED_TEXT } from "../backend/sdk-events.mjs";
@@ -94,6 +105,7 @@ const REQUESTS = [
   "C: one compaction (history.compact), stopped as soon as it has started",
 ];
 const PAID = new Set(["A", "B", "S", "P", "C"]);
+const P_TEXT = "Reply with the single word OK. Do not use any tools.";
 const TURN_MS = 180_000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -741,7 +753,7 @@ test("live turns: session approvals, Stop, slash commands, the replay and the ke
     st.diagnostic(`S: ${texted ? "first text" : "no text"} after ${Math.round(stopAt - t0)} ms; settled ${Math.round(settledAt - stopAt)} ms after the Stop: ${mark.result}; aborts: ${aborts.join(", ") || "none"}; ${usageLine(usageOf(mark.rawFrom, mark.rawTo))}`);
     const stopped = { busy: handle.busy, open: handle.pendingPermissions };
     // the next prompt first, so that its check runs also when the Stop's fails
-    const after = await send(st, "P", "Reply with the single word OK. Do not use any tools.", policyNone);
+    const after = await send(st, "P", P_TEXT, policyNone);
     assert.equal(mark.result, "cancelled", "the stopped prompt settles cancelled (end_turn: the model was faster than the Stop)");
     const lines = updatesOf(mark.from, mark.to).filter((u) => u.sessionUpdate === "agent_message_chunk" && u.messageId == null && u.content?.text === CANCELLED_TEXT);
     assert.equal(lines.length, 1, "the cancellation line, once");
@@ -885,6 +897,139 @@ test("live turns: session approvals, Stop, slash commands, the replay and the ke
     assert.deepEqual([...B.agents], [...A.agents], "the agent messages");
     assert.deepEqual([...B.tools], [...A.tools], "the tool calls");
     assert.deepEqual(other.map(([k, p]) => `${k}: ${scrub(p?.text ?? "")}`), [], "no notice, card, exit, tier or busy during the open");
+  });
+
+  // ---- 4.3: a cut while the session stays open (measured only; free calls, no model request) ------------------------
+  /** The stored events of a session, every page of readPersistedEvents (as the backend's readStored): free. */
+  const storedEvents = async (sid) => {
+    const l = await runtime.acquire(settings.command);
+    try {
+      const pages = [];
+      let cursor;
+      while (pages.length < 100) {
+        const page = await within(l.client.rpc.sessions.readPersistedEvents({ sessionId: sid, max: 1000, ...(cursor !== undefined ? { cursor } : {}) }), 15_000, "readPersistedEvents");
+        pages.push(page);
+        if (page?.cursorStatus !== "ok" || page.hasMore !== true || typeof page.cursor !== "string" || page.cursor === cursor) break;
+        cursor = page.cursor;
+      }
+      return completeSnapshot(pages);
+    } finally {
+      l.release();
+    }
+  };
+  /** What the runtime says of the test's session now, as rows of the table: counts, numbers, ids of the model and the
+   *  mode, key names; never a text. A call that fails gives its first words. `byType`: getEvents() by event type. */
+  const readState = async (session, sid) => {
+    const rows = {};
+    let byType = null;
+    let snapshotKeys = null;
+    const ask = async (names, call, show) => {
+      try {
+        const v = show(await within(Promise.resolve().then(call), 15_000, names[0]));
+        names.forEach((n, i) => (rows[n] = String(v[i])));
+      } catch (e) {
+        const why = scrub(String(e?.message ?? e).split(/\r?\n/)[0]).replace(/^Request \S+ failed with message: /, "");
+        for (const n of names) rows[n] = `failed: ${why.length > 50 ? `${why.slice(0, 49)}…` : why}`;
+      }
+    };
+    const rpc = session.rpc;
+    await ask(["contextInfo: total / conversation", "contextInfo: system / tools / mcp", "contextInfo: limit / model"], () => rpc.metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false }), (v) => {
+      const c = v?.contextInfo;
+      if (!c) return [String(c), "-", "-"];
+      return [`${c.totalTokens} / ${c.conversationTokens}`, `${c.systemTokens} / ${c.toolDefinitionsTokens} / ${c.mcpToolsTokens}`, `${c.limit} / ${c.modelName}`];
+    });
+    await ask(["heaviest messages: count / tokens"], () => rpc.metadata.getContextHeaviestMessages({}), (v) => [`${v?.messages?.length ?? "?"} / ${v?.totalTokens ?? "?"}`]);
+    await ask(["recomputed: total / messages / system"], () => rpc.metadata.recomputeContextTokens({ modelId: MODEL }), (v) => [`${v?.totalTokens} / ${v?.messagesTokenCount} / ${v?.systemTokenCount}`]);
+    await ask(["todos (plan.readSqlTodos)"], () => rpc.plan.readSqlTodos(), (v) => [Array.isArray(v?.rows) ? v.rows.length : "?"]);
+    if (typeof rpc.config?.read === "function") await ask(["config.read: keys"], () => rpc.config.read(), (v) => [Object.keys(v ?? {}).sort().join(",") || "none"]);
+    else rows["config.read: keys"] = "no such call in this SDK";
+    await ask(["config: mode / permissions / agent"], () => Promise.all([rpc.mode.get(), rpc.permissions.getMode(), rpc.agent.getCurrent()]), ([m, p, a]) => [`${typeof m === "string" ? m : m?.mode} / ${p?.mode} / ${a?.agent ? "set" : "none"}`]);
+    await ask(["snapshot: keys", "snapshot: model / mode"], () => rpc.metadata.snapshot(), (v) => {
+      snapshotKeys = Object.keys(v ?? {}).sort();
+      const mode = typeof v?.currentMode === "string" ? v.currentMode : v?.currentMode ? `{${Object.keys(v.currentMode).join(",")}}` : "-";
+      return [snapshotKeys.length, `${v?.selectedModel ?? "-"} / ${mode}`];
+    });
+    await ask(["getCurrent: model / effort / tier"], () => rpc.model.getCurrent(), (v) => [`${v?.modelId ?? "-"} / ${v?.reasoningEffort ?? "-"} / ${v?.contextTier ?? "-"}`]);
+    try {
+      const bytes = readFileSync(path.join(folderOf(sid), "events.jsonl"));
+      rows["events.jsonl: bytes / lines"] = `${bytes.length} / ${bytes.toString("utf8").split("\n").filter((l) => l.trim()).length}`;
+    } catch (e) {
+      rows["events.jsonl: bytes / lines"] = e?.code === "ENOENT" ? "absent" : `failed: ${e?.code ?? "?"}`;
+    }
+    await ask(["getEvents(): count"], () => session.getEvents(), (v) => {
+      byType = {};
+      for (const e of Array.isArray(v) ? v : []) byType[e?.type] = (byType[e?.type] ?? 0) + 1;
+      return [Array.isArray(v) ? v.length : "?"];
+    });
+    return { rows, byType, snapshotKeys };
+  };
+  const replayRow = (updates) => {
+    const f = fold(updates);
+    return `${f.users.length} / ${f.agents.size} / ${f.tools.size} / ${f.cancels}`;
+  };
+  /** The readings side by side, one line each (diagnostics keep their spaces). */
+  const tableLines = (heads, columns) => {
+    const names = [...new Set(columns.flatMap((c) => Object.keys(c)))];
+    const cell = (c, n) => c[n] ?? "-";
+    const widths = [Math.max(...names.map((n) => n.length)), ...columns.map((c, i) => Math.max(heads[i].length, ...names.map((n) => cell(c, n).length)))];
+    const line = (parts) => parts.map((p, i) => p.padEnd(widths[i])).join(" | ");
+    return [line(["", ...heads]), ...names.map((n) => line([n, ...columns.map((c) => cell(c, n))]))];
+  };
+  const typeDiff = (a, b) => {
+    if (!a || !b) return "not read";
+    const parts = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort().flatMap((k) => ((b[k] ?? 0) === (a[k] ?? 0) ? [] : [`${k} ${signed((b[k] ?? 0) - (a[k] ?? 0))}`]));
+    return parts.join(", ") || "the same";
+  };
+  const keyDiff = (a, b) => {
+    if (!a || !b) return "not read";
+    const plus = b.filter((k) => !a.includes(k));
+    const minus = a.filter((k) => !b.includes(k));
+    return plus.length || minus.length ? [...plus.map((k) => `+${k}`), ...minus.map((k) => `-${k}`)].join(" ") : "the same";
+  };
+  await t.test("a cut of the history while the session stays open: the runtime's state before, after the cut and after a resume (design 4.3, 7; measured only, no model request)", { timeout: 300_000 }, async (st) => {
+    if (marks.P?.result !== "end_turn") return st.skip("turn P did not run: nothing to cut");
+    policy = policyNone;
+    const rawFrom = raw.length;
+    const open3 = await openAgain("open 3");
+    const session = sdkSessions.get(id);
+    step = "read";
+    const before = await readState(session, id);
+    before.rows["replay: users / agents / tools / cancels"] = replayRow(open3.replayed);
+    // where the app cuts before turn P's message (history-cut.mjs, as handle.truncate and the confirm dialog compute it)
+    const target = { ordinal: 4, text: P_TEXT, where: "beforeUser" };
+    const counted = await backend.countFrom(id, target, { command: settings }).catch((e) => ({ error: scrub(e?.message ?? e) }));
+    const cut = await storedEvents(id).then((events) => cutAt(events, target)).catch((e) => ({ error: e }));
+    if (cut.error || !cut.eventId) {
+      await open3.h.close();
+      return st.skip(`no cut: ${cut.error ? scrub(cut.error.message ?? cut.error) : "the target is the end of the history"} (countFrom: ${JSON.stringify(counted)})`);
+    }
+    step = "cut";
+    const cutFrom = raw.length;
+    const done = await within(Promise.resolve().then(() => session.rpc.history.truncate({ eventId: cut.eventId })), 30_000, "history.truncate").catch((e) => ({ error: scrub(e?.message ?? e) }));
+    await sleep(500); // what the runtime sends on the cut
+    const sent = {};
+    for (const r of raw.slice(cutFrom)) sent[r.event.type] = (sent[r.event.type] ?? 0) + 1;
+    st.diagnostic(`the app's cut before turn P's message: removes ${cut.removedUserMessages} user messages, ${cut.removedEvents} stored events (backend.countFrom: ${counted.error ? `failed: ${counted.error}` : `${counted.removedUserMessages} / ${counted.removedEvents}`})`);
+    st.diagnostic(`history.truncate: ${done?.error ? `failed: ${done.error}` : `eventsRemoved ${done?.eventsRemoved}${done?.checkpointCleanupFailed ? ", the checkpoint clean-up failed" : ""}`}; the runtime sent: ${Object.entries(sent).map(([k, n]) => `${k} ×${n}`).join(", ") || "nothing"}`);
+    step = "read";
+    const usable = await within(Promise.resolve().then(() => session.rpc.model.getCurrent()), 15_000, "model.getCurrent after the cut").then(() => true, (e) => `failed: ${scrub(e?.message ?? e)}`);
+    const afterCut = await readState(session, id);
+    afterCut.rows["replay: users / agents / tools / cancels"] = "(not opened)";
+    step = "close 3";
+    await open3.h.close();
+    const open4 = await openAgain("open 4");
+    step = "read";
+    const resumed = await readState(sdkSessions.get(id), id);
+    resumed.rows["replay: users / agents / tools / cancels"] = replayRow(open4.replayed);
+    step = "close 4";
+    await open4.h.close();
+    for (const line of tableLines(["before", "after cut", "after resume"], [before.rows, afterCut.rows, resumed.rows])) st.diagnostic(line);
+    st.diagnostic(`getEvents() by type, before: ${Object.entries(before.byType ?? {}).sort().map(([k, n]) => `${k} ${n}`).join(", ") || "not read"}`);
+    st.diagnostic(`getEvents() by type, after the cut: ${typeDiff(before.byType, afterCut.byType)}; after the resume: ${typeDiff(before.byType, resumed.byType)}`);
+    st.diagnostic(`snapshot keys, before: ${before.snapshotKeys?.join(", ") ?? "not read"}; after the cut: ${keyDiff(before.snapshotKeys, afterCut.snapshotKeys)}; after the resume: ${keyDiff(before.snapshotKeys, resumed.snapshotKeys)}`);
+    const others = [...open3.other, ...open4.other].map(([k]) => k);
+    st.diagnostic(`the handles besides updates during the opens: ${others.join(", ") || "nothing"}; ${usageLine(usageOf(rawFrom))}`);
+    assert.equal(usable, true, "a free call answers on the session after the cut");
   });
 
   // ---- 7: the delete; the model; what the account paid ------------------------------------------------------------------

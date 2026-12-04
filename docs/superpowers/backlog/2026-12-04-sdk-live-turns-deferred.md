@@ -31,8 +31,9 @@ skip; the last checks fail).
 
 Free calls (no prompt, no model request): the session list, a create, the model set, a rename, the command list
 (the runtime's own too, for the built-in names), `/usage` and `/context` (`commands.invoke`), `account.getQuota`
-(three times), `readPersistedEvents` (whether Copilot stores the session after the model set), two closes and opens
-(resume) with their replays, and the delete.
+(three times), `readPersistedEvents` (whether Copilot stores the session after the model set, and the stored events
+for the cut), four closes and opens (resume) with their replays, the cut step below (`history.truncate` and its
+reads), and the delete.
 
 ## What it checks
 
@@ -71,6 +72,35 @@ turns already paid for. A check whose request Copilot never made is skipped with
 - **Delete and processes (design 7):** the delete answers `{ leftover: null, store: {} }`, Copilot deleted the
   session and its folder, the test created one session, every lease was given back, and no process of the
   runtime's tree is left after `stopAll()`.
+- **A cut while the session stays open (design 4.3 and 7), measured only, no model request.** Task 4.3 keeps a
+  session open after `history.truncate`. The model's context is measured to follow the cut; the rest of the
+  runtime's state is not. The step runs after every check that needs turn P (both replay comparisons, the
+  compaction) and before the delete. It is skipped when P did not end `end_turn`.
+  - It opens the session again (resume) and reads the runtime's state with free calls, printed as counts, numbers,
+    model and mode ids and key names, never a text:
+    - `metadata.contextInfo({ promptTokenLimit: 0, outputTokenLimit: 0, resolveOutputTokenLimit: false })`: total,
+      conversation, system, tool and MCP tokens, limit and model;
+    - `metadata.getContextHeaviestMessages({})`: the count and the total tokens;
+    - `metadata.recomputeContextTokens({ modelId })`: total, messages and system tokens;
+    - `plan.readSqlTodos()`: the row count;
+    - `config.read`: SDK 2.0.1 has no such session call (`rpc.d.ts`), so the row says so. The session's config is
+      read as the app reads it instead: `mode.get`, `permissions.getMode` and `agent.getCurrent` (set or none);
+    - `metadata.snapshot()`: the key count and names, `selectedModel` and `currentMode`;
+    - `model.getCurrent()`: model, effort and tier;
+    - `events.jsonl` in Copilot's `session-state/<id>`: bytes and non-empty lines;
+    - `getEvents()`: the count, and the count by event type;
+    - the replay of the open: user messages, agent messages, tool calls and cancellation lines.
+  - The cut: the event id comes from the app's own computation (`history-cut.mjs` `cutAt` on every page of
+    `readPersistedEvents`, target `{ ordinal: 4, text: <P's prompt>, where: "beforeUser" }`), as
+    `handle.truncate` computes it. `backend.countFrom` is printed beside it. Then the raw
+    `session.rpc.history.truncate({ eventId })` runs. On this branch `handle.truncate` closes the session after a
+    cut (until task 4.3), so the raw call is the only way to read the state while the session stays open.
+  - It prints `eventsRemoved` and what the runtime sent on the cut (event types). It reads everything again, closes,
+    opens again (resume) and reads a third time.
+  - Printed as a table "before / after cut / after resume", then the getEvents types that changed, the snapshot
+    keys that changed, and the step's model calls (expected 0). The only assertion: a free call
+    (`model.getCurrent`) answers on the session after the cut.
+  - A cut that cannot be computed (target not found, or nothing to remove) skips the step with the reason.
 - **Diagnostics:** the five requests at the start; each step's model calls (count, cost, tokens); the 34 built-in
   command names; whether Copilot stores the session after a model switch before any turn (turnless backlog A4); the
   quota difference.
@@ -91,7 +121,12 @@ The whole flow was run on the scripted runtime and the fake SDK. A scratch copy 
 `loadSdk` set to `scripted-sdk.mjs`, the command set to `scripted-runtime.mjs`, a temporary `COPILOT_HOME`, and a
 scenario that plays the four tool calls with `{ perm }` steps.
 
-- The unchanged copy passed 16 of 16.
+- The unchanged copy passed 17 of 17, the cut step included. On the double: the app's cut removes 1 user message
+  and 13 stored events (`countFrom` agrees), `eventsRemoved` 13, the runtime sends `session.snapshot_rewind`,
+  `events.jsonl` and `getEvents()` shrink, and the replay after the resume has 3 user messages instead of 4.
+  The double has no `metadata.snapshot`, `getContextHeaviestMessages` or `recomputeContextTokens` (those rows
+  read "failed: Unhandled method"), and its `contextInfo` is null on a resumed session, so those rows are seen
+  only in the live run. With the wrong-model seed the cut step is skipped ("turn P did not run").
 - Four seeded faults were caught:
   - a write card again in turn B failed the write approval check;
   - an `assistant.usage` on another model in turn A made the guard stop it, B was "not sent", S and C were skipped,
@@ -143,6 +178,8 @@ To be filled in after the run that gets through:
 - Replay counts, and whether the thoughts matched:
 - The compaction (start, answer, complete, events after the Stop), and whether `abort()` affected it:
 - "After a model switch, before the first turn, Copilot … the session" (turnless backlog A4):
+- The cut (4.3): the app's cut and `eventsRemoved`, what the runtime sent, the table "before / after cut / after
+  resume", the getEvents types and snapshot keys that changed, and the step's model calls:
 - The settings check (key names, if any):
 
 ## A. Worth doing first
@@ -185,6 +222,24 @@ To be filled in after the run that gets through:
    - The compaction's model is printed when `compaction_start` names one. A compaction on another model is not
      stopped (the guard watches `assistant.usage`, which a compaction does not emit).
 
+6. **What follows a cut, and what does not (task 4.3).**
+   - What it decides: whether 4.3 can keep the session open after `history.truncate`, or must read state again
+     (or reopen) for the parts that do not follow.
+   - The step measures this on the real runtime. The questions for the Results:
+     - Does `contextInfo` and `recomputeContextTokens` drop after the cut (the model's context)?
+     - Do the todos, the snapshot, the model and the config stay?
+     - Do `getEvents()` and `events.jsonl` lose the same events?
+     - Does the resume bring back anything the cut removed?
+   - Known limits:
+     - The cut removes only one short turn (P). A difference of a few hundred tokens can be lost in the counts'
+       noise.
+     - P made no todos, so a todo row that does not follow the cut cannot show here. Proposal: if 4.3 needs that, a
+       later run lets turn P write a todo (one more request).
+     - `recomputeContextTokens` is assumed free (it re-tokenizes; the types name no model call). The step's usage
+       line shows whether a model call came.
+     - The cut runs on a session that was resumed and compacted, so the stored list has `session.resume` and
+       compaction events after P; the cut removes them too.
+
 ## B. Window and wording
 
 1. **Nothing is seen in a window.** Not seen: the card's "Allow for this session", the cancellation line, a
@@ -223,11 +278,15 @@ To be filled in after the run that gets through:
 2. **The dry-run harness is not kept.** The scratch copy and its scenario were not committed. Proposal: a
    `COPILOT_LIVE_TURNS=double` switch, or a committed copy on the scripted runtime, so that a change to the test can
    be run without the quota. Its four seeded faults are listed above.
+   - The double lacks `metadata.snapshot`, `metadata.getContextHeaviestMessages` and
+     `metadata.recomputeContextTokens`. Adding them would make the cut step's rows testable without the runtime.
 3. **Not run with the variable** (the cost rule of the task). Every live behaviour above is still a prediction.
 4. **Not run:** the packaged Electron app, Linux, macOS, a company account (its policies, its model list, a
    `managedApprovalRequired` request).
 5. **Not covered here:** a mid-turn send against a real turn, a skill's `agent-prompt`, the relay's own tools (no
-   relay is started; the stub MCP server takes its place under the name "relay"), fork and truncate, a sub-agent.
+   relay is started; the stub MCP server takes its place under the name "relay"), a fork, a truncate through the
+   handle or the window (the cut above uses the raw call; `handle.truncate` closes the session on this branch), a
+   sub-agent.
 6. The whole suite ran once at the end, without the variable: 2114 tests, 2086 passed, 21 skipped (the two live
    tests and the new one among them), 7 failed. All 7 are the known symlink EPERM tests: 5 in
    `file-access.test.mjs`, 2 in `history.test.mjs`. No Copilot process was left.
