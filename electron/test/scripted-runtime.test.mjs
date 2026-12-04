@@ -1933,7 +1933,9 @@ test("lost() replaces the process: every lease hears the end, the next acquire s
 test("a runtime that ignores SIGTERM is killed after the grace time", { ...posixOnly, timeout: 30_000 }, async (t) => {
   const rt = createCopilotRuntime({ loadSdk: sdk, killGraceMs: 500 });
   t.after(() => rt.stopAll());
-  const lease = await rt.acquire(command("--ignore-sigterm"));
+  // `exec`: the double itself leads the process group. Without it /bin/sh is the leader: SIGTERM ends the shell and
+  // the exit sweep kills the group at once (Linux CI), so no grace is given (backlog: the runtime under sh -c)
+  const lease = await rt.acquire(`exec ${command("--ignore-sigterm")}`);
   const { pid } = await lease.client.getStatus();
   const ended = new Promise((resolve) => lease.onExit(resolve));
   const started = Date.now();
