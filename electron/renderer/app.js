@@ -157,14 +157,11 @@ function bubble(cls, text, from) {
 
 marked.use({ gfm: true, breaks: false });
 // Markdown images never become <img> (model-html.js imageRef): the placeholder is replaced by a thumbnail when the
-// reply is finished.
-marked.use({ renderer: { image: ModelHtml.imageRef } });
-// DOMPurify's default URI rules, plus file: for <a href> only. Links are opened by the main process on click, which
-// refuses network paths. An <img src="file://host/..."> would be fetched on render (on Windows an SMB connection that
-// leaks the NTLM hash), so file: stays forbidden everywhere else (and the CSP has no 'self' for images).
-DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-  if (node.nodeName === "A" && data.attrName === "href" && /^file:/i.test(data.attrValue)) data.forceKeepAttr = true;
-});
+// reply is finished. A task list's checkbox is a ☐ or ☑, not a form control.
+marked.use({ renderer: { image: ModelHtml.imageRef, checkbox: ModelHtml.checkbox } });
+// DOMPurify's default URI rules, plus file: for <a href> only (an <img src="file://host/..."> stays forbidden: an SMB
+// fetch on Windows); a class or a data attribute only where Markdown needs it (model-html.js attributeHook)
+DOMPurify.addHook("uponSanitizeAttribute", ModelHtml.attributeHook);
 // Every md() renders Markdown the app did not write (replies, plans, run details, files): what DOMPurify keeps by
 // default that could restyle the window, pose as its controls or fetch on render is forbidden (model-html.js).
 const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), ModelHtml.purifyOptions(options));
@@ -674,13 +671,17 @@ class SessionView {
     this.images ??= new Map();
     if (!this.images.has(src)) {
       const name = decodeURIComponentSafe(String(src).split(/[\\/]/).pop().replace(/[?#].*$/, "")) || "image";
-      const remote = /^https:\/\//i.test(src) || /^data:image\/(png|jpeg|gif|webp)[;,]/i.test(src);
-      this.images.set(src, remote ? Promise.resolve({ dataUrl: src, name }) : api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
+      // a data: image is shown as it is; a web image is never fetched by the window (a reply's or a plan's image URL
+      // could carry data out, and the CSP allows data: images only): it opens in the browser on a click
+      const kind = UiState.imageSource(src);
+      const loaded = kind === "inline" ? Promise.resolve({ dataUrl: src, name }) : kind === "web" ? Promise.resolve({ web: true, name }) : null;
+      this.images.set(src, loaded ?? api.loadImage(this.cwd, src).catch((e) => ({ problem: e.message, name })));
     }
     return this.images.get(src);
   }
 
-  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip or an "unavailable" note. */
+  /** A thumbnail for `src`, filled in when it has loaded: an image, a "click to load" chip, an "open in the browser"
+   *  chip (a web image) or an "unavailable" note. */
   thumb(src, alt = "") {
     const slot = h("span", { class: "thumb-slot" });
     const show = (r) => {
@@ -697,6 +698,11 @@ class SessionView {
             .catch((e) => ({ problem: e.message, name: r.name }))
             .then(show);
         };
+        slot.replaceChildren(chip);
+      } else if (r.web) {
+        // the user's click opens it in the browser, which shows the address first; the window itself never loads it
+        const chip = h("button", { class: "img-chip", title: `${src}\nAn image on the web: the app does not load it. Click to open it in your browser.` }, `🖼 Open ${r.name} in the browser`);
+        chip.onclick = () => this.openLink(src);
         slot.replaceChildren(chip);
       } else slot.replaceChildren(h("span", { class: "img-chip off", title: r.problem ?? "" }, `🖼 ${r.name} unavailable`));
     };
