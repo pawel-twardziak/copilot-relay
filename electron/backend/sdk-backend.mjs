@@ -11,6 +11,7 @@
 // commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
+// A truncate leaves the session open (4.3): the window cuts its view in place.
 // A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
 // it in the same run creates it again with the same id (recreate), once Copilot has said it stores nothing of it.
 // Questions from the agent (4.4, design 5.1, sdk-questions.mjs): the SDK's user-input handler, a card for main, the
@@ -139,6 +140,9 @@ class SdkSession extends EventEmitter {
   #translator = createTranslator();
   #turns;
   #busy = false;
+  // the sub-agents that run (agentId): live `subagent.started`, until its `subagent.completed` or `subagent.failed`.
+  // A root `session.idle` comes only when nothing runs in the background (design 3.5): it clears one that lost its end
+  #agents = new Set();
   #held = []; // before start(), and while an open replays: { event }, { notice } or { question: reqId }, in order
   #holding = true;
   #started = null;
@@ -389,6 +393,7 @@ class SdkSession extends EventEmitter {
     const { updates, signals } = this.#translator.push(event);
     if (!shown) for (const u of updates) this.#emit("update", u);
     this.#track(event);
+    this.#trackAgents(event);
     // Every live event goes to the turn rules: they read tool.execution_start for `busy` too (section 3.5), which
     // the translator gives no `turn` signal; the rules ignore what they do not read, and every sub-agent event
     this.#turns.event(event);
@@ -1183,11 +1188,13 @@ class SdkSession extends EventEmitter {
   }
   /**
    * Cuts this session's history at `target` (design 7): where history-cut.mjs says on the stored events, by
-   * `history.truncate`. The handle then closes, so that the window's reload replays the cut history (until task 4.3):
-   * { removedUserMessages, reopen: true }. Refused while a turn runs, before the history is read and again before the
-   * cut (a prompt, the keeper's ping or a cancel may start during the read). A target that is not found, or a history
-   * that cannot be read whole, throws with the session still open; a truncate that fails closes it too (the history
-   * may be cut or not: the reload shows what is stored).
+   * `history.truncate`. The session stays open (task 4.3): the runtime cuts the live session too, and the next turn
+   * no longer knows the turns it removed [run]. Resolves { removedUserMessages, plan }: `plan`, the to-do rows the
+   * runtime has after the cut as the window shows them (planUpdate's entries), null when nothing was cut or they could
+   * not be read. Refused while a turn runs, before the history is read and again before the cut (a prompt, the
+   * keeper's ping or a cancel may start during the read). A target that is not found, or a history that cannot be read
+   * whole, throws with the session still open and its history as it was; a `history.truncate` that fails closes the
+   * handle and throws (the history may be cut or not: the window's reload shows what is stored).
    */
   async truncate(target) {
     this.#refuseCut();
@@ -1201,20 +1208,43 @@ class SdkSession extends EventEmitter {
       throw e;
     }
     this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
+    // no event id: the cut is the end of the history, nothing to remove
+    if (!cut.eventId) return { removedUserMessages: cut.removedUserMessages, plan: null };
     try {
-      // no event id: the cut is the end of the history, nothing to remove
-      if (cut.eventId) {
-        const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
-        // logged, not shown (design 7): the history is cut
-        if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
-      }
+      const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
+      // logged, not shown (design 7): the history is cut
+      if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
     } catch (e) {
       this.#lostIf(e);
-      throw e;
-    } finally {
       await this.close();
+      throw e;
     }
-    return { removedUserMessages: cut.removedUserMessages, reopen: true };
+    return { removedUserMessages: cut.removedUserMessages, plan: await this.#planAfterCut() };
+  }
+
+  /** The to-do rows after a cut, as the window shows them (planUpdate's entries), and from now on the last list shown:
+   *  a reload would show them after its replay (#readState), and the window shows them in place of the plans the cut
+   *  removed. null when the call fails or does not answer within configReadMs, or the handle ended meanwhile. */
+  async #planAfterCut() {
+    const session = this.#session;
+    let rows = null;
+    const read = Promise.resolve()
+      .then(() => session.rpc.plan.readSqlTodos())
+      .then(
+        (v) => {
+          if (Array.isArray(v?.rows)) rows = v.rows;
+        },
+        (e) => {
+          if (this.#gone) return;
+          this.#lostIf(e);
+          console.warn(`[sdk] plan.readSqlTodos after a cut: ${e?.message ?? e}`);
+        },
+      );
+    await atMost(read, this.#shared.configReadMs);
+    if (!rows || this.#gone) return null;
+    const { entries } = planUpdate(rows);
+    this.#planShown = JSON.stringify(entries);
+    return entries;
   }
 
   /** A cut is refused on a closed handle, and while a prompt is in flight, Copilot runs a turn the app did not start
@@ -1222,6 +1252,18 @@ class SdkSession extends EventEmitter {
   #refuseCut() {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (this.#turns.inFlight || this.#busy || this.#gate) throw new Error("Wait until Copilot finishes this turn.");
+    // the session stays open after a cut (task 4.3): a sub-agent started in a cut turn would go on, and its events and
+    // its result would come back to a view and a model that no longer know its task. `busy` does not see it: the turn
+    // rules ignore every sub-agent event, and a background task's turn ends while it runs
+    if (this.#agents.size) throw new Error("Wait until Copilot's sub-agents have finished.");
+  }
+
+  /** The running sub-agents (#agents), from the live events; a `checkpoint: true` record is not news (#track). */
+  #trackAgents(event) {
+    if (!event || event.checkpoint === true) return;
+    if (event.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
+    else if ((event.type === "subagent.completed" || event.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
+    else if (event.type === "session.idle" && !event.agentId) this.#agents.clear();
   }
 
   /**

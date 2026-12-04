@@ -57,6 +57,10 @@ let win = null;
 let scheduler = null;
 const open = new Map(); // sessionId -> { handle, cwd, relay, configOptions (the handle's), chain, parentSessionId?, reported?, adopted?, replaying? }
 const pendingRequests = new PendingRequests(); // delegated-session requests waiting for the user's answer
+// requests whose Approve is starting the child (delegation:answer): requestId -> { parentSessionId, cut }. A cut in
+// place that removes such a card marks it (followCut): a start that then fails ends the request instead of opening
+// it again, since no card is left to answer it and the model no longer knows it asked
+const answering = new Map();
 // reopen cards shown and not answered yet (requestId -> the reopen:request payload): the broker asks again only when
 // the sender registers anew, so after a window reload main shows them again (see sessions:open)
 const reopenCards = new Map();
@@ -708,7 +712,7 @@ handle("sessions:new", async (cwd, own = "", command = "") => {
 // registered the session in `open` yet
 const opening = new Map();
 const deleting = new Set();
-const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
+const historyBusy = new Set(); // a truncate runs: ACP closes the session and rewrites its files, the SDK cuts it open
 
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
@@ -1343,8 +1347,18 @@ handle("delegation:answer", async (requestId, approved, own, command, fields) =>
   const reloadsBefore = windowReloads;
   const parent = open.get(req.parentSessionId);
   const card = answerFields(fields, { parentCwd: parent?.cwd, parentTier: parent ? sessionTier(req.parentSessionId) : "default" });
-  const result = await createChild(req, String(own ?? ""), typeof command === "string" ? command : undefined, card);
+  const starting = { parentSessionId: req.parentSessionId, cut: false };
+  answering.set(req.requestId, starting);
+  let result;
+  try {
+    result = await createChild(req, String(own ?? ""), typeof command === "string" ? command : undefined, card);
+  } finally {
+    answering.delete(req.requestId);
+  }
   if (!result.retry) return result;
+  // a cut in place took the card away during the start (followCut): nobody can answer again, and the parent's model
+  // no longer knows it asked, so the request ends without a word to it
+  if (starting.cut) return { ...result, retry: false };
   // the start failed: the request is open again, for Approve or Reject
   if (windowReloads === reloadsBefore) {
     pendingRequests.add(req);
@@ -1616,33 +1630,72 @@ handle("sessions:fork", async (sessionId, target) => {
   return res;
 });
 
-// cut the history in place; the session is closed first and the renderer reopens it via sessions:open
-handle("sessions:truncate", async (sessionId, target) => {
+// cut the history. ACP: the session is closed first and the renderer reopens it via sessions:open. SDK: the open
+// session cuts its own history and stays open, and the renderer cuts its view in place (`inPlace`, task 4.3); a
+// refusal or a failure before the cut leaves it open and untouched ({ refused }, as sessions:delete answers), so the
+// window keeps its view. `requests`: the delegation requests whose cards are in the part of the view the cut removes;
+// a cut in place drops them (ACP's close drops every request of the session)
+handle("sessions:truncate", async (sessionId, target, opts) => {
   target = cutTarget(target);
-  await refuseWhilePrompting(sessionId);
-  return historyOp(sessionId, async () => {
-    const entry = open.get(sessionId);
-    if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
-    // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
-    if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
-    await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
-    await closeAndWait(sessionId);
-    const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
-    pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
-  });
+  const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];
+  try {
+    await refuseWhilePrompting(sessionId);
+    return await historyOp(sessionId, async () => {
+      const entry = open.get(sessionId);
+      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);
+      // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
+      if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
+      await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
+      await closeAndWait(sessionId);
+      const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
+      pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
+      return { removedUserMessages };
+    });
+  } catch (err) {
+    // an SDK handle that is still open did not cut (a cut call that failed closes it: truncateOpen)
+    const e = open.get(sessionId);
+    if (e?.handle.capabilities?.nativeHistory && !e.handle.exited) return { refused: friendly(err) };
+    throw err;
+  }
 });
 
-/** The SDK's truncate (design 7): the open session cuts its own history and closes itself (`reopen`: the renderer
- *  reloads it via sessions:open); main then cleans up as for any close. A handle still open threw before it cut. */
-async function truncateOpen(sessionId, entry, target) {
+/** The SDK's truncate (design 7, task 4.3): the open session cuts its own history and stays open; main's state of
+ *  its turns follows the cut (followCut) and the renderer cuts its view in place (`inPlace`). A cut call that failed
+ *  closed the handle (the history may be cut or not): main cleans up as for any close, and the renderer reloads the
+ *  view via sessions:open, which shows what is stored. A handle still open threw before it cut. */
+async function truncateOpen(sessionId, entry, target, requests = []) {
   try {
-    const { removedUserMessages } = await entry.handle.truncate(target);
+    const { removedUserMessages, plan = null } = await entry.handle.truncate(target);
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
+    const inPlace = open.get(sessionId) === entry && !entry.handle.exited;
+    const dropped = inPlace ? followCut(sessionId, entry, requests) : [];
+    return { removedUserMessages, inPlace, plan, dropped };
   } finally {
     if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
   }
+}
+
+/** What main keeps of an open session's turns after a cut that left it open, as a reopen would start it: the meter
+ *  reads the cut history from the file again (forget drops the last turn's live figures), the keeper's minimum
+ *  context waits for the next turn's figures, the keeper's pause ends until the next turn (it was planned on the cache
+ *  of the history before the cut), and the reply fallback's chain is over (its reply may be gone with the cut). The
+ *  delegation requests of the cut turns are dropped, as a reload dropped them: the model no longer knows it asked, and
+ *  an approval would tell it the outcome of a request it forgot. Reopen and link cards stay: the broker holds those
+ *  requests and asks them again at every registration, so they came back after a reload too. */
+function followCut(sessionId, entry, requests = []) {
+  entry.contextUsed = undefined;
+  entry.chain.start();
+  usage.forget(sessionId);
+  usage.refresh(sessionId);
+  keeper.activity(sessionId);
+  // a request whose Approve is still starting the child: its card goes too, so a failed start must not open it again
+  for (const id of requests) {
+    const starting = answering.get(id);
+    if (starting?.parentSessionId === sessionId) starting.cut = true;
+  }
+  // the ids really dropped: the window takes only those cards away (historyOp re-plans the keeper: an open card kept it
+  // from acting)
+  return pendingRequests.dropIds(sessionId, requests);
 }
 
 /** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than

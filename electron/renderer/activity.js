@@ -37,6 +37,7 @@ function createActivity() {
   const byAgent = new Map(); // agentId -> groupId
   const messageOf = new Map(); // groupId -> messageId of the message lastText is built from
   let seq = 0; // bumped on every update a subagent owns: group.seq tells which group was updated last
+  let made = 0; // groups made so far: a group's id is never given twice, also after `forget`
 
   function setStatus(group, status, changes) {
     if (group.status === status) return;
@@ -83,7 +84,7 @@ function createActivity() {
 
   function addGroup(fields, changes, replacesTool = null) {
     const group = {
-      id: `g${groups.size + 1}`,
+      id: `g${++made}`,
       title: fields.title,
       prompt: fields.prompt,
       mode: fields.mode ?? null,
@@ -183,6 +184,20 @@ function createActivity() {
     },
     group(groupId) {
       return groups.get(groupId) ?? null;
+    },
+    /** Groups and tool calls that left the view (a cut of the history): `groups` by id, with the groups merged into
+     *  them and the tools that went to them, and `tools` by toolCallId (the work group's). They no longer count as
+     *  running, and a task's result no longer merges into them. */
+    forget({ groups: groupIds = [], tools: toolIds = [] } = {}) {
+      const gone = new Set(groupIds);
+      for (const g of groups.values()) if (g.mergedInto && gone.has(g.mergedInto)) gone.add(g.id);
+      for (const id of gone) {
+        groups.delete(id);
+        messageOf.delete(id);
+      }
+      for (const [agentId, groupId] of byAgent) if (gone.has(groupId)) byAgent.delete(agentId);
+      for (const [id, dest] of tools) if (gone.has(dest.groupId)) tools.delete(id);
+      for (const id of toolIds) tools.delete(id);
     },
   };
 }
