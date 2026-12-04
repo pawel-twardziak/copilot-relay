@@ -582,7 +582,10 @@ test("queue.clear drops the queued prompts", async (t) => {
 
 // ---- mode "immediate": the steering lane (task 4.7) --------------------------------------------------------------
 
-// a turn with a tool round, then a model call: the call after the tool takes what waits in the steering lane
+// a turn with a tool round, then a model call: the call after the tool takes what waits in the steering lane.
+// Measured (fixture steering-immediate): where the message is taken and its delivery. The double's guesses, asserted
+// here as the double's behaviour, not the runtime's: the clientTurnId echo on a steering message (the probe sent none),
+// where its steps play, and that queue.clear() empties the lane (backlog 2026-12-04-sdk-native-queue-deferred.md, A1).
 const TOOL_TURN = [{ u: call }, { wait: 400 }, { u: done }, { u: text("m1", "after the tool") }, { end: "end_turn" }];
 
 test("immediate during a turn with a tool round: injected at the next model call as delivery steering; its steps play inside that turn; one idle", async (t) => {
@@ -612,6 +615,23 @@ test("immediate during a turn with a tool round: injected at the next model call
   assert.equal(readHistory(rt.home, session.sessionId).filter((e) => e.type === "user.message" && e.data.delivery === "steering").length, 1, "stored as the runtime stores it");
 });
 
+test("two immediate messages during one tool round: the next model call takes both, in the order sent; their steps play in that order", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, [{ u: text("m2", "one") }], [{ u: text("m3", "two") }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first" });
+  await rec.waitFor(isType("tool.execution_start"), from);
+  const one = await session.send({ prompt: "steer one", mode: "immediate" });
+  const two = await session.send({ prompt: "steer two", mode: "immediate" });
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, ["steer one", "steer two"]);
+  await rec.waitFor(isType("session.idle"), from);
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.delivery]), [[first, "idle"], [one, "steering"], [two, "steering"]]);
+  const answers = rec.events.slice(from).filter((e) => e.type === "assistant.message" && e.data.content).map((e) => e.data.content);
+  assert.deepEqual(answers, ["after the tool", "one", "two"]);
+  assert.equal(rec.events.slice(from).filter(isType("assistant.idle")).length, 1, "one turn");
+});
+
 test("immediate in a turn without a model call after it (text only): runs as a queued prompt of its own after the turn, ahead of the queue", async (t) => {
   const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1"), QUICK("q2")] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
@@ -628,6 +648,7 @@ test("immediate in a turn without a model call after it (text only): runs as a q
 });
 
 test("queue.clear empties the steering lane: a message still waiting there never comes", async (t) => {
+  // the double's guess (the types say "all pending queued items"; no run had a steering message waiting): A1
   const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, QUICK("q1")] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
   await session.send({ prompt: "first" });

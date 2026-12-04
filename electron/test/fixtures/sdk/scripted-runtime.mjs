@@ -74,7 +74,9 @@
 // send's own steps play next, inside that turn, before the rest of the running prompt's steps (an { end } among them
 // ends the turn). A turn that makes no more model call (text only, fixture queue) leaves it in the lane: at the turn's
 // end it runs as a queued prompt of its own (delivery "queued"), ahead of the queue. queue.clear() empties the lane too
-// (a guess: the types say "all pending queued items", no run had a steering message waiting).
+// (a guess: the types say "all pending queued items", no run had a steering message waiting). Also guesses: the
+// clientTurnId echoed in a steering user.message (the probe sent its steering message without one), and that its steps
+// play right after the step whose model call took it (the probe's model answered both in one reply).
 //
 // Copilot's history file: every stored (not ephemeral) event goes to $COPILOT_HOME/session-state/<id>/events.jsonl
 // with its id, as the runtime writes it, and getEvents(), readPersistedEvents and the file hold the same ids. The
@@ -609,11 +611,16 @@ function createPlayer(s, steps, text) {
     }),
   };
   s.players.add(player);
-  // what is left to play: a steering message's steps go in right after the step whose model call took it (steerIn)
+  // what is left to play: a steering message's steps go in right after the step whose model call took it (steerIn),
+  // several in the order they were sent (each after the ones injected before it at the same step)
   const list = [...steps];
   let at = -1;
+  let cursor = { at: -1, next: 0 }; // where the next injection at step `at` goes
   player.inject = (more) => {
-    if (Array.isArray(more) && more.length) list.splice(at + 1, 0, ...more);
+    if (!Array.isArray(more) || !more.length) return;
+    if (cursor.at !== at) cursor = { at, next: at + 1 };
+    list.splice(cursor.next, 0, ...more);
+    cursor.next += more.length;
   };
   const owns = () => s.turn?.owner === player;
   /** The turn this player's content belongs to: its own, a new one when none runs, else the next after the one that
