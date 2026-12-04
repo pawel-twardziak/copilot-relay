@@ -180,15 +180,19 @@ async function rawCall(port, method, params = {}) {
   return answer;
 }
 
-test("prints its port line, refuses a wrong token, and writes the argv and env files", async (t) => {
+test("prints its port line, refuses a wrong token, and writes the argv, env and pid files", async (t) => {
   const argvFile = path.join(tmp, `argv-${++dirs}.jsonl`);
   const envFile = path.join(tmp, `env-${dirs}.jsonl`);
-  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
+  const pidDir = path.join(tmp, `pids-${dirs}`); // made by the runtime
+  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, SCRIPTED_PID_DIR: pidDir, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
   await assert.rejects(rt.connect("wrong"), /Invalid connection token/);
   const client = await rt.connect();
   assert.equal((await client.ping("hi")).protocolVersion, 4);
   assert.deepEqual(readFileSync(argvFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [["--tag", ...HEADLESS]]);
   assert.deepEqual(readFileSync(envFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [{ COPILOT_RELAY_MANAGED: "1" }]);
+  // as the scripted agent's: <pid>.json with the process's pid and folder, for the UI-check driver on Windows
+  assert.deepEqual(readdirSync(pidDir), [`${rt.proc.pid}.json`]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(pidDir, `${rt.proc.pid}.json`), "utf8")), { pid: rt.proc.pid, cwd: process.cwd() });
 });
 
 test("a protocol version the SDK does not speak fails the start in the real SDK's words", async (t) => {

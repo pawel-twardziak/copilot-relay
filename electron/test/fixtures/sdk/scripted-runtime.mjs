@@ -13,8 +13,9 @@
 // It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header; the scenarios
 // are in ../scenarios/) unchanged: SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or
 // (text, n) => steps), and the options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`, `early`,
-// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_SESSION_ID and COPILOT_HOME mean
-// what they mean there. The n-th send() of a session plays prompts[n]. Options of its own:
+// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_PID_DIR, SCRIPTED_SESSION_ID and
+// COPILOT_HOME mean what they mean there (the cwd of the pid file is the runtime's own: the app starts it in the home
+// folder, not in a session's). The n-th send() of a session plays prompts[n]. Options of its own:
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
 //   sendDelay: ms        holds every send() back that long; a queue.clear() or abort() meanwhile fails it with
 //                        "Plugin admission was canceled", as the runtime does (design 3.5, [run])
@@ -112,6 +113,12 @@ const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentToo
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
+// and the same pid file: the UI-check driver on Windows finds the runtimes of its launch by it (it cannot read another
+// process's environment)
+if (process.env.SCRIPTED_PID_DIR) {
+  mkdirSync(process.env.SCRIPTED_PID_DIR, { recursive: true });
+  writeFileSync(path.join(process.env.SCRIPTED_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+}
 const logRead = (message) => {
   if (process.env.SCRIPTED_LOG_FILE) appendFileSync(process.env.SCRIPTED_LOG_FILE, JSON.stringify({ pid: process.pid, message }) + "\n");
 };
