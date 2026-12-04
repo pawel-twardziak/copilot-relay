@@ -169,6 +169,6 @@ test("the window loads no web image: the CSP allows data: images only, and a web
   const load = app.slice(app.indexOf("  loadImage(src) {"), app.indexOf("  /** Thumbnails for the images a prompt mentions"));
   assert.match(load, /const kind = UiState\.imageSource\(src\);/);
   assert.match(load, /kind === "inline" \? Promise\.resolve\(\{ dataUrl: src, name \}\) : kind === "web" \? Promise\.resolve\(\{ web: true, name \}\)/);
-  assert.match(load, /\} else if \(r\.web\) \{[\s\S]*?chip\.onclick = \(\) => this\.openLink\(src\);/);
+  assert.match(load, /\} else if \(r\.web\) \{[\s\S]*?chip\.onclick = \(\) => this\.openLink\(src\.trim\(\)\);/);
   assert.ok(!/https/.test(load.replace(/\/\/[^\n]*|\/\*\*[\s\S]*?\*\//g, "")), "no https rule of its own");
 });
