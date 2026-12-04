@@ -132,12 +132,12 @@ sketch in section 4 of the master plan.
 |---|---|---|
 | `listSessions()` | `{ sessions: [{ sessionId, cwd, title, updatedAt }], complete }` | main adds `lastActivityAt` as today |
 | `createSession(params)` | a handle | |
-| `openSession(params)` | a handle | |
+| `openSession(params)` | a handle | a session this backend closed (or saw end) before its first turn, in this run, is created again with the same id once Copilot says it stores nothing of it; any other id is resumed (section 4.6) |
 | `fork(sessionId, target, { cwd, name, command })` | `{ sessionId, cwd, name, prefill }` | `target` is `{ ordinal, text, where }` (section 7); `name` is the title main shows; `command` is the session's own command, as main resolves it to open the session (section 4.1) |
 | `countFrom(sessionId, target, { command })` | `{ removedUserMessages, removedEvents }` | read-only; `command` as for `fork` |
-| `delete(sessionId, { command })` | `{ leftover, store }` or `{ stuck }` | today's result shape; main closes an open handle first; `command` as for `fork` |
+| `delete(sessionId, { command })` | `{ leftover, store }` or `{ stuck }` | today's result shape; main closes an open handle first; `command` as for `fork`; a deleted session is not created again by a later open |
 | `needsLogin(error)` | boolean | |
-| `stopAll()` | promise | awaited at quit |
+| `stopAll()` | promise | awaited at quit; a session before its first turn is closed and deleted first, within the close's bound (section 4.6) |
 
 `params` is `{ cwd, sessionId?, command, tier, promptText, name?, relay: { name, url, headers } | null }`.
 
@@ -165,8 +165,9 @@ sketch in section 4 of the master plan.
 | `rename(name)` | the name as set | |
 | `compact(instructions)` | `{ success, text? }` | for the keeper |
 | `truncate(target)` | `{ removedUserMessages, reopen }` | section 7 |
-| `close()` | promise | prompts in flight reject, as they do today when the session's process is killed |
+| `close()` | promise | prompts in flight reject, as they do today when the session's process is killed; a session before its first turn is deleted after the disconnect (section 4.6); never rejects |
 | `exited` | boolean | |
+| `hadTurn` | boolean | SDK handle only: the session had a turn as far as the handle knows (section 4.6); main deletes a delegated child it discards only when this is `false` |
 
 `capabilities` is a getter, because two of its fields follow the session's state:
 
@@ -544,6 +545,7 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   instructions: { directories: [promptDir] }                       // section 4.5
   inference: { contextTier }                                       // the session's stored tier, section 4.5
   name                                                             // create only, for a delegated child
+  sessionId                                                        // the create again of section 4.6 only
   ```
 
   No `model` is passed: a new session runs on the account's default, as an ACP session does today (section 6
@@ -559,7 +561,10 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   handle emits a `notice` ("This session is also open in another Copilot. Changes made there are not shown here.")
   and the open goes on **[owner]**: today nothing prevents it either, and a session held through ACP is not even
   reported **[run]**. The check only warns, so it may not hold an open up: it is given 5 s, and a check that
-  fails or does not answer is skipped without the notice. Then `client.resumeSession(id, options)`.
+  fails or does not answer is skipped without the notice. Then `client.resumeSession(id, options)`. A session
+  this backend closed (or saw end) before its first turn, in this run, has nothing Copilot could resume: its open
+  is a create with the same id instead, after Copilot has said that it stores nothing of it (section 4.6). Any
+  other id is resumed, and a resume Copilot refuses fails as before.
 - **Live events during an open** are held and handed out after `start()` has resolved (in a later task of the
   event loop, so main has ended its replay state and sent `session:replayed` first), in order. One that the
   replay already showed (the same event id) is not shown again; its signals still run. A resume and the read of
@@ -677,7 +682,8 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     { directories: [newDir] } })`, removes the old folder and answers `{ applied: true }` **[run]**: no reopen. A
     new folder, not the same one rewritten, because whether the runtime reads a folder again is not known.
 - **Command.** A session with another Copilot command lives on another runtime. A command change answers `{ reopen:
-  true }`; the renderer's existing reopen resumes the session on the other runtime.
+  true }`; the renderer's existing reopen resumes the session on the other runtime. A session before its first
+  turn is deleted by the reopen's close and created again on the other runtime with the same id (section 4.6).
 - **Context tier.**
   - **At create and at resume** the session's stored tier is passed as `inference: { contextTier }`. At create it
     sets the tier at once, also for a session without a model (`session.start` and `model.getCurrent()` then
@@ -689,8 +695,9 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     tier, requireAvailable: true })`; `{ configOptions }` when applied, `{ refused }` with the message otherwise.
     A tier-only change works both ways and keeps the reasoning effort **[run]**. `switchTo` needs a `modelId`
     **[run]**: while the session's model is not known yet (a new session before its first turn, section 6) the
-    answer is `{ reopen: true }`, and the reopen applies the tier through the resume option. `capabilities
-    .liveContextTier` is false for that time.
+    answer is `{ reopen: true }`, and the reopen applies the tier through the create option: such a session has
+    nothing stored, so the reopen creates it again with the same id and the new tier (section 4.6). `capabilities
+    .liveContextTier` is false for that time. A live change of the tier through `options.update` is task 4.2.
   - **Every `switchTo` of the backend names everything the app wants**: the model, the tier, and for an effort
     or a tier change the effort.
     - A switch that names only the model drops the tier to the default, with `contextTier: null` in its event
@@ -732,7 +739,70 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 
 ### 4.6 Close, exit, quit (task 3.16)
 
-- `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released.
+- `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released. A session before its
+  first turn is deleted between the disconnect and the release (below).
+- **A session before its first turn** (owner's decision of 2026-12-04). Copilot (CLI 1.0.119) stores a session
+  from its first turn on. Before it the session is not listed, also while it is open; `resumeSession` fails with
+  "Failed to load session events: Session not found: <id>"; `readPersistedEvents` fails with "Persisted event
+  journal is unavailable for session <id>" (the same words for a deleted session and for an id Copilot never had
+  **[run]**); and its folder `session-state/<id>` stays after the disconnect until a delete **[run]**. A name at
+  create makes Copilot store it at its disconnect (listed after it, not before; the resume works; its persisted
+  events answer from then on, not while it is open) **[run]**; a later `name.set` does not **[run]**. Such a
+  session would be left behind by every close, and its window could not be opened again.
+  - **What counts as stored** (the handle's rule): a session opened by a resume or created with a name; a new one
+    from its first root `user.message` on (also of a turn the app did not start; a sub-agent's does not count),
+    or from a `send()` the runtime answered, or while a `send()` is still under way (the runtime may take it while
+    the handle ends). Everything else is *turnless*. Whether a command (`/compact`, a skill), a model switch or a
+    `session.error` without a `user.message` stores a session was not run (backlog).
+  - **Maybe stored:** a `send()` that went out and was not answered (Stop gave up on it after its wait, or it
+    failed, a lost connection included) may have reached the runtime, which then stores the session although the
+    handle never hears of it. Such a session is not turnless: its close does not delete it, neither its close nor
+    an end of its runtime remembers it, and its next open is a resume. When Copilot did not store it after all, that
+    resume fails as for any id Copilot does not have (the behaviour of live-smoke A1, for this rare case).
+  - **Its close deletes it**: after the disconnect, `client.deleteSession(id)` on the handle's own lease, within
+    the close's wait (`closeWaitMs`); a delete that fails or does not answer is logged, never thrown; then the lease
+    is released. Copilot removes the folder with it **[run]**.
+  - **Its open creates it again.** The backend remembers, for this run only, every id it closed turnless (or saw
+    end turnless: a runtime exit or a shutdown of type error, which delete nothing; the folder that stays is no
+    obstacle **[run]**), with what the handle carried. An open of such an id is `client.createSession({ ...options,
+    sessionId })` on the lease of the command the open passes, with the open's options (tier, prompt, relay) and
+    no `name` (a name at create would make Copilot store it). A create with a given id works for a deleted id, over
+    a kept folder and for an id that is open on the same client **[run]**. It waits for the close's delete first,
+    within the start timeout: a delete that lands after the create would remove the new session. Then it asks
+    Copilot whether it stores the session after all (a message the runtime took although the handle never heard
+    of it): `client.rpc.sessions.readPersistedEvents({ sessionId, max: 1 })` on the open's lease, within the same
+    bound. An answer means stored: the id is forgotten and the session is resumed as any other. A failure with
+    exactly the measured words for that id ("Persisted event journal is unavailable for session <id>") means
+    nothing stored: the create goes on. Any other failure (other words, a lost connection, no answer) fails the
+    open with "Copilot did not say whether it has kept this session, so it was not opened: <reason>", creates
+    nothing and keeps the id remembered. Its `start()` replays nothing and sets again what the handle carried: the
+    selects the app set and Copilot applied (mode, model, effort, agent, permissions), in the order of their last
+    change, through `setConfigOption`; then the name through `name.set`. A select Copilot refuses then is a
+    `notice`. The window keeps its id and its view; main's stores, keyed by the id, need no change. The new handle
+    is turnless again, so its close deletes it again. A create that fails leaves the id remembered for the next
+    open; `delete()` forgets it.
+  - **Only ids the backend closed itself, and only when Copilot has nothing of them.** A create with the id of a
+    stored session replaces its history (its stored events after it were `session.start`, `session.shutdown`,
+    `session.resume`, the name kept) **[run]**, so an id that is not remembered is always resumed, a remembered one
+    is created again only after the check above, and a resume Copilot refuses stays a failure: a turnless session
+    of an earlier run (one whose delete did not land) cannot be opened.
+  - **A delegated child discarded before its task.** main's `createChild` names a child at its create, so Copilot
+    stores it. A child it discards before the task prompt (the card's agent or model refused, the relay not
+    registered in time, a setup error) normally has had no turn, so main deletes it after closing it, folder
+    included (owner's decision of 2026-12-04): `closeEntry(id)`, then `backend.delete(id, { command })` on the
+    child's own command's runtime, only for the entry `createChild` made (a restart during the registration wait
+    opened the session again under the same id as a resume, which is closed but never deleted, nor is a session
+    still opening),
+    within 10 s; a failure or no answer is logged, never thrown. Only when the handle's `hadTurn` is `false`, read
+    after the close: the user may have typed into the child's view during the relay registration wait, and that
+    work stays. `hadTurn` (SDK handle only) is the facts of the stored rule without the name at the create: a root
+    `user.message`, a `send()` answered, under way or not answered (maybe stored), a resume. ACP's handle has no
+    such field, so an ACP child is never deleted here (kept, as before). Main's own rows of the child stay, as at
+    any close.
+  - Main keeps its own stores at a turnless close (tier, prompt, command, records): the reopen reads them, and
+    none of them shows a session by itself (the sidebar lists Copilot's sessions and the open views). A turnless
+    session that is closed and not opened again leaves its rows until main's own clean-up (backlog).
+  - The broker's own sessions (`src/sdk-agent.mjs`) keep the old behaviour: they do not use this backend.
 - A disconnect during a turn ends the turn at once, although the runtime stays up: `assistant.turn_end` and
   `session.shutdown` are stored within milliseconds, the text streamed so far is not stored (as after a Stop) and
   no `abort` is **[run]**. So `close()` needs no `abort()` first, and a session closed during a turn reopens
@@ -745,7 +815,11 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   **[types]**; the backend disconnects the session and releases its lease.
 - A session whose runtime ended while its create or resume was still in flight is not handed out: the call
   fails with the end's text.
-- Quit: `stopAll()` as today.
+- Quit: `stopAll()`. A turnless handle is closed, and so deleted, as by `close()`; every other handle is dropped
+  without a disconnect (prompts in flight reject, prompt folders go). The runtimes stop when those closes, and the
+  closes main started just before (its `killAll()` closes its handles first), have ended, or after `closeWaitMs`.
+  Main stops its own runtimes after the backend's `stopAll()`, and `will-quit` waits for both. A turnless session
+  whose delete did not land before the stop keeps its folder, and the next run cannot open it (backlog).
 
 ---
 
@@ -931,8 +1005,11 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
 - **The stored events come from the SDK**, not from a second reader of the file:
   `client.rpc.sessions.readPersistedEvents({ sessionId })`, paged by its `cursor` while `hasMore`. It answers
   with the events of `events.jsonl` in the file's order and with the file's ids, the two bookkeeping types
-  included, and it works for a session that is connected and for one that is not **[run]**. `fork`, `countFrom`
-  and `truncate` read the list this way. The list is complete only when every page says `cursorStatus: "ok"` and
+  included, and it works for a session that is connected and for one that is not **[run]**, once Copilot has
+  stored the session: before its first turn the call fails ("Persisted event journal is unavailable for session
+  <id>" **[run]**, also after a delete and for an id Copilot never had, section 4.6), and so do `fork`,
+  `countFrom` and `truncate` of such a session, which has no
+  message to cut at. `fork`, `countFrom` and `truncate` read the list this way. The list is complete only when every page says `cursorStatus: "ok"` and
   the last one `hasMore: false` (an expired cursor answers an empty last page **[types]**); anything else is
   refused, because a cut on a short list finds "nothing to remove" and a fork would then copy everything. As
   `history.mjs` does, the cut also refuses a list that does not start with `session.start` and a cut at its first
@@ -980,7 +1057,9 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
   at that moment was not measured.) Then `client.deleteSession(id)` on
   the lease of the session's own command (section 4.1), without waiting for a process. Copilot removes the folder
   and every row of `session-store.db` **[run]**, so `forgetInStore`, `purgeDeleted`, `closeAndWait` and
-  `lingering` are not used on this path. The app's own stores are cleaned as today.
+  `lingering` are not used on this path. The app's own stores are cleaned as today. A session before its first
+  turn was already deleted by the close (section 4.6): Copilot refuses the second delete, which counts as done
+  for a session it does not list, and the backend forgets the id, so a later open does not create it again.
 - **Busy sessions:** fork and truncate are refused while a prompt is in flight, as today (`refuseWhilePrompting`),
   and while the handle is `busy` with a turn the app did not start (section 3.5). Delete is not refused; it
   cancels. The handle's `truncate` checks again after it has read the history, just before the cut (a prompt, the
@@ -989,7 +1068,9 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
 
 Files the app still reads (never writes) after the cut-over: `events.jsonl` for `usage.mjs`, `last-activity.mjs`,
 `messageTimes`, `countUserMessages`, content search and the reply fallback's tool lists;
-`workspace.yaml` for `sessionCreatedAt`. All are still written by the runtime **[run]**.
+`workspace.yaml` for `sessionCreatedAt`. All are still written by the runtime **[run]**, the events from the
+session's first turn on (section 4.6; the double then writes the events so far). What the real runtime's folder
+holds before the first turn was not looked at (backlog).
 
 ---
 

@@ -26,7 +26,8 @@
 //   a handler that throws answers user-not-available.
 // What it does not have: the other runtime connections (stdio, in-process), tools, hooks, canvases, sendAndWait,
 // workflows, lifecycle events (onLifecycle registers nothing: no run saw one for a lost runtime), a session id made
-// by the SDK (the runtime picks it: scripted-<folder>), capabilities (always {}).
+// by the SDK (the runtime picks it: scripted-<folder>; a create's own `sessionId` goes to the runtime, which takes it,
+// as the real SDK passes it on), capabilities (always {}).
 import { readFileSync } from "node:fs";
 import net from "node:net";
 import { createInterface } from "node:readline";

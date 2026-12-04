@@ -1198,6 +1198,24 @@ async function setConfigFollowing(sessionId, entry, configId, value) {
   return updated;
 }
 
+const DISCARD_DELETE_WAIT_MS = 10_000;
+
+/** The delete of a delegated child that createChild discards before its task prompt (design 4.6), on the child's own
+ *  command's runtime as sessions:delete does (ACP's backend ignores the command). Bounded: a delete that fails or
+ *  does not answer is logged, never thrown. Main's own rows of the child stay, as at any close. */
+async function deleteDiscarded(sessionId) {
+  const deleting = Promise.resolve()
+    .then(() => backend.delete(sessionId, { command: commandFor(sessionId) }))
+    .then(
+      () => true,
+      (e) => {
+        console.warn(`[delegation] could not delete the discarded session ${sessionId}: ${e?.message ?? e}`);
+        return true;
+      },
+    );
+  if (!(await settledOrAfter(deleting, DISCARD_DELETE_WAIT_MS))) console.warn(`[delegation] the delete of the discarded session ${sessionId} did not answer within ${DISCARD_DELETE_WAIT_MS / 1000} s`);
+}
+
 /** Create the approved child and link it to its parent. Never throws; resolves to what the card is told:
  *  { outcome: "created" } or { outcome: "failed", text, retry }. With `retry` the child's Copilot never started, the
  *  parent has been told nothing and the request stays open; every other failure ends as an outcome for the parent.
@@ -1218,7 +1236,20 @@ async function createChild(req, own = "", command = undefined, fields) {
   let announced = false; // the renderer knows this child and has to be told when it goes away
   const discard = async () => {
     if (!child) return;
-    await closeEntry(child.sessionId).catch(() => {});
+    const { handle } = child.entry;
+    // only the entry createChild made: a restart during the registration wait (a new tier or command) closed it and
+    // opened the session again under the same id, as a resume the user may already work in; that one is closed but
+    // never deleted, nor is a session still opening
+    const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);
+    const closed = await closeEntry(child.sessionId).then(
+      () => true,
+      () => false,
+    );
+    // a child without a turn (it never got its task) is deleted, folder included (owner's decision of 2026-12-04,
+    // design 4.6): named at its create, Copilot would keep it as an empty session it lists. One the user typed into
+    // meanwhile keeps that work. Only the SDK handle says (hadTurn, read after the close: a send it cut off counts);
+    // an ACP child, whose handle has no such field, is kept as before
+    if (own && closed && handle.hadTurn === false) await deleteDiscarded(child.sessionId);
     if (announced) send("delegation:closed", { sessionId: child.sessionId });
     // its link was made on registration: a child that never came to be must not stay in the tree (best effort)
     await brokerPost("/api/links/forget", { keys: [`cli:${child.sessionId}`] }).then(refreshLinks, (e) => console.warn(`[links] forget: ${e.message}`));
@@ -2273,21 +2304,25 @@ function notification(options) {
 // The Copilot CLI of the quota query: quitting waits for it to be gone. Every killAll() adds its stopAll() to the
 // pending one (a second call finds nothing left to stop and would settle at once), and runtimeStopPending stays set
 // until the combined promise settles (the runtime's size() is already 0 while the stop is still running).
+// The runtimes stop after the backend's own stop: the close of an SDK session that had no turn deletes it on its
+// runtime first, bounded by the backend (design 4.6).
 let runtimeStopping = Promise.resolve();
 let runtimeStopPending = false;
 function killAll() {
   runtimeStopPending = true;
-  const stopping = (runtimeStopping = Promise.all([runtimeStopping, runtime.stopAll()]).catch(() => {}));
-  stopping.then(() => {
-    if (runtimeStopping === stopping) runtimeStopPending = false;
-  });
   for (const [sessionId, { handle, relay }] of open) {
     relay?.stop();
     stopHandle(handle);
     keeper.closed(sessionId);
   }
   open.clear();
-  backend.stopAll();
+  const backendStopped = Promise.resolve()
+    .then(() => backend.stopAll())
+    .catch(() => {});
+  const stopping = (runtimeStopping = Promise.all([runtimeStopping, backendStopped.then(() => runtime.stopAll())]).catch(() => {}));
+  stopping.then(() => {
+    if (runtimeStopping === stopping) runtimeStopPending = false;
+  });
 }
 
 // The log file (see main-log.mjs): the console's lines and the window's warnings and errors, for an app without a

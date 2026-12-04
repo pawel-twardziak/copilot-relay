@@ -203,8 +203,75 @@ test("a session is created with scripted- and the folder's name; its start reach
   assert.equal(session.sessionId, `scripted-${path.basename(cwd)}`);
   assert.deepEqual(rec.types(), ["session.start"]);
   assert.equal(rec.events[0].data.context.cwd, cwd);
-  assert.deepEqual(readHistory(rt.home, session.sessionId).map((e) => e.type), ["session.start", "session.tool_baseline"]);
   assert.deepEqual((await session.getEvents()).map((e) => e.type), ["session.start"]);
+  // stored from the first turn on, with what came before it (see the test of a session before its first turn)
+  await session.send({ prompt: "first" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(readHistory(rt.home, session.sessionId).slice(0, 3).map((e) => e.type), ["session.start", "session.tool_baseline", "user.message"]);
+});
+
+test("a session before its first turn is not stored: not listed, no resume, no persisted events, its folder kept until a delete; a turn or a name at the create stores it", async (t) => {
+  const rt = await startRuntime(t);
+  const client = await rt.connect();
+  const listed = async () => (await client.rpc.sessions.list({})).sessions.map((s) => s.sessionId);
+  const folder = (id) => path.join(rt.home, "session-state", id);
+  const { session } = await newSession(client, freshDir());
+  const id = session.sessionId;
+  await session.rpc.name.set({ name: "renamed" }); // a later name does not store it [run]
+  assert.deepEqual(await listed(), [], "not listed while open");
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: id }), /Request sessions\.readPersistedEvents failed with message: Persisted event journal is unavailable for session /);
+  await session.disconnect();
+  assert.deepEqual(await listed(), [], "not listed after the disconnect");
+  assert.equal(existsSync(folder(id)), true, "the folder stays");
+  assert.equal(existsSync(historyFile(rt.home, id)), false, "no history file");
+  await assert.rejects(client.resumeSession(id, { workingDirectory: freshDir() }), new RegExp(`^Error: Request session\\.resume failed with message: Failed to load session events: Session not found: ${id}$`));
+  await assert.rejects(client.rpc.sessions.fork({ sessionId: id }), /Persisted event journal is unavailable/);
+  await client.deleteSession(id);
+  assert.equal(existsSync(folder(id)), false, "a delete removes it");
+  // the same words for a deleted session and an id the runtime never had [run] (the backend's recreate reads them)
+  const noJournal = (sid) => new RegExp(`^Error: Request sessions\\.readPersistedEvents failed with message: Persisted event journal is unavailable for session ${sid}$`);
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: id, max: 1 }), noJournal(id));
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: "never-was", max: 1 }), noJournal("never-was"));
+
+  // a turn stores it
+  const turned = await newSession(client, freshDir());
+  await turned.session.send({ prompt: "x" });
+  await turned.rec.waitFor(isType("session.idle"));
+  assert.deepEqual(await listed(), [turned.session.sessionId], "listed from its first turn on, also while open");
+  assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: turned.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer");
+  // a name at the create stores it at its disconnect, not before [run]
+  const named = await newSession(client, freshDir(), { name: "Named" });
+  assert.equal((await listed()).includes(named.session.sessionId), false, "not listed while open");
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 }), noJournal(named.session.sessionId), "no events while open [run]");
+  await named.session.disconnect();
+  assert.equal((await listed()).includes(named.session.sessionId), true, "listed after the disconnect");
+  assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer after the disconnect [run]");
+  const again = await client.resumeSession(named.session.sessionId, { workingDirectory: freshDir() });
+  assert.deepEqual((await again.getEvents()).map((e) => e.type), ["session.start", "session.shutdown", "session.resume"], "as the real runtime's [run]");
+});
+
+test("a create with a sessionId takes it: a free id, one whose folder stayed, one that is open, a stored one (replaced, its name kept)", async (t) => {
+  const rt = await startRuntime(t);
+  const client = await rt.connect();
+  const cwd = freshDir();
+  const id = "00000000-0000-4000-8000-000000000001";
+  const free = await newSession(client, cwd, { sessionId: id });
+  assert.equal(free.session.sessionId, id);
+  assert.equal(free.rec.events[0].data.sessionId, id);
+  // over the same id while it is open, and once more after its disconnect (the folder stayed): not refused [run]
+  const over = await newSession(client, cwd, { sessionId: id });
+  assert.equal(over.session.sessionId, id);
+  await over.session.disconnect();
+  const kept = await newSession(client, cwd, { sessionId: id });
+  assert.deepEqual(kept.rec.types(), ["session.start"], "a new session");
+  // over a stored session: a new one, which keeps the name ([run] with a name given at the create; here by name.set)
+  await kept.session.rpc.name.set({ name: "Kept" });
+  await kept.session.send({ prompt: "x" });
+  await kept.rec.waitFor(isType("session.idle"));
+  await kept.session.disconnect();
+  const replaced = await newSession(client, cwd, { sessionId: id });
+  assert.deepEqual((await replaced.session.getEvents()).map((e) => e.type), ["session.start"], "the old history is gone");
+  assert.deepEqual(await replaced.session.rpc.name.get(), { name: "Kept" });
 });
 
 test("a prompt: user.message with send()'s id and clientTurnId, system.message, the turn, idle; the steps after end play as a turn of their own", async (t) => {
@@ -572,7 +639,12 @@ test("config options: the model list, model switches as the runtime reports them
     ["subagent.deselected", {}, undefined],
     ["subagent.selected", { agentName: "open", agentDisplayName: "OPEN" }, undefined],
   ]);
-  // the history file has them with the ids the client saw (the reply fallback reads the agent's tools there)
+  // the history file has them with the ids the client saw (the reply fallback reads the agent's tools there), once
+  // the first turn has stored the session with what came before it
+  assert.equal(existsSync(historyFile(home, session.sessionId)), false, "nothing stored before the first turn");
+  const turn = rec.events.length;
+  await session.send({ prompt: "store it" });
+  await rec.waitFor(isType("session.idle"), turn);
   const file = readHistory(home, session.sessionId);
   assert.deepEqual(file.filter((e) => e.type.startsWith("subagent.")).map((e) => e.id), rec.events.filter((e) => e.type.startsWith("subagent.")).map((e) => e.id));
 
@@ -944,7 +1016,9 @@ test("a resume that fails forgets its session: the events of a later session of 
   const home = freshDir("home");
   const cwd = freshDir();
   const a = await startRuntime(t, { home });
-  const { session } = await newSession(await a.connect(), cwd);
+  const { session, rec } = await newSession(await a.connect(), cwd);
+  await session.send({ prompt: "x" }); // stored: a session without a turn has nothing to resume
+  await rec.waitFor(isType("session.idle"));
   await a.stop();
   const b = await startRuntime(t, { home, scenario: scenarioFile({ prompts: [], load: { delay: 150, error: "no luck" } }) });
   const client = await b.connect();

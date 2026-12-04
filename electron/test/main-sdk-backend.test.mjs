@@ -148,3 +148,34 @@ test("a slash command a person types in the relay page waits for the end of the 
   // marked interrupted and send its "continue" for nothing (message-queue.js canDeliverMidTurn reads head.command)
   assert.match(appJs, /const command = human && SlashCommands\.isCommandPrompt\(String\(m\.prompt \?\? ""\)\);\n[^\n]*\n    this\.enqueue\(\{ kind: "relay", [^\n]*, command \}\);/);
 });
+
+test("quitting: the handles are closed first, the runtimes stop after the backend's stop (a session without a turn is deleted on its runtime first)", () => {
+  const kill = body("function killAll(");
+  const order = ["stopHandle(handle)", "open.clear()", "backend.stopAll()", "runtime.stopAll()"].map((s) => kill.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  assert.match(kill, /\(runtimeStopping = Promise\.all\(\[runtimeStopping, backendStopped\.then\(\(\) => runtime\.stopAll\(\)\)\]\)\.catch\(\(\) => \{\}\)\)/, "the runtimes' stop waits for the backend's, and will-quit for both");
+  assert.match(kill, /const backendStopped = Promise\.resolve\(\)\n\s+\.then\(\(\) => backend\.stopAll\(\)\)\n\s+\.catch\(\(\) => \{\}\);/, "a backend stop that throws or rejects still stops the runtimes");
+  assert.equal((kill.match(/runtime\.stopAll\(\)/g) ?? []).length, 1);
+});
+
+test("a delegated child discarded before its task prompt is deleted once its handle is closed, only without a turn, bounded and logged (design 4.6)", () => {
+  const create = body("async function createChild(");
+  const from = create.indexOf("const discard = async () => {");
+  const discard = create.slice(from, create.indexOf("\n  };", from));
+  const order = ["const { handle } = child.entry;", "const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);", "closeEntry(child.sessionId)", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  // only a child without a turn (the user may have typed into it meanwhile), read from the SDK handle after the close;
+  // never while its ACP process lingers, and never on ACP (its handle has no hadTurn: undefined is not false)
+  // and only the entry createChild made, read before the close: a restart during the registration wait reopened
+  // the session under the same id (a resume the user may work in), and that one is never deleted
+  assert.match(discard, /\n\s+if \(own && closed && handle\.hadTurn === false\) await deleteDiscarded\(child\.sessionId\);/);
+  assert.doesNotMatch(discard, /closeEntry\(child\.sessionId, \{ wait: true \}\)/, "no wait: ACP never deletes, the SDK close ignores it");
+  assert.equal((discard.match(/deleteDiscarded\(/g) ?? []).length, 1);
+  // every discard goes through it: the card's choice refused, the relay not registered in time, a setup error
+  assert.equal((create.match(/await discard\(\);/g) ?? []).length, 3);
+  const del = body("async function deleteDiscarded(");
+  assert.match(del, /backend\.delete\(sessionId, \{ command: commandFor\(sessionId\) \}\)/, "on the child's own command's runtime");
+  assert.match(del, /await settledOrAfter\(deleting, DISCARD_DELETE_WAIT_MS\)/, "bounded");
+  assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
+  assert.doesNotMatch(del, /\bthrow\b/);
+});

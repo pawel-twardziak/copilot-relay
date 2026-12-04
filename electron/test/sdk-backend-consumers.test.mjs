@@ -106,6 +106,9 @@ test("the reply fallback reads the agent's relay tools from events.jsonl as the 
   const read = () => readEvents(sessionDir(handle.sessionId));
   const agentOf = () => handle.configOptions.find((o) => o.id === "agent")?.currentValue;
   assert.deepEqual(relayToolsFor({ agent: agentOf(), readEvents: read }), BOTH, "the default agent");
+  // Copilot writes events.jsonl from the session's first turn on (design 4.6): an agent set before it is not in the
+  // file until then (backlog 2026-12-04-sdk-turnless-deferred.md A1); here the session has had its turn
+  await handle.prompt(text("hello"));
 
   // main's setConfigFollowing: the set, then agentSetAt for fallback:note's wait
   await handle.setConfigOption("agent", "limited");
