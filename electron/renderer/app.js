@@ -2356,8 +2356,10 @@ class SessionView {
         ),
       ),
     );
-    // "Reject with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
-    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices.
+    // "Deny with feedback" (task 4.6): the choices give way to a line for the reason, which Copilot's model reads
+    // with the rejection. Enter sends it (a blank line is a plain reject), Escape goes back to the choices. Every
+    // label uses the reject option's own name, so the card says one word for the one decision.
+    const why = ToolCalls.rejectWithFeedback(options, "");
     const askWhy = () => {
       const choices = [...opts.children]; // the buttons, for Back
       const input = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "Why? Copilot reads this. Enter sends, Esc goes back", "aria-label": "Why the tool call is rejected" });
@@ -2386,10 +2388,10 @@ class SessionView {
           back();
         }
       });
-      opts.replaceChildren(input, h("button", { onclick: send }, "Reject"), h("button", { onclick: back }, "Back"));
+      opts.replaceChildren(input, h("button", { onclick: send }, why.name), h("button", { onclick: back }, "Back"));
       input.focus();
     };
-    const whyBtn = ToolCalls.rejectWithFeedback(options, "") ? h("button", { class: "perm-why", onclick: askWhy }, "Reject with feedback…") : null;
+    const whyBtn = why ? h("button", { class: "perm-why", onclick: askWhy }, `${why.name} with feedback…`) : null;
     if (whyBtn) opts.append(whyBtn);
     card.append(opts);
     decoratePres(card);

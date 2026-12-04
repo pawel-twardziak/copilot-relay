@@ -32,9 +32,10 @@ function keepCardAtTurnEnd({ agentId, stopped }) {
 function rejectWithFeedback(options, text) {
   const reject = (Array.isArray(options) ? options : []).find((o) => o?.kind === "reject_once");
   if (!reject) return null;
+  const name = reject.name ?? "Reject"; // the card's own word for it ("Deny" on an SDK card): one word on one card
   const feedback = typeof text === "string" ? text.trim() : "";
-  if (!feedback) return { optionId: reject.optionId, feedback: null, label: reject.name ?? "Reject" };
-  return { optionId: reject.optionId, feedback, label: `Rejected with feedback: ${feedback}` };
+  if (!feedback) return { optionId: reject.optionId, feedback: null, label: name, name };
+  return { optionId: reject.optionId, feedback, label: `${name} with feedback: ${feedback}`, name };
 }
 
 const ToolCalls = { merge, agentOf, keepCardAtTurnEnd, rejectWithFeedback };

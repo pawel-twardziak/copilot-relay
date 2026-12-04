@@ -906,14 +906,16 @@ false`) **[run]**.
 "Optional feedback explaining the rejection" (`PermissionDecisionReject`, rpc.d.ts); the runtime's
 `permission.completed` then says `{ kind: "denied-interactively-by-user", feedback? }` **[types]**.
 
-- The card: after the backend's options, a "Reject with feedback…" button, shown when the card has an option of kind
+- The card: after the backend's options, a "Deny with feedback…" button, shown when the card has an option of kind
   `reject_once` (`ToolCalls.rejectWithFeedback` in `renderer/tool-calls.js`). It turns the row of choices into a
-  one-line text field (at most 1000 characters) with Reject and Back: Enter sends, Escape goes back to the choices
+  one-line text field (at most 1000 characters) with Deny and Back: Enter sends, Escape goes back to the choices
   (the button gets the focus again). The other choices are unchanged; the answered card says
-  "→ Rejected with feedback: <text>", or the reject option's own name for a blank text.
+  "→ Deny with feedback: <text>", or "→ Deny" for a blank text. Every label takes the reject option's own name
+  ("Deny" on an SDK card), so the card says one word for the one decision.
 - The answer: the window sends the reject option with the text as a fourth argument of `permission:answer`; main
   hands it to `answerPermission(reqId, optionId, feedback)` as it came. `resultFor` puts it on the reject only,
-  trimmed: a blank or missing text, or one that is not a string, is a plain `{ kind: "reject" }`. Every other answer
+  trimmed and cut at `FEEDBACK_MAX` (1000) code points, as many as the field takes: a blank or missing text, or one
+  that is not a string, is a plain `{ kind: "reject" }`. Every other answer
   carries none: an approval, a dismissal (`null`), main's keeper refusal and its relay approval (main passes no
   text on those).
 - The card's payload stays `{ reqId, toolCall, options }`: no new field. The window offers the choice on every card

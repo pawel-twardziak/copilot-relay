@@ -34,7 +34,8 @@ an approval or a dismissal; the backend, main, the preload or the card dropping 
 only settled answers, or not saving; the renderer helper not trimming, offering the choice without a reject option
 or for any reject kind; Escape not going back; the keeper refusal sending a text).
 
-Not reviewed yet when this file was written; the review adds its findings here.
+Reviewed (Opus 5.5, high, 2026-12-04): nothing to fix before the merge; its findings are below ("Review").
+Fixed after it: the card's wording (B1) and a cap on the text's length (review 2).
 
 ## A. Worth doing first
 
@@ -44,21 +45,31 @@ Not reviewed yet when this file was written; the review adds its findings here.
      rpc.d.ts `PermissionDecisionReject`) and that the completion says `denied-interactively-by-user { feedback }`
      (session-events.d.ts). No run showed the tool's failure text the model gets, whether it contains the feedback
      (for a plan the runtime writes "Plan not approved. User feedback: ...", fixture `plan-mode`, line 96), whether
-     the turn goes on after a reject (the completion type also has `forceReject`, "Whether to force-reject the
-     current agent turn", which a client cannot send), or whether the runtime stores the text in `events.jsonl`.
+     the turn goes on after a reject, or whether the runtime stores the text in `events.jsonl`. The completion type
+     also has `forceReject` ("Whether to force-reject the current agent turn"), and a client CAN send it: the
+     request's `result` is the whole `PermissionDecision` union (rpc.d.ts ~5571), which includes
+     `PermissionDecisionDeniedInteractivelyByUser { feedback?, forceReject? }` (~26721); the runtime already accepts
+     an older kind from a client (design section 5). `{ kind: "reject", feedback }` stays the right call: it is the
+     type marked as the reject's request variant (corrected after the review, which found the earlier sentence
+     wrong).
      A free run cannot show it: the request comes only from a model's tool call.
    - Proposal: a step in the opt-in paid turn test (live-smoke A2): a shell request rejected with the feedback
      "Do not run it; reply with exactly FEEDBACK-SEEN-<n>." and the check that the reply has the token; record the
      run as a fixture (`permission-reject-feedback.jsonl`) with the `tool.execution_complete` of the rejected call,
-     then give the double the measured words (D2).
+     then give the double the measured words (D2). The same run may also try `denied-interactively-by-user` with
+     `forceReject: true` on a second request and record whether the turn ends.
 
 2. **UI check to add after 3.31 lands** (3.31 owns `scripts/ui-check/*`; nothing was changed there).
    - What it does, on the double: a scenario whose prompt asks for a permission (the existing permission scenarios
      will do, e.g. the panel scenario's second prompt or `permission-wait-scenario.mjs`). On the card: the
-     "Reject with feedback…" button is there and not `.primary` (the driver's `answerPermission` still clicks the
-     first primary button); a click turns the row into the field, which has the focus, with Reject and Back; Escape
+     "Deny with feedback…" button is there and not `.primary` (the driver's `answerPermission` still clicks the
+     first primary button); a click turns the row into the field, which has the focus, with Deny and Back; Escape
      brings the three choices and the button back, focused; a second click, the text "Use the test folder instead",
-     Enter: the card is `.done` with "→ Rejected with feedback: Use the test folder instead", the turn ends.
+     Enter: the card is `.done` with "→ Deny with feedback: Use the test folder instead", the turn ends.
+   - The five things the review's seeded faults showed no test guards (all in the live page): Enter and a click on
+     Deny together send once (the `sent` guard); Enter while an IME is composing sends nothing; the field gets the
+     focus; Back gives it to the button again; a text like `<img src=x onerror=…> & <b>` is shown as text in the
+     answered line (no element made, no script run: the line is built with `h()`, never `innerHTML`).
    - The double receives the text: `answers.at(-1)` of `<COPILOT_HOME>/session-state/<id>/scripted-runtime.json` is
      `{ requestId, result: { kind: "reject", feedback: "Use the test folder instead" }, settled: true }`.
    - A second card answered with an empty field and Enter: "→ Deny", the answer `{ kind: "reject" }`.
@@ -66,9 +77,11 @@ Not reviewed yet when this file was written; the review adds its findings here.
 
 ## B. Window and wording
 
-1. **"Reject with feedback…" next to "Deny".** The task and the SDK say reject, the card's own option (task 3.11)
-   says "Deny": two words for one thing on one card. Kept the task's wording. Proposal: the owner picks one, e.g.
-   "Deny with feedback…" (and "→ Denied: <text>"), or "Reject" for both.
+1. **Done after the review: one word on the card.** The button was "Reject with feedback…", the field's send button
+   "Reject", next to the option "Deny": the review found the card read as two decisions. Every label now takes the
+   reject option's own name: "Deny with feedback…", the field's "Deny", "→ Deny with feedback: <text>" (helper
+   `rejectWithFeedback` gives `name`; main's text test pins it). The owner may still prefer another word for the
+   option itself (`OPTIONS[REJECT_ONCE]` in `sdk-permissions.mjs`); the card follows it.
 2. **Not seen in a window.** The Electron app was not launched on this branch and no UI check ran (A2): the button's
    place in the row, the field in the narrow layout and the drawer, the focus moves, the placeholder ("Why? Copilot
    reads this. Enter sends, Esc goes back"), the answered card's line, a long text in it, the dark theme.
@@ -79,7 +92,13 @@ Not reviewed yet when this file was written; the review adds its findings here.
 
 1. **Back drops the text.** Opening the field again starts empty.
 2. **A failed answer still closes the card**, and an answer that came too late (the request was settled meanwhile:
-   `answerPermission` false) is not told: the same as the other choices today.
+   `answerPermission` false) is not told: the same as the other choices today. Found by the review, same cause: when
+   the card is dismissed (turn end, Stop, session closed) while the answer is still on its way, the answer's line
+   ("→ Deny with feedback: …") overwrites "→ turn ended", though the answer may have come back `false`; a dismissal
+   while the user is typing drops the text without a word, and the focus falls to `<body>`. Proposal: `send()`
+   checks `card.classList.contains("done")` after the await and leaves the dismissal's line; the answer's line says
+   "(too late)" when `answerPermission` answered false; a dismissal with an open field keeps the typed text in the
+   line ("→ turn ended; not sent: <text>").
 3. **The sent text is live only.** Permission cards are not replayed, so a reopened session shows no card and not
    the text the user sent (as for every answered card). Whether Copilot keeps it in its own history is part of A1.
 4. **The broker's own sessions keep a plain reject.** Candidate: a text field on the page (`public/index.html`),
@@ -101,3 +120,22 @@ Not reviewed yet when this file was written; the review adds its findings here.
    the permission card's choices in `app.js` may conflict textually; keep both.
 4. **The live test** (`sdk-backend-live.test.mjs`) is not extended: the feedback needs a turn (A1).
 5. **Platforms:** the unit tests ran on Windows 11 ARM64 only; macOS and Linux were not run.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Verdict: nothing to fix before the merge. Verified by the review: the SDK types (`feedback` only on the reject among
+the kinds the app sends, no length limit, `session.js` passes the result through); the broker's `sdk-agent` and
+main's keeper refusal and relay approval send no text; ACP ignores a third argument; the card in a hidden Electron 45
+window driven with synthetic events (focus, Escape not reaching the composer's listener, IME, one answer for Enter
+plus a click, a blank Enter, a text with markup shown escaped, a dismissal with the field open, `maxlength`, no button
+without a reject option). Seeded faults: 14 of 19 caught; the 5 missed are in the live page (A2 lists them).
+
+Fixed after it (wording and a cap, no re-review: no other behaviour changed):
+- B1: one word on the card (above).
+- The text's length: main passed the fourth argument as it came, and only the field's `maxlength` limited it; a
+  renderer bug or a scripted call could put any size into the model's context. `resultFor` now cuts it at
+  `FEEDBACK_MAX` (1000) code points after the trim, never inside a pair, so the broker's `sdk-agent` gets the same
+  cap when it takes a text (C4). Test in `sdk-permissions.test.mjs`. Main still does not check the type: a non-string
+  is a plain reject in `resultFor` (tested by the review with 42, `{}` and `["x"]`).
+
+Open from it: A1's corrected sentence on `forceReject`; A2's five live-page checks; C2's dismissal and answer race.

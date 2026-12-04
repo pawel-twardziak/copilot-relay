@@ -53,9 +53,10 @@ test("reject with feedback: the card's reject option carries the text, trimmed; 
     { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" },
     { optionId: "reject_once", name: "Deny", kind: "reject_once" },
   ];
-  assert.deepEqual(TC.rejectWithFeedback(options, "  Use a dry run first. "), { optionId: "reject_once", feedback: "Use a dry run first.", label: "Rejected with feedback: Use a dry run first." });
+  // the card's own word for the reject in every label (review of 4.6: "Deny" and "Reject" on one card read as two)
+  assert.deepEqual(TC.rejectWithFeedback(options, "  Use a dry run first. "), { optionId: "reject_once", feedback: "Use a dry run first.", label: "Deny with feedback: Use a dry run first.", name: "Deny" });
   for (const blank of ["", "  	 ", undefined, null, 7]) {
-    assert.deepEqual(TC.rejectWithFeedback(options, blank), { optionId: "reject_once", feedback: null, label: "Deny" }, String(blank));
+    assert.deepEqual(TC.rejectWithFeedback(options, blank), { optionId: "reject_once", feedback: null, label: "Deny", name: "Deny" }, String(blank));
   }
   // the option's own id, whatever it is (an ACP card names its options itself)
   assert.equal(TC.rejectWithFeedback([{ optionId: "no", name: "No", kind: "reject_once" }], "x").optionId, "no");

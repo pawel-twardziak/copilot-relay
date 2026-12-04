@@ -195,7 +195,11 @@ test("reject with feedback (task 4.6): the window's text reaches the handle; mai
   assert.match(card, /const answer = ToolCalls\.rejectWithFeedback\(options, input\.value\);\n\s+await api\.answerPermission\(this\.sessionId, reqId, answer\.optionId, answer\.feedback\)/);
   assert.match(card, /if \(e\.key === "Enter"\) \{\n\s+e\.preventDefault\(\);\n\s+send\(\);\n\s+\} else if \(e\.key === "Escape"\) \{\n\s+e\.preventDefault\(\);\n\s+e\.stopPropagation\(\);\n\s+back\(\);/);
   assert.match(card, /const back = \(\) => \{\n\s+opts\.replaceChildren\(\.\.\.choices\);/);
-  assert.match(card, /const whyBtn = ToolCalls\.rejectWithFeedback\(options, ""\) \? h\("button", \{ class: "perm-why", onclick: askWhy \}, "Reject with feedback…"\) : null;/);
+  // one word on the card: the button, the field's send button and the answered line take the reject option's name
+  assert.match(card, /const why = ToolCalls\.rejectWithFeedback\(options, ""\);/);
+  assert.match(card, /const whyBtn = why \? h\("button", \{ class: "perm-why", onclick: askWhy \}, `\$\{why\.name\} with feedback…`\) : null;/);
+  assert.match(card, /h\("button", \{ onclick: send \}, why\.name\)/);
+  assert.doesNotMatch(card, /"Reject with feedback…"|\{ onclick: send \}, "Reject"\)/);
   // the other choices answer as before: their option, no text
   assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
 });
