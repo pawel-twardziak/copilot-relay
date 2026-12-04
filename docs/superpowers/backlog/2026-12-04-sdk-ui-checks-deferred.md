@@ -90,6 +90,7 @@ Windows 11 ARM64 (10.0.28000), Electron 45.2.1, Node 24.23.0, the same machine a
 | SDK double, after the merge of `c0e51e0` and the re-review's fixes (2026-12-04) | 143 | 141 `ok`, 2 `FAIL` (`copilot-env-managed`, `child-command-inherited`: their files removed after the launch, fixed in 1d3c133) | 535 s |
 | SDK double, the same with 1d3c133 (2026-12-04) | 143 | 142 `ok`, 1 `FAIL` (`panel-collapse [all]`: two animation frames did not come within 20 s; 3 of 3 `ok` alone right after) | 852 s, under load from other work |
 | SDK double, after the merge of `55b1849` (2b598e4) and a495e65 (2026-12-04) | 143 | 143 `ok`, 0 `FAIL`, 0 `known`, exit 0 | 523 s |
+| `feat/sdk-backend` after the merges of 4.5 (45455bb) and this branch (2f22e97) (2026-12-04) | 143 | 142 `ok`, 1 `FAIL` (`forced-scroll [all]`: "timed out waiting for the session to be idle"; 3 of 3 `ok` alone right after) | 1179 s, under load from two other agents' work |
 
 Check by check the double is about as fast as ACP (within 10 %). No `electron.exe`, scripted runtime or broker of a
 run was left, nor a `ui-check-*` folder in `%TEMP%`.
@@ -165,6 +166,12 @@ Unit tests: `node --test --test-timeout=120000 electron/test/*.test.mjs`: 2144 t
    event reaches the dropped handle (it is ended). Harmless, but not measured on the real SDK for long sessions.
 
 ## D. Tests and housekeeping
+
+- **Flakes under load (coordinator, 2026-12-04).** One check fails now and then in a full run while other work loads the
+  machine, and passes alone: `panel-collapse [all]` (two animation frames did not come within 20 s) and
+  `forced-scroll [all]` ("timed out waiting for the session to be idle"), each once, each 3 of 3 `ok` alone right
+  after. Proposal: let `run.mjs` run a failed check once more alone at the end of a full run and print both results
+  (a flake then reads as such), and look at the two waits if either fails on a quiet machine.
 
 1. **Not run**: Linux (xvfb); the packaged app (it ignores `COPILOT_RELAY_SDK_MODULE`, so the checks cannot run
    it); a real runtime (no Copilot runs, the checks use the double). On Linux nothing of this branch ran:
