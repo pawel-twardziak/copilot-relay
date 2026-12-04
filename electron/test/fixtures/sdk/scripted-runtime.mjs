@@ -28,6 +28,22 @@
 //                        lists each name (kind "builtin"), and commands.invoke answers the result as given (any kind
 //                        of rpc.d.ts SlashCommandInvocationResult); a function gets the input and may throw (the call
 //                        fails with its message). They win over the double's own answers (compact, usage, the skills)
+//   mcp: { servers: [Server] }  the session's MCP servers: each server of the session options (connected, one tool),
+//                        then these (one with the same name replaces it). Server: { name, status = "connected", error?,
+//                        errorClassification?, source? (left out of the list answer and the summary when not given,
+//                        as the runtime leaves the options' own server's out; "user" in its events), displayName?,
+//                        tools = 1, reload?: { status, error? } (what a reload makes of it; default: it stays) }. As
+//                        the runtime ([run] CLI 1.0.119, design 3.7) the servers load at the session's first mcp.list()
+//                        or prompt, never at the create or the resume: per server status_changed pending, then its
+//                        status (configSource; error and errorClassification when failed), then tools_loaded when
+//                        connected. Every prompt's user.message has a session.mcp_servers_loaded (the summaries) before
+//                        it (fixtures). mcp.list answers { servers } (the summaries: no tool counts) after the load;
+//                        mcp.reload sends pending for every server, then each one's status as above, and answers {}.
+//                        mcp.listConfigured answers { servers: [{ name, enabled: true, source?, displayName?, live }] }
+//                        without a load or an event: `live` { status: "not_configured" } before the load, then the
+//                        server's status (toolsLoaded, error). Without the option the runtime has no MCP servers:
+//                        mcp.list and mcp.listConfigured answer none, mcp.reload {}, and no MCP event is sent (a
+//                        { relay } step still calls the options' relay)
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -49,6 +65,9 @@
 //   { relay: "prompt" }  the relay tool the prompt names, the real way (fixture mcp): an MCP tool of the server
 //                        "relay" of the session options, its permission request, the call after an approval, its
 //                        completion, then the tool's text as the agent's message
+//   { mcp: change }      an MCP server's status changes ({ name, status = "connected", error?, tools? }; the load
+//                        runs first when it has not): the state mcp.list answers from is set, and status_changed (and
+//                        tools_loaded when it is connected) is sent
 //   { ask: question }    the model asks the user ({ question, choices?, allowFreeform?, toolCallId?, requestId?,
 //                        wait? }; design 5.1):
 //                        the root tool ask_user starts, user_input.requested (ephemeral), then the request
@@ -132,6 +151,7 @@ const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
 const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false } = scenario;
+const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` in the header)
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
@@ -309,6 +329,7 @@ function hold(record, events, conn, options) {
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
     catalog: Boolean(catalogReady), // the session's model catalog is resolved (see the header)
+    mcp: null, // the MCP servers once loaded (loadMcp): name -> Server of the `mcp` option
   };
   live.set(s.id, s);
   store.put(record, events, s.cache);
@@ -542,6 +563,11 @@ function startPrompt(s, job) {
     applySwitch(s, { modelId: startupModel, contextTier: s.record.model.contextTier ?? null, reasoningEffort: s.record.model.reasoningEffort ?? null });
     emit(s, { type: "session.model_change", data: { previousModel: null, newModel: startupModel, source: "startup", contextTier: s.record.model.contextTier ?? null } });
   }
+  // the MCP servers load at the first prompt, and every prompt's user.message has their summary before it (`mcp`)
+  if (mcpOption) {
+    loadMcp(s);
+    emit(s, { type: "session.mcp_servers_loaded", data: { servers: [...s.mcp.values()].map(mcpSummary) }, ephemeral: true });
+  }
   // the messages of a turn name the prompt that began it; a prompt sent "immediate" joins the chain of the prompt
   // before it (fixtures queue 221 and 252, interrupt-queued 87)
   s.origin = job.mode === "immediate" ? (s.origin ?? job.messageId) : job.messageId;
@@ -635,6 +661,9 @@ function createPlayer(s, steps, text) {
       else if ("switch" in step) {
         emitAll(s, s.converter.flush());
         copilotSwitch(s, step.switch);
+      } else if ("mcp" in step) {
+        emitAll(s, s.converter.flush());
+        mcpChange(s, step.mcp);
       }
       else if ("error" in step) {
         await turn();
@@ -747,6 +776,55 @@ function createPlayer(s, steps, text) {
   }
 
   return player;
+}
+
+// ---- MCP servers (the `mcp` option; design 3.7) ------------------------------------------------------------------
+
+/** A server as mcp.list and session.mcp_servers_loaded name it ([run]: no tool count; no source for the options' own). */
+const mcpSummary = (server) => ({
+  name: server.name, status: server.status, ...(server.source ? { source: server.source } : {}), ...(server.displayName ? { displayName: server.displayName } : {}),
+  ...(server.status === "failed" && server.error ? { error: server.error } : {}),
+});
+
+/** A server's status_changed ([run]: pending names no source; a failure its error and its classification). */
+function mcpStatusEvent(server) {
+  const failed = server.status === "failed" && server.error;
+  const data = { serverName: server.name, status: server.status, ...(server.status !== "pending" ? { configSource: server.source ?? "user" } : {}), ...(failed ? { error: server.error, errorClassification: server.errorClassification ?? "unclassified" } : {}) };
+  return { type: "session.mcp_server_status_changed", data, ephemeral: true };
+}
+
+/** A server's status as it is now, and its tools when it is connected. */
+function sendMcpStatus(s, server) {
+  emit(s, mcpStatusEvent(server));
+  if (server.status === "connected") emit(s, { type: "session.mcp_server_tools_loaded", data: { serverName: server.name, toolCount: server.tools ?? 1 }, ephemeral: true });
+}
+
+/** The servers the session is configured with: the options' own, then the scenario's (see `mcp` in the header). */
+function mcpConfigured(s) {
+  const servers = new Map();
+  for (const name of Object.keys(s.mcpServers ?? {})) servers.set(name, { name, status: "connected", tools: 1 });
+  for (const server of mcpOption?.servers ?? []) servers.set(server.name, { status: "connected", tools: 1, ...server });
+  return servers;
+}
+
+/** The load of the session's MCP servers: once, at its first mcp.list() or prompt (see `mcp` in the header). */
+function loadMcp(s) {
+  if (!mcpOption || s.mcp) return;
+  s.mcp = mcpConfigured(s);
+  for (const server of s.mcp.values()) {
+    emit(s, { type: "session.mcp_server_status_changed", data: { serverName: server.name, status: "pending" }, ephemeral: true });
+    sendMcpStatus(s, server);
+  }
+}
+
+/** A { mcp } step: a server's status changes (see the steps in the header). */
+function mcpChange(s, change = {}) {
+  loadMcp(s);
+  s.mcp ??= new Map();
+  const server = s.mcp.get(change.name) ?? { name: change.name, tools: 1 };
+  Object.assign(server, { status: change.status ?? "connected", error: change.error ?? null }, change.tools != null ? { tools: change.tools } : {});
+  s.mcp.set(server.name, server);
+  sendMcpStatus(s, server);
 }
 
 /** What a { u } step changes besides its events: the state the runtime's calls answer from. */
@@ -1134,6 +1212,31 @@ const sessionCalls = {
     return { eventsRemoved };
   },
   "plan.readSqlTodos": (s) => ({ rows: s.record.todos }),
+  // the load's events go out before the answer, as the runtime's do ([run], see `mcp` in the header)
+  "mcp.list"(s) {
+    loadMcp(s);
+    return { servers: [...(s.mcp?.values() ?? [])].map(mcpSummary) };
+  },
+  // what is configured, without a load and without an event ([run]: `live.status` not_configured before the load)
+  "mcp.listConfigured"(s) {
+    if (!mcpOption) return { servers: [] };
+    const live = (server) => (s.mcp ? { status: server.status, toolsLoaded: server.status === "connected", ...(server.status === "failed" && server.error ? { error: server.error } : {}) } : { status: "not_configured" });
+    const servers = [...(s.mcp ?? mcpConfigured(s)).values()];
+    return { servers: servers.map((server) => ({ name: server.name, enabled: true, ...(server.source ? { source: server.source } : {}), ...(server.displayName ? { displayName: server.displayName } : {}), live: live(server) })) };
+  },
+  "mcp.reload"(s) {
+    if (!s.mcp) {
+      loadMcp(s);
+      return {};
+    }
+    const servers = [...s.mcp.values()];
+    for (const server of servers) emit(s, { type: "session.mcp_server_status_changed", data: { serverName: server.name, status: "pending" }, ephemeral: true });
+    for (const server of servers) {
+      if (server.reload) Object.assign(server, { status: server.reload.status ?? server.status, error: server.reload.error ?? null });
+      sendMcpStatus(s, server);
+    }
+    return {};
+  },
   "metadata.contextInfo": (s) => {
     // null until a usage figure exists, as on a resumed session before its first turn (design 3.6)
     if (!s.usage) return { contextInfo: null };

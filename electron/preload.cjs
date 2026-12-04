@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld("api", {
   // removes the whole session from disk (closes it first)
   deleteSession: (sessionId) => call("sessions:delete", sessionId),
   setConfig: (sessionId, configId, value) => call("sessions:setConfig", sessionId, configId, value),
+  // the session's MCP servers connect again (SDK sessions; refused during a turn): the list follows mcp_servers_update
+  mcpReload: (sessionId) => call("sessions:mcpReload", sessionId),
   // closes the session for a restart with the new context window; the caller reopens it
   setContextTier: (sessionId, value) => call("sessions:setContextTier", sessionId, value),
   // { own, defaultPart, childPart, isChild, command, settingsCommand }: the parts of the session's prompt, its own

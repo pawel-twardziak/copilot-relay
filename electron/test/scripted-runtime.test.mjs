@@ -1337,6 +1337,113 @@ test("a relay step calls the relay tool the real way: an MCP tool start, its per
   assert.equal(relay.calls.length, 1);
 });
 
+const isMcp = (e) => e.type.startsWith("session.mcp_");
+/** An MCP event as [type, server, status or tool count, its other data fields by name]. */
+const mcpBrief = (e) => {
+  const { serverName, status, toolCount, servers, ...rest } = e.data;
+  if (servers) return [e.type, servers];
+  return [e.type, serverName, status ?? toolCount, ...Object.keys(rest).sort().map((k) => `${k}=${rest[k]}`)];
+};
+
+test("the mcp option: the servers load at the first mcp.list(), never at the create, their events before its answer; a prompt's summary; a { mcp } step; reload", async (t) => {
+  const rt = await startRuntime(t, {
+    scenario: scenarioFile({
+      mcp: {
+        servers: [
+          { name: "github-mcp-server", source: "builtin", displayName: "GitHub MCP Server", tools: 6 },
+          { name: "files", status: "failed", error: "spawn files ENOENT", source: "workspace", reload: { status: "connected" } },
+        ],
+      },
+      prompts: [[{ mcp: { name: "relay", status: "failed", error: "connection refused" } }, { u: text("m1", "one") }, { end: "end_turn" }]],
+    }),
+  });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  await sleep(100);
+  assert.deepEqual(rec.events.filter(isMcp), [], "nothing at the create ([run])");
+  // what is configured, without a load: not_configured before it ([run])
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), {
+    servers: [
+      { name: "relay", enabled: true, live: { status: "not_configured" } },
+      { name: "github-mcp-server", enabled: true, source: "builtin", displayName: "GitHub MCP Server", live: { status: "not_configured" } },
+      { name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } },
+    ],
+  });
+  await sleep(50);
+  assert.deepEqual(rec.events.filter(isMcp), [], "listConfigured starts nothing");
+
+  let from = rec.events.length;
+  const list = await session.rpc.mcp.list();
+  const load = rec.events.slice(from).filter(isMcp);
+  assert.ok(load.every((e) => e.ephemeral === true));
+  assert.deepEqual(load.map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "relay", "connected", "configSource=user"],
+    ["session.mcp_server_tools_loaded", "relay", 1],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "files", "failed", "configSource=workspace", "error=spawn files ENOENT", "errorClassification=unclassified"],
+  ], "the load's events came before the answer");
+  const summaries = [
+    { name: "relay", status: "connected" },
+    { name: "github-mcp-server", status: "connected", source: "builtin", displayName: "GitHub MCP Server" },
+    { name: "files", status: "failed", source: "workspace", error: "spawn files ENOENT" },
+  ];
+  assert.deepEqual(list, { servers: summaries });
+  // after the load, each server's live status
+  assert.deepEqual((await session.rpc.mcp.listConfigured()).servers.map((x) => [x.name, x.live]), [
+    ["relay", { status: "connected", toolsLoaded: true }],
+    ["github-mcp-server", { status: "connected", toolsLoaded: true }],
+    ["files", { status: "failed", toolsLoaded: false, error: "spawn files ENOENT" }],
+  ]);
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: summaries });
+  await sleep(50);
+  assert.deepEqual(rec.events.slice(from).filter(isMcp), [], "loaded once");
+
+  // a prompt: the summary before its user.message; the step's change
+  from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const turn = rec.events.slice(from);
+  const at = turn.findIndex(isType("session.mcp_servers_loaded"));
+  assert.ok(at >= 0 && at < turn.findIndex(isType("user.message")), "the summary comes before the user message");
+  assert.deepEqual(turn[at].data, { servers: summaries });
+  assert.deepEqual(turn.filter(isMcp).slice(1).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+  ]);
+  assert.equal((await session.rpc.mcp.list()).servers[0].status, "failed");
+
+  // a reload: every server pending first, then each one's status; files is connected after it, the relay stays failed
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  assert.deepEqual(rec.events.slice(from).filter(isMcp).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "connected", "configSource=workspace"],
+    ["session.mcp_server_tools_loaded", "files", 1],
+  ]);
+  assert.deepEqual((await session.rpc.mcp.list()).servers.map((s) => [s.name, s.status]), [["relay", "failed"], ["github-mcp-server", "connected"], ["files", "connected"]]);
+  // every MCP event is ephemeral: none is stored
+  assert.ok(!readHistory(rt.home, session.sessionId).some(isMcp));
+});
+
+test("without the mcp option there are no MCP servers: mcp.list answers none, mcp.reload {}, a prompt sends no MCP event", async (t) => {
+  const rt = await startRuntime(t);
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(rec.events.filter(isMcp), []);
+});
+
 test("a checkpoint step stores the usage checkpoint, so the history file has it after the prompt's user message", async (t) => {
   const home = freshDir("home");
   const play = [{ checkpoint: { ttlMs: 9000, model: "claude-opus-5.5" } }, { end: "end_turn" }];

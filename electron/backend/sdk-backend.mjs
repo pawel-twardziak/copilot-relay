@@ -8,9 +8,10 @@
 // Built so far: create, open with the replay, prompt, cancel, permissions, close and exit, the list (tasks 3.7 to
 // 3.11, 3.16, 3.17), the config options and their sets (3.12, 3.13), the context tier (3.20, 4.2), the session prompt
 // (3.18), the name (3.14), the title and the to-do rows after a replay and on the `todos` signal (3.4, 3.6), the slash
-// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30). Every
-// model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5), and the switches of
-// a session go one at a time, each made from the state the one before it left (#switch).
+// commands and their list (3.9a, sdk-commands.mjs), the keeper's compaction (3.15), the mid-turn send (3.30), the
+// session's MCP servers and their reload (4.7, design 3.7, sdk-mcp.mjs: an opened session starts none until its first
+// prompt). Every model switch waits until the session's model catalog is resolved (#catalogReady, design 4.5), and
+// the switches of a session go one at a time, each made from the state the one before it left (#switch).
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 // A truncate leaves the session open (4.3): the window cuts its view in place.
@@ -27,8 +28,9 @@ import { completeSnapshot, cutAt } from "./history-cut.mjs";
 import { buildConfigOptions, currentModelId, observe, observeCurrent, observeResult, outcomeOf, pendingAfter, pendingSeen, setCall, tierCall, tierEvent } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
+import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
-import { decide, resultFor } from "./sdk-permissions.mjs";
+import { decide, RELAY_SERVER, resultFor } from "./sdk-permissions.mjs";
 import { answerFor, CANCELLED, questionCard } from "./sdk-questions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
 
@@ -201,6 +203,45 @@ class SdkSession extends EventEmitter {
   #commandsShown = "[]"; // the list of the last available_commands_update, as JSON: an unchanged list is not sent again
   // the slash commands on the `commands` signal (design 3.4): read, and sent when they changed
   #readCommands = coalesced(async () => this.#showCommands(await this.#listCommands()));
+  #mcp; // the session's MCP servers (sdk-mcp.mjs): the relay's own server is marked when the session has the relay
+  #mcpListed = false; // mcp.list() was asked for: a listConfigured() is no longer sent (the list says more)
+  // mcp.list() (design 3.7): the runtime loads a session's MCP servers lazily, at its first send or at this call, which
+  // answers once the load is done (14 s when the relay's port refuses); the load's events come before the answer.
+  // Asked for once a new session's start() played what was held, when the runtime starts the servers of an opened one
+  // (its first MCP event or root user.message: a prompt, a turn from elsewhere), and after a reload; nothing waits for it
+  #readMcp = coalesced(async () => {
+    this.#mcpListed = true;
+    const session = this.#session;
+    if (!session || this.#gone) return;
+    let answer;
+    try {
+      answer = await session.rpc.mcp.list();
+    } catch (e) {
+      if (this.#gone) return;
+      this.#lostIf(e);
+      throw e;
+    }
+    this.#showMcp(this.#mcp.list(answer));
+  });
+  // mcp.listConfigured() (design 3.7): an opened session's servers without starting one (the owner may only read the
+  // session), each `not_started` until its first prompt; read after the replay and the held events, unless the list
+  // was asked for meanwhile. Its answer is dropped once the list was asked for: it answers at once also during a load
+  // [run], so it may come after the list's answer and would make every server `not_started` again. Nothing waits for it
+  #peekMcp = async () => {
+    const session = this.#session;
+    if (!session || this.#gone || this.#mcpListed) return;
+    let answer;
+    try {
+      answer = await session.rpc.mcp.listConfigured();
+    } catch (e) {
+      if (this.#gone) return;
+      this.#lostIf(e);
+      console.warn(`[sdk] mcp.listConfigured: ${e?.message ?? e}`);
+      return;
+    }
+    if (this.#gone || this.#mcpListed) return;
+    this.#showMcp(this.#mcp.configured(answer));
+  };
   #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
   #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
   #stored; // Copilot stores this session (see the class comment); false: turnless
@@ -219,6 +260,7 @@ class SdkSession extends EventEmitter {
     this.#lease = lease;
     this.#promptDir = promptDir;
     this.#relayOn = relayOn;
+    this.#mcp = createMcpServers({ own: relayOn ? RELAY_SERVER : null });
     this.#replay = replay;
     this.#stored = Boolean(replay || stored);
     this.#turned = Boolean(replay);
@@ -412,6 +454,10 @@ class SdkSession extends EventEmitter {
       else if (s.type === "todos") this.#readTodos();
       else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
       else if (s.type === "commands") this.#readCommands();
+      else if (s.type === "mcp") this.#showMcp(this.#mcp.event(event));
+      // the runtime is starting an opened session's servers (a prompt, a turn from elsewhere): the list says how that
+      // went (it answers once the load is done)
+      if (!this.#mcpListed && (s.type === "mcp" || (s.type === "turn" && event.type === "user.message"))) this.#readMcp();
     }
     // a switch still queued when the turn is over: sent once more (design 6)
     if (event?.type === "assistant.idle" && !event.agentId && this.#cfg.pending) this.#resendPending().catch((e) => console.warn(`[sdk] resend: ${e?.message ?? e}`));
@@ -476,6 +522,7 @@ class SdkSession extends EventEmitter {
     for (const { notice } of notices) this.#emit("notice", { text: notice });
     if (!this.#replay) {
       this.#drain();
+      this.#readMcp(); // the MCP servers load now, not at the first send (design 3.7); not awaited (up to 14 s)
       if (this.#recreated) await this.#setCarried();
       if (this.#gone) throw new Error(CLOSED_TEXT);
       // the slash commands once after the create (design 3.4), read beside the first read of the options
@@ -515,7 +562,10 @@ class SdkSession extends EventEmitter {
     if (state.title) this.#emit("update", { sessionUpdate: "session_info_update", title: state.title });
     this.#showPlan(state.rows);
     this.#showCommands(commands);
-    setImmediate(() => this.#drain(replayed));
+    setImmediate(() => {
+      this.#drain(replayed);
+      this.#peekMcp(); // after the held events: the answer is newer than they are; starts no server (design 3.7)
+    });
     return { configOptions: this.configOptions };
   }
 
@@ -617,6 +667,16 @@ class SdkSession extends EventEmitter {
     if (key === this.#commandsShown) return;
     this.#commandsShown = key;
     this.#emit("update", update);
+  }
+
+  /** The MCP servers after an event or a list answer: an `mcp_servers_update` when they changed (`changed`, from
+   *  sdk-mcp.mjs, which compares the whole list: an unchanged one is not sent again), then the relay's line when its
+   *  server failed and that was not told yet (once per failure, design 3.7). */
+  #showMcp(changed) {
+    if (this.#gone) return;
+    if (changed) this.#emit("update", this.#mcp.update());
+    const line = this.#mcp.ownFailure();
+    if (line) this.#emit("notice", { text: line });
   }
 
   /** The held live events, in order. One the replay showed already (it was stored by the time getEvents()
@@ -1298,6 +1358,24 @@ class SdkSession extends EventEmitter {
     }
     this.#carry.name = cut; // carried to a recreate (design 4.6)
     return cut;
+  }
+
+  /** The MCP servers connected again (design 3.7): `mcp.reload()`, whose events (every server pending, then its
+   *  status) the window follows, then `mcp.list()` once more, so what an event may have missed is read. Resolves once
+   *  both answered (the list's failure is logged, not thrown); rejects with the reload's error. Main refuses it during
+   *  a turn. An opened session whose servers never loaded gets only the list, which starts them all: a reload there
+   *  starts only the relay [run], and the list after it would wait for the relay a second time (28 s in all when its
+   *  port refuses). */
+  async reloadMcp() {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    if (!this.#mcpListed) return this.#readMcp();
+    try {
+      await this.#session.rpc.mcp.reload();
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    await this.#readMcp();
   }
   /**
    * The keeper's compaction (design 4.4): history.compact with the keeper's instructions as its customInstructions
