@@ -18,8 +18,8 @@
 //
 // What it checks live, by section of docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md:
 // - 2: a handle emits nothing before start(); start() resolves { configOptions }; `capabilities` of a new session
-//   (`liveContextTier` false while its model is not known); `busy` false, no open permission; close() emits no `exit`,
-//   leaves `exited` true and the backend holds no handle.
+//   (`liveContextTier` true also while its model is not known, task 4.2); `busy` false, no open permission; close()
+//   emits no `exit`, leaves `exited` true and the backend holds no handle.
 // - 3.4: the command list is read after the create and sent once as `available_commands_update` (built-ins included);
 //   a set sends `config_option_update`; a rename arrives as `session_info_update`.
 // - 4.1: one runtime per command (one process for the list, the creates, the open and the deletes; every lease is
@@ -27,7 +27,8 @@
 //   turn is a resume, and one Copilot refuses fails and gives everything back (handle, lease, prompt folder).
 // - 4.4: rename() returns the name as set.
 // - 4.5: the tier passed at create is the live tier at once (`liveTier` "default"); setContextTier() while the model is
-//   not known answers { reopen: true }; one prompt folder per handle, a prompt change is a new folder and
+//   not known goes to the session's options and answers { configOptions }, getCurrent() then reports the tier
+//   (`liveTier`), both ways (task 4.2); one prompt folder per handle, a prompt change is a new folder and
 //   { applied: true }, the folder goes at close. A model chosen before the first turn applies (the backend resolves
 //   the session's model catalog first; without it Copilot cancels the switch), and so does its carry to the recreate.
 // - 4.6: close() disconnects, removes the prompt folder, releases the lease; the close of a session without a turn
@@ -240,7 +241,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
 
   // the handle's state (2, 4.5)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: false, nativeHistory: true, modelConfirmation: false, commands: true }, `the capabilities (liveContextTier changes with task 4.2, ${A1})`);
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: false, commands: true }, "the capabilities (liveContextTier also without a model: task 4.2)");
   assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
   assert.equal(handle.busy, false);
   assert.equal(handle.pendingPermissions, 0);
@@ -291,8 +292,16 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.equal(view.at(-1).currentValue, INHERIT);
 
   // ---- free changes: the tier, the mode and back, the name, the prompt (4.4, 4.5, 6) ----------------------------
-  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true }, `no model yet: the tier goes by a reopen (task 4.2 changes this, ${A1})`);
+  // no model yet: the session's options take the tier, and getCurrent() reports it (task 4.2; measured: backlog A1).
+  // A read that failed would leave the tier of the answer (sdk-backend.mjs #tierOption) and log a warning: none may come
+  const warned = [];
+  const warn = t.mock.method(console, "warn", (...a) => void warned.push(a.join(" ")));
+  assert.deepEqual(await timed("context tier long_context (options.update, getCurrent)", () => handle.setContextTier("long_context")), { configOptions: handle.configOptions }, "no model yet: the tier is set live");
+  assert.equal(handle.liveTier, "long_context", "getCurrent() reports the tier");
+  assert.deepEqual(await timed("context tier default", () => handle.setContextTier("default")), { configOptions: handle.configOptions }, "and back");
   assert.equal(handle.liveTier, "default");
+  warn.mock.restore();
+  assert.deepEqual(warned, [], "every read after the tier answered");
   const permsBefore = perms.currentValue;
   for (const value of ["plan", "interactive"]) {
     const after = await timed(`mode ${value}`, () => handle.setConfigOption("mode", value));

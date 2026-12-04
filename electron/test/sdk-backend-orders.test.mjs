@@ -81,7 +81,7 @@ function fakeSession(id, options, log, noJournal = new Set()) {
         },
       },
       permissions: {
-        handlePendingPermissionRequest: async () => ({ success: true }),
+        handlePendingPermissionRequest: call("permissions.handlePendingPermissionRequest", { success: true }),
         getMode: call("permissions.getMode", { mode: "manual" }),
         getCapabilities: call("permissions.getCapabilities", { assistedApproval: false }),
         setMode: call("permissions.setMode", { success: true }),
@@ -797,6 +797,45 @@ test("a request a hook of Copilot answered shows no card, and the next event is 
   assert.equal(handle.answerPermission("r1", "allow_once"), false);
 });
 
+test("reject with feedback (task 4.6): the RPC carries the text with the reject; a blank text, an approval and a dismissal carry none", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  const ask = (requestId) =>
+    session.emit({
+      id: `p-${requestId}`,
+      type: "permission.requested",
+      data: {
+        requestId,
+        permissionRequest: { kind: "shell", toolCallId: `c-${requestId}`, fullCommandText: "rm -rf build", intention: "Clean", commands: [{ identifier: "rm", readOnly: false }], canOfferSessionApproval: true },
+        promptRequest: { kind: "commands", commandIdentifiers: ["rm"] },
+      },
+    });
+  const answers = [
+    ["r1", "reject_once", "  Keep the build folder; delete dist instead.  "],
+    ["r2", "reject_once", "   "],
+    ["r3", "allow_once", "ignored"],
+    ["r4", "allow_session", "ignored"],
+    ["r5", null, "ignored"],
+  ];
+  for (const [requestId] of answers) ask(requestId);
+  await tick();
+  assert.deepEqual(seen.filter(([k]) => k === "permission").map(([, p]) => p.reqId), answers.map(([r]) => r), "a card each");
+  for (const [requestId, optionId, feedback] of answers) assert.equal(handle.answerPermission(requestId, optionId, feedback), true, requestId);
+  await until(() => session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").length === answers.length);
+  assert.deepEqual(session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").map(([, params]) => params), [
+    { requestId: "r1", result: { kind: "reject", feedback: "Keep the build folder; delete dist instead." } },
+    { requestId: "r2", result: { kind: "reject" } },
+    { requestId: "r3", result: { kind: "approve-once" } },
+    { requestId: "r4", result: { kind: "approve-for-session", approval: { kind: "commands", commandIdentifiers: ["rm"] } } },
+    { requestId: "r5", result: { kind: "reject" } },
+  ]);
+  assert.equal(handle.pendingPermissions, 0);
+  // an answer with feedback to a request that is no longer open sends nothing
+  assert.equal(handle.answerPermission("r1", "reject_once", "again"), false);
+  await tick();
+  assert.equal(session.calls.filter(([p]) => p === "permissions.handlePendingPermissionRequest").length, answers.length);
+});
+
 test("a closed and an ended handle leave the backend", async (t) => {
   const s = setup(t);
   const a = await created(t, s);
@@ -1270,6 +1309,230 @@ test("a live tier switch refused: a switch queued behind it names the tier the s
   assert.deepEqual(switched(session)[2], { modelId: "m-b", contextTier: "long_context", requireAvailable: true });
 });
 
+// ---- the context tier before the first turn (task 4.2) -------------------------------------------------------------
+
+const tierCalls = (session) => session.calls.filter(([p]) => p === "options.update" || p === "model.switchTo" || p === "model.getCurrent").map(([p]) => p);
+
+test("the tier of a session without a model: options.update, then a getCurrent() sent after its answer says the live tier; no switchTo", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s); // getCurrent() answers {}: no model, the default window
+  assert.equal(handle.capabilities.liveContextTier, true);
+  assert.equal(handle.liveTier, "default");
+  session.calls.length = 0;
+  const held = deferred();
+  session.impl["options.update"] = () => held.promise;
+  const setting = handle.setContextTier("long_context");
+  await sleep(20);
+  assert.deepEqual(tierCalls(session), ["options.update"], "nothing read before Copilot answered");
+  assert.deepEqual(session.calls[0][1], { inference: { contextTier: "long_context" } });
+  session.impl["model.getCurrent"] = () => ({ contextTier: "long_context" });
+  held.resolve({ success: true });
+  assert.deepEqual(await setting, { configOptions: handle.configOptions });
+  assert.deepEqual(tierCalls(session), ["options.update", "model.getCurrent"]);
+  assert.equal(handle.liveTier, "long_context");
+  assert.ok(seen.some(([k, p]) => k === "update" && p.sessionUpdate === "config_option_update"), "the live tier changed: the window is told");
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+});
+
+test("the tier of a session without a model: a failed or refused update and a getCurrent() with another tier are refusals; a getCurrent() that fails keeps the answer's tier", async (t) => {
+  const s = setup(t);
+  const { handle, session, lease, seen } = await created(t, s);
+  const warn = t.mock.method(console, "warn", () => {});
+  session.impl["options.update"] = () => Promise.reject(new Error("Request session.options.update failed with message: nope"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Request session.options.update failed with message: nope" });
+  assert.equal(lease.lostCalls, 0, "an answer of the runtime is no lost connection");
+  assert.equal(handle.liveTier, "default");
+  session.impl["options.update"] = () => Promise.reject(new Error("Connection is disposed."));
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Connection is disposed." });
+  assert.equal(lease.lostCalls, 1, "a lost connection is told");
+  session.impl["options.update"] = () => ({ success: false });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot kept the setting." });
+  assert.equal(handle.liveTier, "default");
+  // applied, says Copilot, but getCurrent() reports the default window: what runs wins
+  session.impl["options.update"] = () => ({ success: true });
+  assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot did not set the long context window: the session runs with the default context window." });
+  assert.equal(handle.liveTier, "default");
+  // no getCurrent(): the answer's tier stands
+  session.impl["model.getCurrent"] = () => Promise.reject(new Error("Request session.model.getCurrent failed with message: busy"));
+  assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "long_context");
+  assert.equal(session.calls.filter(([p]) => p === "model.switchTo").length, 0, "never a switchTo without a model");
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+  warn.mock.restore();
+});
+
+test("the tier of a session without a model: a close while the update is under way rejects closed and tells nothing", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  const held = deferred();
+  session.impl["options.update"] = () => held.promise;
+  const setting = handle.setContextTier("long_context");
+  await sleep(20);
+  const n = seen.length;
+  await handle.close();
+  held.resolve({ success: true });
+  await assert.rejects(setting, /The session was closed\./);
+  assert.deepEqual(seen.slice(n), []);
+});
+
+test("the tier of a session without a model: a close that cuts the update off, or comes during the read after it, rejects closed too", async (t) => {
+  const s = setup(t);
+  // the update fails because of the close (the connection goes with it): the closed text, not Copilot's words, and no
+  // lost connection told
+  const cut = await created(t, s);
+  const update = deferred();
+  cut.session.impl["options.update"] = () => update.promise;
+  const first = cut.handle.setContextTier("long_context");
+  await sleep(20);
+  await cut.handle.close();
+  update.reject(new Error("Connection is disposed."));
+  await assert.rejects(first, /^Error: The session was closed\.$/);
+  assert.equal(cut.lease.lostCalls, 0);
+  // Copilot took the tier, the close comes while getCurrent() is read: no answer of the tier
+  const read = await created(t, s);
+  const current = deferred();
+  read.session.impl["options.update"] = () => ({ success: true });
+  read.session.impl["model.getCurrent"] = () => current.promise;
+  const second = read.handle.setContextTier("long_context");
+  await until(() => read.session.calls.some(([p]) => p === "options.update") && read.session.calls.filter(([p]) => p === "model.getCurrent").length === 2);
+  const n = read.seen.length;
+  await read.handle.close();
+  current.resolve({ contextTier: "long_context" });
+  await assert.rejects(second, /^Error: The session was closed\.$/);
+  assert.deepEqual(read.seen.slice(n), []);
+});
+
+test("the tier of a session without a model: an answer without `success` counts as set; getCurrent() decides", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  session.impl["model.getCurrent"] = () => ({ contextTier: "long_context" });
+  for (const answer of [undefined, {}, { pluginHookCount: 0 }]) {
+    session.impl["options.update"] = () => answer;
+    assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions }, JSON.stringify(answer));
+    assert.equal(handle.liveTier, "long_context");
+  }
+});
+
+/** A new session as the runtime keeps it: no model and the default window until options.update sets a tier or a
+ *  switch applies (both [run]); switchTo answers as the catalog allows. Returns the state getCurrent() reads (given
+ *  one, it sets it). */
+function newSessionState(session) {
+  let live = {};
+  session.impl["model.getCurrent"] = () => ({ ...live });
+  session.impl["options.update"] = (p) => ((live = { ...live, contextTier: p.inference.contextTier }), { success: true });
+  session.impl["model.switchTo"] = (p, original) => {
+    const r = original();
+    if (r.status === "applied") live = { modelId: p.modelId, ...((p.contextTier ?? live.contextTier) ? { contextTier: p.contextTier ?? live.contextTier } : {}) };
+    return { ...r, modelState: { ...live } };
+  };
+  return (next) => (next ? (live = next) : live);
+}
+
+test("the tier of a session without a model and a model switch keep the order they were asked in: each is made from what the one before it left", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  let stored = "default"; // main's store, as switchTier keeps it: the new tier before the call, the old one back after a refusal
+  const ask = (handle, tier) => {
+    const before = stored;
+    stored = tier;
+    return handle.setContextTier(tier).then((r) => {
+      if (!r.configOptions) stored = before;
+      return r;
+    });
+  };
+  const held = (session, path) => {
+    const gate = deferred();
+    const answer = session.impl[path];
+    session.impl[path] = (p, original) => gate.promise.then(() => (answer ? answer(p, original) : original()));
+    return gate;
+  };
+
+  // Context 1M, then Model m-b while the catalog is listed: the tier goes out at once (it needs no catalog), the model
+  // switch waits for its answer, and names it
+  const a = await created(t, s, { tierOf: () => stored });
+  const liveA = newSessionState(a.session);
+  const listed = held(a.session, "model.list");
+  const updated = held(a.session, "options.update");
+  const tier = ask(a.handle, "long_context");
+  const model = a.handle.setConfigOption("model", "m-b");
+  await until(() => a.session.reads["options.update"] === 1 && a.session.reads["model.list"] === 1);
+  listed.resolve();
+  await sleep(20);
+  assert.equal(a.session.reads["model.switchTo"], undefined, "the model switch waits for the tier's answer");
+  updated.resolve();
+  assert.ok((await tier).configOptions);
+  await model;
+  assert.deepEqual(switched(a.session), [{ modelId: "m-b", contextTier: "long_context", requireAvailable: true }]);
+  assert.deepEqual(liveA(), { modelId: "m-b", contextTier: "long_context" });
+  assert.equal(a.handle.liveTier, "long_context");
+  assert.equal(a.handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
+  assert.equal(stored, "long_context");
+
+  // Model m-b, then Context 1M while the catalog is listed: the tier is made in its turn, on the model the switch
+  // before it gave the session, a switchTo (no options.update)
+  stored = "default";
+  const b = await created(t, s, { tierOf: () => stored });
+  const liveB = newSessionState(b.session);
+  const listedB = held(b.session, "model.list");
+  const modelB = b.handle.setConfigOption("model", "m-b");
+  const tierB = ask(b.handle, "long_context");
+  await until(() => b.session.reads["model.list"] === 1);
+  await sleep(20);
+  assert.equal(b.session.reads["options.update"], undefined, "the tier waits for the model switch before it");
+  listedB.resolve();
+  await modelB;
+  assert.ok((await tierB).configOptions);
+  assert.deepEqual(switched(b.session), [
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+    { modelId: "m-b", contextTier: "long_context", requireAvailable: true },
+  ]);
+  assert.equal(b.session.reads["options.update"], undefined);
+  assert.deepEqual(liveB(), { modelId: "m-b", contextTier: "long_context" });
+
+  // Context 1M refused by the options (success: false), Model m-b behind it: the switch names the tier the session
+  // runs with, not the one main still stores
+  stored = "default";
+  const c = await created(t, s, { tierOf: () => stored });
+  const liveC = newSessionState(c.session);
+  c.session.catalog = true;
+  const refusedC = deferred();
+  c.session.impl["options.update"] = () => refusedC.promise.then(() => ({ success: false }));
+  const tierC = ask(c.handle, "long_context");
+  const modelC = c.handle.setConfigOption("model", "m-b");
+  await until(() => c.session.reads["options.update"] === 1);
+  refusedC.resolve();
+  assert.deepEqual(await tierC, { refused: "Copilot kept the setting." });
+  await modelC;
+  assert.deepEqual(switched(c.session), [{ modelId: "m-b", contextTier: "default", requireAvailable: true }]);
+  assert.deepEqual(liveC(), { modelId: "m-b", contextTier: "default" });
+  assert.equal(stored, "default");
+});
+
+test("a tier asked without a model and made in its turn on a model Copilot named meanwhile goes through the catalog first", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  const { handle, session } = await created(t, s);
+  const live = newSessionState(session);
+  const update = session.impl["options.update"];
+  const first = deferred();
+  session.impl["options.update"] = (p, original) => first.promise.then(() => update(p, original));
+  const one = handle.setContextTier("long_context"); // something before it in the chain
+  await until(() => session.reads["options.update"] === 1);
+  const two = handle.setContextTier("default"); // no model at the ask: the session's options
+  // the first turn's start names the model (its catalog is not resolved in the fake)
+  live({ modelId: "m-a", contextTier: "long_context" });
+  session.emit(modelChange({ previousModel: null, newModel: "m-a", source: "startup", contextTier: "long_context" }));
+  first.resolve();
+  // (main sends one tier at a time: the first one's read after its answer already sees the second, and calls it
+  // refused; only the order and the second matter here)
+  await one;
+  assert.ok((await two).configOptions);
+  assert.deepEqual(catalogCalls(session), ["model.startupAdmission", "model.list", "model.switchTo"], "a switchTo, once the catalog is resolved");
+  assert.deepEqual(switched(session), [{ modelId: "m-a", contextTier: "default", requireAvailable: true }]);
+  assert.equal(session.reads["options.update"], 1);
+  assert.equal(handle.liveTier, "default");
+});
+
 // ---- the state after a replay (3.6) -----------------------------------------------------------------------------
 
 test("open: a name.get that fails falls back to the list entry; to-do rows that never come do not hold start()", async (t) => {
@@ -1491,4 +1754,182 @@ test("truncate checks again after reading the history: a prompt, a turn the app 
     handle.cancel();
     return () => clear.resolve();
   });
+});
+
+// ---- Questions of the agent (design 5.1) -----------------------------------------------------------------------
+
+/** The handler the backend gave the SDK, and what the handle emits for questions: [kind, payload]. */
+function asking(handle, session) {
+  const told = [];
+  handle.on("question", (c) => told.push(["question", c]));
+  handle.on("questionDone", (d) => told.push(["questionDone", d]));
+  const ask = (request) => session.options.interaction.onUserInputRequest(request, { sessionId: session.sessionId });
+  return { told, ask };
+}
+const CANCELLED = { answer: "", wasFreeform: false };
+
+test("a question: the handler is given at create, open and recreate; its card is held until start(), its answer goes back; one the card cannot take keeps it open", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, ask } = asking(handle, session);
+  assert.equal(typeof session.options.interaction?.onUserInputRequest, "function");
+  const answer = ask({ question: "Which?", choices: ["a", "b"], allowFreeform: false, requestId: "q1" });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  assert.equal(handle.pendingQuestions, 1);
+  await handle.start();
+  assert.deepEqual(told, [["question", { reqId: "q1", question: "Which?", choices: ["a", "b"], allowFreeform: false, toolCall: { toolCallId: null } }]]);
+  assert.equal(handle.answerQuestion("q1", { answer: "c", wasFreeform: false }), false, "not one of the choices");
+  assert.equal(handle.answerQuestion("q1", { answer: "c", wasFreeform: true }), true, "words are taken, also where the card offered none");
+  assert.deepEqual(await answer, { answer: "c", wasFreeform: true });
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q1", { answer: "a", wasFreeform: false }), false, "answered already");
+  // no requestId, or one in use: an id of its own; null cancels
+  const plain = ask({ question: "Name?" });
+  const twin = ask({ question: "Again?", requestId: "q1" });
+  const busy = ask({ question: "And?", requestId: "q1" });
+  await tick();
+  const ids = told.slice(1).map(([, c]) => c.reqId);
+  assert.equal(ids[1], "q1");
+  assert.match(ids[0], /^question-[0-9a-f-]{36}$/);
+  assert.match(ids[2], /^question-[0-9a-f-]{36}$/);
+  assert.deepEqual(told[1][1], { reqId: ids[0], question: "Name?", choices: [], allowFreeform: true, toolCall: { toolCallId: null } });
+  assert.equal(handle.answerQuestion(ids[0], { answer: "  ", wasFreeform: true }), false, "blank words");
+  assert.equal(handle.answerQuestion(ids[0], null), true);
+  assert.deepEqual(await plain, CANCELLED);
+  assert.equal(handle.answerQuestion("q1", { answer: "yes", wasFreeform: true }), true);
+  assert.equal(handle.answerQuestion(ids[2], { answer: "no", wasFreeform: true }), true);
+  assert.deepEqual([await twin, await busy], [{ answer: "yes", wasFreeform: true }, { answer: "no", wasFreeform: true }]);
+  assert.deepEqual(told.filter(([k]) => k === "questionDone"), []);
+  // a resume and a recreate are given the handler too
+  await handle.close();
+  const reopened = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  assert.equal(s.rt.log.at(-1), "createSession s1");
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onUserInputRequest, "function", "recreate");
+  await reopened.close();
+  await (await s.backend.openSession(s.params({ sessionId: "stored-1" }))).close();
+  assert.ok(s.rt.log.includes("resumeSession stored-1"));
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onUserInputRequest, "function", "resume");
+});
+
+test("a question's event names its tool call and owner for the request after it; Copilot's end of a question takes its card away", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, ask } = asking(handle, session);
+  session.emit({ id: "u1", type: "user_input.requested", data: { requestId: "q2", question: "Which?", toolCallId: "t9" }, agentId: "sub-1", ephemeral: true });
+  await tick();
+  const answer = ask({ question: "Which?", requestId: "q2" });
+  await tick();
+  assert.deepEqual(told, [["question", { reqId: "q2", question: "Which?", choices: [], allowFreeform: true, toolCall: { toolCallId: "t9", _meta: { "github.com/copilot": { agentId: "sub-1" } } } }]]);
+  session.emit({ id: "u2", type: "user_input.completed", data: { requestId: "q2", answer: "from elsewhere", wasFreeform: true }, ephemeral: true });
+  await tick();
+  assert.deepEqual(await answer, CANCELLED, "the runtime has its answer already");
+  assert.deepEqual(told.at(-1), ["questionDone", { reqId: "q2", reason: "ended" }]);
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q2", { answer: "late", wasFreeform: true }), false);
+  // the end of a question this handle never had, and the request event after its request, change nothing
+  const later = ask({ question: "Then?", requestId: "q3" });
+  await tick();
+  session.emit({ id: "u3", type: "user_input.requested", data: { requestId: "q3", question: "Then?", toolCallId: "t10" }, ephemeral: true });
+  session.emit({ id: "u4", type: "user_input.completed", data: { requestId: "zz" }, ephemeral: true });
+  await tick();
+  assert.equal(handle.pendingQuestions, 1);
+  assert.deepEqual(told.at(-1)[1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerQuestion("q3", { answer: "ok", wasFreeform: true }), true);
+  assert.deepEqual(await later, { answer: "ok", wasFreeform: true });
+});
+
+test("Stop: an open question's card goes at once, before the clear; its answer, cancelled, waits for the abort; a question during the gate gets no card and the same answer", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, ask } = asking(handle, session);
+  const answer = ask({ question: "Go on?", choices: ["yes", "no"], requestId: "q4" });
+  answer.then(() => s.rt.log.push("answered q4"));
+  handle.on("questionDone", () => s.rt.log.push("questionDone"));
+  await tick();
+  const clear = deferred();
+  const abort = deferred();
+  session.impl.clear = () => (s.rt.log.push(`open at the clear: ${handle.pendingQuestions}`), clear.promise);
+  session.impl.abort = () => abort.promise;
+  const stopping = handle.cancel();
+  assert.deepEqual(told.at(-1), ["questionDone", { reqId: "q4", reason: "cancelled" }]);
+  assert.equal(handle.pendingQuestions, 0);
+  assert.equal(handle.answerQuestion("q4", { answer: "yes", wasFreeform: false }), false, "no longer open");
+  // the gate is shut until the abort: a question now gets no card, and waits with the first
+  const during = ask({ question: "Now?", requestId: "q5" });
+  during.then(() => s.rt.log.push("answered q5"));
+  await tick();
+  assert.equal(await state(answer), "pending", "not before the abort (this pins the wait, not the order of the abort call and the answer: on the wire the abort comes first either way)");
+  assert.equal(await state(during), "pending");
+  clear.resolve();
+  await until(() => s.rt.log.includes("abort"));
+  assert.deepEqual(await answer, CANCELLED, "answered while the abort's answer is still awaited");
+  assert.deepEqual(await during, CANCELLED);
+  const at = (l) => s.rt.log.indexOf(l);
+  assert.ok(at("questionDone") < at("clear") && at("clear") < at("abort") && at("abort") < at("answered q4") && at("abort") < at("answered q5"), s.rt.log.join(", "));
+  assert.ok(s.rt.log.includes("open at the clear: 0"), s.rt.log.join(", "));
+  // after the abort went out, a question in the gate is answered at once
+  assert.deepEqual(await ask({ question: "Still?", requestId: "q5b" }), CANCELLED);
+  abort.resolve();
+  await stopping;
+  assert.deepEqual(told.filter(([k, c]) => k === "question" && c.reqId !== "q4"), [], "no card during the gate");
+  // after the gate a question has its card again
+  const after = ask({ question: "Later?", requestId: "q6" });
+  await tick();
+  assert.equal(told.at(-1)[1].reqId, "q6");
+  assert.equal(handle.answerQuestion("q6", { answer: "fine", wasFreeform: true }), true);
+  assert.deepEqual(await after, { answer: "fine", wasFreeform: true });
+});
+
+test("a Stop whose gate ends without an abort (the runtime ended) still answers the questions it took", async (t) => {
+  const s = setup(t, { cancelWaitMs: 1000 });
+  const { handle, session, lease } = await created(t, s);
+  const { ask } = asking(handle, session);
+  session.impl.send = () => new Promise(() => {});
+  const p = handle.prompt([{ type: "text", text: "one" }]);
+  p.catch(() => {});
+  await tick();
+  const answer = ask({ question: "Go on?", requestId: "q4" });
+  await tick();
+  const stopping = handle.cancel();
+  lease.exit({ code: 3, signal: null, stderr: "" });
+  await stopping;
+  assert.deepEqual(await answer, CANCELLED);
+  assert.equal(s.rt.log.includes("abort"), false);
+});
+
+test("close and the runtime's end answer an open question as cancelled, without a card's end; a question after them is cancelled at once", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const one = asking(a.handle, a.session);
+  const closing = one.ask({ question: "Keep?", requestId: "q7" });
+  await tick();
+  await a.handle.close();
+  assert.deepEqual(await closing, CANCELLED);
+  assert.deepEqual(await one.ask({ question: "Still?" }), CANCELLED);
+  assert.equal(a.handle.answerQuestion("q7", { answer: "x", wasFreeform: true }), false);
+  assert.deepEqual(one.told.map(([k]) => k), ["question"]);
+
+  const b = await created(t, s);
+  const two = asking(b.handle, b.session);
+  const ending = two.ask({ question: "Keep?", requestId: "q8" });
+  await tick();
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  assert.deepEqual(await ending, CANCELLED);
+  assert.equal(b.handle.pendingQuestions, 0);
+  assert.deepEqual(await two.ask({ question: "Still?" }), CANCELLED);
+  assert.deepEqual(two.told.map(([k]) => k), ["question"]);
+});
+
+test("a question held before start() that a Stop answered meanwhile is not shown", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, ask } = asking(handle, session);
+  const answer = ask({ question: "Early?", requestId: "q9" });
+  await handle.cancel();
+  assert.deepEqual(await answer, CANCELLED);
+  await handle.start();
+  assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
 });

@@ -21,6 +21,15 @@ test("every session: client name, folder, config discovery, streaming with sub-a
   assert.equal("interaction" in o, false);
 });
 
+test("the user-input handler (design 5.1): the interaction option only when the handle gives one, on create and resume", () => {
+  const onUserInput = () => ({ answer: "", wasFreeform: false });
+  for (const create of [true, false]) {
+    const o = sessionOptions({ cwd: "/w", onEvent, onUserInput, create });
+    assert.deepEqual(o.interaction, { onUserInputRequest: onUserInput });
+  }
+  assert.equal("interaction" in sessionOptions({ cwd: "/w", onEvent, onUserInput: "no function" }), false);
+});
+
 test("the relay server only when the relay is on, always named relay, all its tools", () => {
   assert.equal("mcp" in sessionOptions({ cwd: "/w", relay: null, onEvent }), false);
   const relay = { name: "something-else", url: "http://127.0.0.1:7777/mcp?peer=app%3A1", headers: { a: "b" } };

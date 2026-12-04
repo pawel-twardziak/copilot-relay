@@ -352,17 +352,21 @@ describe("a set becomes an SDK call", () => {
     assert.match(setCall(undefined, undefined).refused, /Unknown option/);
   });
 
-  test("context tier: switchTo on the live model with its effort, a reopen while the model is unknown", () => {
+  test("context tier: switchTo on the live model with its effort; the session's options while the model is unknown, never a reopen", () => {
     assert.deepEqual(tierCall("long_context", { modelId: "claude-haiku-5.5", effort: "low" }), {
       method: "model.switchTo",
       params: { modelId: "claude-haiku-5.5", contextTier: "long_context", reasoningEffort: "low", requireAvailable: true },
     });
     // the legacy string form knows no effort
     assert.deepEqual(tierCall("long_context", "claude-haiku-5.5"), { method: "model.switchTo", params: { modelId: "claude-haiku-5.5", contextTier: "long_context", requireAvailable: true } });
-    assert.deepEqual(tierCall("default", DEFAULT_MODEL), { reopen: true });
-    assert.deepEqual(tierCall("default", undefined), { reopen: true });
-    assert.deepEqual(tierCall("default", { modelId: DEFAULT_MODEL, effort: "low" }), { reopen: true });
+    // switchTo needs a modelId [run]: options.update takes the tier (task 4.2), and no effort (none is known yet)
+    const options = (t) => ({ method: "options.update", params: { inference: { contextTier: t } } });
+    assert.deepEqual(tierCall("default", DEFAULT_MODEL), options("default"));
+    assert.deepEqual(tierCall("long_context", undefined), options("long_context"));
+    assert.deepEqual(tierCall("long_context", { modelId: DEFAULT_MODEL, effort: "low", tier: "default", liveTier: "default" }), options("long_context"));
+    assert.deepEqual(tierCall("long_context", {}), options("long_context"));
     assert.match(tierCall("inherit", "auto").refused, /Unknown context window/);
+    assert.match(tierCall("huge", {}).refused, /Unknown context window: huge/, "an unknown tier is refused before the model is looked at");
   });
 });
 

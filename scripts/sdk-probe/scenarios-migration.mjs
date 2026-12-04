@@ -6,7 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Acp, cleanText, errorInfo, isWin, noisePng, sanitize, sleep, solidPng, withTimeout } from "./lib.mjs";
+import { cleanText, errorInfo, isWin, noisePng, sanitize, sleep, solidPng, withTimeout } from "./lib.mjs";
 import { G, Skip, close, getClient, idle, open, resumeOptions, sessionFiles, stopClient, turn, watcher, workspace } from "./core.mjs";
 
 const LONG_PROMPT = "Write the numbers from 1 to 250, one per line, and nothing else. Do not use any tools.";
@@ -1217,7 +1217,7 @@ export const migrationScenarios = [
 
   {
     id: "two-runtimes",
-    title: "One session open in two runtimes at once (the app and a terminal, or two versions of the app), and through ACP",
+    title: "One session open in two runtimes at once (the app and a terminal, or two versions of the app)",
     llm: true,
     migration: true,
     async run(s) {
@@ -1254,19 +1254,6 @@ export const migrationScenarios = [
               await close(other);
             }
           }
-          // the previous release of the app would open the same session through ACP
-          const acp = new Acp({ command: G.cli.command, cwd: dir });
-          try {
-            await withTimeout(acp.start(), 60_000, "ACP initialize");
-            await withTimeout(acp.request("session/load", { sessionId: id, cwd: dir, mcpServers: [] }), 90_000, "ACP session/load");
-            s.data.acp = { loaded: true };
-            s.check("ACP session/load of a session the SDK runtime holds open", null, "allowed");
-          } catch (e) {
-            s.data.acp = { loaded: false, error: cleanText(e.message, 300) };
-            s.check("ACP session/load of a session the SDK runtime holds open", null, `refused: ${cleanText(e.message, 200)}`);
-          } finally {
-            await acp.kill();
-          }
           s.saveEvents("two-runtimes", w);
         } finally {
           await close(session);
@@ -1274,23 +1261,6 @@ export const migrationScenarios = [
         await sleep(1000);
         s.data.inUseAfterClose = await attempt("checkInUse after disconnect", () => second.rpc.sessions.checkInUse({ sessionIds: [id] }));
         s.check("After disconnect the session is no longer in use", s.data.inUseAfterClose.ok ? !(s.data.inUseAfterClose.result?.inUse ?? []).includes(id) : null, JSON.stringify(s.data.inUseAfterClose.result ?? s.data.inUseAfterClose.error));
-        // the other direction: the previous release of the app holds the session through ACP, the SDK runtime asks and opens
-        const holder = new Acp({ command: G.cli.command, cwd: dir });
-        try {
-          await withTimeout(holder.start(), 60_000, "ACP initialize");
-          await withTimeout(holder.request("session/load", { sessionId: id, cwd: dir, mcpServers: [] }), 90_000, "ACP session/load");
-          const inUse = await attempt("checkInUse while ACP holds the session", () => second.rpc.sessions.checkInUse({ sessionIds: [id] }));
-          const w3 = watcher();
-          const opened = await call("resumeSession while ACP holds the session", () => second.resumeSession(id, resumeOptions(w3, { cwd: dir })), 90_000);
-          if (opened.ok) await close(opened.value);
-          s.data.acpHolds = { inUse, opened: opened.ok, error: opened.error, resume: sanitize(w3.of("session.resume")[0]?.data, { depth: 2, max: 60 }) };
-          s.check("A session held through ACP, seen from the SDK runtime", null, `checkInUse: ${JSON.stringify(inUse.result?.inUse ?? inUse.error)}; resumeSession: ${opened.ok ? `allowed, alreadyInUse: ${JSON.stringify(s.data.acpHolds.resume?.alreadyInUse ?? null)}` : `refused: ${opened.error}`}`);
-        } catch (e) {
-          s.data.acpHolds = { error: cleanText(e.message, 300) };
-          s.check("A session held through ACP, seen from the SDK runtime", null, `could not run: ${cleanText(e.message, 200)}`);
-        } finally {
-          await holder.kill();
-        }
       } finally {
         await stopClient(first);
         await stopClient(second);

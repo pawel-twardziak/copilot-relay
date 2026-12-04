@@ -16,7 +16,6 @@ export const G = {
   clients: new Map(), // mode -> started CopilotClient
   extraClients: new Set(),
   sessions: new Set(), // session IDs the probe created (deleted by the cleanup scenario)
-  acp: null, // ACP baseline: { agents, models, sessionId, … }
   discovery: {}, // "mode/discovery" -> what a session sees
   best: { enableConfigDiscovery: undefined }, // session options that showed the most custom agents
   customAgents: [],

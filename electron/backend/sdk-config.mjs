@@ -254,14 +254,16 @@ export function setCall(id, value, state = {}) {
 }
 
 /** The call of a live change of the context tier (section 4.5): a switchTo on the base model (the queued one, else
- *  the live one) with the base effort when there is one, or { reopen: true } while the model is not known (switchTo
- *  needs one; the reopen applies the tier through the resume option). `state` as for setCall. The legacy form,
- *  a string for the live model id, never sends an effort (it knows none). */
+ *  the live one) with the base effort when there is one. While the model is not known (a new session before its
+ *  first turn) switchTo cannot be used (it needs a modelId [run]): the session's options take the tier,
+ *  options.update({ inference: { contextTier } }) (task 4.2; [run] CLI 1.0.119: it answers { success: true } and
+ *  getCurrent() then reports the tier, with no event). `state` as for setCall. The legacy form, a string for the
+ *  live model id, never sends an effort (it knows none). */
 export function tierCall(tier, state = {}) {
   const t = normalizeTier(tier);
   if (!t) return { refused: `Unknown context window: ${tier}` };
   const { modelId, effort } = switchBase(isString(state) ? { modelId: state } : state);
-  if (modelId === DEFAULT_MODEL) return { reopen: true };
+  if (modelId === DEFAULT_MODEL) return { method: "options.update", params: { inference: { contextTier: t } } };
   return { method: "model.switchTo", params: { modelId, contextTier: t, ...(effort ? { reasoningEffort: effort } : {}), requireAvailable: true } };
 }
 

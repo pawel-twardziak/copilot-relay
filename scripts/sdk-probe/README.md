@@ -1,9 +1,11 @@
 # SDK probe
 
-A one-off test: can the Copilot SDK (`@microsoft/copilot-sdk`) replace `copilot --acp --stdio` in copilot-relay
-without losing anything the app does today (company agents, permissions, session prompts, MCP relay, queue, fork,
-cut, resume, usage)? Run it on the machine and in the repository the app is really used with: company agents,
-policies and the proxy only exist there.
+A test of what the Copilot SDK (`@microsoft/copilot-sdk`) does for copilot-relay: company agents, permissions,
+session prompts, MCP relay, queue, fork, cut, resume, usage. It was written to decide the migration from ACP (the
+Copilot CLI in ACP mode, which the app ran before) to the SDK, and is kept to check a new SDK or Copilot CLI version
+and to record the app's test fixtures. Since the migration it has no ACP client ("Removed after the migration"
+below). Run it on the machine and in the repository the app is really used with: company agents, policies and the
+proxy only exist there.
 
 ## For an agent asked to run the probe
 
@@ -95,11 +97,12 @@ it.** The fixture folder's README lists the fixtures and the ones still missing.
 
 ## What it covers
 
-| Scenario | In the app today | Hypothetical |
+The middle column says what the app did before the migration, through ACP.
+
+| Scenario | In the app before the migration | Hypothetical |
 |---|---|---|
 | `env`, `runtime-variants` | start `copilot` (also an npm `copilot.cmd`), login | bundled runtime, runtime over TCP, in-process runtime, protocol mismatch between SDK and CLI |
-| `acp-baseline` | what ACP offers: agents, models, modes, commands | |
-| `discovery` | company agents, MCP servers, skills, instructions of the repository | which session options make the SDK see them; managed (company) settings |
+| `discovery` | company agents, MCP servers, skills, instructions of the repository | which session options make the SDK see them (a verdict: the app's `enableConfigDiscovery: true` shows every custom agent any option set shows); managed (company) settings |
 | `inventory` | extensions (the relay extension), plugins, commands | every read-only RPC the SDK has |
 | `sessions` | session list, files in `session-state` | several sessions in one runtime process, our own session IDs |
 | `models`, `modes` | model, context tier, plan / autopilot, allow-all | context tier without a process restart, reasoning effort |
@@ -109,12 +112,12 @@ it.** The fixture folder's README lists the fixtures and the ones still missing.
 | `permissions` | approve, reject, late answer | reject with feedback, remember for the session, answer through RPC, no handler |
 | `mcp` | relay MCP over HTTP with headers | |
 | `abort`, `queue` | cancel, queue during a turn, take back | steering into a running turn |
-| `resume`, `crash` | resume after an app restart | the same session through ACP and the SDK, runtime killed mid-turn |
-| `history` | fork and cut (today by editing `events.jsonl`) | native `sessions.fork` and `history.truncate` |
+| `resume`, `crash` | resume after an app restart | runtime killed mid-turn |
+| `history` | fork and cut (by editing `events.jsonl`) | native `sessions.fork` and `history.truncate` |
 | `attachments`, `subagents` | pasted images, sub-session tree | file attachments |
 | `ask-user` | | questions from the agent to the user |
 | `model-overflow` | change the model of a session whose conversation is bigger than the new model's window (through ACP the app gets no question and no error) | the SDK's `confirmation_required` answer and the decisions: cancel, long context, compact |
-| `cleanup` | delete a session (today by removing files) | native `deleteSession` |
+| `cleanup` | delete a session (by removing files) | native `deleteSession` |
 
 Not covered: client mode `"empty"` (meant for multi-user servers), OAuth for MCP servers, BYOK providers, remote
 (cloud) sessions.
@@ -125,7 +128,7 @@ They answer the questions the SDK's type definitions left open for the migration
 (`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`, tasks 0.3; what each one must show is in section 5 of
 `docs/superpowers/specs/2026-12-02-sdk-api-notes.md`). Run them alone with `node probe.mjs --migration --cwd <repo>`.
 
-| Scenario | The app does today | The question for the SDK |
+| Scenario | The app did before the migration | The question for the SDK |
 |---|---|---|
 | `list-metadata` | reads `workspace.yaml` of every session for the sidebar | does `rpc.sessions.list` give name, summary and folder, and how fast |
 | `rename` | sends a `/rename` prompt | `name.set`, a name at creation, the name in the list and after a resume |
@@ -143,7 +146,7 @@ They answer the questions the SDK's type definitions left open for the migration
 | `plan-mode` | shows the plan from ACP `plan` updates | where the plan and the to-do list are; the request to leave plan mode with a handler, answered through RPC, and left unanswered |
 | `attachments-limits` | | an image for a model without vision; images of 2.3 MB and 8.3 MB, next to the limits the models declare |
 | `runtime-death` | one process per session | the shared runtime (headless, TCP, token, as the app will start it) dies with two sessions connected |
-| `two-runtimes` | | one session open in two runtimes, and through ACP at the same time in both directions (`checkInUse`, `alreadyInUse`) |
+| `two-runtimes` | | one session open in two runtimes at the same time (`checkInUse`, `alreadyInUse`) |
 | `delete` | removes the folder and the rows of `session-store.db` by hand | does `deleteSession` remove both (rows counted in `sessions`, in every table with a key to it and in the search index); a connected session; `bulkDelete` |
 
 `model-overflow` (opt-in) also checks the session after a runtime restart, and `runCompactionPreflight`.
@@ -170,8 +173,9 @@ They answer the questions the SDK's type definitions left open for the migration
 
 ## Cache TTL and compaction cost (`cache-ttl.mjs`)
 
-A separate, smaller check: how long the Copilot CLI keeps the prompt cache per model, and whether a compaction costs
-a premium request. It needs only Node and the installed Copilot CLI (no `npm install`).
+A separate, smaller check: how long the Copilot CLI keeps the prompt cache per model (the cache keeper times its
+pings and its compaction by it), and whether the keeper's compaction costs a premium request. The free scan needs
+only Node; `--quota` and `--live` need `npm install` here.
 
 For an agent asked to run it, from the root of this repository:
 
@@ -179,45 +183,59 @@ For an agent asked to run it, from the root of this repository:
 git pull origin main
 cd scripts/sdk-probe
 node cache-ttl.mjs
-node cache-ttl.mjs --live
 npm install
 node cache-ttl.mjs --quota
+node cache-ttl.mjs --live
 ```
 
 - `node cache-ttl.mjs` is free: it only reads the session history in `COPILOT_HOME` (`~/.copilot/session-state`,
   the newest 300 sessions; `--sessions <n>` changes it).
 - `node cache-ttl.mjs --quota` is free too: it asks the account how it is billed (`account.getQuota` through the
-  SDK, so `npm install` must have run here once). `tokenBasedBilling = true` on a pool in use means usage is billed
-  by tokens (AI credits); `false` means it counts requests.
-- `node cache-ttl.mjs --live` sends nothing either: it lists the models. Run the paid test only when the owner asks,
-  with a Claude model from that list: `node cache-ttl.mjs --live --model <id>`. It sends two prompts and `/compact`
-  in a temporary folder (2 premium requests × the model multiplier), then removes the test session (`--keep` keeps it).
+  SDK). `tokenBasedBilling = true` on a pool in use means usage is billed by tokens (AI credits); `false` means it
+  counts requests.
+- `node cache-ttl.mjs --live` sends nothing either: it starts Copilot as the app does and lists the models. Run the
+  paid test only when the owner asks, with a Claude model from that list: `node cache-ttl.mjs --live --model <id>`.
+  It runs a session the way the app runs one: the app's own runtime start (`electron/copilot-runtime.mjs`), session
+  options (`electron/backend/sdk-options.mjs`) and the cache keeper's compaction (`history.compact` with the keeper's
+  instructions). Two prompts and one compaction in a temporary folder (2 premium requests × the model multiplier,
+  and the compaction's AI credits), then the test session is deleted with `deleteSession` (`--keep` keeps it).
+  Ctrl+C deletes the test session and stops Copilot too; a second Ctrl+C does not wait for the delete.
+- **The live test has not been run since it was ported from ACP to the SDK** (2026-12-04, task 7.2 of the migration
+  plan): a run costs premium requests. It ran only against a fake SDK. Its first paid run checks the script too.
 - Show the owner the whole output. It is also saved to `results/cache-ttl-<time>.md`, which git ignores. It holds
   model names, endpoints and numbers only.
 
 What to read in it: `cacheTtlSeconds` per model (300 means the cache lives 5 minutes), and in the compactions
-table the `premium Δ` of the rows with "no turn in between" (0 means the compaction did not cost a premium request).
+table the `premium Δ` of the clean rows (no turn in between: 0 means the compaction did not cost a premium
+request). The keeper passes no `trigger` to `history.compact`, so its compactions (and the live test's) are listed
+under trigger `?`, in the clean table or in the table of the other compactions, which lists every trigger.
 
 Before running it:
 
-- Node 18 or newer (`node --version`).
+- Node 18 or newer for the free scan; Node 20.19+ or 22.12+ for `--quota` and `--live` (the SDK).
 - The script starts `copilot` from `PATH`, like the app does by default. If the app uses another command
-  (Settings → Copilot command, or `COPILOT_PATH`), pass the same file: `--cli C:\path\to\copilot.exe` (an npm
-  `copilot.cmd` works too).
+  (Settings → Copilot command, or `COPILOT_PATH`), pass the same: `--cli C:\path\to\copilot.exe` (an npm
+  `copilot.cmd` works too). `--live` runs it through the shell with the app's arguments, as the app does.
 - It reads the history from `COPILOT_HOME`, or `%USERPROFILE%\.copilot` when it is not set. If the app runs with
   another `COPILOT_HOME`, set the same value in the shell first (PowerShell: `$env:COPILOT_HOME = "D:\copilot-home"`).
 
 If it fails:
 
-- `Cannot load @microsoft/copilot-sdk` (`--quota` only): `npm install` in `scripts/sdk-probe` did not run or failed.
+- `Cannot load @microsoft/copilot-sdk` (`--quota`, `--live`): `npm install` in `scripts/sdk-probe` did not run or
+  failed.
 - `Cannot read …\session-state`: wrong `COPILOT_HOME` (see above).
 - `Session history: 0 of 0 sessions`: same cause, or Copilot has never been used under this account.
 - "No checkpoint with modelCacheState found": the CLI is too old to record the TTL (`copilot --version`; it was
   seen with 1.0.116). The live test needs the same.
-- `timeout after … ms: ACP initialize` or `copilot --acp exited`: the CLI does not start from this shell (not logged
-  in, wrong `--cli`, proxy). Run `copilot --version` and `copilot` once by hand to check.
-- `unknown model <id>`: copy the id exactly as `--live` lists it.
-- `Could not remove …`: the test session stayed in `session-state`; delete that folder by hand or from the app.
+- `Could not start "<command>": …` or `Copilot ("<command>") is not signed in` (`--live`): the command does not
+  start from this shell (wrong `--cli`, proxy, a CLI that speaks another protocol version: the message says which),
+  or it is not logged in. Run `copilot --version` and `copilot` once by hand to check.
+- `unknown model <id>`: copy the id exactly as `--live` lists it. `model.switchTo did not apply <id>`: the account
+  cannot use that model now; pick another.
+- `No session.shutdown in events.jsonl …`: the compaction's premium Δ shows `?`; the TTL rows are still valid.
+- `deleteSession failed (…)`: Copilot did not delete the test session; the script removes its folder all the same
+  (unless `--keep`), so at most its rows in Copilot's `session-store.db` stay. `Could not remove …`: that folder
+  stayed (a file still in use); delete it by hand.
 
 ## Context meter on load (`context-on-load.mjs`)
 
@@ -251,22 +269,24 @@ What to read in it: `compaction_start` / `compaction_summarized` with no `compac
 or a `truncation` before the first call, means the history changed size at the reopen and the shutdown figure is
 stale. A **SIZE DIFFERS** mark means the window size changed (model or tier switch).
 
-## replay-vs-file.mjs
+## Removed after the migration
 
-Which messages of `events.jsonl` does `session/load` replay as `user_message_chunk` / `agent_message_chunk` text
-(content search: `phase: "commentary"` messages, and messages from before a compaction). Free: it only loads sessions
-over ACP and sends no prompt.
+Task 7.2 of the migration plan (`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`) took ACP out of this
+folder. What the removed parts measured stays recorded where it was written down (the migration plan, the content
+search design); those records are history and were not changed.
 
-```
-cd scripts/sdk-probe
-node replay-vs-file.mjs
-node replay-vs-file.mjs <session-id> [<id>...] [--fallback-cwd <dir>]
-```
-
-- Default: the newest 20 sessions (`--sessions <n>`). A session whose `cwd` (from `workspace.yaml`) no longer exists
-  is skipped and listed, unless `--fallback-cwd <dir>` gives a folder to load it with.
-- Per session and in total: file messages (no sub-agent events, no keep-alive prompts) found / not found in the
-  replay, split by kind, `phase` and before/after the last `session.compaction_complete`.
-- `--make-compacted` creates a session in a temp folder and sends two prompts and `/compact`: it costs AIU, use it
-  only when asked.
-- The report goes to `results/replay-vs-file-<time>.md` (ignored by git): counts only, no message text.
+- **The ACP baseline**: the ACP client of `lib.mjs`, the `acp-baseline` scenario, and the parts of `discovery`,
+  `sessions`, `models`, `modes`, `resume`, `model-overflow`, `two-runtimes` and `cleanup` that compared the SDK with
+  ACP or opened a session through ACP. They answered whether the SDK could replace ACP, and whether a session can be
+  used through both (the plan's way back to a previous release rests on that answer). The app no longer runs ACP.
+  `discovery` used ACP's agent list as its reference; it now checks the app's option (`enableConfigDiscovery: true`)
+  against every custom agent any of its option sets shows. Every SDK measurement of these scenarios is kept.
+- **`replay-vs-file.mjs`** compared the messages of `events.jsonl` with what ACP's `session/load` replayed, for the
+  content search (are `phase: "commentary"` messages and messages from before a compaction shown). Deleted, not
+  ported: the replay is the app's own now, `session.getEvents()` put through the app's translator, and what
+  `getEvents()` returns was measured for the design (the file's events in order, also those from before a
+  compaction: section 3.6 of `docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`). Which messages a replay
+  shows is the app's code and its tests now, not something to probe in Copilot. Its results stay in
+  `docs/superpowers/specs/2026-11-27-content-search-design.md`.
+- **`cache-ttl.mjs --live`** was ported, not deleted (see its section): the cache keeper still rests on the TTL and
+  on the cost of a compaction.

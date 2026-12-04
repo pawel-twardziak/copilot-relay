@@ -1,11 +1,11 @@
-// Scenarios that cost no model requests: environment, ACP baseline, runtime start, discovery, listing, settings.
+// Scenarios that cost no model requests: environment, runtime start, discovery, listing, settings.
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Acp, cleanText, cliVersion, errorInfo, isWin, sanitize, sleep, summarizeConfigOptions, withTimeout } from "./lib.mjs";
+import { cleanText, cliVersion, errorInfo, isWin, sanitize, sleep, withTimeout } from "./lib.mjs";
 import { G, Skip, close, getClient, open, rpcInventory, sessionFiles, workspace } from "./core.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -123,54 +123,6 @@ export const freeScenarios = [
   },
 
   {
-    id: "acp-baseline",
-    title: "ACP baseline: what `copilot --acp --stdio` offers today (agents, models, modes)",
-    async run(s) {
-      const acp = new Acp({ command: G.cli.command, cwd: G.cwd });
-      try {
-        const init = await withTimeout(acp.start(), 60_000, "ACP initialize");
-        s.data.initialize = sanitize({ protocolVersion: init?.protocolVersion, agentInfo: init?.agentInfo, agentCapabilities: init?.agentCapabilities, authMethods: (init?.authMethods ?? []).map((m) => m.id) }, { depth: 5 });
-        const res = await withTimeout(acp.request("session/new", { cwd: G.cwd, mcpServers: [] }), 90_000, "ACP session/new");
-        await sleep(3000); // available_commands_update and config_option_update arrive after the answer
-        let options = summarizeConfigOptions(res?.configOptions);
-        for (const n of acp.notifications) {
-          const u = n.params?.update;
-          if (u?.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) options = summarizeConfigOptions(u.configOptions);
-        }
-        const pick = (re) => options.find((o) => re.test(`${o.id} ${o.category ?? ""}`)) ?? options.find((o) => re.test(o.name ?? ""));
-        const agentOpt = pick(/agent/i);
-        const modelOpt = pick(/model/i);
-        const modeOpt = pick(/mode/i);
-        const commands = acp.notifications.map((n) => n.params?.update).filter((u) => u?.sessionUpdate === "available_commands_update").at(-1)?.availableCommands ?? [];
-        G.acp = {
-          sessionId: res?.sessionId,
-          agents: (agentOpt?.values ?? []).map((v) => ({ value: v.value, name: v.name })),
-          models: (modelOpt?.values ?? []).map((v) => v.value),
-          modes: (modeOpt?.values ?? []).map((v) => v.value),
-          commands: commands.map((c) => c.name),
-        };
-        if (res?.sessionId) G.sessions.add(res.sessionId);
-        s.data.sessionNewKeys = Object.keys(res ?? {});
-        s.data.configOptions = sanitize(options.map((o) => ({ ...o, values: o.values.map((v) => `${v.value}${v.name && v.name !== v.value ? ` (${v.name})` : ""}`) })), { items: 80, max: 120 });
-        s.data.agentOptionId = agentOpt?.id ?? null;
-        s.data.commands = G.acp.commands.slice(0, 80);
-        s.data.updateKinds = [...new Set(acp.notifications.map((n) => n.params?.update?.sessionUpdate ?? n.method))];
-        try {
-          const list = await withTimeout(acp.request("session/list", {}), 30_000, "ACP session/list");
-          s.data.sessionList = { count: list?.sessions?.length ?? null, keys: Object.keys(list?.sessions?.[0] ?? {}) };
-        } catch (e) {
-          s.data.sessionListError = cleanText(e.message);
-        }
-        await Promise.race([acp.request("session/close", { sessionId: res?.sessionId }).catch(() => {}), sleep(2000)]);
-        s.check("ACP session starts in the repository", Boolean(res?.sessionId));
-        s.check("ACP offers an agent selector (config option \"agent\")", agentOpt ? true : null, agentOpt ? `${G.acp.agents.length} values` : "none: the CLI shows it only when it finds custom agents for this folder");
-      } finally {
-        await acp.kill();
-      }
-    },
-  },
-
-  {
     id: "runtime-variants",
     title: "Runtime start: installed CLI, its .js entry, bundled runtime, TCP, in-process",
     async run(s) {
@@ -223,9 +175,8 @@ export const freeScenarios = [
 
   {
     id: "discovery",
-    title: "Custom agents, MCP servers and skills: SDK client mode x enableConfigDiscovery, compared with ACP",
+    title: "Custom agents, MCP servers and skills: SDK client mode x enableConfigDiscovery",
     async run(s) {
-      const acpAgents = (G.acp?.agents ?? []).filter((a) => a.value != null && a.value !== "" && !/^(default|none)$/i.test(String(a.value)));
       const combos = [];
       // client mode "empty" is left out: it is meant for multi-user servers and refuses to start a session
       // without explicit tools and storage, which is not how the app would use the runtime
@@ -234,10 +185,6 @@ export const freeScenarios = [
       if (fs.existsSync(agentsDir)) combos.push({ mode: "coding-agent", discovery: "agents.directories", extra: { agents: { directories: [agentsDir] } } });
       combos.push({ mode: "coding-agent", discovery: "fetchManagedSettings", extra: { github: { fetchManagedSettings: true } } });
 
-      const covered = (d) => {
-        const names = new Set(customOf(d).flatMap((a) => [lower(a.name), lower(a.id), lower(a.displayName)]));
-        return acpAgents.filter((a) => names.has(lower(a.value)) || names.has(lower(a.name)));
-      };
       let best = null;
       for (const c of combos) {
         const key = `${c.mode}/${c.discovery ?? "default"}`;
@@ -255,13 +202,11 @@ export const freeScenarios = [
         }
         d.customAgents = customOf(d).map((a) => `${a.name} [${a.source}]`);
         d.builtinAgents = (d.agents ?? []).filter((a) => a.source === "builtin").map((a) => a.name);
-        d.acpAgentsCovered = `${covered(d).length}/${acpAgents.length}`;
         G.discovery[key] = d;
         console.log(`      ${key.padEnd(34)} custom agents: ${d.error ? `ERROR ${d.error.message}` : d.customAgents.length}, MCP: ${(d.mcpServers ?? []).map((x) => x.name).join(",") || "-"}, skills: ${d.skills?.length ?? "?"}, instruction sources: ${d.instructionSources?.length ?? "?"}`);
-        const score = d.error ? -1 : covered(d).length * 1000 + customOf(d).length;
+        const score = d.error ? -1 : customOf(d).length;
         if (c.mode === "coding-agent" && typeof c.discovery !== "string" && (!best || score > best.score)) best = { score, c, d };
       }
-      s.data.acpAgents = acpAgents.map((a) => `${a.value}${a.name && a.name !== a.value ? ` (${a.name})` : ""}`);
       s.data.combos = Object.fromEntries(Object.entries(G.discovery).map(([k, d]) => [k, { ...d, agents: undefined }]));
       if (best) {
         G.best = { enableConfigDiscovery: best.c.discovery };
@@ -270,14 +215,18 @@ export const freeScenarios = [
       }
       const def = G.discovery["coding-agent/default"];
       const on = G.discovery["coding-agent/true"];
-      const missing = (d) => acpAgents.filter((a) => !covered(d).includes(a)).map((a) => a.value);
-      if (!acpAgents.length) {
-        s.check("Company agents listed by ACP are visible through the SDK", null, "ACP listed no custom agents in this folder: run the probe with --cwd pointing at a repository that has them");
+      const off = G.discovery["coding-agent/false"];
+      // the reference: every custom agent that any of the option sets showed
+      const nameOf = (a) => lower(a.name ?? a.id ?? a.displayName);
+      const all = new Set(Object.values(G.discovery).flatMap((d) => customOf(d).map(nameOf)));
+      const missing = (d) => [...all].filter((n) => !customOf(d).some((a) => nameOf(a) === n));
+      const line = (d) => (!d ? "not run" : d.error ? `error: ${cleanText(d.error.message, 160)}` : `${customOf(d).length}/${all.size}${missing(d).length ? `, missing: ${missing(d).join(", ")}` : ""}`);
+      if (!all.size) {
+        s.check("Custom agents are visible through the SDK", null, "no option set showed a custom agent in this folder: run the probe with --cwd pointing at a repository that has them");
       } else {
-        const line = (d) => `${covered(d).length}/${acpAgents.length}${missing(d).length ? `, missing: ${missing(d).join(", ")}` : ""}`;
-        s.check("Company agents listed by ACP are visible through the SDK", best && covered(best.d).length === acpAgents.length, `${line(best?.d)} with ${s.data.best ?? "no working options"}`);
+        s.check("enableConfigDiscovery: true (the app's option) shows every custom agent another option set shows", Boolean(on && !on.error) && missing(on).length === 0, line(on));
         s.check("… with default session options", null, line(def));
-        s.check("… with enableConfigDiscovery: true", null, line(on));
+        s.check("… with enableConfigDiscovery: false", null, line(off));
         const dirs = G.discovery["coding-agent/agents.directories"];
         if (dirs) s.check("… with agents.directories pointing at .github/agents (no config discovery)", null, line(dirs));
       }
@@ -301,11 +250,6 @@ export const freeScenarios = [
       const here = await client.listSessions({ workingDirectory: G.cwd }).catch((e) => ({ error: e.message }));
       s.data.filteredByCwd = Array.isArray(here) ? here.length : here;
       s.data.clientNames = [...new Set(all.flatMap((m) => [m.clientName, m.lastClientName]).filter(Boolean))];
-      if (G.acp?.sessionId) {
-        const meta = await client.getSessionMetadata(G.acp.sessionId).catch(() => undefined);
-        const seen = Boolean(meta) || all.some((m) => m.sessionId === G.acp.sessionId);
-        s.check("A session created through ACP is visible to the SDK", seen ? true : null, seen ? `clientName: ${meta?.clientName ?? "?"}` : "not listed: the ACP baseline session got no prompt, and such a session is not stored");
-      }
       const dirA = workspace("multi-a");
       const dirB = workspace("multi-b");
       const customId = randomUUID();
@@ -347,12 +291,6 @@ export const freeScenarios = [
         const longOnes = list.filter((m) => /long_context|contextTier|context_tier/i.test(JSON.stringify(m)));
         s.data.longContextModels = longOnes.map((m) => m.id ?? m.modelId);
         s.data.sampleModel = sanitize(longOnes[0] ?? list[0], { depth: 5, max: 100 });
-        const acpModels = G.acp?.models ?? [];
-        const sdkIds = new Set([...s.data.sessionModels, ...(Array.isArray(s.data.clientListModels) ? s.data.clientListModels : [])].map(lower));
-        if (acpModels.length) {
-          const missing = acpModels.filter((m) => !sdkIds.has(lower(m)));
-          s.check("Models offered by ACP are offered by the SDK", missing.length === 0, missing.length ? `missing: ${missing.join(", ")}` : `${acpModels.length} models`);
-        }
         s.data.current = await session.rpc.model.getCurrent().catch((e) => ({ error: e.message }));
         const target = G.opt.model ?? longOnes[0]?.id ?? list.find((m) => (m.id ?? "") !== "auto")?.id ?? s.data.current?.modelId ?? list[0]?.id ?? (Array.isArray(clientModels) ? clientModels[0]?.id : undefined);
         s.data.switchTarget = target ?? null;
@@ -398,7 +336,6 @@ export const freeScenarios = [
         }
       };
       try {
-        s.data.acpModes = G.acp?.modes ?? [];
         s.data.modeBefore = await attempt("mode.get", () => session.rpc.mode.get());
         s.data.setPlan = await attempt("mode.set plan", () => session.rpc.mode.set({ mode: "plan" }));
         s.data.modeAfterPlan = await attempt("mode.get", () => session.rpc.mode.get());
