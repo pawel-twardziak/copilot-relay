@@ -2,18 +2,25 @@
 // Prompt-cache TTL and compaction cost, as the Copilot CLI records them.
 //
 //   node cache-ttl.mjs                      free: scans the session history in COPILOT_HOME, sends nothing
-//   node cache-ttl.mjs --live               lists the models the live test can use, sends nothing
+//   node cache-ttl.mjs --live               lists the models the live test can use, sends nothing (needs `npm install`)
 //   node cache-ttl.mjs --quota              free: billing mode of the account (account.getQuota; needs `npm install`)
-//   node cache-ttl.mjs --live --model <id>  two prompts + /compact over ACP in a temporary folder (2 premium requests × the model multiplier)
+//   node cache-ttl.mjs --live --model <id>  two prompts and the cache keeper's compaction through the SDK, in a
+//                                           temporary folder (2 premium requests × the model multiplier)
 //
-// Options: --sessions <n> (newest sessions scanned, default 300), --cli <path> (Copilot CLI), --keep (keep the test
-// session). The report goes to results/cache-ttl-<time>.md (ignored by git). It holds model names, numbers and
-// endpoints only: no prompts, no answers, no file names.
+// The live test runs a session the way the app does: the app's runtime start (electron/copilot-runtime.mjs: the
+// Copilot command in headless TCP mode), its session options (electron/backend/sdk-options.mjs) and the keeper's
+// compaction (history.compact with the instructions of electron/cache-keeper.mjs). It was ported from ACP to the SDK
+// on 2026-12-04 and has NOT been run against Copilot since (a run costs premium requests).
+//
+// Options: --sessions <n> (newest sessions scanned, default 300), --cli <command> (the Copilot command, as in the
+// app's Settings; default COPILOT_PATH, then "copilot"), --keep (keep the test session). The report goes to
+// results/cache-ttl-<time>.md (ignored by git). It holds model names, numbers and endpoints only: no prompts, no
+// answers, no file names.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Acp, cliVersion, resolveCli, sleep, summarizeConfigOptions, withTimeout } from "./lib.mjs";
+import { cleanText, resolveCli, sleep, withTimeout } from "./lib.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -253,15 +260,21 @@ function scan() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Billing mode (account.getQuota through the SDK)
+// The SDK, for --quota and --live (installed in this folder by `npm install`)
 
-async function quota() {
-  let sdk;
+async function loadSdk() {
   try {
-    sdk = await import("@microsoft/copilot-sdk");
+    return await import("@microsoft/copilot-sdk");
   } catch (e) {
     throw new Error(`Cannot load @microsoft/copilot-sdk (run \`npm install\` in scripts/sdk-probe first): ${e.message}`);
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Billing mode (account.getQuota through the SDK)
+
+async function quota() {
+  const sdk = await loadSdk();
   const cli = resolveCli(value("cli"));
   // the SDK spawns a file directly: the CLI executable, or the JavaScript entry behind an npm shim (copilot.cmd)
   const file = cli.executable ?? cli.script;
@@ -298,65 +311,83 @@ async function quota() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Live test over ACP
+// Live test through the SDK, run as the app runs a session and the cache keeper's compaction
+
+/** Resolves true once `file` holds `text`, false after `ms`. */
+async function fileHolds(file, text, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) {
+    try {
+      if (fs.readFileSync(file, "utf8").includes(text)) return true;
+    } catch {}
+  }
+  return false;
+}
 
 async function live() {
-  const cli = resolveCli(value("cli"));
+  const sdk = await loadSdk();
+  // the app's own modules, loaded here only: the free scan and --quota do not need them
+  const { createCopilotRuntime } = await import("../../electron/copilot-runtime.mjs");
+  const { resolveCommand } = await import("../../electron/copilot-command.mjs");
+  const { sessionOptions } = await import("../../electron/backend/sdk-options.mjs");
+  const { compactText } = await import("../../electron/cache-keeper.mjs");
+  const command = value("cli") ?? resolveCommand({ envPath: process.env.COPILOT_PATH }).command;
   const model = value("model");
+  const keep = flag("keep");
+  const runtime = createCopilotRuntime({ loadSdk: () => sdk });
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-relay-cache-ttl-"));
-  const acp = new Acp({ command: cli.command, cwd: ws });
+  let lease = null;
+  let session = null;
   let sessionId = null;
+  say("## Live test through the SDK");
+  say();
+  say(`Copilot command: ${cleanText(command)}`);
   try {
-    await withTimeout(acp.start(), 60_000, "ACP initialize");
-    const res = await withTimeout(acp.request("session/new", { cwd: ws, mcpServers: [] }), 90_000, "ACP session/new");
-    sessionId = res?.sessionId;
-    await sleep(3000); // config_option_update and available_commands_update arrive after the answer
-    let options = summarizeConfigOptions(res?.configOptions);
-    for (const n of acp.notifications) {
-      const u = n.params?.update;
-      if (u?.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) options = summarizeConfigOptions(u.configOptions);
-    }
-    const modelOpt = options.find((o) => /model/i.test(`${o.id} ${o.category ?? ""}`)) ?? options.find((o) => /model/i.test(o.name ?? ""));
-    const commands = acp.notifications.map((n) => n.params?.update).filter((u) => u?.sessionUpdate === "available_commands_update").at(-1)?.availableCommands ?? [];
-    say("## Live test over ACP");
-    say();
-    say(`CLI: ${cli.command} (${cliVersion(cli.command).text ?? "?"})`);
-    say(`/compact offered by ACP: ${commands.some((c) => c.name === "compact") ? "yes" : "no"}`);
+    lease = await withTimeout(runtime.acquire(command), 120_000, "start the Copilot runtime");
+    const { client } = lease;
+    const status = await withTimeout(client.getStatus(), 20_000, "getStatus").catch(() => null);
+    say(`Runtime: ${status?.version ?? "?"}, protocol ${status?.protocolVersion ?? "?"}`);
+    const models = await withTimeout(client.listModels(), 60_000, "listModels");
     if (!model) {
       say();
       say("Models (pass one with --model <id>; pick a Claude model to see its TTL):");
-      const seen = new Set();
-      for (const v of (modelOpt?.values ?? []).filter((v) => !seen.has(v.value) && seen.add(v.value))) say(`- ${v.value}${v.name && v.name !== v.value ? ` (${v.name})` : ""}`);
+      for (const m of models) say(`- ${m.id}${m.name && m.name !== m.id ? ` (${m.name})` : ""}`);
       return;
     }
-    if (!modelOpt) throw new Error("ACP offers no model option");
-    if (!modelOpt.values.some((v) => v.value === model)) throw new Error(`unknown model ${model}; run with --live alone to list them`);
-    await withTimeout(acp.request("session/set_config_option", { sessionId, configId: modelOpt.id, value: model }), 30_000, "set model");
+    if (!models.some((m) => m.id === model)) throw new Error(`unknown model ${model}; run with --live alone to list them`);
+    // a new session as the app creates it; its permission handler answers no-result, so a tool call would wait for an
+    // answer that never comes: the prompts ask for no tool
+    session = await withTimeout(client.createSession(sessionOptions({ cwd: ws, onEvent: () => {}, create: true })), 120_000, "createSession");
+    sessionId = session.sessionId;
+    const switched = await withTimeout(session.rpc.model.switchTo({ modelId: model, requireAvailable: true }), 60_000, "model.switchTo");
+    if (switched?.status !== undefined && switched.status !== "applied") throw new Error(`model.switchTo did not apply ${model}: ${switched.message ?? switched.status}`);
     say(`Model: ${model}`);
-
-    const prompt = async (text) => {
-      const from = acp.notifications.length;
-      const r = await withTimeout(acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }), 300_000, `prompt ${text}`);
-      const said = acp.notifications.slice(from).map((n) => n.params?.update).filter((u) => u?.sessionUpdate === "agent_message_chunk").map((u) => u.content?.text ?? "").join("");
-      return { stop: r?.stopReason, said };
-    };
-    // the second turn reads the cache of the first: only then does the CLI reliably record modelCacheState
+    // the second turn reads the cache of the first: only then does the CLI reliably record modelCacheState.
+    // sendAndWait is session.send() and the wait for session.idle that the app does itself
     for (const word of ["alpha", "beta"]) {
-      const t = await prompt(`Reply with the single word: ${word}`);
-      say(`Turn ${word}: stop=${t.stop}`);
+      const t0 = Date.now();
+      await withTimeout(session.sendAndWait({ prompt: `Reply with the single word: ${word}. Do not use any tools.` }, 300_000), 310_000, `turn ${word}`);
+      say(`Turn ${word}: ${Date.now() - t0} ms`);
     }
+    // the cache keeper's compaction (compact() in electron/backend/sdk-backend.mjs)
     const t0 = Date.now();
-    const t2 = await prompt("/compact");
-    say(`/compact: stop=${t2.stop}, ${Date.now() - t0} ms, answer: ${JSON.stringify(t2.said.slice(0, 200))}`);
+    const done = await withTimeout(session.rpc.history.compact({ customInstructions: compactText({ parent: false }) }), 300_000, "history.compact");
+    say(`history.compact: success=${done?.success}, ${Date.now() - t0} ms, tokensRemoved=${done?.tokensRemoved ?? "?"}, messagesRemoved=${done?.messagesRemoved ?? "?"}`);
+    await withTimeout(session.disconnect(), 30_000, "session.disconnect()");
+    session = null;
+    // no checkpoint follows the compaction: its premium Δ comes from the session.shutdown the disconnect writes
+    const file = path.join(stateDir, sessionId, "events.jsonl");
+    if (!(await fileHolds(file, '"session.shutdown"', 15_000))) say("No session.shutdown in events.jsonl 15 s after the disconnect: the compaction's premium Δ stays unknown (?).");
+    say();
+    report([analyse(readEvents(file))], `Test session ${sessionId}`);
   } finally {
-    await acp.kill();
-    await sleep(2000); // the CLI writes compaction_complete and shutdown on the way out
+    if (session) await withTimeout(session.disconnect(), 30_000, "session.disconnect()").catch(() => {});
+    // the app deletes a session with deleteSession; what it leaves behind is removed by cleanup()
+    if (lease && sessionId && !keep) await withTimeout(lease.client.deleteSession(sessionId), 30_000, "deleteSession").catch((e) => say(`deleteSession failed: ${cleanText(e.message, 200)}`));
+    lease?.release();
+    await withTimeout(runtime.stopAll(), 20_000, "stop the Copilot runtime").catch(() => {});
+    runtime.killAllSync();
+    cleanup(ws, sessionId && !keep ? path.join(stateDir, sessionId) : null);
   }
-  if (!sessionId || !model) return cleanup(ws, null);
-  const dir = path.join(stateDir, sessionId);
-  say();
-  report([analyse(readEvents(path.join(dir, "events.jsonl")))], `Test session ${sessionId}`);
-  cleanup(ws, flag("keep") ? null : dir);
 }
 
 function cleanup(ws, sessionDir) {
@@ -386,3 +417,4 @@ fs.mkdirSync(dir, { recursive: true });
 const file = path.join(dir, `cache-ttl-${new Date().toISOString().replace(/[:.]/g, "-")}.md`);
 fs.writeFileSync(file, `${out.join("\n")}\n`);
 console.log(`\nDone: ${file}`);
+process.exit(); // a client or socket of the live test must not keep the script running
