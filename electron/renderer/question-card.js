@@ -42,6 +42,13 @@ function takesFocus({ active, draft, focused }) {
   return Boolean(active) && !String(draft ?? "").trim() && (focused === "composer" || focused === "none");
 }
 
-const QuestionCard = { view, choiceAnswer, textAnswer, answeredLabel, doneLabel, takesFocus };
+/** What Esc does on the card: "none" while an input method composes, "clear" when the answer box it was pressed in
+ *  has text (the words go, the turn goes on), else "stop" (the turn stops, as Esc in the composer). */
+function escapeAction({ boxText, composing }) {
+  if (composing) return "none";
+  return boxText ? "clear" : "stop";
+}
+
+const QuestionCard = { view, choiceAnswer, textAnswer, answeredLabel, doneLabel, takesFocus, escapeAction };
 globalThis.QuestionCard = QuestionCard;
 if (typeof module !== "undefined") module.exports = QuestionCard;

@@ -963,10 +963,13 @@ is plain text. It shares the permission card's machinery (`_dismiss`, the tool c
 Communication panel's corner names "a question of the agent"): a Stop or the end of the turn takes it away and
 cancels the question, a mid-turn switch does for a main agent's question, a dead session does. `session:questionDone`
 takes it away with "→ cancelled" or "→ no longer asked". An answered card shows "→ <answer>". The card takes the
-focus (its text box, else its first choice) when it opens in the session shown and the composer is empty and has
-the focus or nothing has: an answer typed in the composer would wait in the queue. Esc on the card stops. While a
+focus when it opens in the session shown and the composer is empty and has the focus or nothing has (an answer
+typed in the composer would wait in the queue): its text box, else the card itself (`tabindex="-1"`), never a
+choice a stray Space or Enter would press; a log scrolled up is not scrolled (`preventScroll` unless it follows).
+Esc in an answer box with words clears them; else Esc on the card stops, as in the composer. While a main agent's
 question card is open nothing queued goes out mid-turn (`MessageQueue.canDeliverMidTurn` reads `asking`): its
-interrupt must not run while Copilot waits for the answer.
+interrupt must not run while Copilot waits for the answer. A subagent's card kept from an earlier turn does not
+count.
 
 **Not built**: the cards are not sent again when the window reloads or opens an open session again (nor are
 permission cards: main resends only reopen and link cards); no Skip button (the Stop is the way out);

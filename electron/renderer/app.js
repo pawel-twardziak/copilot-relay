@@ -2227,7 +2227,9 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    const asking = [...this.openCards].some((c) => c._pending?.kind === "question");
+    // a subagent's card kept from an earlier turn does not hold this turn's queue (a card without an owner counts as
+    // the main agent's: backlog B3)
+    const asking = [...this.openCards].some((c) => c._pending?.kind === "question" && !c._agentId);
     const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
@@ -2373,7 +2375,8 @@ class SessionView {
   question({ reqId, question, choices, allowFreeform, toolCall }) {
     this.flush();
     const q = QuestionCard.view({ question, choices, allowFreeform });
-    const card = h("div", { class: "perm question" }, h("div", { class: "q" }, h("b", {}, "Copilot asks: "), h("span", { class: "question-text" }, q.question)));
+    // focusable (not by Tab): a card without a text box takes the focus itself, never a choice a stray key would press
+    const card = h("div", { class: "perm question", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot asks: "), h("span", { class: "question-text" }, q.question)));
     let settled = false; // answered here, or taken away by main: nothing is left to cancel
     const finish = (label) => {
       settled = true;
@@ -2410,13 +2413,14 @@ class SessionView {
     const buttons = q.choices.map((c) => h("button", { class: "primary", onclick: () => send(QuestionCard.choiceAnswer(c)) }, c));
     let box = null;
     let input = null;
+    let sendBtn = null;
     if (q.allowFreeform) {
       input = h("input", { type: "text", class: "question-answer", placeholder: q.choices.length ? "Or answer in your own words" : "Your answer", "aria-label": "Your answer" });
       const submit = () => {
         const answer = QuestionCard.textAnswer(input.value);
         if (answer) send(answer);
       };
-      const sendBtn = h("button", { class: q.choices.length ? "" : "primary", disabled: true, onclick: submit }, "Send");
+      sendBtn = h("button", { class: q.choices.length ? "" : "primary", disabled: true, onclick: submit }, "Send");
       input.addEventListener("input", () => (sendBtn.disabled = !QuestionCard.textAnswer(input.value)));
       input.addEventListener("keydown", (ev) => {
         if (ev.key !== "Enter" || ev.isComposing) return;
@@ -2427,11 +2431,17 @@ class SessionView {
     }
     const opts = h("div", { class: "opts" }, buttons, box);
     card.append(opts);
-    // Esc stops, as in the composer: the card may have the focus
+    // Esc stops, as in the composer (the card may have the focus); in a box with words it clears them first
     card.addEventListener("keydown", (ev) => {
-      if (ev.key !== "Escape" || ev.repeat || !this.busy) return;
+      if (ev.key !== "Escape" || ev.repeat) return;
+      const act = QuestionCard.escapeAction({ boxText: ev.target === input ? input.value : "", composing: ev.isComposing });
+      if (act === "none") return;
       ev.preventDefault();
-      this.cancel();
+      if (act === "clear") {
+        ev.stopPropagation();
+        input.value = "";
+        sendBtn.disabled = true;
+      } else if (this.busy) this.cancel();
     });
     this.append(card);
     this.openCard(card);
@@ -2439,7 +2449,8 @@ class SessionView {
     // the answer belongs in the card: typed in the composer it would wait in the queue while Copilot waits
     const here = document.activeElement;
     const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
-    if (QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) (input ?? buttons[0])?.focus();
+    // a log you scrolled up stays where it is
+    if (QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) (input ?? card).focus({ preventScroll: !this.follow });
   }
 
   /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */

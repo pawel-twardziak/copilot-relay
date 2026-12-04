@@ -94,7 +94,13 @@ backend can list them: `session.rpc.permissions.pendingRequests()`).
   `toolCall: { toolCallId: null }`: no tool group shows the wait, and a sub-agent's question is treated as the main
   agent's (a mid-turn switch and the end of the turn take it away). Proposal: when the event comes after the card
   was shown, emit the owner (a `questionOwner { reqId, toolCall }` event, or the card again with the same `reqId`,
-  which the view updates in place). Depends on A1 (the order may always be event first).
+  which the view updates in place). Depends on A1 (the order may always be event first). Such a card also holds the
+  mid-turn delivery of later turns if it is kept (`asking` in `toolBoundary`, app.js, skips only cards with an
+  `_agentId`); a main agent's card cannot outlive its turn, so this needs B3's case and a turn that ends without a
+  Stop.
+- **B6. Switching to a session with an open question card puts the focus in the composer** (`activate`, app.js
+  ~3485 `v.input.focus()`), where an answer would wait in the queue. Proposal: focus the card's text box (or the
+  card) when the composer is empty, by the rule of `QuestionCard.takesFocus`.
 - **B4. The question is plain text.** No links, no Markdown, no code blocks; a long question is one wrapped
   paragraph (`white-space: pre-wrap`). The permission card linkifies its text; a question could too.
 - **B5. The text box is one line.** An answer of several lines cannot be typed (Enter sends). A textarea with
@@ -192,3 +198,27 @@ the three renderer seeds of fix 2 below and the order of the abort and the answe
 
 Left as is (above): C2's addition, A2's addition (other ways to cancel; the empty "choice"), A1's check that the
 runtime takes the cancel answer, the double's `interaction` (D3).
+
+## Re-review of the fix round (Opus 5.5, high, 2026-12-04)
+
+Nothing must-fix; the delete and broker change, the wiring tests, `asking` and the abort-order comment were found
+right. Verified: the abort-order comment against vscode-jsonrpc (the request is written when `abort()` is called, a
+handler's reply after the handler's promise settles); Esc does not reach the composer twice (the card's handler is on
+the card, the composer's on the composer); `asking` is computed from the live cards at each tool boundary; a delete
+with only questions open cancels first; the focus is not taken from other views, dialogs, the find bar, the rename
+box, the More menu or the drawer. 13 of 15 seeds caught; the 2 missed were the focus going back to the composer and
+`switchPoint`'s skip of a subagent's card, now tested.
+
+**Fixed in the second fix round** (all with text tests in `question-card.test.mjs`, pure tests where there is a pure
+part; 9 of 9 seeds caught):
+1. A card without a text box takes the focus itself (`tabindex="-1"`: Esc works, Tab reaches the choices), never its
+   first choice: a Space or Enter typed as the card arrives pressed it.
+2. Taking the focus does not scroll a log scrolled up: `focus({ preventScroll: !this.follow })`.
+3. Esc in an answer box with words clears them and goes no further (`stopPropagation`); Esc on an empty box or the
+   card stops as before; nothing while an input method composes (`QuestionCard.escapeAction`).
+4. A subagent's card kept from an earlier turn no longer holds the mid-turn delivery of later turns (`asking` skips
+   cards with an `_agentId`, as `switchPoint` does; B3 for a card without an owner).
+5. Tests for the focus going back to the composer when a card closes with the focus, and for `switchPoint`'s skip of
+   a subagent's card.
+
+Left: B6 (the focus at a switch to a session with an open card).
