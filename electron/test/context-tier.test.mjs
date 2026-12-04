@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { contextOption, createTierStore, effectiveTier, isContextChoice, saveAndReopen, switchTier, withContextOption } from "../context-tier.mjs";
+import { contextOption, createTierStore, effectiveTier, isContextChoice, longContextSwitch, saveAndReopen, switchTier, withContextOption } from "../context-tier.mjs";
 
 let dir;
 let file;
@@ -260,4 +260,38 @@ test("saveAndReopen saves, closes and answers reopen", async () => {
   const res = await saveAndReopen({ prev: null, save: () => calls.push("save"), restore: () => calls.push("restore"), refusal: () => null, close: async () => calls.push("close") });
   assert.deepEqual(res, { reopen: true });
   assert.deepEqual(calls, ["save", "close"]);
+});
+
+test("longContextSwitch (task 4.1): the tier is stored while the switch is asked for, and kept only when it applied", async () => {
+  const store = createTierStore(file);
+  store.set("s1", "default");
+  const seen = [];
+  const applied = await longContextSwitch({ sessionId: "s1", tiers: store, run: async () => (seen.push(store.get("s1")), { applied: true, configOptions: [] }), cancel: async () => assert.fail("no cancel") });
+  assert.deepEqual(applied, { applied: true, configOptions: [] });
+  assert.deepEqual(seen, ["long_context"], "stored before the switch is asked for");
+  assert.equal(store.get("s1"), "long_context");
+  // a refusal, a new question, a Stop, a stale question, a switch applied with another tier (tierKept): the old tier
+  // again (none before: none after)
+  for (const res of [{ refused: "no", configOptions: [] }, { confirm: { id: "q" }, configOptions: [] }, { stopped: true }, null, { applied: true, tierKept: true, configOptions: [] }]) {
+    store.set("s1", "default");
+    assert.deepEqual(await longContextSwitch({ sessionId: "s1", tiers: store, run: async () => res, cancel: async () => assert.fail("no cancel") }), res);
+    assert.equal(store.get("s1"), "default", JSON.stringify(res));
+  }
+  store.delete("s1");
+  await longContextSwitch({ sessionId: "s1", tiers: store, run: async () => ({ refused: "no" }), cancel: async () => null });
+  assert.equal(store.get("s1"), null);
+  // a throw (the handle ended): put back, and thrown on
+  store.set("s1", "default");
+  await assert.rejects(longContextSwitch({ sessionId: "s1", tiers: store, run: async () => { throw new Error("The session was closed."); }, cancel: async () => null }), /closed/);
+  assert.equal(store.get("s1"), "default");
+});
+
+test("longContextSwitch: a tier that cannot be stored asks nothing; the question is answered cancel", async () => {
+  fs.writeFileSync(path.join(dir, "sub"), "a file where the folder should be");
+  const store = createTierStore(file);
+  let asked = 0;
+  const res = await longContextSwitch({ sessionId: "s1", tiers: store, run: async () => (asked++, { applied: true }), cancel: async () => ({ cancelled: true, configOptions: [{ id: "model" }] }) });
+  assert.ok(res.refused, "refused");
+  assert.deepEqual(res.configOptions, [{ id: "model" }], "the options cancel() gave");
+  assert.equal(asked, 0);
 });

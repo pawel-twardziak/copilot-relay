@@ -115,9 +115,15 @@ test("a set answers the options after it and tells the window once; a model swit
   assert.equal(configUpdates(rec).length, 1, "one update for the switch and its model_change");
   assert.deepEqual(configUpdates(rec)[0].configOptions, after);
 
-  after = await handle.setConfigOption("model", "small");
-  assert.equal(cur(after).model, "m-b", "a switch that asks for a confirmation is not applied: the model that runs comes back");
-  assert.deepEqual(rec.of("notice"), [], "the window's own line says so (configNotApplied)");
+  // a switch that asks for a confirmation, set by a caller that cannot show it (a recreate's carry, a delegated
+  // child): answered "cancel", and refused with the reason (task 4.1; the window's question is tested below)
+  await assert.rejects(handle.setConfigOption("model", "small"), { message: "Copilot did not switch to SMALL: the conversation (150k tokens) is larger than SMALL's context window (128k)." });
+  assert.deepEqual(switches(s.calls).slice(-2), [
+    { modelId: "small", contextTier: "default", requireAvailable: true },
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+  ]);
+  assert.equal(cur(handle.configOptions).model, "m-b", "the model that runs stays");
+  assert.deepEqual(rec.of("notice"), []);
   after = await handle.setConfigOption("mode", "autopilot");
   assert.equal(cur(after).mode, "interactive");
   assert.match(rec.of("notice").at(-1).text, /^Mode was not changed: Copilot asks for a confirmation/);
@@ -323,6 +329,188 @@ test("a config read that fails keeps what was known; one that never answers does
   assert.ok(Date.now() - t0 < 3000);
   assert.deepEqual(handle.configOptions.map((o) => o.id), ["mode", "model", "reasoning_effort"], "no agents read, no permission mode read");
   assert.ok(warn.mock.calls.some((c) => /agent\.list: no agents today/.test(c.arguments[0])));
+});
+
+// ---- a model switch Copilot asks to confirm (4.1) ---------------------------------------------------------------
+
+/** The double's scenario with `overflow` (scripted-runtime.mjs header): a switch to "small" asks always (refuse). */
+const overflowing = (overflow) => scenario({ more: `overflow: ${JSON.stringify(overflow)},` });
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const isChunk = (text) => (k, u) => k === "update" && u.sessionUpdate === "agent_message_chunk" && u.content?.text === text;
+const modelShown = (rec, model) => rec.seen.findIndex(([k, u]) => k === "update" && u.sessionUpdate === "config_option_update" && cur(u.configOptions).model === model);
+
+test("a switch Copilot asks to confirm: the window gets the question and the options as they are; cancel leaves the model; a stale or unknown answer; a cut waits for the answer", async (t) => {
+  const s = await setup(t, { scenario: overflowing({ longContext: { small: 1000000 } }) });
+  const { handle, rec } = await created(t, s);
+  const res = await handle.setConfigOption("model", "small", { confirm: true });
+  assert.deepEqual(Object.keys(res).sort(), ["configOptions", "confirm"]);
+  assert.equal(cur(res.configOptions).model, "m-a", "the Model select shows the model that runs");
+  const { id, ...question } = res.confirm;
+  assert.match(id, UUID);
+  assert.deepEqual(question, { modelId: "small", name: "SMALL", currentTokens: 150000, targetLimit: 128000, longContextLimit: 1000000 });
+  assert.equal(await handle.confirmModelSwitch("another", "cancel"), null, "not the open question");
+  await assert.rejects(handle.confirmModelSwitch(id, "later"), { message: "Unknown answer to a model switch: later" });
+  assert.deepEqual(handle.modelQuestion, res.confirm, "main reads it (the keeper, a reloaded window)");
+  await assert.rejects(handle.truncate({ turn: 1 }), { message: "Answer the question about the switch to SMALL first." });
+  const n = switches(s.calls).length;
+
+  assert.deepEqual(await handle.confirmModelSwitch(id, "cancel"), { cancelled: true, configOptions: handle.configOptions });
+  assert.equal(handle.modelQuestion, null);
+  assert.deepEqual(switches(s.calls).slice(n - 1), [
+    { modelId: "small", contextTier: "default", requireAvailable: true },
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+  ]);
+  assert.equal(cur(handle.configOptions).model, "m-a");
+  assert.equal(await handle.confirmModelSwitch(id, "compact"), null, "answered: no longer open");
+  assert.equal(switches(s.calls).length, n + 1);
+  assert.deepEqual(rec.of("notice"), []);
+  // the double saw them as they went out
+  assert.deepEqual(s.stored(handle.sessionId).switches.map((p) => p.compactionDecision ?? "-"), ["-", "cancel"]);
+});
+
+test("a close with a question open while another handle holds the session on the runtime: the cancel goes out all the same, before the hand-over", async (t) => {
+  const s = await setup(t, { scenario: overflowing({}) });
+  const first = await created(t, s);
+  assert.equal(await first.handle.prompt(text("x")), "end_turn"); // stored: the next opens resume it
+  const id = first.handle.sessionId;
+  await first.handle.close();
+  const asking = await s.backend.openSession(s.params({ sessionId: id }));
+  const other = await s.backend.openSession(s.params({ sessionId: id }));
+  await asking.start();
+  await other.start();
+  const { confirm } = await asking.setConfigOption("model", "small", { confirm: true });
+  assert.ok(confirm);
+  await asking.close(); // the other handle holds the session: no disconnect
+  // the calls as they went out (the runtime's record is read once at the end: a read while the double renames it
+  // makes the double's write fail on Windows)
+  await until(() => switches(s.calls).at(-1)?.compactionDecision === "cancel", 5000, "the cancel");
+  assert.deepEqual(switches(s.calls).slice(-2), [
+    { modelId: "small", contextTier: "default", requireAvailable: true },
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+  ]);
+  assert.equal(cur(other.configOptions).model, "m-a");
+  await other.close();
+  assert.deepEqual(s.stored(id).switches.map((p) => p.compactionDecision ?? "-"), ["-", "cancel"], "the runtime got it");
+});
+
+test("compact: Copilot compacts, then switches; the figures come back; busy meanwhile, a cut refused and a prompt held until it ends", async (t) => {
+  const s = await setup(t, { scenario: overflowing({ compactMs: 500 }) });
+  const { handle, rec } = await created(t, s);
+  const { confirm } = await handle.setConfigOption("model", "small", { confirm: true });
+  assert.equal(confirm.longContextLimit, null, "not offered");
+  await assert.rejects(handle.confirmModelSwitch(confirm.id, "long_context"), { message: "Copilot did not offer a long context window for SMALL." });
+
+  const compacting = handle.confirmModelSwitch(confirm.id, "compact"); // the question stayed open
+  await until(() => handle.busy, 5000, "the compaction");
+  await assert.rejects(handle.truncate({ turn: 1 }), { message: "Wait until Copilot finishes compacting the conversation." });
+  const prompted = handle.prompt(text("after"));
+  const res = await compacting;
+  assert.deepEqual(res, { applied: true, compacted: { before: 150000, after: 22000 }, configOptions: handle.configOptions });
+  assert.equal(cur(res.configOptions).model, "small");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "small", contextTier: "default", requireAvailable: true, compactionDecision: "compact" });
+  assert.equal(await prompted, "end_turn");
+  // the prompt went out after the switch: its answer comes after the options show the new model
+  const shown = modelShown(rec, "small");
+  assert.ok(shown >= 0 && shown < rec.seen.findIndex(([k, u]) => isChunk("Answer to after.")(k, u)), "the prompt waited for the compaction");
+  assert.equal(handle.busy, false);
+  // the context meter's figure: the smaller conversation
+  assert.ok(rec.updates().some((u) => u.sessionUpdate === "usage_update" && u.used === 22000));
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("compact: Stop ends the wait at once, not the compaction; its outcome comes as a notice, a prompt still waits for it", async (t) => {
+  const s = await setup(t, { scenario: overflowing({ compactMs: 600 }) });
+  const { handle, rec } = await created(t, s);
+  const { confirm } = await handle.setConfigOption("model", "small", { confirm: true });
+  const compacting = handle.confirmModelSwitch(confirm.id, "compact");
+  await until(() => handle.busy, 5000, "the compaction");
+  await sleep(50);
+  handle.cancel();
+  const res = await compacting;
+  assert.deepEqual(res, { stopped: true, configOptions: res.configOptions });
+  assert.equal(cur(res.configOptions).model, "m-a");
+  assert.equal(handle.busy, true, "Copilot still compacts: a cut is refused");
+  const prompted = handle.prompt(text("after"));
+  await rec.wait((k) => k === "notice", 5000, "the late outcome");
+  assert.deepEqual(rec.of("notice"), [{ text: "Copilot compacted the conversation (150k to 22k tokens) and switched to SMALL." }]);
+  assert.equal(cur(handle.configOptions).model, "small");
+  assert.equal(await prompted, "end_turn");
+  assert.ok(modelShown(rec, "small") < rec.seen.findIndex(([k, u]) => isChunk("Answer to after.")(k, u)), "the prompt waited for the compaction");
+  await sleep(100);
+  assert.equal(rec.of("notice").length, 1, "once");
+});
+
+test("compact: a close or the runtime's end meanwhile rejects the answer with the end's words, once; nothing is said after it", async (t) => {
+  const s = await setup(t, { scenario: overflowing({ compactMs: 800 }) });
+  const a = await created(t, s);
+  let { confirm } = await a.handle.setConfigOption("model", "small", { confirm: true });
+  const closing = a.handle.confirmModelSwitch(confirm.id, "compact");
+  const closed = assert.rejects(closing, { message: "The session was closed." });
+  await until(() => a.handle.busy, 5000, "the compaction");
+  await a.handle.close();
+  await closed;
+  await sleep(900);
+  assert.deepEqual(a.rec.of("notice"), []);
+
+  const b = await created(t, s);
+  ({ confirm } = await b.handle.setConfigOption("model", "small", { confirm: true }));
+  const ending = b.handle.confirmModelSwitch(confirm.id, "compact");
+  const ended = ending.then(
+    (value) => ({ value }),
+    (e) => ({ error: e.message }),
+  );
+  await until(() => b.handle.busy, 5000, "the compaction");
+  const { pid } = await s.leases.at(-1).client.getStatus();
+  process.kill(pid);
+  // the end's words, or the lost connection's refusal when the call failed before the exit was seen (as a live tier
+  // switch answers then); settled once either way
+  const out = await ended;
+  assert.ok(out.error ? /Copilot stopped/.test(out.error) : out.value?.refused === "Connection is disposed.", JSON.stringify(out));
+  await b.rec.wait((k) => k === "exit", 5000, "the exit");
+  assert.equal(b.rec.of("exit").length, 1);
+  assert.deepEqual(b.rec.of("notice"), []);
+});
+
+test("long_context: cancel, then the switch again with the tier and no decision; the tier is the session's from then on", async (t) => {
+  const s = await setup(t, { scenario: overflowing({ longContext: { small: 1000000 } }) });
+  const { handle, rec } = await created(t, s);
+  const { confirm } = await handle.setConfigOption("model", "small", { confirm: true });
+  const n = switches(s.calls).length;
+  assert.deepEqual(await handle.confirmModelSwitch(confirm.id, "long_context"), { applied: true, configOptions: handle.configOptions });
+  assert.deepEqual(switches(s.calls).slice(n), [
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+    { modelId: "small", contextTier: "long_context", requireAvailable: true },
+  ]);
+  assert.equal(cur(handle.configOptions).model, "small");
+  assert.equal(handle.liveTier, "long_context");
+  // a later switch names it (the handle learned it; main stores it: longContextSwitch)
+  await handle.setConfigOption("reasoning_effort", "high");
+  assert.deepEqual(switches(s.calls).at(-1), { modelId: "small", reasoningEffort: "high", contextTier: "long_context", requireAvailable: true });
+  assert.deepEqual(rec.of("notice"), []);
+});
+
+test("a question nobody answers is cancelled: by the next switch (before it goes out), and at the close (before the disconnect)", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  let { confirm } = await handle.setConfigOption("model", "small", { confirm: true });
+  const n = switches(s.calls).length;
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(switches(s.calls).slice(n), [
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+  ]);
+  assert.equal(await handle.confirmModelSwitch(confirm.id, "compact"), null, "replaced");
+  assert.equal(cur(handle.configOptions).model, "m-b");
+  // a tier switch too
+  ({ confirm } = await handle.setConfigOption("model", "small", { confirm: true }));
+  await handle.setContextTier("long_context");
+  assert.deepEqual(switches(s.calls).slice(-2).map((p) => [p.modelId, p.compactionDecision ?? p.contextTier]), [["small", "cancel"], ["m-b", "long_context"]]);
+
+  ({ confirm } = await handle.setConfigOption("model", "small", { confirm: true }));
+  const m = s.calls.length;
+  await handle.close();
+  assert.deepEqual(s.calls.slice(m)[0], ["model.switchTo", { modelId: "small", compactionDecision: "cancel", requireAvailable: true }]);
+  await assert.rejects(handle.confirmModelSwitch(confirm.id, "cancel"), { message: "The session was closed." });
 });
 
 // ---- context tier (3.20) ----------------------------------------------------------------------------------------
