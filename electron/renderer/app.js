@@ -2226,9 +2226,9 @@ class SessionView {
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
     const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    // a subagent's card kept from an earlier turn does not hold this turn's queue (a card without an owner counts as
-    // the main agent's: backlog B3)
-    const asking = [...this.openCards].some((c) => c._pending?.kind === "question" && !c._agentId);
+    // a question or a plan-mode exit request waits for its answer (design 5.1, 5.2). A subagent's card kept from an
+    // earlier turn does not hold this turn's queue (a card without an owner counts as the main agent's: backlog B3)
+    const asking = [...this.openCards].some((c) => (c._pending?.kind === "question" || c._pending?.kind === "planExit") && !c._agentId);
     const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
@@ -2492,6 +2492,114 @@ class SessionView {
   /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
   questionDone({ reqId, reason }) {
     for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
+  }
+
+  /** A plan-mode exit request (design 5.2): the plan Copilot wants to implement, a button for each way out of plan
+   *  mode it offers, and "Keep planning with feedback…"; the decision goes back to Copilot. An approval changes the
+   *  session's mode: the Mode select follows Copilot's mode change (a config update). The card shares the question
+   *  card's ways out (a Stop, the end of the turn, a mid-turn switch, a dead session cancel the request: the plan is
+   *  kept), its focus and its Esc. The summary is plain text; the plan is Markdown, rendered as the agent's replies
+   *  are (md: sanitized). */
+  planExit({ reqId, summary, planContent, actions, recommendedAction, toolCall }) {
+    this.flush();
+    const v = PlanExitCard.view({ summary, planContent, actions, recommendedAction });
+    // focusable (not by Tab): the card takes the focus itself, never a button a stray key would press
+    const card = h("div", { class: "perm plan-exit", tabindex: "-1" }, h("div", { class: "q" }, h("b", {}, "Copilot wants to leave plan mode"), v.summary.trim() ? h("div", { class: "plan-summary" }, v.summary) : null));
+    if (v.planContent.trim()) {
+      const plan = h("div", { class: "plan-md" });
+      plan.innerHTML = md(v.planContent);
+      decoratePres(plan);
+      linkify(plan, { codeOnly: true }); // marked already links plain URLs in Markdown text
+      card.append(plan);
+    }
+    let settled = false; // decided here, or taken away by main: nothing is left to cancel
+    const finish = (label) => {
+      settled = true;
+      const hadFocus = card.contains(document.activeElement); // its field or a button goes: the composer takes it back
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, label));
+      this.closeCard(card);
+      if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+    };
+    card._dismiss = (label = "→ turn ended") => {
+      if (!settled) api.answerPlanExit(this.sessionId, reqId, null).catch(() => {}); // main still holds it open
+      finish(label);
+    };
+    card._done = (reason) => finish(PlanExitCard.doneLabel(reason));
+    card._toolCallId = toolCall?.toolCallId ?? null;
+    card._agentId = ToolCalls.agentOf(toolCall) ?? ToolCalls.agentOf(this.tools.get(card._toolCallId)?.data);
+    card._pending = { kind: "planExit", id: reqId };
+    card._reqId = reqId;
+    card._group = this.tools.get(card._toolCallId)?.group ?? null; // its header shows ⏸ while the card is open
+    if (card._group) {
+      card._group._info.waiting = true;
+      card._group._renderHeader();
+    }
+    const send = async (decision, label) => {
+      if (settled) return;
+      let taken;
+      try {
+        taken = await api.answerPlanExit(this.sessionId, reqId, decision);
+      } catch (e) {
+        return this.error(e.message);
+      }
+      if (!settled) finish(taken === false ? PlanExitCard.doneLabel("ended") : label);
+    };
+    const choices = v.buttons.map((b) => h("button", { class: b.recommended ? "primary" : "", title: b.title, onclick: () => send(PlanExitCard.approval(b.action), PlanExitCard.approvedLabel(b)) }, b.label));
+    // "Keep planning with feedback…" (as the permission card's "Deny with feedback…", task 4.6): the choices give way
+    // to a line for what should change, which Copilot's model reads; Enter sends it (a blank line keeps the plan
+    // without words), Back or Esc on an empty line goes back to the choices
+    let field = null;
+    const back = () => {
+      field = null;
+      opts.replaceChildren(...choices, keepBtn);
+      keepBtn.focus();
+    };
+    const askWhy = () => {
+      field = h("input", { class: "perm-feedback", type: "text", maxlength: "1000", placeholder: "What should change? Copilot reads this. Enter sends, Esc goes back", "aria-label": "What should change in the plan" });
+      const submit = () => {
+        const keep = PlanExitCard.keepPlanning(field?.value);
+        send(keep.decision, keep.label);
+      };
+      field.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" || ev.isComposing) return;
+        ev.preventDefault();
+        submit();
+      });
+      opts.replaceChildren(field, h("button", { onclick: submit }, "Keep planning"), h("button", { onclick: back }, "Back"));
+      field.focus();
+    };
+    const keepBtn = h("button", { class: "perm-why", onclick: askWhy }, "Keep planning with feedback…");
+    const opts = h("div", { class: "opts" }, choices, keepBtn);
+    card.append(opts);
+    // Esc stops, as in the composer (the card may have the focus); in the feedback line it clears the words, then goes
+    // back to the choices
+    card.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat || settled) return;
+      const act = PlanExitCard.escapeAction({ feedbackOpen: Boolean(field), fieldText: field && ev.target === field ? field.value : "", composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        field.value = "";
+      } else if (act === "back") {
+        ev.stopPropagation();
+        back();
+      } else if (this.busy) this.cancel();
+    });
+    this.append(card);
+    this.openCard(card);
+    this.statusEl.textContent = "Copilot asks to leave plan mode…";
+    // the decision belongs in the card: typed in the composer it would wait in the queue while Copilot waits
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    // a log you scrolled up stays where it is
+    if (PlanExitCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) card.focus({ preventScroll: !this.follow });
+  }
+
+  /** Copilot no longer asks to leave plan mode with `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
+  planExitDone({ reqId, reason }) {
+    for (const card of [...this.openCards]) if (card._pending?.kind === "planExit" && card._reqId === reqId) card._done?.(reason);
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
@@ -4749,6 +4857,8 @@ api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
 api.onPermission((p) => views.get(p.sessionId)?.permission(p));
 api.onQuestion((p) => views.get(p.sessionId)?.question(p));
 api.onQuestionDone((p) => views.get(p.sessionId)?.questionDone(p));
+api.onPlanExit((p) => views.get(p.sessionId)?.planExit(p));
+api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));

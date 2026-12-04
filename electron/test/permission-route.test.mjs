@@ -2,7 +2,8 @@
 // window sees it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { KEEPER_QUESTION_ANSWER, routePermission, routeQuestion } from "../permission-route.mjs";
+import { KEEPER_PLAN_EXIT_ANSWER, KEEPER_QUESTION_ANSWER, routePermission, routePlanExit, routeQuestion } from "../permission-route.mjs";
+import { decisionFor, planExitCard } from "../backend/sdk-plan-exit.mjs";
 
 const OPTIONS = [
   { optionId: "allow_once", kind: "allow_once" },
@@ -38,4 +39,18 @@ test("a question of the agent: refused in a keeper turn with the fixed words, sh
   assert.notEqual(refused.answer, KEEPER_QUESTION_ANSWER, "a copy");
   assert.deepEqual(routeQuestion({ keeping: false }), { action: "show" });
   assert.deepEqual(routeQuestion(), { action: "show" });
+});
+
+test("a plan-mode exit request: the plan kept in a keeper turn with the fixed words, shown otherwise (design 5.2)", () => {
+  const refused = routePlanExit({ keeping: true });
+  assert.equal(refused.action, "refuse");
+  assert.deepEqual(refused.answer, { approved: false, feedback: KEEPER_PLAN_EXIT_ANSWER.feedback });
+  assert.match(refused.answer.feedback, /keep-alive turn and the user is away\. Stay in plan mode/);
+  assert.notEqual(refused.answer, KEEPER_PLAN_EXIT_ANSWER, "a copy");
+  assert.ok(Object.isFrozen(KEEPER_PLAN_EXIT_ANSWER));
+  // a decision the backend takes as it is, for any card
+  const card = planExitCard({ summary: "S", actions: ["interactive"], recommendedAction: "interactive" }, { reqId: "r" });
+  assert.deepEqual(decisionFor(card, refused.answer), refused.answer);
+  assert.deepEqual(routePlanExit({ keeping: false }), { action: "show" });
+  assert.deepEqual(routePlanExit(), { action: "show" });
 });

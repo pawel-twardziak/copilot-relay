@@ -52,6 +52,9 @@ contextBridge.exposeInMainWorld("api", {
   answerPermission: (sessionId, reqId, optionId, feedback) => call("permission:answer", sessionId, reqId, optionId, feedback),
   // a question of the agent: answer { answer, wasFreeform }, or null to cancel it; false when it is no longer open
   answerQuestion: (sessionId, reqId, answer) => call("question:answer", sessionId, reqId, answer),
+  // a plan-mode exit request: decision { approved: true, selectedAction } or { approved: false, feedback? }, or null to
+  // cancel it; false when it is no longer open
+  answerPlanExit: (sessionId, reqId, decision) => call("planExit:answer", sessionId, reqId, decision),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
@@ -154,6 +157,10 @@ contextBridge.exposeInMainWorld("api", {
   // { sessionId, reqId, reason } ("cancelled" by a Stop, "ended" by Copilot)
   onQuestion: on("session:question"),
   onQuestionDone: on("session:questionDone"),
+  // a plan-mode exit request { sessionId, reqId, summary, planContent, actions, recommendedAction, toolCall }, and its
+  // end { sessionId, reqId, reason } (as a question's)
+  onPlanExit: on("session:planExit"),
+  onPlanExitDone: on("session:planExitDone"),
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),

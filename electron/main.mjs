@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
-import { routePermission, routeQuestion } from "./permission-route.mjs";
+import { routePermission, routePlanExit, routeQuestion } from "./permission-route.mjs";
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
@@ -423,6 +423,10 @@ function keeperTestTimes(env = process.env) {
   };
 }
 
+/** Whether a session's Copilot waits for the user's answer: a permission request, a question of the agent (design
+ *  5.1) or a plan-mode exit request (5.2) not answered. A subagent's may outlive its turn. */
+const waitsForUser = (handle) => Boolean(handle) && (handle.pendingPermissions > 0 || handle.pendingQuestions > 0 || handle.pendingPlanExits > 0);
+
 /** What the keeper's rules need to know of a session. One that is not open counts as busy: nothing is armed for it.
  *  So does one whose history is being cut (historyBusy): a ping during the truncate's read would run under the cut. */
 function keeperFacts(sessionId) {
@@ -430,7 +434,7 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || e.handle.pendingQuestions > 0 || card || historyBusy.has(sessionId),
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -439,7 +443,8 @@ function keeperFacts(sessionId) {
   };
 }
 
-/** A stray tool call (or permission request, or question) in a keeper turn: the turn is stopped, the user is away. */
+/** A stray tool call (or permission request, question or plan-mode exit request) in a keeper turn: the turn is
+ *  stopped, the user is away. */
 function stopKeeperTurn(sessionId, entry, turn) {
   turn.toolCalled = true;
   if (turn.stopped) return;
@@ -586,6 +591,20 @@ function attach(sessionId, handle, cwd, relay, link) {
   });
   // a question shown is no longer asked (a Stop cancelled it, Copilot ended it): its card goes
   handle.on("questionDone", ({ reqId, reason }) => send("session:questionDone", { sessionId, reqId, reason }));
+  // a plan-mode exit request (design 5.2; an SDK handle only): a card with the plan, whose decision goes back to
+  // Copilot. In a keeper turn the plan is kept at once with fixed words, no card and no notification, and the turn is
+  // stopped, as for a question
+  handle.on("planExit", (card) => {
+    const route = routePlanExit({ keeping: Boolean(entry.keeping) });
+    if (route.action === "refuse") {
+      handle.answerPlanExit(card.reqId, route.answer);
+      return stopKeeperTurn(sessionId, entry, entry.keeping);
+    }
+    keeper.activity(sessionId);
+    if (entry.parentSessionId) notifyIfUnfocused("A delegated session asks to leave plan mode", "Open Copilot Sessions to answer.");
+    send("session:planExit", { sessionId, ...card });
+  });
+  handle.on("planExitDone", ({ reqId, reason }) => send("session:planExitDone", { sessionId, reqId, reason }));
   handle.on("exit", ({ code, signal, stderr }) => {
     tracker.closed(sessionId); // every exit, also of a session the app closed
     // a session closed by the app is no longer in `open` here: only an exit while it is still open is a death
@@ -1677,8 +1696,8 @@ handle("sessions:delete", async (sessionId) => {
   try {
     const e = open.get(sessionId);
     // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`), and so would
-    // a request or question still waiting after its turn (a subagent's card is kept then)
-    if (turnRunning(e) || e?.handle.pendingPermissions || e?.handle.pendingQuestions) {
+    // a request, question or plan exit still waiting after its turn (a subagent's card is kept then)
+    if (turnRunning(e) || waitsForUser(e?.handle)) {
       const cancelling = cancelTurn(sessionId, e);
       // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
       // runtime has queued): the cancel goes out first (design 7), bounded
@@ -1849,6 +1868,14 @@ handle("question:answer", async (sessionId, reqId, answer) => {
   return session.answerQuestion(String(reqId), answer ?? null);
 });
 
+// the window's decision on a plan-mode exit request (design 5.2): { approved: true, selectedAction }, { approved:
+// false, feedback? }, or null to cancel it. false: the request is no longer open (or the decision is none it takes)
+handle("planExit:answer", async (sessionId, reqId, decision) => {
+  const { handle: session } = getOpen(sessionId);
+  if (typeof session.answerPlanExit !== "function") return false;
+  return session.answerPlanExit(String(reqId), decision ?? null);
+});
+
 handle("relay:rename", async (sessionId, name) => {
   const { relay } = getOpen(sessionId);
   if (!relay) throw new Error("This session is not connected to copilot-relay.");
@@ -1907,7 +1934,7 @@ const defaultBrokerRepo = () => {
 };
 
 handle("broker:status", async () => {
-  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions || e.handle.pendingQuestions).length;
+  const working = [...open.values()].filter((e) => e.prompting || waitsForUser(e.handle)).length;
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();

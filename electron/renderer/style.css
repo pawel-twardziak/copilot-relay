@@ -283,6 +283,16 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 .perm.question .question-free { display: flex; gap: 6px; flex-basis: 100%; }
 .perm.question .question-free input { flex: 1; min-width: 200px; }
 .perm.question:focus { outline: none; } /* focused by the app (a card without a text box), never by Tab */
+.perm.plan-exit:focus { outline: none; } /* focused by the app, never by Tab */
+.perm.plan-exit .plan-summary { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+/* the plan: Markdown, as an agent's reply shows it, in a box that scrolls */
+.perm.plan-exit .plan-md { max-height: 320px; overflow: auto; margin-bottom: 8px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); line-height: 1.5; overflow-wrap: anywhere; }
+.perm.plan-exit .plan-md pre { background: var(--panel); border: 1px solid var(--border); padding: 10px; border-radius: 6px; overflow-x: auto; }
+.perm.plan-exit .plan-md code { background: var(--panel-2); padding: 1px 4px; border-radius: 4px; }
+.perm.plan-exit .plan-md pre code { background: none; padding: 0; }
+.perm.plan-exit .plan-md a { color: var(--accent); }
+.perm.plan-exit .plan-md table { border-collapse: collapse; display: block; width: max-content; max-width: 100%; overflow-x: auto; }
+.perm.plan-exit .plan-md th, .perm.plan-exit .plan-md td { border: 1px solid var(--border); padding: 4px 8px; }
 .perm .task { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; margin-bottom: 8px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); }
 .composer { position: relative; display: flex; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border); background: var(--panel); }
 .composer textarea { flex: 1; resize: none; min-height: 40px; max-height: 240px; line-height: 1.4; }
