@@ -158,7 +158,7 @@ sketch in section 4 of the master plan.
 | `prompt(blocks)` | `"end_turn"`, `"cancelled"`, or it throws | `blocks` are today's ACP content blocks; it settles exactly once (section 3.5) |
 | `command(name, input)` | same as `prompt` | a slash command (section 4.3); `capabilities.commands` says it exists |
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
-| `answerPermission(reqId, optionId)` | boolean | `optionId: null` means "dismissed" |
+| `answerPermission(reqId, optionId, feedback?)` | boolean | `optionId: null` means "dismissed"; `feedback` is the text of "Reject with feedback" (section 5, task 4.6) |
 | `setConfigOption(id, value)` | `configOptions` or `null` | |
 | `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
@@ -823,7 +823,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 
 ---
 
-## 5. Permissions (task 3.11)
+## 5. Permissions (tasks 3.11, 4.6)
 
 A session without a permission handler gets no request at all: the tool call fails at once **[run]**. So every
 session registers a handler, and the handler always answers `{ kind: "no-result" }`: the decision is made from the
@@ -832,7 +832,7 @@ result })`. One path for every request, an answer may come minutes later **[run]
 rebuild the cards if that is ever needed.
 
 `backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
-`{ card, approval, relay }`, and `resultFor(decided, optionId)` returns the decision. `context` is `{ relay, start }`: `relay`
+`{ card, approval, relay }`, and `resultFor(decided, optionId, feedback)` returns the decision. `context` is `{ relay, start }`: `relay`
 says that the session has the app's relay server (without it no card is marked), `start` is what the backend
 knows about the tool call from its `tool.execution_start` (owner, MCP source), the translator's
 `start(toolCallId)`; the start event always comes first **[run]**. The handle's `permission` event is `{ reqId, toolCall, options, relay }`.
@@ -901,6 +901,30 @@ decision of that name and takes it from a client, but it does not end anything: 
 "Permission denied and could not request permission from user … no one could answer" and the model goes on
 **[run]**. That is the text of `user-not-available`, which is not what happened, so `reject` stays. `permission.completed` for a request with a card removes the entry; a late answer is harmless (`success:
 false`) **[run]**.
+
+**Reject with feedback (task 4.6).** The SDK's reject takes a text for the model: `{ kind: "reject", feedback? }`,
+"Optional feedback explaining the rejection" (`PermissionDecisionReject`, rpc.d.ts); the runtime's
+`permission.completed` then says `{ kind: "denied-interactively-by-user", feedback? }` **[types]**.
+
+- The card: after the backend's options, a "Reject with feedback…" button, shown when the card has an option of kind
+  `reject_once` (`ToolCalls.rejectWithFeedback` in `renderer/tool-calls.js`). It turns the row of choices into a
+  one-line text field (at most 1000 characters) with Reject and Back: Enter sends, Escape goes back to the choices
+  (the button gets the focus again). The other choices are unchanged; the answered card says
+  "→ Rejected with feedback: <text>", or the reject option's own name for a blank text.
+- The answer: the window sends the reject option with the text as a fourth argument of `permission:answer`; main
+  hands it to `answerPermission(reqId, optionId, feedback)` as it came. `resultFor` puts it on the reject only,
+  trimmed: a blank or missing text, or one that is not a string, is a plain `{ kind: "reject" }`. Every other answer
+  carries none: an approval, a dismissal (`null`), main's keeper refusal and its relay approval (main passes no
+  text on those).
+- The card's payload stays `{ reqId, toolCall, options }`: no new field. The window offers the choice on every card
+  with a `reject_once` option, which on this build is every SDK card. The ACP backend (not wired since Phase 3,
+  deleted in task 3.33) ignores the text: its reject stays plain.
+- The broker's own sessions (`src/sdk-agent.mjs`) keep a plain reject: they call `resultFor` with two arguments, and
+  the page's `POST /api/permission { agent, reqId, optionId }` has no text. The app's sessions have no remote path
+  that answers a permission (a relay tool of the app's own server is approved by main, never by the broker).
+- What the model does with the text is not measured: it needs a paid turn (backlog
+  `2026-12-04-sdk-reject-feedback-deferred.md`). The double records every answer it gets (`answers` in its
+  `scripted-runtime.json`), so a UI check can read the text the runtime got.
 
 ---
 
