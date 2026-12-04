@@ -53,7 +53,8 @@ test("a question of the agent: a card with its choices and words, its tool call 
   assert.equal(handle.pendingQuestions, 0);
   assert.ok(textOf(rec.updates()).endsWith("Thanks."));
   assert.deepEqual(s.stored(handle.sessionId).answers, [{ requestId, question: "Which file?", result: { answer: "b.ts", wasFreeform: false } }]);
-  assert.deepEqual(s.stored(handle.sessionId).starts[0].options.interaction, { requestUserInput: true });
+  // the plan-mode exit handler is given too (design 5.2)
+  assert.deepEqual(s.stored(handle.sessionId).starts[0].options.interaction, { requestUserInput: true, requestExitPlanMode: true });
   assert.deepEqual(told.filter(([k]) => k === "questionDone"), []);
   // words, the next time
   const again = handle.prompt([{ type: "text", text: "ask" }]);

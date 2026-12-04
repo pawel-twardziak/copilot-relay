@@ -199,7 +199,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   /** Rendered Markdown. Clicks stay inside the preview; images are not loaded, their alt text is shown. */
   function markdownView(text) {
     const box = h("div", { class: "fp-md", tabindex: "0" });
-    // stricter than the chat: raw HTML in a file must not fetch images or restyle the window
+    // on top of md()'s rules for model-written HTML (model-html.js): a file's images are not loaded at all
     box.innerHTML = md(text, {
       FORBID_TAGS: ["img", "picture", "source", "video", "audio", "style", "svg", "math", "link", "object", "embed", "iframe", "image"],
       FORBID_ATTR: ["style", "srcset", "background", "poster", "src"],

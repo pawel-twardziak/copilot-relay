@@ -12,6 +12,10 @@ const grants = (entry, tool) => {
 
 const flags = (entries) => Object.fromEntries(RELAY_TOOLS.map((t) => [t, entries.some((e) => grants(e, t))]));
 
+/** Relay tools an agent's tool list grants (an agent file's `tools:`, as Copilot answers it in AgentInfo.tools on the
+ *  SDK path): the names as agentRelayTools reads them; no list (null, not an array) means all tools. */
+export const listRelayTools = (tools) => (Array.isArray(tools) ? flags(tools) : both());
+
 /** The file-style name Copilot puts in a baseline's surface for an agent named `name` ("Poeta wspomnień" →
  *  "poeta-wspomnien"): lower case, no diacritics, runs of other characters as one "-". */
 export const agentSlug = (name) =>

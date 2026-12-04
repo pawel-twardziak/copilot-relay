@@ -611,6 +611,205 @@ test("stopAll: prompts reject, prompt folders go, the runtime stops, no exit is 
 
 const folderOf = (s, id) => path.join(s.home, "session-state", id);
 
+/** A session of this file's scenario with one turn (stored), closed: what the tests of two opens resume. */
+async function storedSession(t, s) {
+  const { handle } = await created(t, s);
+  await handle.prompt([{ type: "text", text: "x" }]);
+  await handle.close();
+  return handle.sessionId;
+}
+
+test("two opens of one session on one runtime (main drops an open the window closed while it resumed): the dropped handle's close gives its lease back without a disconnect, the other one goes on, and its close disconnects", async (t) => {
+  // a disconnect detaches the id on the connection, not the SDK session object [run]: the double ends the other
+  // resume's session with it (Session not found for sessionId)
+  const s = await setup(t);
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  const first = s.leases.length;
+  const dropped = await s.backend.openSession(s.params({ sessionId: id }));
+  const kept = await s.backend.openSession(s.params({ sessionId: id }));
+  assert.equal(s.leases.length, first + 2);
+  const [droppedLease, keptLease] = s.leases.slice(first);
+  await dropped.close();
+  assert.deepEqual(detaches, [], "no disconnect: it would end the other one's session");
+  assert.equal(droppedLease.released, true, "the dropped handle's lease is given back");
+  assert.equal(keptLease.released, false);
+  const rec = record(kept);
+  await kept.start();
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await kept.close();
+  assert.deepEqual(detaches, [id], "the last holder's close disconnects");
+  assert.equal(keptLease.released, true);
+});
+
+test("an open whose resume is under way holds the session on its runtime: a close of another handle of it does not disconnect; an open asks only once a disconnect of its id there has ended", async (t) => {
+  // the double cancels a resume of the id under way on the connection when a detach of it comes (-32800) [run]
+  const s = await setup(t, { scenario: scenarioFile(`{ ...(${SCENARIO_SOURCE}), load: { delay: 1000 } }`) });
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => async () => {
+    detaches.push(target.sessionId);
+    await sleep(300); // the detach reaches the runtime while a resume that did not wait for it is still under way
+    return target.disconnect();
+  };
+  const dropped = await s.backend.openSession(s.params({ sessionId: id }));
+  const next = s.backend.openSession(s.params({ sessionId: id }));
+  await sleep(200); // its resume waits in the runtime
+  await dropped.close();
+  assert.deepEqual(detaches, [], "the open under way holds the session");
+  const kept = await next;
+  await kept.start();
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  // closed with nobody else holding it: the disconnect goes out, and an open started meanwhile asks after its end
+  const closing = kept.close();
+  const again = s.backend.openSession(s.params({ sessionId: id }));
+  await closing;
+  const reopened = await again;
+  const rec = record(reopened);
+  await reopened.start();
+  assert.equal(await reopened.prompt([{ type: "text", text: "z" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to z\.$/);
+  assert.deepEqual(detaches, [id]);
+  await reopened.close();
+});
+
+test("an open waits for a disconnect of its id still on its way after the close stopped waiting, within the open's own bound", async (t) => {
+  // a resume sent while the detach of its id is on its way loses its session to it [run]: the close's own wait
+  // (closeWaitMs) does not bound the open's (re-review of the UI checks' fix round, finding 2)
+  const s = await setup(t, { closeWaitMs: 100, startTimeoutMs: 1500 });
+  const id = await storedSession(t, s);
+  let hold = 600;
+  const detaches = [];
+  const ended = [];
+  s.w.session.disconnect = (target) => async () => {
+    detaches.push(target.sessionId);
+    await (hold === Infinity ? new Promise(() => {}) : sleep(hold));
+    const r = await target.disconnect();
+    ended.push(target.sessionId);
+    return r;
+  };
+  const first = await s.backend.openSession(s.params({ sessionId: id }));
+  await first.start();
+  const closing = first.close(); // resolves after closeWaitMs, the detach still on its way
+  const again = s.backend.openSession(s.params({ sessionId: id }));
+  await closing;
+  const reopened = await again;
+  await until(() => ended.length === 1, 5000, "the detach to end"); // had the open not waited, it lands only now
+  const rec = record(reopened);
+  await reopened.start();
+  assert.equal(await reopened.prompt([{ type: "text", text: "z" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to z\.$/);
+  assert.deepEqual(detaches, [id]);
+  // a disconnect that never ends: the open fails at its own bound, and asks nothing
+  hold = Infinity;
+  await reopened.close();
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: id })), /Copilot did not answer within 1\.5 seconds\./);
+});
+
+/** Delays the create and the resume calls of every runtime client from now on, by `delay.create` / `delay.resume` ms
+ *  (read at each call), and a resume's answer after the runtime gave it by `delay.resumeAnswer` ms. One proxy per
+ *  runtime client, so the leases of one runtime still share their client. */
+function delayCalls(s) {
+  const delay = { create: 0, resume: 0, resumeAnswer: 0 };
+  const acquire = s.rt.acquire.bind(s.rt);
+  const proxies = new WeakMap();
+  s.rt.acquire = async (c, o) => {
+    const l = await acquire(c, o);
+    if (!proxies.has(l.client))
+      proxies.set(
+        l.client,
+        new Proxy(l.client, {
+          get(target, key) {
+            if (key === "createSession") return async (options) => (await sleep(delay.create), target.createSession(options));
+            if (key === "resumeSession")
+              return async (id, options) => {
+                const wait = delay.resumeAnswer;
+                await sleep(delay.resume);
+                const session = await target.resumeSession(id, options);
+                await sleep(wait);
+                return session;
+              };
+            const v = target[key];
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        }),
+      );
+    return { ...l, client: proxies.get(l.client) };
+  };
+  return delay;
+}
+
+test("a session before its first turn whose recreate main drops while another open of it resumes: still remembered, so a later open creates it again", async (t) => {
+  // the recreate claims the id, so the second open is a resume (it fails: Copilot resumes no session without a turn);
+  // the dropped recreate's close sees that open under way and leaves the session alone, but remembers it (re-review
+  // of the UI checks' fix round, finding 1: without that every later open was a failing resume)
+  const s = await setup(t);
+  const { handle: first } = await created(t, s);
+  const id = first.sessionId;
+  await first.close(); // deleted and remembered
+  const delay = delayCalls(s);
+  Object.assign(delay, { create: 300, resume: 1000 });
+  const recreating = s.backend.openSession(s.params({ sessionId: id }));
+  const resuming = s.backend.openSession(s.params({ sessionId: id }));
+  const dropped = await recreating;
+  await dropped.close(); // main drops it (closed while opening)
+  await assert.rejects(resuming, /Failed to load session events/);
+  Object.assign(delay, { create: 0, resume: 0 });
+  const again = await s.backend.openSession(s.params({ sessionId: id }));
+  const rec = record(again);
+  await again.start();
+  assert.equal(again.sessionId, id);
+  assert.equal(await again.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await again.close();
+});
+
+test("a resume that answers after its bound while another handle holds the session on the runtime is not disconnected: that handle goes on", async (t) => {
+  // lateFor: a disconnect detaches the id on the connection [run], so it would end the other handle's session (the
+  // fake SDK, like the real one, hands the id's events to the session object registered last: the other one here)
+  const s = await setup(t, { startTimeoutMs: 800 });
+  const id = await storedSession(t, s);
+  const delay = delayCalls(s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  delay.resumeAnswer = 1500;
+  const late = s.backend.openSession(s.params({ sessionId: id }));
+  await sleep(100);
+  delay.resumeAnswer = 0;
+  const kept = await s.backend.openSession(s.params({ sessionId: id }));
+  const rec = record(kept);
+  await kept.start();
+  await assert.rejects(late, /Copilot did not answer within 0\.8 seconds\./);
+  await sleep(1000); // its resume answers now
+  assert.deepEqual(detaches, [], "no disconnect: it would end the kept handle's session");
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await kept.close();
+  assert.deepEqual(detaches, [id], "the last holder's close disconnects");
+});
+
+test("a handle of the session on another runtime does not hold it on this one: the close disconnects there, and the other handle goes on", async (t) => {
+  // heldElsewhere compares the runtime's client: a disconnect ends the id on its own connection only
+  const s = await setup(t);
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  const here = await s.backend.openSession(s.params({ sessionId: id }));
+  const own = { command: command("--own"), source: "session" };
+  const there = await s.backend.openSession(s.params({ sessionId: id, command: own }));
+  assert.notEqual(s.leases.at(-1).client, s.leases.at(-2).client, "two runtimes");
+  const rec = record(there);
+  await there.start();
+  await here.close();
+  assert.deepEqual(detaches, [id], "nobody else holds it on this runtime: its close disconnects");
+  assert.equal(await there.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await there.close();
+  assert.deepEqual(detaches, [id, id]);
+});
+
 test("a close before the first turn deletes the session, folder included; one with a turn, or named at its create, is kept and listed", async (t) => {
   const s = await setup(t);
   const turnless = await created(t, s);
@@ -780,8 +979,10 @@ test("every member is built: the capabilities say so and main's delete is not re
   const { handle } = await created(t, s);
   // commands and compaction (3.9a, 3.15, sdk-backend-commands.test.mjs), fork, truncate and delete (3.22 to 3.25,
   // sdk-backend-history.test.mjs) are built; the tier switches live also while the model is not known (no model option
-  // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true });
+  // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs); Copilot's own
+  // queue for a message typed during a turn (task 4.7, sdk-backend-midturn.test.mjs); the model switch dialog (task 4.1)
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true, steering: true });
+  assert.equal(s.backend.steering, true, "the backend says so too: settings:get tells the window");
   assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
   assert.equal(handle.liveTier, "long_context");
   assert.equal(s.backend.unbuilt, undefined, "no refusal of main's delete");

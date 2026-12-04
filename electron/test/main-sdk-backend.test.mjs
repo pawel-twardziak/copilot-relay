@@ -48,7 +48,7 @@ test("a delete cancels a running turn, also one the app did not start, closes th
   // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
   assert.match(
     del,
-    /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+    /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
   );
   assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
   const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
@@ -272,12 +272,12 @@ test("Setup's restart of an open session opens it again in main for the view the
   // only an open session: one that is not open (a dead view) is opened by the window, which builds its view again
   assert.match(set, /const reopen = entry \? \(\) => reopenInPlace\(sessionId, entry\.cwd\) : null;/);
   const again = body("async function reopenInPlace(");
-  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards");
+  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true, retry: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards; the save is the user's restart (a held failed start is tried again)");
   assert.match(again, /throw new Error\(friendly\(e\)\);/, "a failure in the window's words (the login hint)");
-  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace \}\);/);
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace, retry \}\);/);
   assert.match(body("async function openSession("), /entry\.replayFilter = inPlace \? STATE_ONLY : createReplayFilter\(\);/);
   // the window's own open builds a new view: it gets the whole replay
-  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd\);/);
+  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);
   // the filter itself, run: no turn content (the to-do rows included), the session's state through
   const src = main.match(/\nconst STATE_ONLY = (\{ pass: .*\});\n/)?.[1];
   assert.ok(src, "STATE_ONLY");
@@ -314,7 +314,7 @@ test("a slash command of the session's list that the owner typed runs as Copilot
   // which text is a command is sdk-commands.mjs commandCall's (tested there): the owner's sources, the session's names
   const prompt = body('handle("sessions:prompt"');
   assert.match(prompt, /const cmd = session\.capabilities\.commands \? commandCall\(\{ source, text, names: entry\.commandNames \}\) : null;/);
-  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks\);/);
+  assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks, \{ steer, onUnread \}\);/);
   // a command takes no images and makes no notes about them
   assert.match(prompt, /cmd\n\s+\? \{ blocks: \[\], notes: \[\] \}\n\s+: await promptBlocks\(text, cwd,/);
   // the command and the prompt share the rest: whenIdle, the keeper's turn, beginPrompt, the reply fallback's chain
@@ -373,12 +373,42 @@ test("a question of the agent (design 5.1): refused at once in a keeper turn and
   assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
   // the keeper does not ping while a question waits for its answer; a delete cancels first (a subagent's question
   // outlives its turn: no queue.clear or abort would go out otherwise); the broker counts the session as working
-  assert.match(body("function keeperFacts("), /\|\| e\.handle\.pendingQuestions > 0 \|\|/);
-  assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| e\?\.handle\.pendingPermissions \|\| e\?\.handle\.pendingQuestions\) \{/);
-  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| e\.handle\.pendingPermissions \|\| e\.handle\.pendingQuestions\)/);
+  assertWaitsForUser();
   // the window: the card, and its end
   assert.match(appJs, /\napi\.onQuestion\(\(p\) => views\.get\(p\.sessionId\)\?\.question\(p\)\);\n/);
   assert.match(appJs, /\napi\.onQuestionDone\(\(p\) => views\.get\(p\.sessionId\)\?\.questionDone\(p\)\);\n/);
+});
+
+/** keeperFacts, the delete and broker:status read what waits for the user's answer through waitsForUser: permission
+ *  requests, questions of the agent (design 5.1) and plan-mode exit requests (5.2). */
+function assertWaitsForUser() {
+  assert.match(main, /\nconst waitsForUser = \(handle\) => Boolean\(handle\) && \(handle\.pendingPermissions > 0 \|\| handle\.pendingQuestions > 0 \|\| handle\.pendingPlanExits > 0\);\n/);
+  assert.match(body("function keeperFacts("), /busy: Boolean\(e\.prompting\) \|\| Boolean\(e\.handle\.busy\) \|\| waitsForUser\(e\.handle\) \|\|/);
+  assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{/);
+  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| waitsForUser\(e\.handle\)\)/);
+}
+
+test("a plan-mode exit request (design 5.2): the plan kept at once in a keeper turn and the turn stopped, else a card; the decision goes to the handle", () => {
+  const attach = body("function attach(");
+  const from = attach.indexOf('handle.on("planExit"');
+  assert.notEqual(from, -1, "attach listens to planExit");
+  const on = attach.slice(from, attach.indexOf("\n  });", from));
+  assert.match(
+    on,
+    /const route = routePlanExit\(\{ keeping: Boolean\(entry\.keeping\) \}\);\n\s+if \(route\.action === "refuse"\) \{\n\s+handle\.answerPlanExit\(card\.reqId, route\.answer\);\n\s+return stopKeeperTurn\(sessionId, entry, entry\.keeping\);\n\s+\}/,
+  );
+  // nothing reaches the window, the keeper or a notification before the keeper's refusal
+  for (const later of ['send("session:planExit"', "keeper.activity(sessionId)", "notifyIfUnfocused("]) assert.ok(on.indexOf("routePlanExit(") < on.indexOf(later), later);
+  assert.match(on, /\n\s+send\("session:planExit", \{ sessionId, \.\.\.card \}\);$/);
+  assert.match(attach, /handle\.on\("planExitDone", \(\{ reqId, reason \}\) => send\("session:planExitDone", \{ sessionId, reqId, reason \}\)\);/);
+  const answer = body('handle("planExit:answer"');
+  assert.match(answer, /if \(typeof session\.answerPlanExit !== "function"\) return false;/, "an ACP handle has no plan exit");
+  assert.match(answer, /return session\.answerPlanExit\(String\(reqId\), decision \?\? null\);/);
+  // the keeper does not ping while the request waits; a delete cancels first; the broker counts the session as working
+  assertWaitsForUser();
+  // the window: the card, and its end
+  assert.match(appJs, /\napi\.onPlanExit\(\(p\) => views\.get\(p\.sessionId\)\?\.planExit\(p\)\);\n/);
+  assert.match(appJs, /\napi\.onPlanExitDone\(\(p\) => views\.get\(p\.sessionId\)\?\.planExitDone\(p\)\);\n/);
 });
 
 test("a slash command a person types in the relay page waits for the end of the turn, as a typed one does", () => {
@@ -416,6 +446,94 @@ test("a delegated child discarded before its task prompt is deleted once its han
   assert.match(del, /await settledOrAfter\(deleting, DISCARD_DELETE_WAIT_MS\)/, "bounded");
   assert.match(del, /\(e\) => \{\n\s+console\.warn\(`\[delegation\] could not delete the discarded session/, "a failure is logged");
   assert.doesNotMatch(del, /\bthrow\b/);
+});
+
+test("a close while the session's open waits for Copilot's resume drops that open's handle when the answer comes (no entry, no replay)", () => {
+  // an SDK open has no handle (so no entry a close could end) until the resume answers: the window's close of a view
+  // that is still resuming is counted, and an open that started before it stops its handle instead of attaching it
+  const close = body('handle("sessions:close"');
+  assert.match(close, /^handle\("sessions:close", async \(sessionId\) => \{\n  if \(opening\.has\(sessionId\)\) closedWhileOpening\.set\(sessionId, \(closedWhileOpening\.get\(sessionId\) \?\? 0\) \+ 1\);/);
+  const openFn = body("async function openSession(");
+  const order = ["const closes = closedWhileOpening.get(sessionId) ?? 0;", "await backend.openSession(", "if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {", "stopHandle(handle);", "throw new Error(", "attach(sessionId, handle, cwd, relay)"].map((s) => openFn.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  // the count lives as long as an open of the session is in flight
+  const resume = body("async function resumeSession(");
+  assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
+});
+
+test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn and on a handle without it", () => {
+  assert.match(body("function attach("), /\n\s+if \(u\?\.sessionUpdate === "mcp_servers_update"\) entry\.mcp = u;/);
+  // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
+  const resume = body("async function resumeSession(");
+  const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
+  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
+  const reload = body('handle("sessions:mcpReload"');
+  const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", 'typeof entry.handle.reloadMcp !== "function"', "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
+});
+
+test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
+  assert.match(appJs, /case "mcp_servers_update":\n\s+this\.setMcp\(u\.servers \?\? \[\]\);\n\s+break;/);
+  assert.match(appJs, /function flushEarly\(v\) \{[^}]*\n  if \(lastMcp\.has\(v\.sessionId\)\) v\.setMcp\(lastMcp\.get\(v\.sessionId\)\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /lastMcp\.delete\(id\);/);
+  assert.match(drop, /v\?\.toggleMcp\(false\);/, "its document listener goes");
+  // a death (the process ended, or a restart for a new setup could not open it again: goDead) clears the chip
+  assert.match(method("  goDead(text) {"), /this\.error\(text\);\n\s+lastMcp\.delete\(this\.sessionId\);[^\n]*\n\s+this\.setMcp\(\[\]\);/);
+  // the relay's line may come before a new session's view: kept for it as the relay's messages are
+  assert.match(appJs, /api\.onNotice\(\(n\) => \{\n\s+if \(!closedIds\.has\(n\.sessionId\)\) forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\);\n\}\);/);
+  // the chip sits beside the selects, in a box hidden without servers (no empty slot over ACP); mcp-status.js is
+  // loaded before app.js
+  assert.match(appJs, /this\.mcpBox = h\("div", \{ class: "mcp", hidden: true \}, this\.mcpChip, this\.mcpPop\);/);
+  assert.match(appJs, /\n\s+this\.mcpBox,\n\s+this\.selects,/);
+  const setMcp = method("  setMcp(");
+  assert.match(setMcp, /this\.mcpBox\.hidden = !sum;/);
+  // the chip's look: every level summary gives (mcp-status.test.mjs), the others off
+  assert.match(setMcp, /for \(const level of McpStatus\.LEVELS\) this\.mcpChip\.classList\.toggle\(level, level === sum\.level\);/);
+  // an open list follows the new servers, and is placed again (a long error widens it)
+  assert.match(setMcp, /if \(!this\.mcpPop\.hidden\) \{\n\s+this\.renderMcp\(\);\n\s+this\.placeMcp\(\);[^\n]*\n\s+\}/);
+  // the list's note (why some are not started) above its rows
+  assert.match(method("  renderMcp("), /const note = McpStatus\.note\(this\.mcpServers\);\n\s+this\.mcpRows\.replaceChildren\(\n\s+\.\.\.\(note \? \[h\("div", \{ class: "mcp-note" \}, note\)\] : \[\]\),\n\s+\.\.\.McpStatus\.rows\(/);
+  const html =readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
+  assert.ok(html.indexOf('<script src="mcp-status.js">') > 0 && html.indexOf('<script src="mcp-status.js">') < html.indexOf('<script src="app.js">'));
+});
+
+test("a view closed in this run: a late MCP list or notice of its old handle is not kept for a later view of the id", () => {
+  assert.match(appJs, /if \(update\?\.sessionUpdate === "mcp_servers_update" && !closedIds\.has\(sessionId\)\) lastMcp\.set\(sessionId, update\.servers \?\? \[\]\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /closedIds\.add\(id\);/);
+  // opened again: its new handle's list and lines are the new view's
+  const open = appJs.slice(appJs.indexOf("async function openSession("), appJs.indexOf("\n}\n", appJs.indexOf("async function openSession(")));
+  assert.match(open, /views\.set\(s\.sessionId, v\);\n\s+closedIds\.delete\(s\.sessionId\);/);
+});
+
+test("Reload of the MCP list: not during a turn, in a dead or deleting view, or while one runs (canReload, mcp-status.js), in each place", () => {
+  assert.match(method("  mcpCanReload("), /McpStatus\.canReload\(\{ busy: this\.busy, dead: this\.dead, deleting: this\.deleting, reloading: this\.mcpReloading \}\)/);
+  assert.match(method("  setBusy("), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.match(method("  renderMcp("), /this\.setMcpReloadOff\(!this\.mcpCanReload\(\)\);/);
+  assert.equal(appJs.match(/this\.mcpReloadBtn\.disabled = /g).length, 1, "only setMcpReloadOff turns Reload on or off");
+  const reload = method("  async reloadMcp(");
+  const guard = reload.indexOf("if (!this.mcpCanReload()) {");
+  assert.ok(guard !== -1 && guard < reload.indexOf("api.mcpReload("), "the guard comes before the call");
+  assert.ok(reload.indexOf("this.setMcpReloadOff(true);") > guard && reload.indexOf("this.setMcpReloadOff(true);") < reload.indexOf("api.mcpReload("));
+  assert.match(reload, /if \(!this\.mcpCanReload\(\)\) \{\n\s+if \(this\.busy && !this\.mcpReloading\) this\.statusEl\.textContent = "Wait until Copilot finishes this turn\.";\n\s+return;\n\s+\}/);
+});
+
+test("the MCP list and the keyboard: the focus goes into it on open, leaves it closed on Esc, Tab out or a click elsewhere; it stays inside the window", () => {
+  const toggle = method("  toggleMcp(");
+  assert.match(toggle, /this\.placeMcp\(\);\n\s+\(this\.mcpReloadBtn\.disabled \? this\.mcpPop : this\.mcpReloadBtn\)\.focus\(\);/);
+  assert.match(appJs, /"aria-label": "MCP servers", tabindex: "-1", hidden: true/);
+  assert.match(appJs, /this\.mcpPop\.addEventListener\("focusout", \(e\) => \{\n\s+if \(!this\.mcpPop\.hidden && e\.relatedTarget && !this\.mcpPop\.contains\(e\.relatedTarget\) && e\.relatedTarget !== this\.mcpChip\) this\.toggleMcp\(false\);/);
+  assert.match(method("  placeMcp("), /McpStatus\.shiftInto\(this\.mcpPop\.getBoundingClientRect\(\), document\.documentElement\.clientWidth\)/);
+  // a focused Reload that goes off (its click, a turn that starts) hands the focus to the list first: a disabled
+  // button drops it to the page, where Esc no longer closes the list
+  assert.match(method("  setMcpReloadOff("), /if \(off && document\.activeElement === this\.mcpReloadBtn\) this\.mcpPop\.focus\(\);\n\s+this\.mcpReloadBtn\.disabled = off;/);
+  // placed again while open when the window is resized; the listener goes with the list
+  assert.match(appJs, /this\.onMcpResize = \(\) => this\.placeMcp\(\);/);
+  assert.match(toggle, /document\.addEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.addEventListener\("resize", this\.onMcpResize\);/);
+  assert.match(toggle, /\} else \{\n\s+document\.removeEventListener\("pointerdown", this\.onMcpOutside, true\);\n\s+window\.removeEventListener\("resize", this\.onMcpResize\);\n\s+\}/);
 });
 
 test("reject with feedback (task 4.6): the window's text reaches the handle; main's own answers carry none", () => {
@@ -470,4 +588,30 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   assert.ok(answer.indexOf('if (decision !== "compact") return viewSet(sessionId, await ask(decision));') < answer.indexOf("beginPrompt(entry)"), "a cancel is no prompt");
   // a Stop reaches the handle's cancel(), which ends the wait for the compaction
   assert.match(body('handle("sessions:cancel"'), /cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
+});
+
+test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools come from its handle (currentAgent), the history only when the handle cannot say", () => {
+  // Copilot stores nothing of a session before its first turn, so a delegated child's history has no subagent.selected
+  // when its first prompt asks for the note: the handle knows the tools from agent.select's answer and agent.getCurrent()
+  const helper = body("function handleRelayTools(");
+  assert.match(helper, /if \(!agent \|\| !\("currentAgent" in entry\.handle\)\) return null;/, "an ACP handle has none: the history is read");
+  assert.match(helper, /return current\?\.name === agent \? listRelayTools\(current\.tools\) : null;/, "only for the agent the header shows");
+  assert.match(body("function relayToolsOf("), /return handleRelayTools\(entry, agent\) \?\? relayToolsFor\(/);
+  const note = main.slice(main.indexOf('handle("fallback:note"'), main.indexOf('handle("fallback:chainEnded"'));
+  assert.match(note, /const tools = handleRelayTools\(entry, agent\) \?\? \(await relayToolsAfterSet\(/);
+});
+
+test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime to try a held failed start again; other opens keep the hold (backlog A2 of the UI checks)", () => {
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(preload, /\n  openSession: \(sessionId, cwd, replayId, restart\) => call\("sessions:open", sessionId, cwd, replayId, restart === true\),\n/);
+  assert.match(main, /\nhandle\("sessions:open", async \(sessionId, cwd, replayId, restart = false\) => \{\n  try \{\n    return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace, retry \}\);/);
+  assert.match(body("async function openSession("), /await backend\.openSession\(\{ [^\n]*relay: \(\) => \(relay = relayPrepare\(\)\)\.server, retry \}\);/);
+  // the window: the restart after a setup or context change, and a click that reopens a dead view
+  assert.match(appJs, /await reopenView\(this, failure && `Could not change \$\{what\}: \$\{failure\.message\}`, \{ restart: true \}\);/);
+  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart \}\);/);
+  assert.match(appJs, /const res = await api\.openSession\(s\.sessionId, s\.cwd, replayId, restart\);/);
+  assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
+  assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);
+  assert.equal((appJs.match(/restart: true/g) ?? []).length, 1, "no other reopen counts as the user's restart");
 });

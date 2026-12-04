@@ -19,10 +19,13 @@ contextBridge.exposeInMainWorld("api", {
   // own: the session's own part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot
   // command, "" for the Settings command
   newSession: (cwd, own = "", command = "") => call("sessions:new", cwd, own, command),
-  openSession: (sessionId, cwd, replayId) => call("sessions:open", sessionId, cwd, replayId),
+  // restart: the user asked for this start (a Setup save, the reopen of a dead view), see main's sessions:open
+  openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
   // meta: { seq, first, origin } for a prompt of a reply-fallback chain (see fallbackNote), else omitted
-  prompt: (sessionId, text, source = "relay", meta) => call("sessions:prompt", sessionId, text, source, meta),
+  // options: { steer: true } for a message typed during a turn, to Copilot's own queue (Settings option, task 4.7).
+  // Answers "end_turn", "cancelled", another stop reason, or "unread" (cancelled before Copilot took the message)
+  prompt: (sessionId, text, source = "relay", meta, options) => call("sessions:prompt", sessionId, text, source, meta, options),
   relayRename: (sessionId, name) => call("relay:rename", sessionId, name),
   // the Copilot session's title (Copilot's /rename), not the relay name
   renameSession: (sessionId, name) => call("sessions:rename", sessionId, name),
@@ -45,6 +48,8 @@ contextBridge.exposeInMainWorld("api", {
   // the answer to that question ("compact" | "long_context" | "cancel"): { applied | cancelled | refused | confirm |
   // stopped, configOptions }, or null when it is not open any more
   confirmModelSwitch: (sessionId, confirmId, decision) => call("sessions:confirmModelSwitch", sessionId, confirmId, decision),
+  // the session's MCP servers connect again (SDK sessions; refused during a turn): the list follows mcp_servers_update
+  mcpReload: (sessionId) => call("sessions:mcpReload", sessionId),
   // closes the session for a restart with the new context window; the caller reopens it
   setContextTier: (sessionId, value) => call("sessions:setContextTier", sessionId, value),
   // { own, defaultPart, childPart, isChild, command, settingsCommand }: the parts of the session's prompt, its own
@@ -57,6 +62,9 @@ contextBridge.exposeInMainWorld("api", {
   answerPermission: (sessionId, reqId, optionId, feedback) => call("permission:answer", sessionId, reqId, optionId, feedback),
   // a question of the agent: answer { answer, wasFreeform }, or null to cancel it; false when it is no longer open
   answerQuestion: (sessionId, reqId, answer) => call("question:answer", sessionId, reqId, answer),
+  // a plan-mode exit request: decision { approved: true, selectedAction } or { approved: false, feedback? }, or null to
+  // cancel it; false when it is no longer open
+  answerPlanExit: (sessionId, reqId, decision) => call("planExit:answer", sessionId, reqId, decision),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
@@ -159,6 +167,10 @@ contextBridge.exposeInMainWorld("api", {
   // { sessionId, reqId, reason } ("cancelled" by a Stop, "ended" by Copilot)
   onQuestion: on("session:question"),
   onQuestionDone: on("session:questionDone"),
+  // a plan-mode exit request { sessionId, reqId, summary, planContent, actions, recommendedAction, toolCall }, and its
+  // end { sessionId, reqId, reason } (as a question's)
+  onPlanExit: on("session:planExit"),
+  onPlanExitDone: on("session:planExitDone"),
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),

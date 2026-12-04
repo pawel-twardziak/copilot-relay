@@ -543,6 +543,23 @@ test("acquire fails like a call when the start fails, and the failure is held", 
   assert.equal(h.spawns.length, 1);
 });
 
+test("an acquire the user asked for (`retry`) starts a held failed command again; its failure is held in turn, and other acquires keep the hold", async () => {
+  const h = harness();
+  const first = h.rt.acquire("copilot").catch((e) => e);
+  await tick();
+  h.exit(h.children[0], 1);
+  const e = await first;
+  const retried = h.rt.acquire("copilot", { retry: true }).catch((x) => x);
+  await tick();
+  assert.equal(h.spawns.length, 2, "started again although the failure was held");
+  h.exit(h.children[1], 1);
+  const again = await retried;
+  assert.match(again.message, /Could not start "copilot"/);
+  assert.notEqual(again, e);
+  await assert.rejects(h.rt.acquire("copilot"), (x) => x === again, "the new failure is held");
+  assert.equal(h.spawns.length, 2);
+});
+
 test("an account call past its deadline does not stop a process that sessions hold, when the process still answers", async () => {
   const h = harness();
   const lease = await leased(h);

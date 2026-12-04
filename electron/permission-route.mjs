@@ -1,5 +1,6 @@
 // What main does with a session's permission request (design section 5, rules 2 and 3), and with a question of the
-// agent (section 5.1), before the window sees it. Pure, so the order is tested without Electron.
+// agent (section 5.1) or a plan-mode exit request (5.2), before the window sees it. Pure, so the order is tested
+// without Electron.
 import { isRelayTool } from "./delegation.mjs";
 
 /** The answer a question of the agent gets in a keeper turn (design 5.1): nobody is there to answer it. Words, so the
@@ -9,12 +10,27 @@ export const KEEPER_QUESTION_ANSWER = Object.freeze({
   wasFreeform: true,
 });
 
+/** The decision a plan-mode exit request gets in a keeper turn (design 5.2): the plan is kept, with words that say
+ *  why, so the model stays in plan mode and ends the turn. */
+export const KEEPER_PLAN_EXIT_ANSWER = Object.freeze({
+  approved: false,
+  feedback: "Nobody can answer now: this is an automatic keep-alive turn and the user is away. Stay in plan mode and end the turn.",
+});
+
+/** What the agent asks in a keeper turn is refused with `answer` (a copy); otherwise the window shows it. */
+const keeperRoute = (keeping, answer) => (keeping ? { action: "refuse", answer: { ...answer } } : { action: "show" });
+
 /**
  * `keeping`: a keeper turn runs (the user is away). Returns { action: "refuse", answer } (answered at once with
  * KEEPER_QUESTION_ANSWER, no card, and the keeper turn is stopped, as for a permission request) or { action: "show" }.
  */
 export function routeQuestion({ keeping = false } = {}) {
-  return keeping ? { action: "refuse", answer: { ...KEEPER_QUESTION_ANSWER } } : { action: "show" };
+  return keeperRoute(keeping, KEEPER_QUESTION_ANSWER);
+}
+
+/** A plan-mode exit request (design 5.2), as routeQuestion: refused in a keeper turn with KEEPER_PLAN_EXIT_ANSWER. */
+export function routePlanExit({ keeping = false } = {}) {
+  return keeperRoute(keeping, KEEPER_PLAN_EXIT_ANSWER);
 }
 
 /**

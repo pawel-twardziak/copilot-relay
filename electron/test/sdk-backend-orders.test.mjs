@@ -6,7 +6,7 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { createSdkBackend } from "../backend/sdk-backend.mjs";
+import { createSdkBackend, unreadText } from "../backend/sdk-backend.mjs";
 
 const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-orders-"));
 after(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
@@ -99,6 +99,8 @@ function fakeSession(id, options, log, noJournal = new Set()) {
       commands: { list: call("commands.list", { commands: [] }), invoke: call("commands.invoke", { kind: "completed" }) },
       options: { update: call("options.update", { success: true }) },
       history: { truncate: call("history.truncate", { eventsRemoved: 0 }) },
+      mcp: { list: call("mcp.list", { servers: [] }), listConfigured: call("mcp.listConfigured", { servers: [] }), reload: call("mcp.reload", {}) },
+      interruptMainTurn: call("interruptMainTurn", { interrupted: false }),
     },
   };
   return s;
@@ -111,8 +113,8 @@ function fakeSession(id, options, log, noJournal = new Set()) {
 function fakeRuntime() {
   const rt = { log: [], leases: [], sessions: [], impl: {}, stopped: 0, noJournal: new Set() };
   let n = 0;
-  rt.acquire = async (command) => {
-    if (rt.impl.acquire) await rt.impl.acquire(command);
+  rt.acquire = async (command, options) => {
+    if (rt.impl.acquire) await rt.impl.acquire(command, options);
     const listeners = new Set();
     const lease = {
       released: 0,
@@ -494,6 +496,19 @@ test("a delete at the close that fails or does not answer is logged, never throw
   // a delete still under way holds the create (it would remove the new session), within the start's bound
   await assert.rejects(s.backend.openSession(s.params({ sessionId: "s2" })), /did not answer within 0\.15 seconds/);
   assert.equal(s.rt.log.includes("createSession s2"), false);
+});
+
+test("an open the user asked for (`retry`: a Setup save, a dead view's reopen) asks the runtime to start a held failed command again, also as a recreate; other opens and creates keep the hold", async (t) => {
+  const s = setup(t);
+  const acquired = [];
+  s.rt.impl.acquire = async (command, options) => void acquired.push(options ?? null);
+  const turnless = await created(t, s);
+  await turnless.handle.close();
+  const recreated = await s.backend.openSession(s.params({ sessionId: turnless.handle.sessionId, retry: true }));
+  const resumed = await s.backend.openSession(s.params({ sessionId: "x1", retry: true }));
+  const plain = await s.backend.openSession(s.params({ sessionId: "x2" }));
+  assert.deepEqual(acquired, [null, { retry: true }, { retry: true }, null]);
+  for (const h of [recreated, resumed, plain]) await h.close();
 });
 
 test("an open of a session closed before its first turn creates it again: the same id, the open's command and options, the selects and the name set again, nothing replayed; its close deletes it again", async (t) => {
@@ -1861,6 +1876,331 @@ test("truncate checks again after reading the history: a prompt, a turn the app 
   });
 });
 
+// ---- MCP servers (design 3.7, task 4.7) --------------------------------------------------------------------------
+
+const mcpStatus = (name, status) => ({ id: `e${++ids}`, type: "session.mcp_server_status_changed", data: { serverName: name, status }, ephemeral: true });
+const titleEvent = (title) => ({ id: `e${++ids}`, type: "session.title_changed", data: { title }, ephemeral: true });
+/** What the window was given so far: the titles, and the kinds of the other updates. */
+const given = (seen) => seen.filter(([k]) => k === "update").map(([, u]) => (u.sessionUpdate === "session_info_update" ? `title ${u.title}` : u.sessionUpdate));
+const mcpCalls = (session) => session.calls.map(([p]) => p).filter((p) => p.startsWith("mcp."));
+
+test("a new session's mcp.list() goes out once start() played what it held (the answer is newer than those events)", async (t) => {
+  const s = setup(t);
+  let seen;
+  let atList = null;
+  s.rt.impl.create = (session) => {
+    session.emit(titleEvent("held at the create"));
+    session.impl["mcp.list"] = () => ((atList = given(seen)), { servers: [] });
+    return session;
+  };
+  const handle = await s.backend.createSession(s.params());
+  seen = record(handle);
+  await handle.start();
+  await until(() => atList);
+  assert.ok(atList.includes("title held at the create"), `given before the list: ${atList}`);
+  assert.deepEqual(mcpCalls(s.rt.sessions.at(-1)), ["mcp.list"]);
+});
+
+test("an opened session starts no MCP server: mcp.listConfigured() after the replay and the held events, each server not started, no mcp.list()", async (t) => {
+  const s = setup(t);
+  let seen;
+  let atConfigured = null;
+  s.rt.impl.resume = (session) => {
+    session.emit(titleEvent("held at the resume"));
+    session.impl["mcp.listConfigured"] = () => ((atConfigured = given(seen)), { servers: [{ name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } }] });
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  seen = record(handle);
+  await handle.start();
+  await until(() => atConfigured);
+  assert.ok(atConfigured.includes("title held at the resume"), `given before the configured list: ${atConfigured}`);
+  await until(() => given(seen).includes("mcp_servers_update"));
+  assert.deepEqual(seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "mcp_servers_update").map(([, u]) => u.servers), [[{ name: "files", status: "not_started", source: "workspace" }]]);
+  await sleep(20);
+  assert.deepEqual(mcpCalls(s.rt.sessions.at(-1)), ["mcp.listConfigured"]);
+});
+
+test("an opened session's first root user.message reads mcp.list() once; a sub-agent's does not", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length === 1);
+  session.emit({ ...userMessage("sub"), agentId: "sub-1" });
+  await sleep(20);
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured"]);
+  session.emit(userMessage("t1"));
+  session.emit(sessionIdle());
+  session.emit(userMessage("t2"));
+  await sleep(20);
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured", "mcp.list"]);
+});
+
+test("an opened session whose servers are loading already (a held MCP event) reads mcp.list(), and no listConfigured", async (t) => {
+  const s = setup(t);
+  s.rt.impl.resume = (session) => {
+    session.emit(mcpStatus("files", "pending"));
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length > 0);
+  await sleep(20);
+  assert.deepEqual(mcpCalls(session), ["mcp.list"]);
+});
+
+test("start() waits for neither MCP read: a mcp.list() or mcp.listConfigured() that never answers holds up no create or open", async (t) => {
+  const s = setup(t);
+  const never = () => new Promise(() => {});
+  s.rt.impl.create = (session) => ((session.impl["mcp.list"] = never), session);
+  s.rt.impl.resume = (session) => ((session.impl["mcp.listConfigured"] = never), (session.impl["mcp.list"] = never), session);
+  const bounded = (p, what) => Promise.race([p, sleep(2000).then(() => assert.fail(`${what} waited for the MCP read`))]);
+  await bounded(created(t, s), "the create");
+  assert.deepEqual(mcpCalls(s.rt.sessions.at(-1)), ["mcp.list"]);
+  const opened = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(opened);
+  await bounded(opened.start(), "the open");
+  await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
+});
+
+const mcpShown = (seen) => seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "mcp_servers_update").map(([, u]) => u.servers);
+
+test("a configured list that answers after the list was asked for is dropped: the servers stay as the load left them", async (t) => {
+  const s = setup(t);
+  const configured = deferred();
+  s.rt.impl.resume = (session) => {
+    session.impl["mcp.listConfigured"] = () => configured.promise;
+    session.impl["mcp.list"] = () => ({ servers: [{ name: "files", status: "connected", source: "workspace" }] });
+    return session;
+  };
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length === 1);
+  // the first prompt's load (the runtime answers listConfigured at once during a load [run]): events, the list
+  session.emit(mcpStatus("files", "pending"));
+  session.emit(mcpStatus("files", "connected"));
+  await until(() => mcpCalls(session).includes("mcp.list"));
+  await tick();
+  configured.resolve({ servers: [{ name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } }] });
+  await sleep(20);
+  assert.deepEqual(mcpShown(seen).at(-1), [{ name: "files", status: "connected", source: "workspace" }]);
+  assert.ok(mcpShown(seen).every((list) => list.every((x) => x.status !== "not_started")), "never shown as not started");
+});
+
+test("Reload of an opened session whose servers never loaded is the list alone (a reload would start only the relay, then the list again)", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  const session = s.rt.sessions.at(-1);
+  await until(() => mcpCalls(session).length === 1);
+  await handle.reloadMcp();
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured", "mcp.list"]);
+  // once they loaded, a reload is a reload, then the list
+  await handle.reloadMcp();
+  assert.deepEqual(mcpCalls(session), ["mcp.listConfigured", "mcp.list", "mcp.reload", "mcp.list"]);
+});
+
+test("a configured list that fails: a lost connection is told to the lease and logged; after a close nothing is", async (t) => {
+  const s = setup(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const failing = deferred();
+  s.rt.impl.resume = (session) => ((session.impl["mcp.listConfigured"] = () => failing.promise), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  record(handle);
+  await handle.start();
+  await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
+  failing.reject(new Error("Connection is disposed."));
+  const lease = s.rt.leases.at(-1);
+  await until(() => lease.lostCalls === 1);
+  const told = () => warn.mock.calls.filter((c) => /mcp\.listConfigured/.test(String(c.arguments[0]))).length;
+  assert.equal(told(), 1);
+  // the same failure after the handle was closed: nothing is told
+  const late = deferred();
+  s.rt.impl.resume = (session) => ((session.impl["mcp.listConfigured"] = () => late.promise), session);
+  const other = await s.backend.openSession(s.params({ sessionId: "old-2" }));
+  record(other);
+  await other.start();
+  await until(() => mcpCalls(s.rt.sessions.at(-1)).length === 1);
+  await other.close();
+  const lostBefore = s.rt.leases.at(-1).lostCalls;
+  late.reject(new Error("Connection is disposed."));
+  await sleep(20);
+  assert.equal(told(), 1, "no line after the close");
+  assert.equal(s.rt.leases.at(-1).lostCalls, lostBefore, "a closed handle tells its lease nothing");
+});
+
+// ---- Copilot's own queue (steering, the owner's option, design 4.2, task 4.7) -----------------------------------
+
+/** A fake session whose send() records its options and answers m-<prompt>; `msg(o, delivery)` is the user.message the
+ *  runtime sends for the message `o` (its clientTurnId echoed). */
+async function steerSession(t, s) {
+  const c = await created(t, s);
+  const sent = [];
+  c.session.impl.send = (o) => (sent.push(o), `m-${o.prompt}`);
+  const msg = (o, delivery) => ({ id: `e${++ids}`, type: "user.message", data: { content: o.prompt, clientTurnId: o.clientTurnId, messageId: `m-${o.prompt}`, delivery } });
+  const interrupts = () => c.session.calls.filter(([at]) => at === "interruptMainTurn");
+  return { ...c, sent, msg, interrupts };
+}
+const steerText = (x) => [{ type: "text", text: x }];
+const assistantIdle = (aborted) => ({ id: `e${++ids}`, type: "assistant.idle", data: aborted ? { aborted: true } : {} });
+const notices = (seen) => seen.filter(([k]) => k === "notice").map(([, p]) => p.text);
+
+test("steer: sent with mode immediate while a prompt of the backend runs, no interrupt; its steering user.message joins the run: both settle at its end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts, seen } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  const second = handle.prompt(steerText("two"), { steer: true });
+  await until(() => sent.length === 2);
+  assert.equal(sent[0].mode, undefined);
+  assert.equal(sent[1].mode, "immediate");
+  await sleep(20);
+  assert.deepEqual(interrupts(), [], "a steering send interrupts nothing");
+  session.emit(msg(sent[1], "steering"));
+  assert.deepEqual([await state(first), await state(second)], ["pending", "pending"], "it joined the running prompt");
+  session.emit(assistantIdle());
+  assert.deepEqual(await Promise.all([first, second]), ["end_turn", "end_turn"]);
+  assert.deepEqual(notices(seen), []);
+});
+
+test("steer: Copilot queued it instead (a turn with no more model call): the first settles at its user.message, the second at its own turn's end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  const second = handle.prompt(steerText("two"), { steer: true });
+  await until(() => sent.length === 2);
+  session.emit(msg(sent[1], "queued"));
+  assert.equal(await first, "end_turn");
+  assert.equal(await state(second), "pending");
+  session.emit(assistantIdle());
+  assert.equal(await second, "end_turn");
+  assert.deepEqual(interrupts(), []);
+});
+
+test("steer with nothing of the backend running (idle, or the first prompt still waiting) is a plain send; without steer a mid-turn send still interrupts", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const alone = handle.prompt(steerText("alone"), { steer: true });
+  await until(() => sent.length === 1);
+  assert.equal(sent[0].mode, undefined, "the session is idle");
+  const waiting = handle.prompt(steerText("next"), { steer: true });
+  await until(() => sent.length === 2);
+  assert.equal(sent[1].mode, undefined, "the first one has not started: nothing runs");
+  session.emit(msg(sent[0], "idle"));
+  // the parity rule with the option off (design 4.2, task 3.30): enqueue, then the interrupt
+  const parity = handle.prompt(steerText("parity"));
+  await until(() => sent.length === 3);
+  assert.equal(sent[2].mode, "enqueue");
+  await until(() => interrupts().length === 1);
+  assert.deepEqual(interrupts()[0][1], { flushQueued: true });
+  session.emit(msg(sent[1], "queued"));
+  session.emit(msg(sent[2], "queued"));
+  session.emit(assistantIdle());
+  assert.deepEqual(await Promise.all([alone, waiting, parity]), ["end_turn", "end_turn", "end_turn"]);
+});
+
+test("steer: a send() that fails rejects only the steering prompt; the running one goes on; no notice", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, seen } = await steerSession(t, s);
+  const first = handle.prompt(steerText("one"));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  session.impl.send = (o) => (sent.push(o), Promise.reject(new Error("Request session.send failed with message: refused")));
+  await assert.rejects(handle.prompt(steerText("two"), { steer: true }), /refused/);
+  assert.equal(await state(first), "pending");
+  session.emit(assistantIdle());
+  assert.equal(await first, "end_turn");
+  assert.deepEqual(notices(seen), []);
+});
+
+test("steer + Stop: one still in Copilot's queue settles cancelled at the clear and is told as unread; one that joined is not", async (t) => {
+  const s = setup(t);
+  // still waiting in the queue when the Stop comes
+  {
+    const { handle, session, sent, msg, seen } = await steerSession(t, s);
+    const first = handle.prompt(steerText("one"));
+    await until(() => sent.length === 1);
+    session.emit(msg(sent[0], "idle"));
+    const second = handle.prompt(steerText("read me   later"), { steer: true });
+    await until(() => sent.length === 2);
+    await tick();
+    session.impl.abort = () => session.emit(assistantIdle(true));
+    await handle.cancel();
+    assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
+    await tick();
+    assert.deepEqual(notices(seen), [unreadText("read me later")]);
+    // hedged: that the clear takes a steering message out of Copilot's queue is not measured (backlog A1)
+    assert.match(notices(seen)[0], /^Copilot may not have read your message "read me later": it was still waiting when the turn was stopped\.$/);
+  }
+  // it joined the turn before the Stop: Copilot read it
+  {
+    const { handle, session, sent, msg, seen } = await steerSession(t, s);
+    const first = handle.prompt(steerText("one"));
+    await until(() => sent.length === 1);
+    session.emit(msg(sent[0], "idle"));
+    const second = handle.prompt(steerText("two"), { steer: true });
+    await until(() => sent.length === 2);
+    session.emit(msg(sent[1], "steering"));
+    session.impl.abort = () => session.emit(assistantIdle(true));
+    await handle.cancel();
+    assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
+    await tick();
+    assert.deepEqual(notices(seen), []);
+  }
+});
+
+test("onUnread (review 4.7, finding 2): called before the promise resolves for any prompt that settles cancelled without Copilot taking its message; never for one it took, a failure or an end", async (t) => {
+  const s = setup(t);
+  const { handle, session, sent, msg, interrupts } = await steerSession(t, s);
+  const told = [];
+  const track = (name, promise) => promise.then((v) => [name, v, told.includes(name)]);
+  const how = (name, extra = {}) => ({ ...extra, onUnread: () => told.push(name) });
+  // a prompt that ran and ended
+  const done = track("done", handle.prompt(steerText("done"), how("done")));
+  await until(() => sent.length === 1);
+  session.emit(msg(sent[0], "idle"));
+  session.emit(assistantIdle());
+  assert.deepEqual(await done, ["done", "end_turn", false]);
+  // A runs; B, a mid-turn send of the app's queue (3.30), waits in Copilot's queue; C waits in the send chain behind
+  // B's interrupt; a Stop: A was read, B was cleared, C never went out
+  const a = track("A", handle.prompt(steerText("A"), how("A")));
+  await until(() => sent.length === 2);
+  session.emit(msg(sent[1], "idle"));
+  const hold = deferred();
+  session.impl.interruptMainTurn = () => hold.promise; // B's link waits on its interrupt
+  const b = track("B", handle.prompt(steerText("B"), how("B")));
+  await until(() => sent.length === 3);
+  assert.equal(sent[2].mode, "enqueue");
+  await until(() => interrupts().length === 1);
+  const c = track("C", handle.prompt(steerText("C"), how("C")));
+  session.impl.abort = () => session.emit(assistantIdle(true));
+  const stopping = handle.cancel();
+  hold.resolve({ interrupted: false });
+  await stopping;
+  assert.deepEqual(await Promise.all([a, b, c]), [["A", "cancelled", false], ["B", "cancelled", true], ["C", "cancelled", true]]);
+  assert.equal(sent.length, 3, "C was never sent");
+  // a send that fails rejects: not unread
+  session.impl.send = (o) => (sent.push(o), Promise.reject(new Error("refused")));
+  await assert.rejects(handle.prompt(steerText("F"), how("F")), /refused/);
+  assert.deepEqual(told, ["C", "B"], "C at the Stop's start (still in the send chain), B at the clear");
+});
+
+test("unreadText: the message on one line, cut at 80 characters", () => {
+  assert.equal(unreadText("a\n\n b"), 'Copilot may not have read your message "a b": it was still waiting when the turn was stopped.');
+  const long = unreadText("x".repeat(200));
+  assert.ok(long.includes(`"${"x".repeat(79)}…"`), long);
+});
+
 // ---- Questions of the agent (design 5.1) -----------------------------------------------------------------------
 
 /** The handler the backend gave the SDK, and what the handle emits for questions: [kind, payload]. */
@@ -2043,7 +2383,6 @@ test("a question held before start() that a Stop answered meanwhile is not shown
 
 // [run] CLI 1.0.117, model-overflow: the answer to a switch the conversation does not fit (the long window made up)
 const ASKED = { status: "confirmation_required", modelId: "m-b", confirmation: { targetModelDisplayName: "M-B", currentTokens: 136000, targetLimit: 128000, longContextLimit: 1000000 } };
-const notices = (seen) => seen.filter(([k]) => k === "notice").map(([, n]) => n.text);
 
 /** A session on m-a with its catalog whose switch to m-b without a decision asks (ASKED), as the runtime does; a
  *  "cancel" decision answers `cancelled` with the state as it is; `c.decide(p)`, when set, answers the other
@@ -2182,4 +2521,228 @@ test("a question's answer is no snapshot of a switch: a switch made right after 
   assert.ok((await asking).confirm);
   await effort;
   assert.deepEqual(switched(c.session).at(-1), { modelId: "m-a", reasoningEffort: "low", contextTier: "default", requireAvailable: true });
+});
+
+// ---- Plan-mode exit requests (design 5.2) ----------------------------------------------------------------------
+
+/** The exit-plan-mode handler the backend gave the SDK, and what the handle emits for plan exits: [kind, payload]. */
+function planning(handle, session) {
+  const told = [];
+  handle.on("planExit", (c) => told.push(["planExit", c]));
+  handle.on("planExitDone", (d) => told.push(["planExitDone", d]));
+  const exit = (request) => session.options.interaction.onExitPlanModeRequest(request, { sessionId: session.sessionId });
+  return { told, exit };
+}
+const PLAN = { summary: "- Make hello.txt", planContent: "# Plan\n\n1. Make it.", actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive" };
+const KEPT = { approved: false };
+
+test("a plan exit: the handler is given at create, open and recreate; its card is held until start(), its decision goes back; one the card cannot take keeps it open", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  assert.equal(typeof session.options.interaction?.onExitPlanModeRequest, "function");
+  assert.equal(typeof session.options.interaction?.onUserInputRequest, "function", "next to the questions' handler");
+  const decision = exit({ ...PLAN, requestId: "p1" });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  assert.equal(handle.pendingPlanExits, 1);
+  assert.equal(handle.pendingQuestions, 0, "not a question");
+  await handle.start();
+  assert.deepEqual(told, [["planExit", { reqId: "p1", ...PLAN, toolCall: { toolCallId: null } }]]);
+  assert.equal(handle.answerPlanExit("p1", { approved: true, selectedAction: "autopilot_fleet" }), false, "not offered");
+  assert.equal(handle.answerPlanExit("p1", { approved: true }), false, "an approval picks an action");
+  assert.equal(handle.answerPlanExit("p1", "yes"), false);
+  assert.equal(handle.answerQuestion("p1", { answer: "x", wasFreeform: true }), false, "a plan exit is not a question");
+  assert.equal(handle.pendingPlanExits, 1);
+  assert.equal(handle.answerPlanExit("p1", { approved: true, selectedAction: "interactive" }), true);
+  assert.deepEqual(await decision, { approved: true, selectedAction: "interactive" });
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p1", { approved: false }), false, "decided already");
+  // no requestId, or one in use: an id of its own; words keep the plan; null cancels
+  const plain = exit({ summary: "S", actions: ["interactive"], recommendedAction: "interactive" });
+  const twin = exit({ ...PLAN, requestId: "p2" });
+  const busy = exit({ ...PLAN, requestId: "p2" });
+  await tick();
+  const ids = told.slice(1).map(([, c]) => c.reqId);
+  assert.equal(ids[1], "p2");
+  assert.match(ids[0], /^plan-exit-[0-9a-f-]{36}$/);
+  assert.match(ids[2], /^plan-exit-[0-9a-f-]{36}$/);
+  assert.equal(handle.answerPlanExit(ids[0], null), true);
+  assert.deepEqual(await plain, KEPT);
+  assert.equal(handle.answerPlanExit("p2", { approved: false, feedback: "  Add a test step. " }), true);
+  assert.equal(handle.answerPlanExit(ids[2], { approved: false, feedback: "   " }), true);
+  assert.deepEqual([await twin, await busy], [{ approved: false, feedback: "Add a test step." }, KEPT]);
+  assert.deepEqual(told.filter(([k]) => k === "planExitDone"), []);
+  // a question's answer cannot settle a plan exit, nor a plan exit's a question
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q1" }, { sessionId: session.sessionId });
+  await tick();
+  assert.deepEqual([handle.pendingQuestions, handle.pendingPlanExits], [1, 0], "a question is not a plan exit");
+  assert.equal(handle.answerPlanExit("q1", { approved: false }), false);
+  assert.equal(handle.answerQuestion("q1", { answer: "a", wasFreeform: true }), true);
+  assert.deepEqual(await asked, { answer: "a", wasFreeform: true });
+  // a resume and a recreate are given the handler too
+  await handle.close();
+  const reopened = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  assert.equal(s.rt.log.at(-1), "createSession s1");
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onExitPlanModeRequest, "function", "recreate");
+  await reopened.close();
+  await (await s.backend.openSession(s.params({ sessionId: "stored-1" }))).close();
+  assert.ok(s.rt.log.includes("resumeSession stored-1"));
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onExitPlanModeRequest, "function", "resume");
+});
+
+test("a plan exit's event names its tool call and owner for the request after it; Copilot's end takes the card away; an approval reads the config options again", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, exit } = planning(handle, session);
+  session.emit({ id: "x1", type: "exit_plan_mode.requested", data: { requestId: "p3", ...PLAN, toolCallId: "t9" }, agentId: "sub-1", ephemeral: true });
+  await tick();
+  const decision = exit({ ...PLAN, requestId: "p3" });
+  await tick();
+  assert.deepEqual(told, [["planExit", { reqId: "p3", ...PLAN, toolCall: { toolCallId: "t9", _meta: { "github.com/copilot": { agentId: "sub-1" } } } }]]);
+  // a question's events do not touch a plan exit of the same id
+  session.emit({ id: "x2", type: "user_input.completed", data: { requestId: "p3" }, ephemeral: true });
+  await tick();
+  assert.equal(handle.pendingPlanExits, 1);
+  const reads = session.reads["mode.get"] ?? 0;
+  session.emit({ id: "x3", type: "exit_plan_mode.completed", data: { requestId: "p3", approved: true, selectedAction: "interactive" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(await decision, KEPT, "the runtime has its decision already");
+  assert.deepEqual(told.at(-1), ["planExitDone", { reqId: "p3", reason: "ended" }]);
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p3", { approved: true, selectedAction: "interactive" }), false);
+  await until(() => (session.reads["mode.get"] ?? 0) > reads);
+  // a plan kept, and a sub-agent's approval, change no mode: no read
+  const after = session.reads["mode.get"];
+  session.emit({ id: "x4", type: "exit_plan_mode.completed", data: { requestId: "zz", approved: false }, ephemeral: true });
+  session.emit({ id: "x5", type: "exit_plan_mode.completed", agentId: "sub-1", data: { requestId: "zy", approved: true }, ephemeral: true });
+  await sleep(50);
+  assert.equal(session.reads["mode.get"], after);
+  // the request's event after its request changes nothing
+  const later = exit({ ...PLAN, requestId: "p4" });
+  await tick();
+  session.emit({ id: "x6", type: "exit_plan_mode.requested", data: { requestId: "p4", ...PLAN, toolCallId: "t10" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(told.at(-1)[1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerPlanExit("p4", { approved: true, selectedAction: "exit_only" }), true);
+  assert.deepEqual(await later, { approved: true, selectedAction: "exit_only" });
+});
+
+test("Stop: open plan exits and questions go at once, before the clear, each with its own end; their answers, cancelled, wait for the abort; a plan exit during the gate gets no card", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, exit } = planning(handle, session);
+  handle.on("questionDone", (d) => told.push(["questionDone", d]));
+  const decision = exit({ ...PLAN, requestId: "p5" });
+  decision.then(() => s.rt.log.push("answered p5"));
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q5" }, { sessionId: session.sessionId });
+  await tick();
+  const clear = deferred();
+  const abort = deferred();
+  session.impl.clear = () => (s.rt.log.push(`open at the clear: ${handle.pendingPlanExits + handle.pendingQuestions}`), clear.promise);
+  session.impl.abort = () => abort.promise;
+  const stopping = handle.cancel();
+  assert.deepEqual(told.slice(-2), [["planExitDone", { reqId: "p5", reason: "cancelled" }], ["questionDone", { reqId: "q5", reason: "cancelled" }]]);
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p5", { approved: true, selectedAction: "interactive" }), false, "no longer open");
+  const during = exit({ ...PLAN, requestId: "p6" });
+  await tick();
+  assert.equal(await state(decision), "pending", "not before the abort");
+  assert.equal(await state(during), "pending");
+  clear.resolve();
+  await until(() => s.rt.log.includes("abort"));
+  assert.deepEqual(await decision, KEPT);
+  assert.deepEqual(await during, KEPT);
+  assert.deepEqual(await asked, { answer: "", wasFreeform: false }, "the question its own cancel answer");
+  const at = (l) => s.rt.log.indexOf(l);
+  assert.ok(at("clear") < at("abort") && at("abort") < at("answered p5"), s.rt.log.join(", "));
+  assert.ok(s.rt.log.includes("open at the clear: 0"), s.rt.log.join(", "));
+  assert.deepEqual(await exit({ ...PLAN, requestId: "p6b" }), KEPT, "after the abort went out: at once");
+  abort.resolve();
+  await stopping;
+  assert.deepEqual(told.filter(([k, c]) => k === "planExit" && c.reqId !== "p5"), [], "no card during the gate");
+  const after = exit({ ...PLAN, requestId: "p7" });
+  await tick();
+  assert.equal(told.at(-1)[1].reqId, "p7");
+  assert.equal(handle.answerPlanExit("p7", { approved: true, selectedAction: "autopilot" }), true);
+  assert.deepEqual(await after, { approved: true, selectedAction: "autopilot" });
+});
+
+test("close and the runtime's end keep the plan of an open plan exit, without a card's end; a plan exit after them is answered at once", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const one = planning(a.handle, a.session);
+  const closing = one.exit({ ...PLAN, requestId: "p8" });
+  await tick();
+  await a.handle.close();
+  assert.deepEqual(await closing, KEPT);
+  assert.deepEqual(await one.exit(PLAN), KEPT);
+  assert.equal(a.handle.answerPlanExit("p8", { approved: true, selectedAction: "interactive" }), false);
+  assert.deepEqual(one.told.map(([k]) => k), ["planExit"]);
+
+  const b = await created(t, s);
+  const two = planning(b.handle, b.session);
+  const ending = two.exit({ ...PLAN, requestId: "p9" });
+  await tick();
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  assert.deepEqual(await ending, KEPT);
+  assert.equal(b.handle.pendingPlanExits, 0);
+  assert.deepEqual(await two.exit(PLAN), KEPT);
+  assert.deepEqual(two.told.map(([k]) => k), ["planExit"]);
+});
+
+test("a plan exit held before start() that a Stop answered meanwhile is not shown", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  const decision = exit({ ...PLAN, requestId: "p10" });
+  await handle.cancel();
+  assert.deepEqual(await decision, KEPT);
+  await handle.start();
+  assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
+});
+
+test("a request that came while the events were held takes the tool call and owner of its held .requested event; one shown before its event keeps none", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  handle.on("question", (c) => told.push(["question", c]));
+  const owner = { _meta: { "github.com/copilot": { agentId: "sub-1" } } };
+  // before start(): the events are held, the requests come after them
+  session.emit({ id: "h1", type: "exit_plan_mode.requested", data: { requestId: "p11", ...PLAN, toolCallId: "t11" }, agentId: "sub-1", ephemeral: true });
+  session.emit({ id: "h2", type: "user_input.requested", data: { requestId: "q11", question: "Q?", toolCallId: "t12" }, agentId: "sub-1", ephemeral: true });
+  const decision = exit({ ...PLAN, requestId: "p11" });
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q11" }, { sessionId: session.sessionId });
+  // a request before its event, both held: the card goes first, without them
+  const early = exit({ ...PLAN, requestId: "p12" });
+  session.emit({ id: "h3", type: "exit_plan_mode.requested", data: { requestId: "p12", ...PLAN, toolCallId: "t13" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  await handle.start();
+  assert.deepEqual(told.map(([k, c]) => [k, c.reqId, c.toolCall]), [
+    ["planExit", "p11", { toolCallId: "t11", ...owner }],
+    ["question", "q11", { toolCallId: "t12", ...owner }],
+    ["planExit", "p12", { toolCallId: null }],
+  ]);
+  assert.equal(handle.answerPlanExit("p11", { approved: false }), true);
+  assert.equal(handle.answerQuestion("q11", { answer: "a", wasFreeform: true }), true);
+  assert.equal(handle.answerPlanExit("p12", { approved: false }), true);
+  await Promise.all([decision, asked, early]);
+});
+
+test("a held .requested event of the other kind does not touch a held card of the same id", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  session.emit({ id: "k1", type: "user_input.requested", data: { requestId: "same", question: "Q?", toolCallId: "tq" }, ephemeral: true });
+  const decision = exit({ ...PLAN, requestId: "same" });
+  await tick();
+  await handle.start();
+  assert.deepEqual(told[0][1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerPlanExit("same", null), true);
+  assert.deepEqual(await decision, KEPT);
 });

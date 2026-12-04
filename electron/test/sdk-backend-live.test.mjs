@@ -9,7 +9,8 @@
 // the first turn (the session's model list first: a fetch, no model request), a close (a disconnect,
 // then the delete of a session without a turn), an open of it (the check of its persisted events, a create with the
 // same id) and its close, a session made on the runtime itself and disconnected, its refused resume and persisted
-// events (also after its delete), two deletes, an open that fails, the runtime's stop. Only the sessions this test
+// events (also after its delete), two deletes, an open that fails, a session named at its create and two resumes of
+// it on one client (the first one disconnected), the runtime's stop. Only the sessions this test
 // created are changed or deleted; the list of the user's sessions is read, never printed.
 //
 // The runtime is wrapped only to record: every lease (released or not), the ids of the sessions the SDK created (so
@@ -35,7 +36,10 @@
 //   deletes it (Copilot removes its folder); an open of it in the same run checks its persisted events (Copilot's
 //   words for a session it stores nothing of) and creates it again with the same id: start() replays nothing, the
 //   mode, the model and the name are set again, the session is still not listed, and its close deletes it again. Those words
-//   are pinned for a session without a turn and for a deleted one.
+//   are pinned for a session without a turn and for a deleted one. A disconnect ends the session id on the client,
+//   not only the SDK session object that sent it: after two resumes of a stored session on one client and the first
+//   one's disconnect, the second one's call fails "Session not found" (so the backend's close leaves a session that
+//   another handle or open holds on the same runtime alone: sdk-backend.mjs heldElsewhere).
 // - 6: the options in ACP's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
 //   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
 //   model is not known; no context option of Copilot's own, and main's Context select (withContextOption, fed with
@@ -241,7 +245,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
 
   // the handle's state (2, 4.5)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true }, "the capabilities (liveContextTier also without a model: task 4.2; the model switch dialog: task 4.1)");
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true, steering: true }, "the capabilities (liveContextTier also without a model: task 4.2; the model switch dialog: task 4.1; Copilot's own queue: task 4.7)");
   assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
   assert.equal(handle.busy, false);
   assert.equal(handle.pendingPermissions, 0);
@@ -443,6 +447,14 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
     storedId = session.sessionId;
     await session.disconnect();
     assert.equal(await noJournal(stored.client, storedId), "it answered", "a stored session no longer answers readPersistedEvents: the recreate's check would take it for one without a turn and create it again over its history");
+    // two resumes of it on one client, the first one disconnected: the second one's session is gone too (design 4.6)
+    const first = await timed("resume (first)", () => stored.client.resumeSession(storedId, sessionOptions({ cwd, onEvent: () => {} })));
+    const second = await timed("resume (second)", () => stored.client.resumeSession(storedId, sessionOptions({ cwd, onEvent: () => {} })));
+    await timed("disconnect (first)", () => first.disconnect());
+    const ended = await second.rpc.model.getCurrent().then(() => "it answered", (e) => String(e?.message ?? e));
+    assert.match(ended, /Session not found/, "a disconnect no longer ends another resume of the id on the same client: the backend's close could disconnect a dropped open again (sdk-backend.mjs heldElsewhere)");
+    t.diagnostic(`the second resume's call after the first one's disconnect: ${ended.replace(storedId, "<id>")}`);
+    await second.disconnect().catch(() => {});
     await stored.client.deleteSession(storedId);
   } finally {
     stored.release();

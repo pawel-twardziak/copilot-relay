@@ -678,6 +678,27 @@ describe("3.4 session state", () => {
     assert.deepEqual(run(events, { replay: true }).signals, []);
   });
 
+  test("plan-exit signals (design 5.2): the run's request and its end (fixture plan-mode), also a sub-agent's; no update, nothing in a replay", () => {
+    const events = load("plan-mode");
+    const live = run(events);
+    const planExits = live.signals.filter((s) => s.type === "planExit").map((s) => [s.event.type, s.event.data.requestId]);
+    assert.deepEqual(planExits, [
+      ["exit_plan_mode.requested", "ade29da7-135f-4d5f-a1f6-3245963cc4de"],
+      ["exit_plan_mode.completed", "ade29da7-135f-4d5f-a1f6-3245963cc4de"],
+    ]);
+    // the request names its tool call (not in the types, in the run)
+    assert.equal(live.signals.find((s) => s.type === "planExit").event.data.toolCallId, "call_a5a2612b16284255a32887d7915277ed");
+    // hand-written: a sub-agent's request gives its signals too, and the events no update
+    const sub = [
+      { id: "p1", type: "exit_plan_mode.requested", agentId: "sub-1", ephemeral: true, data: { requestId: "r2", summary: "S", actions: [], recommendedAction: "interactive", planContent: "" } },
+      { id: "p2", type: "exit_plan_mode.completed", agentId: "sub-1", ephemeral: true, data: { requestId: "r2", approved: true } },
+    ];
+    const subRun = run(sub);
+    assert.deepEqual(subRun.updates, []);
+    assert.deepEqual(subRun.signals.map((s) => [s.type, s.event.id]), [["planExit", "p1"], ["planExit", "p2"]]);
+    assert.deepEqual(run(sub, { replay: true }).signals, []);
+  });
+
   test("commandsUpdate: name, description, the input hint and the aliases; the rest is left out", () => {
     const list = [
       { name: "compact", aliases: ["c"], description: "Compact the conversation", kind: "builtin", allowDuringAgentExecution: false },
@@ -706,6 +727,34 @@ describe("3.4 session state", () => {
     const replayed = run(load("plan-mode").map((e) => ({ ...e })), { replay: true });
     assert.deepEqual(stateUpdates(replayed.updates), []);
     assert.deepEqual(replayed.signals, []);
+  });
+});
+
+describe("3.7 MCP servers", () => {
+  test("mcp: every MCP event of the load is an `mcp` signal carrying it, and no update (the backend keeps the servers)", () => {
+    const events = load("mcp");
+    const { updates, signals } = run(events);
+    const mcp = signals.filter((s) => s.type === "mcp").map((s) => [s.event.type, events.indexOf(s.event) + 1]);
+    assert.deepEqual(mcp, [
+      ["session.mcp_server_status_changed", 7],
+      ["session.mcp_server_status_changed", 8],
+      ["session.mcp_server_tools_loaded", 9],
+      ["session.mcp_server_status_changed", 16],
+      ["session.mcp_servers_loaded", 17],
+      ["session.mcp_server_status_changed", 18],
+      ["session.mcp_server_tools_loaded", 19],
+    ]);
+    const fromMcp = new Set(signals.filter((s) => s.type === "mcp").map((s) => s.event));
+    assert.deepEqual(run([...fromMcp]).updates, []);
+    assert.ok(updates.length > 0);
+  });
+
+  test("the removed and needs-reconnect events are signals too; a sub-agent's and a replayed one are not", () => {
+    const removed = { type: "session.mcp_server_removed", data: { serverName: "a" }, ephemeral: true };
+    const reconnect = { type: "session.mcp_server_needs_reconnect", data: { serverName: "a" }, ephemeral: true };
+    assert.deepEqual(run([removed, reconnect]).signals.map((s) => [s.type, s.event]), [["mcp", removed], ["mcp", reconnect]]);
+    assert.deepEqual(run([{ ...removed, agentId: "a1" }]).signals, []);
+    assert.deepEqual(run([removed, reconnect], { replay: true }).signals, []);
   });
 });
 

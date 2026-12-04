@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { dirLinkKinds, linkDirSync } from "./fixtures/links.mjs";
 import {
   countFrom,
   countUserMessages,
@@ -127,11 +128,12 @@ describe("paths", () => {
     assert.throws(() => sessionDir(randomUUID()), /Session not found/);
   });
 
-  test("sessionDir rejects a symlinked session dir", () => {
+  // a folder link: a symbolic link, and on Windows a junction (anyone can make one), see fixtures/links.mjs
+  for (const kind of dirLinkKinds()) test(`sessionDir rejects a linked session dir (${kind})`, () => {
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "history-outside-"));
     try {
       const id = randomUUID();
-      fs.symlinkSync(outside, path.join(home, "session-state", id));
+      linkDirSync(outside, path.join(home, "session-state", id), kind);
       assert.throws(() => sessionDir(id), /not a directory/);
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
@@ -429,13 +431,13 @@ describe("truncateSession", () => {
     assert.deepEqual(snapshot(dir), before);
   });
 
-  test("invalid id and symlinked dir are refused", () => {
+  for (const kind of dirLinkKinds()) test(`invalid id and linked dir are refused (${kind})`, () => {
     assert.throws(() => truncateSession("x/../y", { ordinal: 1, text: "", where: "beforeUser" }), /Invalid session id/);
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), "history-outside-"));
     try {
       const id = randomUUID();
       fs.writeFileSync(path.join(outside, "events.jsonl"), JSON.stringify(ev("session.start", { sessionId: id })) + "\n");
-      fs.symlinkSync(outside, path.join(home, "session-state", id));
+      linkDirSync(outside, path.join(home, "session-state", id), kind);
       assert.throws(() => truncateSession(id, { ordinal: 1, text: "", where: "beforeUser" }), /not a directory/);
       assert.deepEqual(fs.readdirSync(outside), ["events.jsonl"]);
     } finally {

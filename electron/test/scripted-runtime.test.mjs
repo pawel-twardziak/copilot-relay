@@ -180,15 +180,19 @@ async function rawCall(port, method, params = {}) {
   return answer;
 }
 
-test("prints its port line, refuses a wrong token, and writes the argv and env files", async (t) => {
+test("prints its port line, refuses a wrong token, and writes the argv, env and pid files", async (t) => {
   const argvFile = path.join(tmp, `argv-${++dirs}.jsonl`);
   const envFile = path.join(tmp, `env-${dirs}.jsonl`);
-  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
+  const pidDir = path.join(tmp, `pids-${dirs}`); // made by the runtime
+  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, SCRIPTED_PID_DIR: pidDir, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
   await assert.rejects(rt.connect("wrong"), /Invalid connection token/);
   const client = await rt.connect();
   assert.equal((await client.ping("hi")).protocolVersion, 4);
   assert.deepEqual(readFileSync(argvFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [["--tag", ...HEADLESS]]);
   assert.deepEqual(readFileSync(envFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [{ COPILOT_RELAY_MANAGED: "1" }]);
+  // as the scripted agent's: <pid>.json with the process's pid and folder, for the UI-check driver on Windows
+  assert.deepEqual(readdirSync(pidDir), [`${rt.proc.pid}.json`]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(pidDir, `${rt.proc.pid}.json`), "utf8")), { pid: rt.proc.pid, cwd: process.cwd() });
 });
 
 test("a protocol version the SDK does not speak fails the start in the real SDK's words", async (t) => {
@@ -248,6 +252,37 @@ test("a session before its first turn is not stored: not listed, no resume, no p
   assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer after the disconnect [run]");
   const again = await client.resumeSession(named.session.sessionId, { workingDirectory: freshDir() });
   assert.deepEqual((await again.getEvents()).map((e) => e.type), ["session.start", "session.shutdown", "session.resume"], "as the real runtime's [run]");
+});
+
+test("a detach ends the id on its connection: a second resume's calls fail after the first one's disconnect, a resume under way is cancelled, another connection keeps its session", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PROMPTS[1]], load: { delay: 400 } }) });
+  const client = await rt.connect();
+  const cwd = freshDir();
+  const named = await newSession(client, cwd, { name: "Twice" });
+  const id = named.session.sessionId;
+  await named.session.disconnect(); // named at its create: stored at its disconnect [run]
+  const notLoaded = new RegExp(`Session not found for sessionId: ${id}`);
+  // two resumes on one connection, the first one disconnected: the second one's calls fail [run]
+  const first = await client.resumeSession(id, { workingDirectory: cwd });
+  const second = await client.resumeSession(id, { workingDirectory: cwd });
+  await first.disconnect();
+  await assert.rejects(second.rpc.name.set({ name: "x" }), notLoaded);
+  await assert.rejects(second.rpc.model.getCurrent(), notLoaded);
+  // a resume loads it again
+  const third = await client.resumeSession(id, { workingDirectory: cwd });
+  assert.deepEqual(await third.rpc.name.get(), { name: "Twice" });
+  // a detach that comes while a resume of the id on the connection is under way cancels it [run]
+  const pending = client.resumeSession(id, { workingDirectory: cwd });
+  await sleep(100);
+  await third.disconnect();
+  await assert.rejects(pending, (e) => e.code === -32800 && e.message === "session.resume was cancelled");
+  // another connection's session of the id is not touched by this one's detach
+  const other = await rt.connect();
+  const elsewhere = await other.resumeSession(id, { workingDirectory: cwd });
+  const mine = await client.resumeSession(id, { workingDirectory: cwd });
+  await mine.disconnect();
+  assert.deepEqual(await elsewhere.rpc.name.get(), { name: "Twice" });
+  await elsewhere.disconnect();
 });
 
 test("a create with a sessionId takes it: a free id, one whose folder stayed, one that is open, a stored one (replaced, its name kept)", async (t) => {
@@ -527,6 +562,116 @@ test("an ask step for a session without a user-input handler plays nothing; a ha
   assert.match(recorded.error, /Request userInput\.request failed with message: nope/);
 });
 
+const PLAN = { summary: "- Make hello.txt", planContent: "# Plan\n\n1. Make it.", toolCallId: "p1" };
+const PLANNING = [{ planExit: PLAN }, { u: text("m9", "next") }, { end: "end_turn" }];
+const startsOf = (home, id) => JSON.parse(readFileSync(path.join(home, "session-state", id, "scripted-runtime.json"), "utf8")).starts;
+
+test("a planExit step: exit_plan_mode, exit_plan_mode.requested, the handler gets the request as the SDK gives it; an approval changes the mode, completes the request and the tool, and is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING] }) });
+  const asked = [];
+  const decide = (request, invocation) => (asked.push({ request, invocation }), { approved: true, selectedAction: "interactive" });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: decide } });
+  await session.rpc.mode.set({ mode: "plan" });
+  const from = rec.events.length;
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.types(from, i + 1).slice(-13), [
+    "assistant.turn_start", "assistant.message", "tool.execution_start", "exit_plan_mode.requested", "exit_plan_mode.completed", "session.mode_changed", "tool.execution_complete",
+    "assistant.turn_end", "assistant.turn_start", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const at = (type) => rec.events.slice(from).find(isType(type));
+  // the shapes of fixture plan-mode
+  assert.deepEqual(at("tool.execution_start").data, { toolCallId: "p1", toolName: "exit_plan_mode", arguments: { summary: PLAN.summary, recommendedAction: "interactive" }, toolTitle: "Plan ready for review", turnId: "0" });
+  const requested = at("exit_plan_mode.requested");
+  assert.equal(requested.ephemeral, true);
+  const { requestId } = requested.data;
+  assert.deepEqual(requested.data, { requestId, summary: PLAN.summary, actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive", toolCallId: "p1", planContent: PLAN.planContent });
+  assert.deepEqual(asked, [{ request: { summary: PLAN.summary, planContent: PLAN.planContent, actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive", requestId }, invocation: { sessionId: session.sessionId } }]);
+  assert.deepEqual(at("exit_plan_mode.completed").data, { approved: true, selectedAction: "interactive", requestId });
+  assert.equal(at("exit_plan_mode.completed").ephemeral, true);
+  assert.deepEqual(at("session.mode_changed").data, { previousMode: "plan", newMode: "interactive" });
+  assert.equal(await session.rpc.mode.get(), "interactive");
+  assert.deepEqual(rec.events.slice(from).find(isType("session.idle")).data, { mode: "interactive" });
+  const done = at("tool.execution_complete").data;
+  assert.equal(done.success, true);
+  assert.match(done.result.content, /^Plan approved\./);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, summary: PLAN.summary, result: { approved: true, selectedAction: "interactive" } }]);
+  // the fake SDK sends the handler as the real one does
+  assert.deepEqual(startsOf(rt.home, session.sessionId)[0].options.interaction, { requestUserInput: false, requestExitPlanMode: true });
+});
+
+test("a planExit step kept with feedback: the fixture's words, the mode stays plan; the action names the mode an approval leaves for", async (t) => {
+  const autopilot = [{ planExit: { ...PLAN, actions: ["autopilot", "exit_only"], recommendedAction: "autopilot" } }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING, autopilot, autopilot] }) });
+  const answers = [{ approved: false, feedback: "Add a test step." }, { approved: true, selectedAction: "autopilot" }];
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: () => answers.shift() } });
+  await session.rpc.mode.set({ mode: "plan" });
+  let from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const kept = rec.events.slice(from);
+  const { requestId } = kept.find(isType("exit_plan_mode.requested")).data;
+  assert.deepEqual(kept.find(isType("exit_plan_mode.completed")).data, { approved: false, feedback: "Add a test step.", requestId });
+  assert.deepEqual(kept.find(isType("tool.execution_complete")).data.result, {
+    content: "Plan not approved. User feedback:\n\nAdd a test step.\n\nPlease update the plan based on this feedback and try again.",
+    detailedContent: "📝 Plan changes requested",
+  });
+  assert.ok(!kept.some(isType("session.mode_changed")));
+  assert.equal(await session.rpc.mode.get(), "plan");
+  from = rec.events.length;
+  await session.send({ prompt: "again" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.deepEqual(rec.events.slice(from).find(isType("session.mode_changed")).data, { previousMode: "plan", newMode: "autopilot" });
+});
+
+test("Stop during a plan exit: exit_plan_mode.completed without a decision, then the abort; nothing more plays, a late answer is recorded", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING] }) });
+  let decide;
+  const waiting = new Promise((r) => (decide = r));
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { interaction: { onExitPlanModeRequest: () => waiting } });
+  await session.rpc.mode.set({ mode: "plan" });
+  await session.send({ prompt: "go" });
+  const i = await rec.waitFor(isType("exit_plan_mode.requested"));
+  const { requestId } = rec.events[i].data;
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some(isType("assistant.message")), "the step after planExit came before the decision");
+  await session.abort();
+  await rec.waitFor(isType("session.idle"), i);
+  assert.deepEqual(rec.types(i), [
+    "exit_plan_mode.requested", "exit_plan_mode.completed", "abort", "session.info", "agent.interrupted", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  assert.deepEqual(rec.events.slice(i).find(isType("exit_plan_mode.completed")).data, { requestId });
+  decide({ approved: false });
+  for (const end = Date.now() + 5000; answersOf(rt.home, session.sessionId)?.length !== 1 && Date.now() < end; ) await sleep(20);
+  assert.deepEqual(answersOf(rt.home, session.sessionId), [{ requestId, summary: PLAN.summary, result: { approved: false } }]);
+  await sleep(100);
+  assert.ok(!rec.events.slice(i).some((e) => e.type === "tool.execution_complete" || e.type === "session.mode_changed"), "the answer after the Stop completed the tool");
+  assert.equal(await session.rpc.mode.get(), "plan");
+});
+
+test("a planExit step for a session without the handler plays nothing; a handler that throws fails the tool", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PLANNING, PLANNING] }) });
+  const client = await rt.connect();
+  const bare = await newSession(client, freshDir(), { interaction: { onUserInputRequest: () => ({ answer: "", wasFreeform: false }) } });
+  await bare.session.send({ prompt: "go" });
+  await bare.rec.waitFor(isType("session.idle"));
+  assert.ok(!bare.rec.events.some((e) => e.type.startsWith("exit_plan_mode.") || e.type.startsWith("tool.")), bare.rec.types().join(", "));
+  assert.ok(bare.rec.events.some(isType("assistant.message")));
+  assert.deepEqual(startsOf(rt.home, bare.session.sessionId)[0].options.interaction, { requestUserInput: true });
+  // a request that reached such a session anyway: the SDK approves it itself (session.js _handleExitPlanModeRequest)
+  assert.deepEqual(await bare.session._handleExitPlanModeRequest({ summary: "S", actions: ["interactive"], recommendedAction: "interactive" }), { approved: true });
+
+  const failing = await newSession(client, freshDir(), { interaction: { onExitPlanModeRequest: () => { throw new Error("nope"); } } });
+  await failing.session.send({ prompt: "go" });
+  await failing.rec.waitFor(isType("session.idle"));
+  assert.deepEqual(Object.keys(failing.rec.events.find(isType("exit_plan_mode.completed")).data), ["requestId"]);
+  const tool = failing.rec.events.find(isType("tool.execution_complete")).data;
+  assert.equal(tool.success, false);
+  assert.match(tool.error.message, /Request exitPlanMode\.request failed with message: nope/);
+  const [recorded] = answersOf(rt.home, failing.session.sessionId);
+  assert.match(recorded.error, /Request exitPlanMode\.request failed with message: nope/);
+});
+
 test("Stop during a message stores no partial message (fixture abort 45-61)", async (t) => {
   const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [[{ u: text("m1", "before") }, { wait: 5000 }, { u: text("m1", "after") }]] }) });
   const { session, rec } = await newSession(await rt.connect(), freshDir());
@@ -552,7 +697,10 @@ test("a send during a turn is queued and runs when the turn ends, with no idle b
   await rec.waitFor(isType("assistant.message_delta"), from);
   const second = await session.send({ prompt: "second", clientTurnId: "c2", mode: "immediate" });
   const third = await session.send({ prompt: "third", clientTurnId: "c3", mode: "enqueue" });
-  assert.deepEqual((await session.rpc.queue.pendingItems()).items.map((i) => i.messageId), [second, third]);
+  // the one sent immediate waits in the steering lane (rpc.d.ts QueuePendingItemsResult.steeringMessages, task 4.7)
+  const pending = await session.rpc.queue.pendingItems();
+  assert.deepEqual(pending.items.map((i) => i.messageId), [third]);
+  assert.deepEqual(pending.steeringMessages, ["second"]);
   await rec.waitFor(isType("session.idle"), from);
   assert.deepEqual(rec.types(from), [
     "user.message", "system.message", "assistant.turn_start", "assistant.message", "assistant.turn_end",
@@ -575,6 +723,95 @@ test("queue.clear drops the queued prompts", async (t) => {
   assert.deepEqual((await session.rpc.queue.pendingItems()).items, []);
   await rec.waitFor(isType("session.idle"));
   assert.equal(rec.events.filter(isType("user.message")).length, 1);
+});
+
+// ---- mode "immediate": the steering lane (task 4.7) --------------------------------------------------------------
+
+// a turn with a tool round, then a model call: the call after the tool takes what waits in the steering lane.
+// Measured (fixture steering-immediate): where the message is taken and its delivery. The double's guesses, asserted
+// here as the double's behaviour, not the runtime's: the clientTurnId echo on a steering message (the probe sent none),
+// where its steps play, and that queue.clear() empties the lane (backlog 2026-12-04-sdk-native-queue-deferred.md, A1).
+const TOOL_TURN = [{ u: call }, { wait: 400 }, { u: done }, { u: text("m1", "after the tool") }, { end: "end_turn" }];
+
+test("immediate during a turn with a tool round: injected at the next model call as delivery steering; its steps play inside that turn; one idle", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, [{ u: text("m2", "noted") }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first", clientTurnId: "c1" });
+  await rec.waitFor(isType("tool.execution_start"), from);
+  const second = await session.send({ prompt: "steer", clientTurnId: "c2", mode: "immediate" });
+  const pending = await session.rpc.queue.pendingItems();
+  assert.deepEqual([pending.items, pending.steeringMessages], [[], ["steer"]], "it waits in the steering lane, not in the queue");
+  await rec.waitFor(isType("session.idle"), from);
+  // fixture steering-immediate 29-36: the tool's end, the next model call's turn, then the steering message
+  assert.deepEqual(rec.types(from), [
+    "user.message", "system.message", "assistant.turn_start", "assistant.message", "tool.execution_start", "tool.execution_complete", "assistant.turn_end",
+    "assistant.turn_start", "user.message", "assistant.message", "assistant.message", "assistant.turn_end", "assistant.idle", "session.idle",
+  ]);
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.clientTurnId, e.data.delivery]), [[first, "c1", "idle"], [second, "c2", "steering"]]);
+  assert.equal(users[1].data.turnId, "1", "a user message of the model call that took it");
+  const lane = rec.events.findIndex((e, i) => i > rec.events.indexOf(users[0]) && e.type === "pending_messages.modified" && i < rec.events.indexOf(users[1]));
+  assert.ok(lane > 0, "the lane's change before the steering message");
+  // the running prompt's text, then the steered one's steps, all in the first prompt's chain of turns
+  const answers = rec.events.slice(from).filter((e) => e.type === "assistant.message" && e.data.content);
+  assert.deepEqual(answers.map((e) => [e.data.content, e.data.originatingMessageId]), [["after the tool", first], ["noted", first]]);
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, []);
+  assert.equal(readHistory(rt.home, session.sessionId).filter((e) => e.type === "user.message" && e.data.delivery === "steering").length, 1, "stored as the runtime stores it");
+});
+
+test("two immediate messages during one tool round: the next model call takes both, in the order sent; their steps play in that order", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, [{ u: text("m2", "one") }], [{ u: text("m3", "two") }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first" });
+  await rec.waitFor(isType("tool.execution_start"), from);
+  const one = await session.send({ prompt: "steer one", mode: "immediate" });
+  const two = await session.send({ prompt: "steer two", mode: "immediate" });
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, ["steer one", "steer two"]);
+  await rec.waitFor(isType("session.idle"), from);
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.delivery]), [[first, "idle"], [one, "steering"], [two, "steering"]]);
+  const answers = rec.events.slice(from).filter((e) => e.type === "assistant.message" && e.data.content).map((e) => e.data.content);
+  assert.deepEqual(answers, ["after the tool", "one", "two"]);
+  assert.equal(rec.events.slice(from).filter(isType("assistant.idle")).length, 1, "one turn");
+});
+
+test("immediate in a turn without a model call after it (text only): runs as a queued prompt of its own after the turn, ahead of the queue", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [SLOW, QUICK("q1"), QUICK("q2")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const from = rec.events.length;
+  const first = await session.send({ prompt: "first" });
+  await rec.waitFor(isType("assistant.message_delta"), from);
+  const queued = await session.send({ prompt: "queued", mode: "enqueue" });
+  const steer = await session.send({ prompt: "steer", mode: "immediate" });
+  await rec.waitFor(isType("session.idle"), from);
+  // fixture queue: the immediate one (sent after the enqueued one) ran first, delivered as queued
+  const users = rec.events.slice(from).filter(isType("user.message"));
+  assert.deepEqual(users.map((e) => [e.data.messageId, e.data.delivery]), [[first, "idle"], [steer, "queued"], [queued, "queued"]]);
+  assert.equal(rec.events.slice(from).filter(isType("assistant.idle")).length, 1, "no idle between the turns");
+});
+
+test("queue.clear empties the steering lane: a message still waiting there never comes", async (t) => {
+  // the double's guess (the types say "all pending queued items"; no run had a steering message waiting): A1
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [TOOL_TURN, QUICK("q1")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  await session.send({ prompt: "first" });
+  await rec.waitFor(isType("tool.execution_start"));
+  await session.send({ prompt: "steer", mode: "immediate" });
+  await session.rpc.queue.clear();
+  assert.deepEqual((await session.rpc.queue.pendingItems()).steeringMessages, []);
+  await rec.waitFor(isType("session.idle"));
+  assert.equal(rec.events.filter(isType("user.message")).length, 1);
+  assert.ok(!rec.events.some((e) => e.type === "assistant.message" && e.data.content === "q1"));
+});
+
+test("immediate while the session is idle is a plain send (delivery idle)", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [QUICK("q1")] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const id = await session.send({ prompt: "alone", mode: "immediate" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(rec.events.filter(isType("user.message")).map((e) => [e.data.messageId, e.data.delivery]), [[id, "idle"]]);
 });
 
 test("a send() still being admitted is cut off by queue.clear() and by abort(), in the runtime's words", async (t) => {
@@ -1299,7 +1536,8 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   assert.deepEqual(await rpc.commands.invoke({ name: "probe-greet", input: "you" }), { kind: "agent-prompt", prompt: "/probe-greet you", displayPrompt: "/probe-greet you" });
   assert.equal((await rpc.commands.invoke({ name: "compact" })).kind, "text");
   await assert.rejects(rpc.commands.invoke({ name: "nope" }), /Unknown slash command/);
-  assert.equal((await rpc.history.compact({})).success, true);
+  const compacted = await rpc.history.compact({});
+  assert.deepEqual([compacted.success, compacted.messagesRemoved], [true, 0]);
   assert.ok(rec.events.some(isType("session.compaction_complete")));
 
   assert.deepEqual(await rpc.name.get(), { name: null });
@@ -1307,6 +1545,31 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   assert.deepEqual(await rpc.name.get(), { name: "Renamed" });
   assert.deepEqual(rec.events.at(-1).data, { title: "Renamed" });
   await assert.rejects(rpc.name.set({ name: "x".repeat(101) }), /between 1 and 100/);
+});
+
+test("todosRead: the step after a plan holds until the to-dos were read (plan.readSqlTodos), at most its time", async (t) => {
+  const plan = { u: { sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "pending" }] } };
+  const after = (id, ms) => [plan, { todosRead: ms }, { u: text(id, "after") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [after("m1", 5000), after("m2", 300)] }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const chunk = (id) => (e) => e.data?.messageId === id; // the text step's events
+  await session.send({ prompt: "one" });
+  await rec.waitFor(isType("session.todos_changed"));
+  await sleep(300);
+  assert.equal(rec.events.some(chunk("m1")), false, "held while the to-dos are not read");
+  const read = Date.now();
+  await session.rpc.plan.readSqlTodos();
+  await rec.waitFor(chunk("m1"));
+  assert.ok(Date.now() - read < 1000, "goes on after the read");
+  await rec.waitFor(isType("session.idle"));
+  // nobody reads: the step ends after its time
+  const from = rec.events.length;
+  const sent = Date.now();
+  await session.send({ prompt: "two" });
+  await rec.waitFor(chunk("m2"), from);
+  assert.ok(Date.now() - sent >= 280, "held for its time");
+  await session.disconnect();
 });
 
 test("commandResults: the scenario's own commands are listed as built-ins, and invoke answers their result as given", async (t) => {
@@ -1331,6 +1594,15 @@ test("commandResults: the scenario's own commands are listed as built-ins, and i
   assert.deepEqual(await rpc.commands.invoke({ name: "echo", input: "hi" }), { kind: "text", text: "echo hi" });
   await assert.rejects(rpc.commands.invoke({ name: "echo", input: "bad" }), /failed with message: no echo of bad/);
   assert.equal((await rpc.commands.invoke({ name: "usage" })).kind, "text", "the double's own answers stay for the rest");
+});
+
+test("messagesRemoved: history.compact and its compaction_complete report that many removed messages", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ messagesRemoved: 4 }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const done = await session.rpc.history.compact({ customInstructions: "Keep it short." });
+  assert.deepEqual([done.success, done.messagesRemoved], [true, 4]);
+  assert.equal(rec.events.find(isType("session.compaction_complete")).data.messagesRemoved, 4);
 });
 
 test("prompts as a function play what it returns for each prompt's text and index; a relay step without a relay server says so", async (t) => {
@@ -1405,6 +1677,113 @@ test("a relay step calls the relay tool the real way: an MCP tool start, its per
   await rec.waitFor(isType("session.idle"), from);
   assert.equal(rec.events.slice(j).find(isType("tool.execution_complete")).data.success, false);
   assert.equal(relay.calls.length, 1);
+});
+
+const isMcp = (e) => e.type.startsWith("session.mcp_");
+/** An MCP event as [type, server, status or tool count, its other data fields by name]. */
+const mcpBrief = (e) => {
+  const { serverName, status, toolCount, servers, ...rest } = e.data;
+  if (servers) return [e.type, servers];
+  return [e.type, serverName, status ?? toolCount, ...Object.keys(rest).sort().map((k) => `${k}=${rest[k]}`)];
+};
+
+test("the mcp option: the servers load at the first mcp.list(), never at the create, their events before its answer; a prompt's summary; a { mcp } step; reload", async (t) => {
+  const rt = await startRuntime(t, {
+    scenario: scenarioFile({
+      mcp: {
+        servers: [
+          { name: "github-mcp-server", source: "builtin", displayName: "GitHub MCP Server", tools: 6 },
+          { name: "files", status: "failed", error: "spawn files ENOENT", source: "workspace", reload: { status: "connected" } },
+        ],
+      },
+      prompts: [[{ mcp: { name: "relay", status: "failed", error: "connection refused" } }, { u: text("m1", "one") }, { end: "end_turn" }]],
+    }),
+  });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  await sleep(100);
+  assert.deepEqual(rec.events.filter(isMcp), [], "nothing at the create ([run])");
+  // what is configured, without a load: not_configured before it ([run])
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), {
+    servers: [
+      { name: "relay", enabled: true, live: { status: "not_configured" } },
+      { name: "github-mcp-server", enabled: true, source: "builtin", displayName: "GitHub MCP Server", live: { status: "not_configured" } },
+      { name: "files", enabled: true, source: "workspace", live: { status: "not_configured" } },
+    ],
+  });
+  await sleep(50);
+  assert.deepEqual(rec.events.filter(isMcp), [], "listConfigured starts nothing");
+
+  let from = rec.events.length;
+  const list = await session.rpc.mcp.list();
+  const load = rec.events.slice(from).filter(isMcp);
+  assert.ok(load.every((e) => e.ephemeral === true));
+  assert.deepEqual(load.map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "relay", "connected", "configSource=user"],
+    ["session.mcp_server_tools_loaded", "relay", 1],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "files", "failed", "configSource=workspace", "error=spawn files ENOENT", "errorClassification=unclassified"],
+  ], "the load's events came before the answer");
+  const summaries = [
+    { name: "relay", status: "connected" },
+    { name: "github-mcp-server", status: "connected", source: "builtin", displayName: "GitHub MCP Server" },
+    { name: "files", status: "failed", source: "workspace", error: "spawn files ENOENT" },
+  ];
+  assert.deepEqual(list, { servers: summaries });
+  // after the load, each server's live status
+  assert.deepEqual((await session.rpc.mcp.listConfigured()).servers.map((x) => [x.name, x.live]), [
+    ["relay", { status: "connected", toolsLoaded: true }],
+    ["github-mcp-server", { status: "connected", toolsLoaded: true }],
+    ["files", { status: "failed", toolsLoaded: false, error: "spawn files ENOENT" }],
+  ]);
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: summaries });
+  await sleep(50);
+  assert.deepEqual(rec.events.slice(from).filter(isMcp), [], "loaded once");
+
+  // a prompt: the summary before its user.message; the step's change
+  from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  const turn = rec.events.slice(from);
+  const at = turn.findIndex(isType("session.mcp_servers_loaded"));
+  assert.ok(at >= 0 && at < turn.findIndex(isType("user.message")), "the summary comes before the user message");
+  assert.deepEqual(turn[at].data, { servers: summaries });
+  assert.deepEqual(turn.filter(isMcp).slice(1).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+  ]);
+  assert.equal((await session.rpc.mcp.list()).servers[0].status, "failed");
+
+  // a reload: every server pending first, then each one's status; files is connected after it, the relay stays failed
+  from = rec.events.length;
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  assert.deepEqual(rec.events.slice(from).filter(isMcp).map(mcpBrief), [
+    ["session.mcp_server_status_changed", "relay", "pending"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "pending"],
+    ["session.mcp_server_status_changed", "files", "pending"],
+    ["session.mcp_server_status_changed", "relay", "failed", "configSource=user", "error=connection refused", "errorClassification=unclassified"],
+    ["session.mcp_server_status_changed", "github-mcp-server", "connected", "configSource=builtin"],
+    ["session.mcp_server_tools_loaded", "github-mcp-server", 6],
+    ["session.mcp_server_status_changed", "files", "connected", "configSource=workspace"],
+    ["session.mcp_server_tools_loaded", "files", 1],
+  ]);
+  assert.deepEqual((await session.rpc.mcp.list()).servers.map((s) => [s.name, s.status]), [["relay", "failed"], ["github-mcp-server", "connected"], ["files", "connected"]]);
+  // every MCP event is ephemeral: none is stored
+  assert.ok(!readHistory(rt.home, session.sessionId).some(isMcp));
+});
+
+test("without the mcp option there are no MCP servers: mcp.list answers none, mcp.reload {}, a prompt sends no MCP event", async (t) => {
+  const rt = await startRuntime(t);
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: "http://127.0.0.1:1/mcp", headers: {}, tools: ["*"] } } } });
+  assert.deepEqual(await session.rpc.mcp.list(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.listConfigured(), { servers: [] });
+  assert.deepEqual(await session.rpc.mcp.reload(), {});
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"));
+  assert.deepEqual(rec.events.filter(isMcp), []);
 });
 
 test("a checkpoint step stores the usage checkpoint, so the history file has it after the prompt's user message", async (t) => {

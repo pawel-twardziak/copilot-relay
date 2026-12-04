@@ -13,8 +13,9 @@
 // It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header; the scenarios
 // are in ../scenarios/) unchanged: SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or
 // (text, n) => steps), and the options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`, `early`,
-// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_SESSION_ID and COPILOT_HOME mean
-// what they mean there. The n-th send() of a session plays prompts[n]. Options of its own:
+// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_PID_DIR, SCRIPTED_SESSION_ID and
+// COPILOT_HOME mean what they mean there (the cwd of the pid file is the runtime's own: the app starts it in the home
+// folder, not in a session's). The n-th send() of a session plays prompts[n]. Options of its own:
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
 //   catalogReady: true   every session has its model catalog resolved from the start (default: not until its
 //                        session.model.list or its first turn, as on the real runtime; see below)
@@ -43,6 +44,24 @@
 //                        nothing and answers status "cancelled" (the run saw the model unchanged; the status is a
 //                        guess); another value fails (a guess). Every switchTo is recorded, its parameters as they
 //                        came, in scripted-runtime.json `switches`
+//   messagesRemoved: n   what history.compact reports removed (default 0; the measured runs removed 3 and 7: fixture
+//                        compact)
+//   mcp: { servers: [Server] }  the session's MCP servers: each server of the session options (connected, one tool),
+//                        then these (one with the same name replaces it). Server: { name, status = "connected", error?,
+//                        errorClassification?, source? (left out of the list answer and the summary when not given,
+//                        as the runtime leaves the options' own server's out; "user" in its events), displayName?,
+//                        tools = 1, reload?: { status, error? } (what a reload makes of it; default: it stays) }. As
+//                        the runtime ([run] CLI 1.0.119, design 3.7) the servers load at the session's first mcp.list()
+//                        or prompt, never at the create or the resume: per server status_changed pending, then its
+//                        status (configSource; error and errorClassification when failed), then tools_loaded when
+//                        connected. Every prompt's user.message has a session.mcp_servers_loaded (the summaries) before
+//                        it (fixtures). mcp.list answers { servers } (the summaries: no tool counts) after the load;
+//                        mcp.reload sends pending for every server, then each one's status as above, and answers {}.
+//                        mcp.listConfigured answers { servers: [{ name, enabled: true, source?, displayName?, live }] }
+//                        without a load or an event: `live` { status: "not_configured" } before the load, then the
+//                        server's status (toolsLoaded, error). Without the option the runtime has no MCP servers:
+//                        mcp.list and mcp.listConfigured answer none, mcp.reload {}, and no MCP event is sent (a
+//                        { relay } step still calls the options' relay)
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -51,6 +70,9 @@
 //                        (session.permissions.handlePendingPermissionRequest), which ends in permission.completed.
 //                        A session whose SDK said it answers no requests gets none: the tool fails at once
 //   { wait: ms }         a pause
+//   { todosRead: ms }    holds until the app read the to-dos of the last plan step (plan.readSqlTodos after it), at
+//                        most ms: the app reads them when the runtime signals a change, and Copilot's next model call
+//                        takes far longer than that read (design 3.4). The scripted ACP agent ignores it
 //   { end: reason }      the turn's end: assistant.turn_end, then the next queued prompt or assistant.idle. The steps
 //                        after it play as a turn nobody sent (their content opens a turn of its own). "cancelled"
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)
@@ -64,6 +86,9 @@
 //   { relay: "prompt" }  the relay tool the prompt names, the real way (fixture mcp): an MCP tool of the server
 //                        "relay" of the session options, its permission request, the call after an approval, its
 //                        completion, then the tool's text as the agent's message
+//   { mcp: change }      an MCP server's status changes ({ name, status = "connected", error?, tools? }; the load
+//                        runs first when it has not): the state mcp.list answers from is set, and status_changed (and
+//                        tools_loaded when it is connected) is sent
 //   { ask: question }    the model asks the user ({ question, choices?, allowFreeform?, toolCallId?, requestId?,
 //                        wait? }; design 5.1):
 //                        the root tool ask_user starts, user_input.requested (ephemeral), then the request
@@ -79,12 +104,40 @@
 //                        ends the question itself); `wait: false` plays the next step at once: the answer is only
 //                        recorded, and neither the question nor the tool ends unless a step says so. No run had a
 //                        question: the tool's arguments and result, and the end on a Stop, are guesses from the types
+//   { planExit: request } the model asks to leave plan mode ({ summary?, planContent?, actions?, recommendedAction?,
+//                        toolCallId?, requestId?, wait? }; design 5.2; fixture plan-mode, whose values are the
+//                        defaults): the root tool exit_plan_mode starts ({ summary, recommendedAction }, toolTitle
+//                        "Plan ready for review"), exit_plan_mode.requested (ephemeral, with toolCallId), then the
+//                        request exitPlanMode.request { sessionId, requestId, summary, planContent, actions,
+//                        recommendedAction } goes to the session's connection; the next step waits for its answer:
+//                        exit_plan_mode.completed { approved, selectedAction?, feedback?, requestId } (ephemeral); on an
+//                        approval the session's mode changes to the one the action names (PLAN_EXIT_MODES, with
+//                        session.mode_changed when it changes: a guess, no run approved a plan); then the tool's
+//                        completion: for a plan not approved with feedback the fixture's "Plan not approved. User
+//                        feedback:\n\n<feedback>\n\nPlease update the plan based on this feedback and try again." ("📝 Plan
+//                        changes requested"), the words for the other answers and for a client's error (which fails
+//                        the tool) are guesses. A Stop or an interrupt meanwhile ends the request with
+//                        exit_plan_mode.completed { requestId } and nothing more plays. Every answer is recorded in
+//                        `answers` ({ requestId, summary, result } or { requestId, summary, error }). A session whose
+//                        SDK gave no handler (interaction.requestExitPlanMode) has no exit_plan_mode tool (design 4.1
+//                        [run]): the step plays nothing. The step does not check that the session is in plan mode (the
+//                        scenario sets it, or the test sets the Mode select). `requestId` and `wait: false` as for
+//                        { ask }.
 // A prompt is user.message { messageId of send(), clientTurnId, delivery }, a root system.message, then
 // assistant.turn_start, its steps, assistant.turn_end, then assistant.idle and session.idle { mode } (fixture turn).
 // A send() during a turn is queued (delivery "queued") and runs when the turn ends, with no idle between (fixture
 // queue). Its messages name it, or the prompt before it when it was sent "immediate". A model.switchTo during a turn
 // is deferred: it waits in the same queue as a /model command and applies, with its session.model_change, when the
 // queue reaches it (design 6). abort() and interruptMainTurn() as design section 3.5.
+// A send() with mode "immediate" during a turn waits in the steering lane (queue.pendingItems' steeringMessages): the
+// turn takes it at its next model call, which follows a root tool round (fixture steering-immediate: the new
+// assistant.turn_start, pending_messages.modified, then user.message { delivery: "steering", clientTurnId }), and the
+// send's own steps play next, inside that turn, before the rest of the running prompt's steps (an { end } among them
+// ends the turn). A turn that makes no more model call (text only, fixture queue) leaves it in the lane: at the turn's
+// end it runs as a queued prompt of its own (delivery "queued"), ahead of the queue. queue.clear() empties the lane too
+// (a guess: the types say "all pending queued items", no run had a steering message waiting). Also guesses: the
+// clientTurnId echoed in a steering user.message (the probe sent its steering message without one), and that its steps
+// play right after the step whose model call took it (the probe's model answered both in one reply).
 // The session's model catalog ([run] CLI 1.0.119, free calls, design 4.5): a session that was created or resumed in
 // this process has none until its session.model.list (or its first turn); model.startupAdmission says catalogReady
 // false until then. A switchTo with requireAvailable answers { status: "cancelled", deferred: false, modelState: <the
@@ -114,6 +167,14 @@
 // answer from then on; a later name.set does not). A create with a `sessionId` takes that id; one that exists is not
 // refused, as on the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is
 // replaced by a new one, which keeps its name when the create names none ([run], on a stored session).
+//
+// A detach (an SDK session's disconnect) ends the session id on its connection, whichever SDK session object sent it
+// ([run] CLI 1.0.119, design 4.6): the runtime holds one session per id and connection, so after two resumes of an id
+// on one connection and the first one's disconnect, the second one's calls fail "Session not found for sessionId:
+// <id>" until a resume or create loads the id again; a resume of the id on that connection still under way when the
+// detach comes fails with code -32800 "session.resume was cancelled" (here only a resume that waits, the scenario's
+// load.delay; whether the real runtime words it with the JSON-RPC layer's prefix was not recorded). Another
+// connection's session of the id is not touched.
 //
 // What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
 // is a UUID, or $SCRIPTED_SESSION_ID) when the create names none, chosen by the runtime, not by the SDK; ephemeral
@@ -147,10 +208,17 @@ const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
 const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {} } = scenario;
+const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` in the header)
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
+// and the same pid file: the UI-check driver on Windows finds the runtimes of its launch by it (it cannot read another
+// process's environment)
+if (process.env.SCRIPTED_PID_DIR) {
+  mkdirSync(process.env.SCRIPTED_PID_DIR, { recursive: true });
+  writeFileSync(path.join(process.env.SCRIPTED_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+}
 const logRead = (message) => {
   if (process.env.SCRIPTED_LOG_FILE) appendFileSync(process.env.SCRIPTED_LOG_FILE, JSON.stringify({ pid: process.pid, message }) + "\n");
 };
@@ -171,6 +239,8 @@ const fail = (message) => new Error(message);
 /** An error that goes out as it is, with its code (method not found, the handshake). */
 const wireError = (message, code) => Object.assign(new Error(message), { code, wire: true });
 const notFound = (id) => fail(`Session not found: ${id}`); // the wording is a guess
+// a session call with an id the connection does not hold: never loaded, deleted, or detached ([run] CLI 1.0.119)
+const notLoaded = (id) => fail(`Session not found for sessionId: ${id}`);
 // the resume of a session without stored events, and its readPersistedEvents ([run] CLI 1.0.119, design 4.6)
 const notStored = (id) => fail(`Failed to load session events: Session not found: ${id}`);
 const noJournal = (id) => fail(`Persisted event journal is unavailable for session ${id}`);
@@ -287,6 +357,10 @@ function instructionsIn(dirs) {
 
 const live = new Map(); // session id -> the session this process holds
 
+// a { planExit } step's summary and plan when it names none (fixture plan-mode)
+const PLAN_SUMMARY = "- Create `hello.txt` in the workspace with the exact content `hi`.\n- Verify the file contains exactly `hi`.\n- The three-step plan and a tracked to-do are saved; approve leaving plan mode to implement it.";
+const PLAN_CONTENT = "# Plan: Create `hello.txt`\r\n\r\nCreate `hello.txt` in the workspace with the exact content `hi`.\r\n\r\n## Steps\r\n1. Create `hello.txt` in the workspace.\r\n2. Write `hi` to the file.\r\n3. Verify the file contains exactly `hi`.\r\n";
+
 const optionOf = (s, id) => s.record.configOptions.find((o) => o.id === id);
 const optionsFor = (cwd) => structuredClone((typeof configOptions === "function" ? configOptions(cwd) : configOptions) ?? []);
 const currentMode = (s) => optionOf(s, "mode")?.currentValue ?? s.record.mode ?? "interactive";
@@ -320,10 +394,17 @@ function hold(record, events, conn, options) {
     requestPermission: Boolean(options.permissions?.request),
     // whether the SDK answers questions of the agent (its user-input handler; design 5.1): only then is ask_user offered
     requestUserInput: Boolean(options.interaction?.requestUserInput),
+    // whether the SDK answers plan-mode exit requests (design 5.2): only then is exit_plan_mode offered ([run] V8)
+    requestExitPlanMode: Boolean(options.interaction?.requestExitPlanMode),
+    planExits: new Map(),
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    detachedBy: new Set(), // the connections whose detach ended this session for them (see the header)
+    todoReads: 0, planAt: null, todoWaiters: [], // plan.readSqlTodos calls, their count at the last plan step ({ todosRead })
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
+    steering: [], // messages sent "immediate" during a turn, until the turn takes them (see the header)
     catalog: Boolean(catalogReady), // the session's model catalog is resolved (see the header)
+    mcp: null, // the MCP servers once loaded (loadMcp): name -> Server of the `mcp` option
   };
   live.set(s.id, s);
   store.put(record, events, s.cache);
@@ -403,16 +484,38 @@ function nextModelCall(s) {
   emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
   s.turn.turnId++;
   emit(s, { type: "assistant.turn_start", data: { turnId: String(s.turn.turnId), interactionId: s.turn.interactionId, agentMode: currentMode(s) } });
+  steerIn(s);
 }
 const noteToolRound = (s, events) => {
   if (s.turn && events.some((e) => e.type === "tool.execution_complete" && !e.agentId)) s.turn.toolRound = true;
 };
 
+/** The model call that just began takes the steering lane (fixture steering-immediate 33-35): each message as a
+ *  user.message { delivery: "steering" } of the running turn (its origin stays the turn's: rpc.d.ts "Immediate
+ *  steering does not replace the active run's origin"), and its steps play next in the turn's player. */
+function steerIn(s) {
+  if (!s.steering.length || !s.turn) return;
+  const jobs = s.steering.splice(0);
+  emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
+  for (const job of jobs) {
+    emit(s, {
+      type: "user.message",
+      data: {
+        ...(job.clientTurnId ? { clientTurnId: job.clientTurnId } : {}), content: job.content, messageId: job.messageId, delivery: "steering",
+        interactionId: s.turn.interactionId, turnId: String(s.turn.turnId), ...(job.source ? { source: job.source } : {}), ...(job.attachments ? { attachments: job.attachments } : {}),
+      },
+    });
+    s.turn.owner?.inject?.(job.steps);
+  }
+}
+
 /** After a turn, or a prompt that never started: the queue drains in its order (deferred switches apply, the next
  *  prompt starts at once: no idle between, fixture queue), else assistant.idle, a turn some player waits for, and
- *  session.idle when nothing is left to play. */
+ *  session.idle when nothing is left to play. What the steering lane still holds runs first, as queued prompts
+ *  (fixture queue: "immediate" in a turn without a tool call arrived as queued, before the message queued earlier). */
 function afterTurn(s, { aborted = false } = {}) {
   s.turn = null;
+  if (s.steering.length) s.queue.unshift(...s.steering.splice(0));
   if (nextQueued(s)) return;
   s.origin = null;
   emit(s, { type: "assistant.idle", data: aborted ? { aborted: true } : {}, ephemeral: true });
@@ -518,6 +621,33 @@ function endQuestions(s) {
   }
 }
 
+/** Every open plan-mode exit request ends: exit_plan_mode.completed without a decision (a Stop or an interrupt; a
+ *  guess, no run had one). Its request stays with the client: an answer that comes later is recorded and changes
+ *  nothing. */
+function endPlanExits(s) {
+  for (const [requestId, p] of s.planExits) {
+    s.planExits.delete(requestId);
+    emit(s, { type: "exit_plan_mode.completed", data: { requestId }, ephemeral: true });
+    p.end();
+  }
+}
+
+/** The mode a { planExit } approval leaves plan mode for, by the action selected (types: ExitPlanModeAction; a guess:
+ *  no run approved a plan, and `autopilot_fleet` has no mode of its own in the Mode select). No action: interactive. */
+const PLAN_EXIT_MODES = { interactive: "interactive", autopilot: "autopilot", autopilot_fleet: "autopilot", exit_only: "interactive" };
+
+/** The session's mode changed by the runtime itself (a { planExit } approval): as mode.set changes it, with
+ *  session.mode_changed when it is another mode. */
+function changeMode(s, mode) {
+  const previousMode = currentMode(s);
+  if (previousMode === mode) return;
+  const option = optionOf(s, "mode");
+  if (option) option.currentValue = mode;
+  else s.record.mode = mode;
+  save(s);
+  emit(s, { type: "session.mode_changed", data: { previousMode, newMode: mode } });
+}
+
 /** send() calls still being admitted: a clear or an abort cuts them off (design 3.5, [run] spec4). */
 function cutAdmissions(s) {
   for (const cut of s.admitting) cut();
@@ -530,6 +660,7 @@ function cutAdmissions(s) {
 function stopTurn(s) {
   cancelPermissions(s);
   endQuestions(s);
+  endPlanExits(s);
   emit(s, { type: "abort", data: { reason: "user_initiated" } });
   emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
   s.converter.discard();
@@ -556,6 +687,11 @@ function startPrompt(s, job) {
     // carries the tier the session has, null for none (design 3.4, [run] spec6.log)
     applySwitch(s, { modelId: startupModel, contextTier: s.record.model.contextTier ?? null, reasoningEffort: s.record.model.reasoningEffort ?? null });
     emit(s, { type: "session.model_change", data: { previousModel: null, newModel: startupModel, source: "startup", contextTier: s.record.model.contextTier ?? null } });
+  }
+  // the MCP servers load at the first prompt, and every prompt's user.message has their summary before it (`mcp`)
+  if (mcpOption) {
+    loadMcp(s);
+    emit(s, { type: "session.mcp_servers_loaded", data: { servers: [...s.mcp.values()].map(mcpSummary) }, ephemeral: true });
   }
   // the messages of a turn name the prompt that began it; a prompt sent "immediate" joins the chain of the prompt
   // before it (fixtures queue 221 and 252, interrupt-queued 87)
@@ -603,6 +739,17 @@ function createPlayer(s, steps, text) {
     }),
   };
   s.players.add(player);
+  // what is left to play: a steering message's steps go in right after the step whose model call took it (steerIn),
+  // several in the order they were sent (each after the ones injected before it at the same step)
+  const list = [...steps];
+  let at = -1;
+  let cursor = { at: -1, next: 0 }; // where the next injection at step `at` goes
+  player.inject = (more) => {
+    if (!Array.isArray(more) || !more.length) return;
+    if (cursor.at !== at) cursor = { at, next: at + 1 };
+    list.splice(cursor.next, 0, ...more);
+    cursor.next += more.length;
+  };
   const owns = () => s.turn?.owner === player;
   /** The turn this player's content belongs to: its own, a new one when none runs, else the next after the one that
    *  runs (a turn nobody sent waits for the turns before it). */
@@ -617,7 +764,8 @@ function createPlayer(s, steps, text) {
   }
 
   async function play() {
-    for (const step of steps) {
+    for (at = 0; at < list.length; at++) {
+      const step = list[at];
       if (stopped) return;
       if ("end" in step) {
         if (!owns()) continue;
@@ -645,11 +793,19 @@ function createPlayer(s, steps, text) {
         await turn();
         if (stopped) return;
         await askUser(step.ask ?? {});
+      } else if ("planExit" in step) {
+        await turn();
+        if (stopped) return;
+        await exitPlan(step.planExit ?? {});
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
+      else if ("todosRead" in step) await Promise.race([todosRead(s), sleep(step.todosRead), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("switch" in step) {
         emitAll(s, s.converter.flush());
         copilotSwitch(s, step.switch);
+      } else if ("mcp" in step) {
+        emitAll(s, s.converter.flush());
+        mcpChange(s, step.mcp);
       }
       else if ("error" in step) {
         await turn();
@@ -755,6 +911,69 @@ function createPlayer(s, steps, text) {
     }
     s.turn.toolRound = true;
   }
+  /** { planExit }: the model asks to leave plan mode (see the header). The next step waits for the decision, a Stop
+   *  or an interrupt. */
+  async function exitPlan(p) {
+    emitAll(s, s.converter.flush());
+    const conn = s.conn;
+    if (!s.requestExitPlanMode || !conn) return; // no handler: the runtime offers no exit_plan_mode tool ([run] V8)
+    nextModelCall(s);
+    const toolCallId = p.toolCallId ?? `call_plan_${randomUUID().slice(0, 8)}`;
+    const requestId = p.requestId ?? randomUUID();
+    const summary = String(p.summary ?? PLAN_SUMMARY);
+    const planContent = String(p.planContent ?? PLAN_CONTENT);
+    const actions = p.actions ?? ["autopilot", "interactive", "exit_only"];
+    const recommendedAction = p.recommendedAction ?? "interactive";
+    emitAll(s, s.converter.startTool(toolCallId, { toolName: "exit_plan_mode", arguments: { summary, recommendedAction }, toolTitle: "Plan ready for review" }));
+    emit(s, { type: "exit_plan_mode.requested", data: { requestId, summary, actions, recommendedAction, toolCallId, planContent }, ephemeral: true });
+    let end;
+    const ended = new Promise((r) => (end = r));
+    if (p.wait !== false) s.planExits.set(requestId, { end: () => end(null) });
+    const answered = conn.request("exitPlanMode.request", { sessionId: s.id, requestId, summary, planContent, actions, recommendedAction }).then(
+      (result) => ({ result }),
+      (e) => ({ error: e?.message ?? String(e) }),
+    );
+    // every answer is recorded, also one that comes after a Stop (see the header)
+    answered.then((outcome) => {
+      (s.record.answers ??= []).push({ requestId, summary, ...outcome });
+      try {
+        save(s);
+      } catch (e) {
+        process.stderr.write(`scripted runtime: the answer's record: ${e?.message ?? e}\n`);
+      }
+    });
+    if (p.wait === false) return;
+    const outcome = await Promise.race([answered, ended, cancelled.then(() => null)]);
+    s.planExits.delete(requestId);
+    if (stopped || !outcome) return;
+    if (outcome.error) {
+      // the words of a failed request are a guess
+      emit(s, { type: "exit_plan_mode.completed", data: { requestId }, ephemeral: true });
+      emit(s, { type: "tool.execution_complete", data: { toolCallId, success: false, error: { message: `Failed to get plan approval: ${outcome.error}`, code: "failure" } } });
+      s.turn.toolRound = true;
+      return;
+    }
+    const r = outcome.result ?? {};
+    const approved = r.approved === true;
+    const selectedAction = typeof r.selectedAction === "string" ? r.selectedAction : undefined;
+    const feedback = typeof r.feedback === "string" && r.feedback ? r.feedback : undefined;
+    emit(s, { type: "exit_plan_mode.completed", data: { approved, ...(selectedAction ? { selectedAction } : {}), ...(feedback ? { feedback } : {}), requestId }, ephemeral: true });
+    let reply;
+    let detail;
+    if (approved) {
+      const mode = PLAN_EXIT_MODES[selectedAction] ?? "interactive";
+      changeMode(s, mode);
+      // the words of an approval are a guess
+      reply = selectedAction === "exit_only" ? "Plan approved. Plan mode is off; do not implement the plan until the user asks." : `Plan approved. The session is now in ${mode} mode: implement the plan.`;
+      detail = "✅ Plan approved";
+    } else {
+      // fixture plan-mode; the words without feedback are a guess
+      reply = feedback ? `Plan not approved. User feedback:\n\n${feedback}\n\nPlease update the plan based on this feedback and try again.` : "Plan not approved. Please update the plan and try again.";
+      detail = "📝 Plan changes requested";
+    }
+    emit(s, { type: "tool.execution_complete", data: { toolCallId, success: true, result: { content: reply, detailedContent: detail } } });
+    s.turn.toolRound = true;
+  }
   function say(reply) {
     if (!reply) return;
     nextModelCall(s);
@@ -764,9 +983,65 @@ function createPlayer(s, steps, text) {
   return player;
 }
 
+/** A { todosRead } step: settles once plan.readSqlTodos came after the last plan step (at once when it did, or when
+ *  no plan step came). */
+const todosRead = (s) => (s.planAt == null || s.todoReads > s.planAt ? Promise.resolve() : new Promise((r) => s.todoWaiters.push(r)));
+
+// ---- MCP servers (the `mcp` option; design 3.7) ------------------------------------------------------------------
+
+/** A server as mcp.list and session.mcp_servers_loaded name it ([run]: no tool count; no source for the options' own). */
+const mcpSummary = (server) => ({
+  name: server.name, status: server.status, ...(server.source ? { source: server.source } : {}), ...(server.displayName ? { displayName: server.displayName } : {}),
+  ...(server.status === "failed" && server.error ? { error: server.error } : {}),
+});
+
+/** A server's status_changed ([run]: pending names no source; a failure its error and its classification). */
+function mcpStatusEvent(server) {
+  const failed = server.status === "failed" && server.error;
+  const data = { serverName: server.name, status: server.status, ...(server.status !== "pending" ? { configSource: server.source ?? "user" } : {}), ...(failed ? { error: server.error, errorClassification: server.errorClassification ?? "unclassified" } : {}) };
+  return { type: "session.mcp_server_status_changed", data, ephemeral: true };
+}
+
+/** A server's status as it is now, and its tools when it is connected. */
+function sendMcpStatus(s, server) {
+  emit(s, mcpStatusEvent(server));
+  if (server.status === "connected") emit(s, { type: "session.mcp_server_tools_loaded", data: { serverName: server.name, toolCount: server.tools ?? 1 }, ephemeral: true });
+}
+
+/** The servers the session is configured with: the options' own, then the scenario's (see `mcp` in the header). */
+function mcpConfigured(s) {
+  const servers = new Map();
+  for (const name of Object.keys(s.mcpServers ?? {})) servers.set(name, { name, status: "connected", tools: 1 });
+  for (const server of mcpOption?.servers ?? []) servers.set(server.name, { status: "connected", tools: 1, ...server });
+  return servers;
+}
+
+/** The load of the session's MCP servers: once, at its first mcp.list() or prompt (see `mcp` in the header). */
+function loadMcp(s) {
+  if (!mcpOption || s.mcp) return;
+  s.mcp = mcpConfigured(s);
+  for (const server of s.mcp.values()) {
+    emit(s, { type: "session.mcp_server_status_changed", data: { serverName: server.name, status: "pending" }, ephemeral: true });
+    sendMcpStatus(s, server);
+  }
+}
+
+/** A { mcp } step: a server's status changes (see the steps in the header). */
+function mcpChange(s, change = {}) {
+  loadMcp(s);
+  s.mcp ??= new Map();
+  const server = s.mcp.get(change.name) ?? { name: change.name, tools: 1 };
+  Object.assign(server, { status: change.status ?? "connected", error: change.error ?? null }, change.tools != null ? { tools: change.tools } : {});
+  s.mcp.set(server.name, server);
+  sendMcpStatus(s, server);
+}
+
 /** What a { u } step changes besides its events: the state the runtime's calls answer from. */
 function sideEffects(s, u) {
-  if (u.sessionUpdate === "plan") s.record.todos = todoRows(u);
+  if (u.sessionUpdate === "plan") {
+    s.record.todos = todoRows(u);
+    s.planAt = s.todoReads;
+  }
   else if (u.sessionUpdate === "available_commands_update") s.record.commands = commandRows(u);
   else if (u.sessionUpdate === "session_info_update" && u.title) s.record.summary = u.title;
   else if (u.sessionUpdate === "usage_update") s.usage = { used: u.used, size: u.size };
@@ -855,7 +1130,7 @@ function agentInfo(option, value) {
 
 function compact(s) {
   emit(s, { type: "session.compaction_start", data: { trigger: "manual", currentTokens: s.usage?.used ?? 0, tokenLimit: s.usage?.size ?? 0 } });
-  const done = { success: true, tokensRemoved: 0, messagesRemoved: 0, summaryContent: "Scripted summary." };
+  const done = { success: true, tokensRemoved: 0, messagesRemoved: scenario.messagesRemoved ?? 0, summaryContent: "Scripted summary." };
   emit(s, { type: "session.compaction_complete", data: { ...done, trigger: "manual", preCompactionTokens: s.usage?.used ?? 0, postCompactionTokens: s.usage?.used ?? 0 } });
   return done;
 }
@@ -948,12 +1223,15 @@ const sessionCalls = {
     save(s);
     const text = p.prompt ?? "";
     const steps = (typeof prompts === "function" ? prompts(text, n) : prompts[n]) ?? [];
-    // "immediate" in a turn without tool calls arrived as queued (fixture queue); steering is not played here
+    // "immediate" in a turn without tool calls arrived as queued (fixture queue); during a turn it waits in the
+    // steering lane for the turn's next model call (see the header)
     const busy = Boolean(s.turn || s.queue.length);
-    s.queue.push({
+    const job = {
       kind: "message", messageId, queueId: randomUUID(), text, content: p.displayPrompt ?? text, steps, delivery: busy ? "queued" : "idle",
       clientTurnId: p.clientTurnId, source: p.source, attachments: p.attachments, agentMode: p.agentMode, mode: p.mode,
-    });
+    };
+    if (p.mode === "immediate" && s.turn) s.steering.push(job);
+    else s.queue.push(job);
     if (busy) emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     setImmediate(() => pump(s)); // after the answer: send() resolves before its user.message arrives
     return { messageId };
@@ -979,16 +1257,18 @@ const sessionCalls = {
       stopPlayers(s, [s.turn.owner]);
       cancelPermissions(s);
       endQuestions(s);
+      endPlanExits(s);
       s.converter.discard();
       emit(s, { type: "agent.interrupted", data: { activity: "model_call", turn: s.turn.turnId, cancelPhase: "mid_stream" }, ephemeral: true });
       emit(s, { type: "assistant.turn_end", data: { turnId: String(s.turn.turnId) } });
       emit(s, { type: "abort", data: { reason: "user_abort" } });
       emit(s, { type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" }, ephemeral: true });
-      if (!p.flushQueued && s.queue.length) {
+      if (!p.flushQueued && (s.queue.length || s.steering.length)) {
         s.queue.length = 0;
+        s.steering.length = 0; // the steering lane with it (a guess)
         emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
       }
-      afterTurn(s, { aborted: !s.queue.length });
+      afterTurn(s, { aborted: !s.queue.length && !s.steering.length });
     });
     return { interrupted: true };
   },
@@ -999,6 +1279,9 @@ const sessionCalls = {
     // a disconnect only adds session.shutdown to the history (design 7, [run])
     emit(s, { type: "session.shutdown", data: { shutdownType: "routine" } });
     if (s.conn === conn) s.conn = null;
+    // the id is gone for this connection, whichever of its resumes the client meant; one still under way is cancelled
+    s.detachedBy.add(conn);
+    conn.detaches.set(s.id, (conn.detaches.get(s.id) ?? 0) + 1);
     return { success: true };
   },
   "model.getCurrent": (s) => modelState(s),
@@ -1160,13 +1443,14 @@ const sessionCalls = {
   "queue.clear"(s) {
     cutAdmissions(s);
     s.queue.length = 0; // prompts and deferred switches ([types] V24)
+    s.steering.length = 0; // and the steering lane (a guess, see the header)
     emit(s, { type: "pending_messages.modified", data: {}, ephemeral: true });
     settleIdle(s);
     return null;
   },
   "queue.pendingItems": (s) => ({
     items: s.queue.map((j) => ({ id: j.queueId, ...(j.kind === "message" ? { messageId: j.messageId } : {}), kind: j.kind, displayText: j.content, agentMode: j.agentMode ?? "interactive" })),
-    steeringMessages: [],
+    steeringMessages: s.steering.map((j) => j.content),
   }),
   "name.get": (s) => ({ name: s.record.name ?? null }),
   "name.set"(s, p) {
@@ -1192,7 +1476,38 @@ const sessionCalls = {
     emit(s, { type: "session.snapshot_rewind", data: { upToEventId: p.eventId, eventsRemoved }, ephemeral: true });
     return { eventsRemoved };
   },
-  "plan.readSqlTodos": (s) => ({ rows: s.record.todos }),
+  "plan.readSqlTodos": (s) => {
+    s.todoReads++;
+    // a { todosRead } step goes on after this answer is on its way, so the app shows the rows before the next step
+    const waiters = s.todoWaiters.splice(0);
+    if (waiters.length) setImmediate(() => waiters.forEach((w) => w()));
+    return { rows: s.record.todos };
+  },
+  // the load's events go out before the answer, as the runtime's do ([run], see `mcp` in the header)
+  "mcp.list"(s) {
+    loadMcp(s);
+    return { servers: [...(s.mcp?.values() ?? [])].map(mcpSummary) };
+  },
+  // what is configured, without a load and without an event ([run]: `live.status` not_configured before the load)
+  "mcp.listConfigured"(s) {
+    if (!mcpOption) return { servers: [] };
+    const live = (server) => (s.mcp ? { status: server.status, toolsLoaded: server.status === "connected", ...(server.status === "failed" && server.error ? { error: server.error } : {}) } : { status: "not_configured" });
+    const servers = [...(s.mcp ?? mcpConfigured(s)).values()];
+    return { servers: servers.map((server) => ({ name: server.name, enabled: true, ...(server.source ? { source: server.source } : {}), ...(server.displayName ? { displayName: server.displayName } : {}), live: live(server) })) };
+  },
+  "mcp.reload"(s) {
+    if (!s.mcp) {
+      loadMcp(s);
+      return {};
+    }
+    const servers = [...s.mcp.values()];
+    for (const server of servers) emit(s, { type: "session.mcp_server_status_changed", data: { serverName: server.name, status: "pending" }, ephemeral: true });
+    for (const server of servers) {
+      if (server.reload) Object.assign(server, { status: server.reload.status ?? server.status, error: server.reload.error ?? null });
+      sendMcpStatus(s, server);
+    }
+    return {};
+  },
   "metadata.contextInfo": (s) => {
     // null until a usage figure exists, as on a resumed session before its first turn (design 3.6)
     if (!s.usage) return { contextInfo: null };
@@ -1297,7 +1612,9 @@ const serverCalls = {
     const stored = recordOf(id);
     // no events stored: a session that never was, and one without a turn (its folder kept or not) [run]
     if (!stored || !isStored(stored.record)) throw notStored(id);
+    const detaches = conn.detaches.get(id) ?? 0;
     if (load.delay) await sleep(load.delay);
+    if ((conn.detaches.get(id) ?? 0) !== detaches) throw wireError("session.resume was cancelled", -32800); // [run], see the header
     if (load.error) throw fail(String(load.error));
     // [run] spec2.log D, spec6.log G: the tier of the options is set; a resume without one keeps the session's tier,
     // where "default" is reported as no tier (getCurrent() then has no contextTier key)
@@ -1403,7 +1720,7 @@ async function call(method, params, conn) {
     const name = method.slice("session.".length);
     if (sessionCalls[name]) {
       const s = live.get(params?.sessionId);
-      if (!s) throw notFound(params?.sessionId);
+      if (!s || s.detachedBy.has(conn)) throw notLoaded(params?.sessionId);
       return sessionCalls[name](s, params ?? {}, conn);
     }
   }
@@ -1440,6 +1757,7 @@ const server = net.createServer((socket) => {
   idleWatch();
   const conn = {
     connected: false,
+    detaches: new Map(), // session id -> how many detaches of it this connection sent (a resume under way is cancelled)
     send: (msg) => {
       if (!socket.destroyed) socket.write(JSON.stringify(msg) + "\n");
     },

@@ -16,7 +16,18 @@ const OWNER_KEY = "github.com/copilot";
  */
 export const CANCELLED = Object.freeze({ answer: "", wasFreeform: false });
 
-const text = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
+/** A value of a request as text: "" for none. */
+export const text = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
+
+/** The texts of a list that are not blank, each once, in order; [] for what is no list. */
+export const texts = (list) => [...new Set((Array.isArray(list) ? list : []).filter((c) => typeof c === "string" && c.trim()))];
+
+/** The tool call of a card of the agent's (a question, a plan-mode exit request: design 5.2): `{ toolCallId }` with
+ *  the owner's `_meta`, the shape of a permission card's tool call; `toolCallId` null when the backend does not know
+ *  it. */
+export function askToolCall(toolCallId, owner) {
+  return { toolCallId: typeof toolCallId === "string" && toolCallId ? toolCallId : null, ...(owner ? { _meta: { [OWNER_KEY]: { agentId: owner } } } : {}) };
+}
 
 /**
  * The card of a request: `{ reqId, question, choices, allowFreeform, toolCall }`. `choices` are the request's texts
@@ -27,13 +38,13 @@ const text = (v) => (typeof v === "string" ? v : v == null ? "" : String(v));
  */
 export function questionCard(request, { reqId, toolCallId = null, owner = null } = {}) {
   const r = request && typeof request === "object" ? request : {};
-  const choices = [...new Set((Array.isArray(r.choices) ? r.choices : []).filter((c) => typeof c === "string" && c.trim()))];
+  const choices = texts(r.choices);
   return {
     reqId,
     question: text(r.question),
     choices,
     allowFreeform: r.allowFreeform !== false || choices.length === 0,
-    toolCall: { toolCallId: typeof toolCallId === "string" && toolCallId ? toolCallId : null, ...(owner ? { _meta: { [OWNER_KEY]: { agentId: owner } } } : {}) },
+    toolCall: askToolCall(toolCallId, owner),
   };
 }
 
