@@ -1473,10 +1473,12 @@ export function createSdkBackend({
       done.then(forget, forget);
       return done;
     },
-    /** The end of a disconnect of `sessionId` on `client` under way, within closeWaitMs; at once when there is none. */
-    detached(sessionId, client) {
+    /** The end of a disconnect of `sessionId` on `client` under way (a failed one ended too), at once when there is
+     *  none. Bounded by the open's own `deadline` only: an open that asked while the detach is on its way would lose
+     *  its session to it [run] (design 4.6), so it fails with the start's timeout instead. */
+    detached(sessionId, client, deadline) {
       const done = shared.detaching.get(sessionId)?.get(client);
-      return done ? atMost(done, closeWaitMs) : Promise.resolve(true);
+      return done ? bounded(done.catch(() => {}), deadline, START_TIMEOUT_TEXT) : Promise.resolve();
     },
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
       shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
@@ -1558,12 +1560,13 @@ export function createSdkBackend({
 
   /** The create or resume call; a failure gives everything back, a lost connection is told. `sessionId`: the id a
    *  resume or a recreate opens, known before the call: the open counts as a holder of it on its runtime while it is
-   *  under way, and it asks only once a disconnect of that id on the runtime has ended (heldElsewhere, detached). */
-  async function open(prepared, call, sessionId = null) {
+   *  under way, and it asks only once a disconnect of that id on the runtime has ended (heldElsewhere, detached),
+   *  within `deadline`, the call's own bound. */
+  async function open(prepared, call, sessionId = null, deadline = null) {
     const { lease: held, handle, promptDir } = prepared;
     if (sessionId) shared.opening.set(handle, sessionId);
     try {
-      if (sessionId) await shared.detached(sessionId, held.client);
+      if (sessionId) await shared.detached(sessionId, held.client, deadline);
       const session = await call();
       if (handle.exited) {
         // the runtime ended while the call was under way and it answered all the same: nobody will hold that session
@@ -1626,7 +1629,7 @@ export function createSdkBackend({
       const { handle } = prepared;
       // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
       const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r), create: true }), sessionId };
-      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, lateFor(handle, taken.client)), sessionId);
+      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, lateFor(handle, taken.client)), sessionId, deadline);
     } catch (e) {
       held?.release();
       if (!stored && !shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
@@ -1650,8 +1653,10 @@ export function createSdkBackend({
     const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r) });
     // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
     // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
-    // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
-    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, lateFor(handle, held.client)), params.sessionId);
+    // (getEvents()), which Close ends. A resume that answers after the bound is disconnected. The bound covers the
+    // wait for a disconnect of the id still on its way (open).
+    const deadline = Date.now() + startTimeoutMs;
+    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), deadline, START_TIMEOUT_TEXT, lateFor(handle, held.client)), params.sessionId, deadline);
   }
 
   /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else

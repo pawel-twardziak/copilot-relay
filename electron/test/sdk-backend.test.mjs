@@ -675,6 +675,39 @@ test("an open whose resume is under way holds the session on its runtime: a clos
   await reopened.close();
 });
 
+test("an open waits for a disconnect of its id still on its way after the close stopped waiting, within the open's own bound", async (t) => {
+  // a resume sent while the detach of its id is on its way loses its session to it [run]: the close's own wait
+  // (closeWaitMs) does not bound the open's (re-review of the UI checks' fix round, finding 2)
+  const s = await setup(t, { closeWaitMs: 100, startTimeoutMs: 1500 });
+  const id = await storedSession(t, s);
+  let hold = 600;
+  const detaches = [];
+  const ended = [];
+  s.w.session.disconnect = (target) => async () => {
+    detaches.push(target.sessionId);
+    await (hold === Infinity ? new Promise(() => {}) : sleep(hold));
+    const r = await target.disconnect();
+    ended.push(target.sessionId);
+    return r;
+  };
+  const first = await s.backend.openSession(s.params({ sessionId: id }));
+  await first.start();
+  const closing = first.close(); // resolves after closeWaitMs, the detach still on its way
+  const again = s.backend.openSession(s.params({ sessionId: id }));
+  await closing;
+  const reopened = await again;
+  await until(() => ended.length === 1, 5000, "the detach to end"); // had the open not waited, it lands only now
+  const rec = record(reopened);
+  await reopened.start();
+  assert.equal(await reopened.prompt([{ type: "text", text: "z" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to z\.$/);
+  assert.deepEqual(detaches, [id]);
+  // a disconnect that never ends: the open fails at its own bound, and asks nothing
+  hold = Infinity;
+  await reopened.close();
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: id })), /Copilot did not answer within 1\.5 seconds\./);
+});
+
 /** Delays the create and the resume calls of every runtime client from now on, by `delay.create` / `delay.resume` ms
  *  (read at each call). One proxy per runtime client, so the leases of one runtime still share their client. */
 function delayCalls(s) {
