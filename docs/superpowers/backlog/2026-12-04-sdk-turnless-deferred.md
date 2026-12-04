@@ -20,8 +20,8 @@ review (this file's state):
 - **Maybe stored.** A `send()` that went out and was not answered (given up on, or failed) sets `#maybeStored`
   (`#link` ~559, ~571): the close neither deletes nor remembers the session, an end of the runtime does not remember
   it, its next open is a resume (`#turnless()` ~1086).
-- **Delegated children** (owner's decision 1): main's `createChild` discard path (main.mjs ~1228) closes the child
-  until its process is gone, then deletes it through `deleteDiscarded` (~1197: `backend.delete(id, { command })`,
+- **Delegated children** (owner's decision 1): main's `createChild` discard path (main.mjs ~1228) closes the child,
+  then deletes it through `deleteDiscarded` (~1197: `backend.delete(id, { command })`,
   10 s, logged, never thrown), only when the SDK handle's `hadTurn` (sdk-backend.mjs ~274) is `false` after the
   close (~1240): a child the user typed into during the registration wait keeps that work. `hadTurn` is the facts
   of the stored rule without the name at the create (a root `user.message`, a `send()` answered, under way or maybe
@@ -172,10 +172,12 @@ stored; a session named at its create answers after its disconnect (`session.sta
    open of the id in that window takes the resume path and fails "Session not found". Main awaits the close on every
    restart path, so it cannot happen today. Proposal: remember the id, with a pending delete, before the
    disconnect; the recreate already waits for that delete.
-5. **A discarded delegated child** (`createChild` ~1228): the discard now waits for the close until the child's
-   process is gone (ACP: at most about 8 s; SDK: the disconnect's bound, 2 s: a named child is stored, so its close
-   deletes nothing) and for the delete (at most 10 s, then it goes on in the background) before the card gets its
-   answer. A child the user typed into during the relay registration wait (at most 10 s after `delegation:created`)
+5. **A discarded delegated child** (`createChild` ~1228): the discard now waits for the close (SDK: the
+   disconnect's bound, 2 s: a named child is stored, so its close deletes nothing; ACP: as before this branch, no
+   wait for the process) and for the delete (at most 10 s, then it goes on in the background) before the card gets
+   its answer. Only the entry `createChild` made is deleted: a restart during the registration wait (a new tier or
+   command) reopens the session under the same id as a resume, which the user may work in; that entry, or a
+   session still opening, is closed but never deleted (fixed after the re-review, which found the stale handle). A child the user typed into during the relay registration wait (at most 10 s after `delegation:created`)
    has a turn and is kept: the delete runs only when the handle's `hadTurn` is `false` after the close (a send the
    close cut off counts, as maybe stored). Such a kept child is closed all the same, as before this branch, and its
    parent is told it was not created. Limits: `hadTurn` knows only what this handle saw (a turn another client ran
@@ -188,7 +190,8 @@ stored; a session named at its create answers after its disconnect (`session.sta
    leaves the id forgotten: a later open is a resume that fails.
 8. **The ACP path is unchanged**, but main's `killAll()` order changed for both builds: the shared runtime (the quota
    query's CLI) now stops after `backend.stopAll()`; for ACP that call settles at once. ACP's discarded child is
-   closed until its process is gone (`closeEntry(id, { wait: true })`, at most about 8 s) and kept: its handle has no
+   closed as before this branch (no wait for its process: it is never deleted, so nothing needs it gone) and kept:
+   its handle has no
    `hadTurn`, and the conservative choice was to skip ACP's delete altogether rather than track prompts in main. The
    ACP backend goes with task 3.33.
 9. **The broker's own sessions** (`src/sdk-agent.mjs`) keep the old behaviour: a session closed before its first
@@ -218,10 +221,14 @@ stored; a session named at its create answers after its disconnect (`session.sta
    and stores at the disconnect (measured only for a name given at create); `sessions.fork` of a session without a
    turn is refused with the `readPersistedEvents` words (not run); what happens to a session that is open when a
    create takes its id (the double stops it; the real runtime was not looked at beyond "not refused").
-3. **What the real runtime's folder holds before the first turn** (`events.jsonl` or not) was not looked at. The
-   reply fallback reads `events.jsonl` for an agent's tools (`fallback.mjs`, `relayToolsAfterSet`): for a delegated
-   child with a custom agent, before its first turn, the file may not have the `subagent.selected` yet. That was so
-   before this branch too (A1 of live-smoke); not measured.
+3. **What the real runtime's folder holds before the first turn: measured by the re-review** (CLI 1.0.119, a free
+   probe): no `events.jsonl` before the first turn, open or disconnected, nor for a named session while it is open;
+   the folder holds `.workspace-fork.lock`, `checkpoints/`, `files/`, `research/`, `workspace.yaml`, plus
+   `inuse.<pid>.hold`/`.lock` while open. "Persisted event journal is unavailable" matched "no `events.jsonl` on
+   disk" in every case, also for a stored session open in a second runtime of the same command (it answered). So the
+   reply fallback's read of `events.jsonl` for an agent's tools (`fallback.mjs`, `relayToolsAfterSet`) finds nothing
+   for a delegated child with a custom agent before its first turn: D5's concern is real (it was so before this
+   branch too).
 4. **Not verified by the review or the fix round:** real-runtime timing of the lost-connection and Stop races (the
    maybe-stored rule is tested on the fake only); whether `/compact`, other non-skill slash commands, a model switch
    or an agent select store a session (A4); whether `events.jsonl` exists before the first turn (D3); the Electron
@@ -235,3 +242,26 @@ stored; a session named at its create answers after its disconnect (`session.sta
    `relayToolsAfterSet` (`fallback.mjs` ~48). Not a regression of this branch, but the test edit hides it.
    Proposal: a test on the double in main's order (agent set, then the first prompt) that pins today's outcome,
    linked to D3 and live-smoke A1.
+
+## Re-review of the fix round (Opus 5.5, high, 2026-12-04)
+
+The recreate's check held: a second free probe with two runtimes of the same command found a stored session
+answering `readPersistedEvents` from both runtimes (disconnected, resumed on one, resumed on both), and "unavailable"
+exactly when no `events.jsonl` is on disk; an I/O failure has its own text ("Failed to read persisted event journal
+for session <id> (<kind>): <detail>", from `runtime.node`'s `event_persistence.rs`), so a locked journal fails the
+open closed. The runtime's texts are Rust strings, not localised. 11 seeded faults of the re-review caught. Fixed
+after it:
+- The discard read `hadTurn` from the handle `createChild` made but closed whatever `closeEntry` found under the id:
+  a restart during the registration wait (a new tier or command) reopens the session as a resume, and the discard
+  would then have deleted the session the user works in. Now only the entry `createChild` made, while no open of
+  that id is under way, is deleted (`own` in the discard; main's text test pins it, and fails without it).
+- `closeEntry(…, { wait: true })` in the discard guarded no delete (the SDK close ignores it, ACP never deletes) and
+  only slowed ACP's card by up to about 8 s: dropped.
+- The live test now also pins the other side of the check: a session named at its create, disconnected, answers
+  `readPersistedEvents` (stored) and is deleted again; free.
+
+Open:
+1. During `deleteDiscarded` (up to 10 s) `deleting` is not set and the child's view stays until
+   `delegation:closed`; a reopen from the view in that time could race the delete. The child has no turn, so little
+   is at risk. Proposal: set the renderer's `deleting` state for the child before the delete, or send
+   `delegation:closed` first.

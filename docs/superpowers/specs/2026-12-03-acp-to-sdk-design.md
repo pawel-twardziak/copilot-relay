@@ -789,8 +789,10 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   - **A delegated child discarded before its task.** main's `createChild` names a child at its create, so Copilot
     stores it. A child it discards before the task prompt (the card's agent or model refused, the relay not
     registered in time, a setup error) normally has had no turn, so main deletes it after closing it, folder
-    included (owner's decision of 2026-12-04): `closeEntry(id, { wait: true })` (an ACP process is gone first; one
-    that lingers keeps its session), then `backend.delete(id, { command })` on the child's own command's runtime,
+    included (owner's decision of 2026-12-04): `closeEntry(id)`, then `backend.delete(id, { command })` on the
+    child's own command's runtime, only for the entry `createChild` made (a restart during the registration wait
+    opened the session again under the same id as a resume, which is closed but never deleted, nor is a session
+    still opening),
     within 10 s; a failure or no answer is logged, never thrown. Only when the handle's `hadTurn` is `false`, read
     after the close: the user may have typed into the child's view during the relay registration wait, and that
     work stays. `hadTurn` (SDK handle only) is the facts of the stored rule without the name at the create: a root

@@ -162,11 +162,14 @@ test("a delegated child discarded before its task prompt is deleted once its han
   const create = body("async function createChild(");
   const from = create.indexOf("const discard = async () => {");
   const discard = create.slice(from, create.indexOf("\n  };", from));
-  const order = ["const { handle } = child.entry;", "closeEntry(child.sessionId, { wait: true })", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
+  const order = ["const { handle } = child.entry;", "const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);", "closeEntry(child.sessionId)", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
   // only a child without a turn (the user may have typed into it meanwhile), read from the SDK handle after the close;
   // never while its ACP process lingers, and never on ACP (its handle has no hadTurn: undefined is not false)
-  assert.match(discard, /\n\s+if \(closed && handle\.hadTurn === false\) await deleteDiscarded\(child\.sessionId\);/);
+  // and only the entry createChild made, read before the close: a restart during the registration wait reopened
+  // the session under the same id (a resume the user may work in), and that one is never deleted
+  assert.match(discard, /\n\s+if \(own && closed && handle\.hadTurn === false\) await deleteDiscarded\(child\.sessionId\);/);
+  assert.doesNotMatch(discard, /closeEntry\(child\.sessionId, \{ wait: true \}\)/, "no wait: ACP never deletes, the SDK close ignores it");
   assert.equal((discard.match(/deleteDiscarded\(/g) ?? []).length, 1);
   // every discard goes through it: the card's choice refused, the relay not registered in time, a setup error
   assert.equal((create.match(/await discard\(\);/g) ?? []).length, 3);

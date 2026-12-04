@@ -407,6 +407,23 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.deepEqual(deletes, ["ok", "ok", "ok", "refused"]);
   assert.ok(leases.every((l) => l.released), "every lease given back");
   assert.deepEqual([...created].sort(), [id, rawId].sort(), "the test created two sessions (one of them twice)");
+
+  // the check's other side (design 4.6): a stored session answers readPersistedEvents, so an open of a remembered id
+  // that Copilot stored meanwhile resumes it instead of creating it again over its history. A session named at its
+  // create is stored at its disconnect (measured): no turn, no model request
+  const stored = await runtime.acquire(settings.command);
+  let storedId;
+  try {
+    const session = await stored.client.createSession(sessionOptions({ cwd, name: `${NAME} (stored)`, onEvent: () => {}, create: true }));
+    storedId = session.sessionId;
+    await session.disconnect();
+    assert.equal(await noJournal(stored.client, storedId), "it answered", "a stored session no longer answers readPersistedEvents: the recreate's check would take it for one without a turn and create it again over its history");
+    await stored.client.deleteSession(storedId);
+  } finally {
+    stored.release();
+  }
+  assert.equal(existsSync(folderOf(storedId)), false, "Copilot removed the stored session's folder");
+  assert.deepEqual(deletes, ["ok", "ok", "ok", "refused", "ok"]);
   assert.equal(pids.length, 1, "one runtime for the list, the creates, the opens and the deletes");
 
   // ---- the runtime's stop: no process of this test is left ---------------------------------------------------------
