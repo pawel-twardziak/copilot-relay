@@ -356,7 +356,9 @@ describe("3.2 tools", () => {
       const all = updates.flatMap((u) => editPaths(u));
       assert.ok(all.every((p) => p.startsWith(folder)), `${name}: a path that is not a native one: ${all.find((p) => !p.startsWith(folder))}`);
       assert.deepEqual([...new Set(all)].map((p) => p.slice(folder.length)).sort(), expected);
-      // through the tracker itself: one repository record, both files touched
+      // through the tracker itself: one repository record, both files touched. The fixtures were recorded on Windows
+      // and the tracker uses the platform's path module: on POSIX a Windows path is one file name (Linux CI)
+      if (process.platform !== "win32") continue;
       const cwd = path.resolve("/w/session");
       const touched = [];
       const records = new Map();

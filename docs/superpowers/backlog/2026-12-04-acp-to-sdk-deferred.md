@@ -701,6 +701,8 @@ the driver's leftover launch folder. What is left:
    was not seen by `runtimesOf` exits once it finds the folder gone; one started after the folder check and before its
    own write may still hold a handle for a moment (no folder is made).
 
+- **The runtime under `sh -c` on Linux gets no SIGTERM grace** (`electron/copilot-runtime.mjs`, `begin()` spawns with `shell: true, detached: true`; `terminate()`; the `exit` handler's group sweep). Found by Linux CI after v0.40.0: the test "a runtime that ignores SIGTERM is killed after the grace time" ended in 50 ms. When `/bin/sh` does not exec the command it leads the group; SIGTERM ends the shell and the exit handler sweeps the group with SIGKILL at once, so Copilot is killed without its grace. The test now starts the double with `exec` (it pins the grace path); the app is unchanged. Proposal: during `terminate()` let the sweep wait for the rest of the grace, or start the command with `exec` when it is a simple command. Not run on Linux locally (no Linux here); only CI saw it.
+
 ### D. Tests and housekeeping
 
 1. **`packaging.test.mjs` gaps**: `new URL("./search-worker.mjs", import.meta.url)` and
