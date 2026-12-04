@@ -68,12 +68,13 @@
 // A session before its first turn is not stored, as on the real runtime ([run] CLI 1.0.119, design 4.6): its folder
 // (scripted-runtime.json) is written at the create and stays after the disconnect until a delete, but it has no
 // events.jsonl, is not in sessions.list, and its resume and readPersistedEvents fail with the measured words ("Failed
-// to load session events: Session not found: <id>", "Persisted event journal is unavailable for session <id>"). It
-// is stored from its first root user.message on (the events so far are written then), or at its disconnect when it
-// was named at the create (a name at the create makes the real runtime store it: listed after the disconnect, not
-// before; a later name.set does not). A create with a `sessionId` takes that id; one that exists is not refused, as on
-// the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is replaced by a new
-// one, which keeps its name when the create names none ([run], on a stored session).
+// to load session events: Session not found: <id>", "Persisted event journal is unavailable for session <id>"; the
+// latter also for a deleted session and an id the runtime never had [run]). It is stored from its first root
+// user.message on (the events so far are written then), or at its disconnect when it was named at the create (a name
+// at the create makes the real runtime store it: listed after the disconnect, not before, and its persisted events
+// answer from then on; a later name.set does not). A create with a `sessionId` takes that id; one that exists is not
+// refused, as on the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is
+// replaced by a new one, which keeps its name when the create names none ([run], on a stored session).
 //
 // What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
 // is a UUID, or $SCRIPTED_SESSION_ID) when the create names none, chosen by the runtime, not by the SDK; ephemeral
@@ -1185,8 +1186,8 @@ const serverCalls = {
   },
   "sessions.readPersistedEvents"(p) {
     const stored = recordOf(p.sessionId);
-    if (!stored) throw notFound(p.sessionId);
-    if (!isStored(stored.record)) throw noJournal(p.sessionId); // [run]
+    // the same words for a session without a turn, a deleted one and an id the runtime never had [run]
+    if (!stored || !isStored(stored.record)) throw noJournal(p.sessionId);
     const max = Math.min(1000, Math.max(1, p.max ?? 200));
     const all = stored.events;
     // the cursor is an index into the stored events (its format is the runtime's own; a guess); a backward read

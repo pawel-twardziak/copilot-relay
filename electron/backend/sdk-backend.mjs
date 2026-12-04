@@ -12,7 +12,7 @@
 // History (3.22 to 3.25, design section 7): the backend's countFrom and fork and the handle's truncate cut where
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 // A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
-// it in the same run creates it again with the same id (recreate).
+// it in the same run creates it again with the same id (recreate), once Copilot has said it stores nothing of it.
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -116,7 +116,10 @@ const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.conte
  * Whether Copilot stores the session (design 4.6, `#stored`): one opened with a replay or created with a name is
  * stored; a new one from its first turn on (its first root user.message, or a send() the runtime took, which brings
  * it). Until then it is turnless: its close deletes it, and the backend creates it again with the same id when it is
- * opened in the same run, with what the handle carries (`#carry`: the name and the selects the app set).
+ * opened in the same run, with what the handle carries (`#carry`: the name and the selects the app set). A send()
+ * that went out and was not answered (Stop gave up on it, or it failed) makes it "maybe stored" (`#maybeStored`): the
+ * runtime may have taken the message before the answer was lost, so the close neither deletes it nor remembers it,
+ * and its next open is a resume.
  */
 class SdkSession extends EventEmitter {
   #shared;
@@ -181,6 +184,7 @@ class SdkSession extends EventEmitter {
   #stops = 0; // how many times cancel() ran: a command whose invoke a Stop overtook sends no prompt after it
   #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
   #stored; // Copilot stores this session (see the class comment); false: turnless
+  #maybeStored = false; // a send() went out and was not answered: Copilot may store the session (class comment)
   // what a recreate sets again (design 4.6): the name rename() set, and the selects setConfigOption() set, by option id
   // in the order of their last change (a model before its effort, an agent after a model the user chose before it)
   #carry = { name: null, sets: new Map() };
@@ -541,6 +545,8 @@ class SdkSession extends EventEmitter {
     try {
       const answer = await Promise.race([sending, givenUp]);
       if (answer === GAVE_UP) {
+        // the runtime may still take it (and store the session): maybe stored, never deleted at the close (design 4.6)
+        this.#maybeStored = true;
         this.#turns.sendFailed(token, new Error("cancelled"));
         sending.catch(() => {});
         return;
@@ -550,6 +556,9 @@ class SdkSession extends EventEmitter {
       this.#stored = true;
       this.#turns.sent(token, answer);
     } catch (e) {
+      // a send() that failed may have reached the runtime before its answer was lost (a dropped connection): maybe
+      // stored, as one given up on (design 4.6)
+      this.#maybeStored = true;
       this.#turns.sendFailed(token, e);
       this.#lostIf(e);
       return;
@@ -1062,9 +1071,10 @@ class SdkSession extends EventEmitter {
   }
 
   /** Copilot stores nothing of this session yet (design 4.6). A send under way counts as stored: the runtime may take
-   *  it, and store the session, while the handle ends. */
+   *  it, and store the session, while the handle ends; so does one that went out and was not answered (maybe stored:
+   *  the close neither deletes nor remembers such a session, its next open is a resume). */
   #turnless() {
-    return !this.#stored && !this.#underWay;
+    return !this.#stored && !this.#maybeStored && !this.#underWay;
   }
 
   /** The end of the handle: nothing is emitted after it. Returns the SDK session for a disconnect. */
@@ -1125,6 +1135,29 @@ async function readStored(client, sessionId) {
     cursor = page.cursor;
   }
   return completeSnapshot(pages);
+}
+
+// What sessions.readPersistedEvents answers for a session Copilot has stored nothing of, after the JSON-RPC layer's
+// "Request ... failed with message: ", followed by the id. Measured on CLI 1.0.119 with SDK 2.0.1 (free calls,
+// 2026-12-04): the same words for a session without a turn (open, disconnected or deleted), for a session named at
+// its create while it is open, and for an id Copilot never had; a session named at its create answers after its
+// disconnect. Only these words let the backend create a remembered session again (design 4.6): a create over a
+// stored session replaces its history [run].
+const NO_JOURNAL_TEXT = "Persisted event journal is unavailable for session ";
+
+/**
+ * Whether Copilot stores `sessionId` now (design 4.6, the recreate's check): true when its persisted events answer,
+ * false when the call fails with exactly the measured words for this id (NO_JOURNAL_TEXT). Any other failure (a
+ * lost connection, other words, no answer by `deadline`) throws: nobody can say, so nothing may be created over it.
+ */
+async function storedNow(client, sessionId, deadline, timeoutText) {
+  try {
+    await bounded(Promise.resolve().then(() => client.rpc.sessions.readPersistedEvents({ sessionId, max: 1 })), deadline, timeoutText);
+    return true;
+  } catch (e) {
+    if (String(e?.message ?? "").endsWith(`${NO_JOURNAL_TEXT}${sessionId}`)) return false;
+    throw e;
+  }
 }
 
 /** Where `target` cuts the stored history of `sessionId` (history-cut.mjs cutAt): { cut, events }. Main refuses a cut
@@ -1255,9 +1288,10 @@ export function createSdkBackend({
   }
 
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
-   *  folder and the handle (`stored`, `carry`: see SdkSession). */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay, stored = false, carry = null }) {
-    const held = await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release());
+   *  folder and the handle (`stored`, `carry`: see SdkSession). `lease`: one the caller took of the same command
+   *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here. */
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
+    const held = taken ?? (await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
     let promptDir = null;
     try {
       const server = typeof relay === "function" ? relay() : (relay ?? null);
@@ -1304,24 +1338,65 @@ export function createSdkBackend({
    * has nothing stored to resume, so the session is created again with the same id, on the lease of the command it is
    * opened with and with the open's options (tier, prompt, relay). Its start() sets again what the handle carried and
    * replays nothing; the new handle is turnless again. The close's delete is awaited first: one that landed after the
-   * create would remove the new session. A failure leaves the id remembered, so a later open tries again.
+   * create would remove the new session. Then, on the open's lease and within its bound, Copilot is asked whether it
+   * stores the session after all (storedNow), because a create over a stored session replaces its history [run]: when
+   * it does, the id is forgotten and the session resumed; when it answers the measured words of a session it has
+   * nothing of, the session is created; any other answer fails the open and creates nothing. A failure leaves the id
+   * remembered (unless Copilot said it stores the session), so a later open tries again.
    */
   async function recreate(params, closed) {
-    const { sessionId } = params;
+    const { sessionId, command = settingsCommand() } = params;
     shared.turnless.delete(sessionId); // claimed: a second open meanwhile takes the resume, which fails as before
     const deadline = Date.now() + startTimeoutMs;
+    let held = null;
+    let stored = false;
     try {
       await bounded(closed.deleting, deadline, START_TIMEOUT_TEXT);
-      const prepared = await prepare(params, { deadline, replay: false, carry: closed.carry });
-      const { handle, lease: held } = prepared;
+      held = await bounded(lease(command), deadline, START_TIMEOUT_TEXT, (l) => l.release());
+      try {
+        stored = await storedNow(held.client, sessionId, deadline, START_TIMEOUT_TEXT);
+      } catch (e) {
+        if (isLostConnection(e)) held.lost();
+        throw new Error(`Copilot did not say whether it has kept this session, so it was not opened: ${e?.message ?? e}`);
+      }
+      const taken = held;
+      held = null; // from here on the handle's: prepare and open give it back on a failure
+      if (stored) {
+        console.warn(`[sdk] the session ${sessionId}, closed before its first turn, is stored after all: it is resumed`);
+        return await resume(params, taken);
+      }
+      const prepared = await prepare(params, { deadline, replay: false, carry: closed.carry, lease: taken });
+      const { handle } = prepared;
       // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
       const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), create: true }), sessionId };
       const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-      return await open(prepared, () => bounded(held.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
+      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
     } catch (e) {
-      if (!shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
+      held?.release();
+      if (!stored && !shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
       throw e;
     }
+  }
+
+  /** The resume of an existing session: checkInUse (a notice, and the open goes on: O2), then resumeSession; its
+   *  start() replays the stored history. `taken`: a lease of the open's command the caller holds already (prepare). */
+  async function resume(params, taken = null) {
+    const prepared = await prepare(params, { replay: true, lease: taken });
+    const { handle, lease: held } = prepared;
+    try {
+      // bounded: ACP had no such call, and all it can add is a notice
+      const ask = Promise.resolve().then(() => held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] }));
+      const { inUse } = await bounded(ask, Date.now() + checkInUseMs, `no answer within ${checkInUseMs} ms`);
+      if (Array.isArray(inUse) && inUse.includes(params.sessionId)) handle._notice(IN_USE_TEXT);
+    } catch (e) {
+      console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
+    }
+    const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e) });
+    // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
+    // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
+    // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
+    const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
+    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
   }
 
   /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else
@@ -1380,27 +1455,12 @@ export function createSdkBackend({
 
     /** An existing session: checkInUse (a notice, and the open goes on: O2), then the resume. Its start() replays
      *  the stored history. `params` as createSession's, with `sessionId` and without `deadline`. A session this
-     *  backend closed before its first turn is created again instead (recreate, design 4.6); any other id is resumed,
-     *  and a resume Copilot refuses stays a failure. */
+     *  backend closed before its first turn is created again instead, unless Copilot stores it after all (recreate,
+     *  design 4.6); any other id is resumed, and a resume Copilot refuses stays a failure. */
     async openSession(params) {
       const closed = shared.turnless.get(params.sessionId);
       if (closed) return recreate(params, closed);
-      const prepared = await prepare(params, { replay: true });
-      const { handle, lease: held } = prepared;
-      try {
-        // bounded: ACP had no such call, and all it can add is a notice
-        const ask = Promise.resolve().then(() => held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] }));
-        const { inUse } = await bounded(ask, Date.now() + checkInUseMs, `no answer within ${checkInUseMs} ms`);
-        if (Array.isArray(inUse) && inUse.includes(params.sessionId)) handle._notice(IN_USE_TEXT);
-      } catch (e) {
-        console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
-      }
-      const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e) });
-      // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
-      // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
-      // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
-      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-      return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
+      return resume(params);
     },
 
     /** What a cut at `target` would remove, for the confirm dialog: { removedUserMessages, removedEvents }. Read-only;

@@ -621,6 +621,35 @@ test("an id never closed here before its first turn is resumed: Copilot's refusa
   await handle.close();
 });
 
+test("a session closed before its first turn that Copilot stores meanwhile is resumed at its open, not created again: its history stays", async (t) => {
+  const s = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  const keep = await created(t, s); // holds the runtime for the client below
+  const client = s.leases.at(-1).client;
+  const cwd = fresh();
+  const first = await created(t, s, { cwd });
+  const id = first.handle.sessionId;
+  await first.handle.close();
+  assert.equal(existsSync(folderOf(s, id)), false, "deleted at its close");
+  // another client makes a session with that id and has a turn on it: Copilot stores it (a create with an id is not
+  // refused [run]); a create by the backend now would replace that history [run]
+  let idle;
+  const idled = new Promise((r) => (idle = r));
+  const other = await client.createSession({ sessionId: id, workingDirectory: cwd, permissions: { onRequest: () => ({ kind: "no-result" }) }, events: { onEvent: (e) => e.type === "session.idle" && idle() } });
+  await other.send({ prompt: "stored meanwhile" });
+  await idled;
+  await other.disconnect();
+
+  const handle = await s.backend.openSession(s.params({ cwd, sessionId: id }));
+  const rec = record(handle);
+  await handle.start();
+  assert.equal(textOf(rec.updates()), "Answer to stored meanwhile.", "the stored turn is replayed: resumed, not created");
+  await handle.close();
+  assert.equal(existsSync(folderOf(s, id)), true, "a stored session is not deleted by its close");
+  assert.equal((await s.backend.listSessions()).sessions.some((x) => x.sessionId === id), true);
+  await keep.handle.close();
+});
+
 test("quit: a session before its first turn is deleted before the runtime stops; one with a turn is kept", async (t) => {
   const s = await setup(t);
   const turnless = await created(t, s);

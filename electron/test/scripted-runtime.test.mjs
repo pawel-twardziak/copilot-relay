@@ -228,17 +228,24 @@ test("a session before its first turn is not stored: not listed, no resume, no p
   await assert.rejects(client.rpc.sessions.fork({ sessionId: id }), /Persisted event journal is unavailable/);
   await client.deleteSession(id);
   assert.equal(existsSync(folder(id)), false, "a delete removes it");
+  // the same words for a deleted session and an id the runtime never had [run] (the backend's recreate reads them)
+  const noJournal = (sid) => new RegExp(`^Error: Request sessions\\.readPersistedEvents failed with message: Persisted event journal is unavailable for session ${sid}$`);
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: id, max: 1 }), noJournal(id));
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: "never-was", max: 1 }), noJournal("never-was"));
 
   // a turn stores it
   const turned = await newSession(client, freshDir());
   await turned.session.send({ prompt: "x" });
   await turned.rec.waitFor(isType("session.idle"));
   assert.deepEqual(await listed(), [turned.session.sessionId], "listed from its first turn on, also while open");
+  assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: turned.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer");
   // a name at the create stores it at its disconnect, not before [run]
   const named = await newSession(client, freshDir(), { name: "Named" });
   assert.equal((await listed()).includes(named.session.sessionId), false, "not listed while open");
+  await assert.rejects(client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 }), noJournal(named.session.sessionId), "no events while open [run]");
   await named.session.disconnect();
   assert.equal((await listed()).includes(named.session.sessionId), true, "listed after the disconnect");
+  assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer after the disconnect [run]");
   const again = await client.resumeSession(named.session.sessionId, { workingDirectory: freshDir() });
   assert.deepEqual((await again.getEvents()).map((e) => e.type), ["session.start", "session.shutdown", "session.resume"], "as the real runtime's [run]");
 });

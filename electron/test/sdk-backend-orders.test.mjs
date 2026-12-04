@@ -32,7 +32,7 @@ function deferred() {
 /** A fake SDK session: `impl.send(o)`, `impl.getEvents()`, `impl.disconnect()` ... replace the defaults. The calls the
  *  config options are read with answer a session on no named model with the default permissions; `impl[path]`
  *  ("model.getCurrent", ...) replaces one, and `reads` counts them by path. */
-function fakeSession(id, options, log) {
+function fakeSession(id, options, log, noJournal = new Set()) {
   const reads = {};
   const calls = []; // every rpc call of the session as [path, params]
   const call = (p, fallback) => async (params) => {
@@ -44,10 +44,15 @@ function fakeSession(id, options, log) {
     sessionId: id,
     options,
     impl: {},
-    emit: (e) => options.events.onEvent(e),
+    emit: (e) => {
+      if (e?.type === "user.message" && !e.agentId) noJournal.delete(id); // a turn stores the session [run]
+      return options.events.onEvent(e);
+    },
     async send(o) {
       log.push(`send ${o.prompt}`);
-      return s.impl.send ? s.impl.send(o) : `m-${o.prompt}`;
+      const answer = await (s.impl.send ? s.impl.send(o) : `m-${o.prompt}`);
+      noJournal.delete(id); // the runtime took the message: the turn stores the session
+      return answer;
     },
     async getEvents() {
       log.push("getEvents");
@@ -59,6 +64,7 @@ function fakeSession(id, options, log) {
     },
     async disconnect() {
       log.push(`disconnect ${id}`);
+      if (options.name) noJournal.delete(id); // a name at the create stores the session at its disconnect [run]
       if (s.impl.disconnect) return s.impl.disconnect();
     },
     reads,
@@ -89,9 +95,12 @@ function fakeSession(id, options, log) {
   return s;
 }
 
-/** A fake runtime: `acquire` gives leases whose `exit(end)` plays the runtime's end; `impl.*` replaces calls. */
+/** A fake runtime: `acquire` gives leases whose `exit(end)` plays the runtime's end; `impl.*` replaces calls.
+ *  `noJournal`: the ids whose readPersistedEvents fails with the measured words (design 4.6 [run]): a session it
+ *  created, until its first turn (or, named at its create, its disconnect), and one it deleted. Any other id answers
+ *  STORED. */
 function fakeRuntime() {
-  const rt = { log: [], leases: [], sessions: [], impl: {}, stopped: 0 };
+  const rt = { log: [], leases: [], sessions: [], impl: {}, stopped: 0, noJournal: new Set() };
   let n = 0;
   rt.acquire = async (command) => {
     if (rt.impl.acquire) await rt.impl.acquire(command);
@@ -107,13 +116,14 @@ function fakeRuntime() {
         createSession: async (options) => {
           // the create's own id when it names one (the backend's recreate), as the runtime takes it [run]
           rt.log.push(options.sessionId ? `createSession ${options.sessionId}` : "createSession");
-          const s = fakeSession(options.sessionId ?? `s${++n}`, options, rt.log);
+          const s = fakeSession(options.sessionId ?? `s${++n}`, options, rt.log, rt.noJournal);
+          rt.noJournal.add(s.sessionId); // nothing stored before the first turn [run]
           rt.sessions.push(s);
           return rt.impl.create ? rt.impl.create(s, lease) : s;
         },
         resumeSession: async (id, options) => {
           rt.log.push(`resumeSession ${id}`);
-          const s = fakeSession(id, options, rt.log);
+          const s = fakeSession(id, options, rt.log, rt.noJournal);
           rt.sessions.push(s);
           return rt.impl.resume ? rt.impl.resume(s, lease) : s;
         },
@@ -121,13 +131,23 @@ function fakeRuntime() {
           sessions: {
             checkInUse: async (p) => (rt.impl.checkInUse ? rt.impl.checkInUse(p) : { inUse: [] }),
             list: async (p) => (rt.impl.list ? rt.impl.list(p) : { sessions: [] }),
-            readPersistedEvents: async (p) => (rt.impl.readPersistedEvents ? rt.impl.readPersistedEvents(p) : { events: STORED, hasMore: false, cursorStatus: "ok" }),
+            readPersistedEvents: async (p) => {
+              rt.log.push(`readPersistedEvents ${p.sessionId}`);
+              if (rt.impl.readPersistedEvents) return rt.impl.readPersistedEvents(p);
+              if (rt.noJournal.has(p.sessionId)) throw new Error(`Request sessions.readPersistedEvents failed with message: ${NO_JOURNAL}${p.sessionId}`);
+              return { events: STORED, hasMore: false, cursorStatus: "ok" };
+            },
             fork: async (p) => (rt.impl.fork ? rt.impl.fork(p) : { sessionId: "forked" }),
           },
         },
         listModels: async () => (rt.impl.listModels ? rt.impl.listModels() : []),
         getSessionMetadata: async (id) => (rt.impl.metadata ? rt.impl.metadata(id) : undefined),
-        deleteSession: async (id) => (rt.log.push(`deleteSession ${id}`), rt.impl.deleteSession ? rt.impl.deleteSession(id) : undefined),
+        deleteSession: async (id) => {
+          rt.log.push(`deleteSession ${id}`);
+          const answer = await (rt.impl.deleteSession ? rt.impl.deleteSession(id) : undefined);
+          rt.noJournal.add(id); // a deleted session has no journal [run]
+          return answer;
+        },
       },
     };
     rt.leases.push(lease);
@@ -170,6 +190,8 @@ const STORED = [
   { id: "h2", type: "user.message", data: { content: "x" } },
   { id: "h3", type: "assistant.message", data: { content: "y" } },
 ];
+// what readPersistedEvents answers, before the id, for a session Copilot stores nothing of ([run] CLI 1.0.119, design 4.6)
+const NO_JOURNAL = "Persisted event journal is unavailable for session ";
 
 async function created(t, s, extra) {
   const handle = await s.backend.createSession(s.params(extra));
@@ -555,7 +577,8 @@ test("the recreate waits for the close's delete: a create before it would be rem
   assert.equal(s.rt.log.includes("createSession s1"), false);
   del.resolve();
   assert.equal((await opening).sessionId, "s1");
-  assert.deepEqual(s.rt.log.slice(-2), ["deleteSession s1", "createSession s1"]);
+  // then the check that Copilot stores nothing of it, then the create
+  assert.deepEqual(s.rt.log.slice(-3), ["deleteSession s1", "readPersistedEvents s1", "createSession s1"]);
 });
 
 test("a recreate that fails keeps the id: a later open tries again", async (t) => {
@@ -569,6 +592,102 @@ test("a recreate that fails keeps the id: a later open tries again", async (t) =
   delete s.rt.impl.create;
   assert.equal((await s.backend.openSession(s.params({ sessionId: "s1" }))).sessionId, "s1");
   assert.deepEqual(s.rt.log.filter((l) => /^(create|resume)Session/.test(l)), ["createSession", "createSession s1", "createSession s1"]);
+});
+
+// the check and the create or resume of a given id (a create without one, of a new session, is left out)
+const opens = (s) => s.rt.log.filter((l) => /^(readPersistedEvents|createSession|resumeSession) /.test(l));
+
+test("the recreate asks Copilot first, on the open's lease: an id it stores after all is resumed and forgotten; its measured words for that id create it", async (t) => {
+  const s = setup(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  for (let i = 0; i < 3; i++) await (await created(t, s)).handle.close();
+  assert.deepEqual(deletes(s), ["deleteSession s1", "deleteSession s2", "deleteSession s3"]);
+
+  // Copilot stores s1 after all (a message it took although the handle never heard of it): a create would replace
+  // its history [run], so it is resumed
+  s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" });
+  const leases = s.rt.leases.length;
+  const resumed = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  assert.equal(s.rt.leases.length, leases + 1, "one lease: the check's is the handle's");
+  assert.deepEqual(opens(s), ["readPersistedEvents s1", "resumeSession s1"]);
+  assert.match(String(warn.mock.calls.at(-1).arguments[0]), /the session s1, closed before its first turn, is stored after all: it is resumed/);
+  await resumed.start();
+  assert.ok(s.rt.log.includes("getEvents"), "its history is replayed");
+  await resumed.close();
+  assert.equal(s.rt.leases.at(-1).released, 1);
+  assert.deepEqual(deletes(s).length, 3, "a resumed session is stored: its close deletes nothing");
+  // forgotten: the next open is a plain resume; so after a stored answer whose resume failed
+  await (await s.backend.openSession(s.params({ sessionId: "s1" }))).close();
+  s.rt.impl.resume = () => {
+    throw new Error("Request session.resume failed with message: busy");
+  };
+  await assert.rejects(s.backend.openSession(s.params({ sessionId: "s2" })), /busy/);
+  delete s.rt.impl.resume;
+  await (await s.backend.openSession(s.params({ sessionId: "s2" }))).close();
+  assert.deepEqual(opens(s), ["readPersistedEvents s1", "resumeSession s1", "resumeSession s1", "readPersistedEvents s2", "resumeSession s2", "resumeSession s2"]);
+  assert.ok(s.rt.leases.every((l) => l.released === 1));
+
+  // the measured words for s3 (the fake's own answer for a session without a turn or deleted): created again
+  delete s.rt.impl.readPersistedEvents;
+  const again = await s.backend.openSession(s.params({ sessionId: "s3" }));
+  assert.deepEqual(opens(s).slice(-2), ["readPersistedEvents s3", "createSession s3"]);
+  await again.close();
+});
+
+test("the recreate's check: any answer but the measured words for that id fails the open, creates nothing and keeps the id; a lost connection is told; no answer is bounded", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  t.mock.method(console, "warn", () => {});
+  const a = await created(t, s);
+  await a.handle.close();
+  const failures = [
+    ["Request sessions.readPersistedEvents failed with message: Session store is locked", /Session store is locked/],
+    [`Request sessions.readPersistedEvents failed with message: ${NO_JOURNAL}s9`, /unavailable for session s9$/], // another id's words
+    ["Connection is disposed.", /Connection is disposed/],
+    [null, /did not answer within 0\.15 seconds/], // no answer
+  ];
+  for (const [words, shown] of failures) {
+    s.rt.impl.readPersistedEvents = words === null ? () => new Promise(() => {}) : async () => Promise.reject(new Error(words));
+    const err = await s.backend.openSession(s.params({ sessionId: "s1" })).then(() => null, (e) => e);
+    assert.ok(err instanceof Error, `${words}: the open fails`);
+    assert.match(err.message, /^Copilot did not say whether it has kept this session, so it was not opened: /);
+    assert.match(err.message, shown);
+    assert.equal(s.rt.leases.at(-1).released, 1, `${words}: the lease is given back`);
+    assert.equal(s.rt.leases.at(-1).lostCalls, words?.startsWith("Connection") ? 1 : 0, `${words}: a lost connection is told`);
+  }
+  assert.deepEqual(opens(s), failures.map(() => "readPersistedEvents s1"), "nothing created or resumed");
+  assert.equal(s.backend._openCount(), 0);
+  assert.deepEqual(s.runDir(), [], "no prompt folder");
+  // still remembered: once Copilot answers its words for s1, the open creates it
+  delete s.rt.impl.readPersistedEvents;
+  assert.equal((await s.backend.openSession(s.params({ sessionId: "s1" }))).sessionId, "s1");
+  assert.deepEqual(opens(s).slice(-2), ["readPersistedEvents s1", "createSession s1"]);
+});
+
+test("a first send() given up on or failed makes the session maybe stored: its close deletes nothing and remembers nothing, its next open is a resume", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  // Stop gives up on a send() that does not answer: the runtime may still take its message (and store the session)
+  const given = await created(t, s);
+  given.session.impl.send = () => new Promise(() => {});
+  const first = given.handle.prompt([{ type: "text", text: "one" }]);
+  await until(() => s.rt.log.includes("send one"));
+  await given.handle.cancel();
+  assert.equal(await first, "cancelled");
+  await given.handle.close();
+  // a send() that fails: the message may have reached the runtime before its answer was lost
+  const failed = await created(t, s);
+  failed.session.impl.send = () => Promise.reject(new Error("Request session.send failed with message: busy"));
+  await assert.rejects(failed.handle.prompt([{ type: "text", text: "two" }]), /busy/);
+  await failed.handle.close();
+  // the connection drops under a send(), then the runtime ends: not remembered for a recreate
+  const lost = await created(t, s);
+  lost.session.impl.send = () => Promise.reject(new Error("Connection is disposed."));
+  await assert.rejects(lost.handle.prompt([{ type: "text", text: "three" }]), /disposed/);
+  lost.lease.exit();
+  await tick();
+  assert.equal(lost.handle.exited, true);
+  assert.deepEqual(deletes(s), [], "nothing deleted");
+  for (const id of ["s1", "s2", "s3"]) await (await s.backend.openSession(s.params({ sessionId: id }))).close();
+  assert.deepEqual(opens(s), ["resumeSession s1", "resumeSession s2", "resumeSession s3"]);
 });
 
 test("stopAll: a session before its first turn is closed and deleted before the runtimes stop; a stored one is dropped; the wait is bounded", async (t) => {
@@ -933,7 +1052,7 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   assert.deepEqual(s.rt.log.slice(s.rt.log.indexOf("send one")), ["send one", "clear", "abort", `disconnect ${id}`, `deleteSession ${id}`]);
   assert.equal(await first, "cancelled", "its message had not started: the clear took it");
   // a send() that never answers: the handle gives up on it after cancelWaitMs, then still clears and aborts. The
-  // runtime never took the message, so the close deletes the session (design 4.6) before main's delete does
+  // runtime may have taken the message (maybe stored, design 4.6), so the close does not delete it: main's delete does
   const two = await created(t, s);
   two.session.impl.send = () => new Promise(() => {});
   const second = two.handle.prompt([{ type: "text", text: "two" }]);
@@ -941,7 +1060,7 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   const from = s.rt.log.length;
   await deleteAsMain(two.handle);
   const id2 = two.handle.sessionId;
-  assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`, `deleteSession ${id2}`]);
+  assert.deepEqual(s.rt.log.slice(from), ["clear", "abort", `disconnect ${id2}`, `deleteSession ${id2}`]);
   assert.equal(await second, "cancelled");
 });
 
