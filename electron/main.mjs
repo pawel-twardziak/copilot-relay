@@ -1805,8 +1805,8 @@ handle("sessions:delete", async (sessionId) => {
       await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
     }
     await closeEntry(sessionId);
-    // a session that never wrote its dir (or is already gone) just has its store rows removed. The SDK backend deletes
-    // on the session's own command's runtime: the handle that named it is closed
+    // Copilot deletes it on the session's own command's runtime (the handle that named it is closed); a session it no
+    // longer lists counts as deleted
     await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);

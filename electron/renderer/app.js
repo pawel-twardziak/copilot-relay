@@ -4508,11 +4508,8 @@ async function deleteOne(s) {
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
     sessions = sessions.filter((x) => x.sessionId !== s.sessionId);
-    const problems = [
-      dropped && `${dropped} queued message(s) waiting for it were discarded`,
-    ].filter(Boolean);
-    return problems.length
-      ? { deleted: true, clean: false, text: `Session deleted, but ${problems.join("; ")}`, isError: true }
+    return dropped
+      ? { deleted: true, clean: false, text: `Session deleted, but ${dropped} queued message(s) waiting for it were discarded`, isError: true }
       : { deleted: true, clean: true, text: `Session "${name}" deleted`, isError: false };
   } catch (e) {
     // main may have closed it before failing: reopen the view from the session's files (as after deleting messages)

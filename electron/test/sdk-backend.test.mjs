@@ -982,13 +982,12 @@ test("a caller's deadline bounds the create", async (t) => {
   await until(() => s.leases.length === 1 && s.leases[0].released, 10000, "the late lease to be given back");
 });
 
-test("every member is built: the capabilities say so and main's delete is not refused", async (t) => {
+test("every member is built: the capabilities left and main's delete is not refused", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
-  // commands and compaction (3.9a, 3.15, sdk-backend-commands.test.mjs), fork, truncate and delete (3.22 to 3.25,
-  // sdk-backend-history.test.mjs) are built; the tier switches live also while the model is not known (no model option
-  // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs); Copilot's own
-  // queue for a message typed during a turn (task 4.7, sdk-backend-midturn.test.mjs); the model switch dialog (task 4.1)
+  // commands, history and Copilot's own queue are always built and have no flag. The capabilities left: images, the
+  // tier switched live also while the model is not known (no model option here: before the first turn), through the
+  // session's options (task 4.2, sdk-backend-config.test.mjs), and the model switch dialog (task 4.1)
   assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, modelConfirmation: true });
   assert.equal(s.backend.steering, true, "the backend says so too: settings:get tells the window");
   assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
