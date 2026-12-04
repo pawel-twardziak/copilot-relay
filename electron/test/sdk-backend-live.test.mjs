@@ -6,10 +6,10 @@
 // NO MODEL REQUESTS: nothing here calls prompt(), command() or compact(), or anything else that starts a turn (the
 // owner's premium requests). What runs: the session list, a create in a fresh temporary folder, the config options and
 // the command list, a mode change and back, a rename, a prompt change, the Context tier answer, a close (a disconnect,
-// then the delete of a session without a turn), an open of it (a create with the same id) and its close, a session
-// made on the runtime itself and disconnected, its refused resume, two deletes, an open that fails, the runtime's
-// stop. Only the sessions this test created are changed or deleted; the list of the user's sessions is read, never
-// printed.
+// then the delete of a session without a turn), an open of it (the check of its persisted events, a create with the
+// same id) and its close, a session made on the runtime itself and disconnected, its refused resume and persisted
+// events (also after its delete), two deletes, an open that fails, the runtime's stop. Only the sessions this test
+// created are changed or deleted; the list of the user's sessions is read, never printed.
 //
 // The runtime is wrapped only to record: every lease (released or not), the ids of the sessions the SDK created (so
 // the clean-up deletes a session even when the backend gave up on its create) and what client.deleteSession answered.
@@ -29,9 +29,10 @@
 //   not known answers { reopen: true }; one prompt folder per handle, a prompt change is a new folder and
 //   { applied: true }, the folder goes at close.
 // - 4.6: close() disconnects, removes the prompt folder, releases the lease; the close of a session without a turn
-//   deletes it (Copilot removes its folder); an open of it in the same run creates it again with the same id: start()
-//   replays nothing, the mode and the name are set again, the session is still not listed, and its close deletes it
-//   again.
+//   deletes it (Copilot removes its folder); an open of it in the same run checks its persisted events (Copilot's
+//   words for a session it stores nothing of) and creates it again with the same id: start() replays nothing, the
+//   mode and the name are set again, the session is still not listed, and its close deletes it again. Those words
+//   are pinned for a session without a turn and for a deleted one.
 // - 6: the options in ACP's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
 //   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
 //   model is not known; no context option of Copilot's own, and main's Context select (withContextOption, fed with
@@ -107,6 +108,14 @@ function treeOf(root) {
 const copilotHome = () => process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
 const A1 = "see backlog A1 of 2026-12-03-sdk-live-smoke-deferred.md";
 const NAME = "copilot-relay live smoke test";
+
+/** true when readPersistedEvents of `id` fails with the measured words of a session Copilot stores nothing of (the
+ *  words the recreate's check reads, design 4.6), else what it did instead. A free call. */
+const noJournal = (client, id) =>
+  client.rpc.sessions.readPersistedEvents({ sessionId: id, max: 1 }).then(
+    () => "it answered",
+    (e) => String(e?.message ?? e).endsWith(`Persisted event journal is unavailable for session ${id}`) || String(e?.message ?? e),
+  );
 
 test("live: the SDK backend on the real Copilot CLI, without a model request: list, create, options, close, open, delete", { skip: LIVE ? false : "set COPILOT_LIVE_TEST=1 to run it", timeout: 180_000 }, async (t) => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-live-"));
@@ -317,7 +326,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.equal(existsSync(folder), false, "Copilot removed its folder");
 
   // ---- open (4.6): the session is created again with the same id, nothing replayed -----------------------------------
-  const reopened = await timed("open (a create with the same id)", () => backend.openSession({ ...params, sessionId: id }));
+  const reopened = await timed("open (the check of its persisted events, a create with the same id)", () => backend.openSession({ ...params, sessionId: id }));
   handles.push(reopened);
   assert.equal(reopened.sessionId, id, "the same id");
   const seenAgain = [];
@@ -359,6 +368,9 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
     assert.ok(refused instanceof Error, `Copilot now resumes a session without a turn: the close need not delete it, ${A1}`);
     // the measured refusal only: a resume that fails for another reason (a hang, a lost connection) is not this case
     assert.match(refused.message, /Failed to load session events: Session not found/, `the resume failed for another reason than A1: ${refused.message}`);
+    // the words the recreate's check reads (design 4.6): with others, the open of a session closed before its first
+    // turn fails instead of creating it again
+    assert.equal(await noJournal(raw.client, rawId), true, "the words of readPersistedEvents for a session without a turn changed");
   } finally {
     raw.release();
   }
@@ -368,6 +380,12 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.deepEqual(await timed("delete", () => backend.delete(rawId, { command: settings })), { leftover: null, store: {} });
   assert.deepEqual(deletes, ["ok", "ok", "ok"], "Copilot deleted it");
   assert.equal(existsSync(folderOf(rawId)), false, "Copilot removed the session's folder");
+  const after = await runtime.acquire(settings.command);
+  try {
+    assert.equal(await noJournal(after.client, rawId), true, "the words of readPersistedEvents for a deleted session changed");
+  } finally {
+    after.release();
+  }
 
   // ---- open (4.1): an id the backend did not close before its first turn is resumed; Copilot refuses, nothing is left
   const opened = await timed("open (refused)", () =>
