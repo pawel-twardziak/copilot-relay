@@ -1,6 +1,6 @@
 # The leftovers of ACP: deferred findings
 
-Branch `chore/acp-leftovers`, on `main` (f9451dd). What went: `acpSessions` of the broker's `GET /health` and the
+Branch `chore/acp-leftovers`, on `main` (abaad0a). What went: `acpSessions` of the broker's `GET /health` and the
 app's fallback to it (`broker:status`); the SDK handle's `capabilities` flags `nativeHistory`, `commands` and
 `steering` (backlog `2026-12-04-sdk-remove-acp-deferred.md` A2); the empty `{ leftover, store }` answer of the
 backend's `delete()` and the window's two unreachable problem lines (same backlog, A3). `backend.steering` (read by
