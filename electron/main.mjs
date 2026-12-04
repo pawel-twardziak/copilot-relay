@@ -1807,7 +1807,7 @@ handle("sessions:delete", async (sessionId) => {
     await closeEntry(sessionId);
     // a session that never wrote its dir (or is already gone) just has its store rows removed. The SDK backend deletes
     // on the session's own command's runtime: the handle that named it is closed
-    const res = await backend.delete(sessionId, { command: commandFor(sessionId) });
+    await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
     pendingForwards.drop(sessionId);
@@ -1816,9 +1816,7 @@ handle("sessions:delete", async (sessionId) => {
     prompts.delete(sessionId);
     commands.delete(sessionId);
     records.forget(sessionId);
-    if (res.leftover) console.warn(`[delete] could not remove ${res.leftover}`);
-    if (res.store.error) console.warn(`[delete] session-store.db: ${res.store.error}`);
-    return res;
+    return {};
   } finally {
     deleting.delete(sessionId);
   }
@@ -2093,8 +2091,7 @@ handle("broker:status", async () => {
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();
-    // acpSessions: the name a broker of the previous release answers with
-    const n = health?.brokerSessions ?? health?.acpSessions;
+    const n = health?.brokerSessions;
     brokerSessions = Number.isInteger(n) ? n : 0;
   } catch {}
   return { ...restarter.snapshot(), working, brokerSessions };

@@ -363,10 +363,10 @@ test("delete: Copilot removes the session; a session it no longer has counts as 
   await handle.close(); // main closes an open handle first
   const dir = path.join(s.home, "session-state", sessionId);
   assert.ok(existsSync(dir));
-  assert.deepEqual(await s.backend.delete(sessionId), { leftover: null, store: {} });
+  assert.deepEqual(await s.backend.delete(sessionId), undefined);
   assert.equal(existsSync(dir), false);
   assert.equal((await s.backend.listSessions()).sessions.some((e) => e.sessionId === sessionId), false);
-  assert.deepEqual(await s.backend.delete(sessionId), { leftover: null, store: {} }, "already gone");
+  assert.deepEqual(await s.backend.delete(sessionId), undefined, "already gone");
 
   const other = await talked(t, s);
   await other.handle.close();

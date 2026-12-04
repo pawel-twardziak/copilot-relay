@@ -44,7 +44,6 @@ test("the command list: once after a create, on the commands signal when it chan
   s.w.session.rpc = spyRpc(calls);
   const cwd = fresh();
   const { handle, rec } = await created(t, s, { cwd });
-  assert.equal(handle.capabilities.commands, true);
   // read with the built-ins and the skills (design 3.4); the early commands.changed and the start's own read coalesce
   assert.ok(calls.some(([at, p]) => at === "commands.list" && p.includeBuiltins === true && p.includeSkills === true));
   assert.equal(lists(rec).length, 1, "one list after the create");

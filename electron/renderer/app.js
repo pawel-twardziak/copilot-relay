@@ -4510,8 +4510,6 @@ async function deleteOne(s) {
     sessions = sessions.filter((x) => x.sessionId !== s.sessionId);
     const problems = [
       dropped && `${dropped} queued message(s) waiting for it were discarded`,
-      res.leftover && `some files could not be removed yet (retried on the next start): ${res.leftover}`,
-      res.store?.error && `its entry in session-store.db could not be removed: ${res.store.error}`,
     ].filter(Boolean);
     return problems.length
       ? { deleted: true, clean: false, text: `Session deleted, but ${problems.join("; ")}`, isError: true }

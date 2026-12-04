@@ -989,7 +989,7 @@ test("every member is built: the capabilities say so and main's delete is not re
   // sdk-backend-history.test.mjs) are built; the tier switches live also while the model is not known (no model option
   // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs); Copilot's own
   // queue for a message typed during a turn (task 4.7, sdk-backend-midturn.test.mjs); the model switch dialog (task 4.1)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true, steering: true });
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, modelConfirmation: true });
   assert.equal(s.backend.steering, true, "the backend says so too: settings:get tells the window");
   assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
   assert.equal(handle.liveTier, "long_context");

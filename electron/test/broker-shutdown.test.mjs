@@ -23,7 +23,6 @@ test("health reports the pid, start time, folder and web sessions", async (t) =>
   assert.equal(realpathSync(h.root), realpathSync(path.dirname(SERVER)));
   assert.ok(Math.abs(Date.now() - h.startedAt) < 60_000);
   assert.equal(h.brokerSessions, 0);
-  assert.equal(h.acpSessions, 0); // the old name, kept for one release
 });
 
 test("POST /api/shutdown answers with the pid and the broker exits", async (t) => {
