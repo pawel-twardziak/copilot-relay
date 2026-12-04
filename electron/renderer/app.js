@@ -1227,7 +1227,7 @@ class SessionView {
     const release = () => {
       if (this.historyOp !== op) return;
       this.historyOp = false;
-      // relay messages held by an edit or by this operation; a delete moved them to the rebuilt view instead
+      // relay messages held by an edit or by this operation; a delete that reloaded the view moved them to the new one
       if (views.get(this.sessionId) === this && !this.busy) this.pump();
     };
     try {
@@ -1282,19 +1282,130 @@ class SessionView {
     );
     if (!ok || this.busy || this.dead) return;
     const { sessionId } = this;
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
     this.setBusy(true);
     this.statusEl.textContent = "Deleting…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, target); // main closes the session first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes the session first
     } catch (e) {
       failure = e;
       // it may have failed before or after main closed the session: close it for sure, the reopen replays it
       await api.closeSession(sessionId).catch(() => {});
     }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the view stays as it is
+      this.setBusy(false);
+      this.error(`Could not delete: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut
+      if (span && !this.dead) {
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.setBusy(false);
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
+    }
     // rebuild the view from the replay (not closeView: the session is already closed)
     // a failed cut leaves the history as it was: a task waiting to be continued still waits
     await reopenView(this, failure && `Could not delete: ${failure.message}`, { keepFollowUp: !!failure });
+  }
+
+  /** The log's elements a cut at `target` removes (ViewCut.cutStart), taken before the history is cut: what arrives
+   *  meanwhile stays, and so do the cards still waiting for an answer that main still waits for (permission, reopen and
+   *  link: the broker asks those again whatever the history holds). A delegation request's card goes with its turn:
+   *  main drops the request with the cut (cutRequests). null when the view has no such message: it is then reloaded
+   *  after the cut. */
+  cutSpan(target) {
+    const children = [...this.log.children];
+    const from = ViewCut.cutStart(children.map((el) => ({ kind: el._kind, turn: el._turn })), target);
+    if (from === -1) return null;
+    const span = children.slice(from).filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");
+    if (span.includes(this.planEl)) this.planEl = null; // a plan shown meanwhile goes into a block of its own
+    return span;
+  }
+
+  /** The delegation requests whose cards are in `span` (cutSpan) and not answered yet: a cut in place drops the open
+   *  ones in main, and marks one whose Approve is still starting the child, so that a failed start ends it. */
+  cutRequests(span) {
+    return (span ?? []).filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);
+  }
+
+  /**
+   * The history was cut and the session stayed open (the SDK, task 4.3): the elements of `span` (cutSpan) leave the
+   * log, which keeps its scroll position, and what tracks them or counts turns follows the cut, as a reload of the
+   * view would have it. `plan`: the to-do rows after the cut (null: not read), shown at the end when they differ from
+   * the last plan the view keeps.
+   */
+  cutInPlace(span, plan, dropped = []) {
+    this.flush();
+    const top = this.log.scrollTop;
+    // an open card goes only when main dropped its request (`dropped`, its ids): otherwise main still waits for it
+    const gone = new Set(dropped);
+    const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));
+    const groups = new Set([...removed].filter((el) => el._info));
+    const names = []; // of the delegation requests main dropped with the cut (cutRequests)
+    for (const el of removed) {
+      if (this.openCards.has(el)) {
+        this.closeCard(el);
+        names.push(el._pending?.name ?? "");
+      }
+      if (groups.has(el)) this.removeGroup(el); // and its entry in the panel
+      else el.remove();
+    }
+    // a date line goes when the cut took every message of its day (none with a time follows it)
+    let timedAfter = false;
+    for (const el of [...this.log.children].reverse()) {
+      if (el.classList.contains("day-sep")) {
+        if (!timedAfter) el.remove();
+      } else if (el._time != null) timedAfter = true;
+    }
+    // what the removed elements were tracked by
+    const goneTools = [];
+    for (const [id, t] of this.tools) {
+      if (!groups.has(t.group) && !removed.has(t.el)) continue;
+      this.tools.delete(id);
+      goneTools.push(id);
+    }
+    const goneGroups = [];
+    for (const [id, g] of this.groupEls) {
+      if (!groups.has(g)) continue;
+      this.groupEls.delete(id);
+      goneGroups.push(id);
+    }
+    this.activity.forget({ groups: goneGroups, tools: goneTools });
+    this.runs.drop((r) => removed.has(r.el));
+    if (this.planEl && !this.planEl.isConnected) this.planEl = null;
+    if (this.recallEl && removed.has(this.recallEl)) {
+      // the recalled message is gone: the box gets back what was typed before recalling it
+      this.setRecalled(null);
+      this.input.value = this.draft;
+      this.draft = "";
+      this.autosize();
+    }
+    // the turn marks count on from the last message kept (markTurn)
+    const kept = [...this.log.children];
+    const marks = ViewCut.turnAfterCut(kept.map((el) => ({ kind: el._kind, turn: el._turn })));
+    this.turn = marks.turn;
+    this.turnText = marks.user === -1 ? null : (kept[marks.user]._matchText ?? (() => ""));
+    this.turnReplyEl = marks.reply === -1 ? null : kept[marks.reply];
+    this.turnReplied = marks.reply !== -1;
+    // as after a reload: a task waiting to be continued may be gone with the cut, main ended the reply fallback's
+    // chain and dropped the forwards waiting for approval (their replies may be gone)
+    this.followUp.drop();
+    this.fbSeq = null;
+    this.forwards = [];
+    this.renderForwards();
+    this.refreshBg();
+    for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
+    this.log.scrollTop = top; // where it was, or the end of a log that is shorter now
+    const shown = kept.findLast((el) => el.classList.contains("plan"))?._entries ?? null;
+    if (ViewCut.showPlan(shown, plan)) this.plan(plan);
+    if (!this.log.childElementCount) this.system("No messages yet.");
+    scheduleRefresh(); // the list's last activity is the cut history's
   }
 
   system(text) {
@@ -2314,6 +2425,7 @@ class SessionView {
     if (this.planEl?.isConnected && !after) this.planEl.replaceChildren(h("b", {}, "Plan"), list);
     else this.planEl = this.append(h("div", { class: "plan" }, h("b", {}, "Plan"), list));
     this.planEl._md = asMd;
+    this.planEl._entries = entries; // what it shows: a cut in place compares the rows after it (cutInPlace)
   }
 
   permission({ reqId, toolCall, options }) {
@@ -2557,8 +2669,9 @@ class SessionView {
       let result;
       try {
         const res = await api.answerDelegation(requestId, approved, own, childCommand, fields);
-        if (res?.outcome === "failed" && res.retry) {
-          // the child did not start: the request is still open in main, and so is the card
+        if (res?.outcome === "failed" && res.retry && card.isConnected) {
+          // the child did not start: the request is still open in main, and so is the card (a card a cut took away
+          // during the start is not opened again: main ended its request, delegation:answer)
           for (const c of frozen) c.disabled = false;
           // without the editor there is no command field to change: say so, as the text points at the card
           errorEl.textContent = editor ? res.text : `${res.text}\n\nThis card could not load its command field. Reject it and let the session ask again.`;
@@ -3164,8 +3277,9 @@ class SessionView {
     return el;
   }
 
-  /** Send in edit mode: cut the history before the edited message, rebuild the view from the files and send the
-   *  new text there. Relay messages wait until it has started; a failure keeps the text in the box. */
+  /** Send in edit mode: cut the history before the edited message and send the new text after the cut. The SDK keeps
+   *  the session open, and the view is cut in place; otherwise the view is rebuilt from the files and the text is sent
+   *  there. Relay messages wait until it has started; a failure keeps the text in the box. */
   async sendEdit(text) {
     const refusal = EditMessage.editRefusal(text, { agentAvailable: this.agentAvailable() });
     if (refusal) {
@@ -3177,15 +3291,42 @@ class SessionView {
     // without the reply fallback's note: the edited prompt gets a fresh one (runPrompt) when it still needs it
     const prefix = EditMessage.notesPrefix(Fallback.stripNote(MessageQueue.unwrap(matchText) ?? matchText), ownText);
     const { sessionId } = this;
-    this.historyOp = Symbol("edit"); // the view is replaced below, so the flag never needs releasing
+    const target = { ordinal, text: matchText, where: "beforeUser" };
+    const span = this.cutSpan(target); // what leaves the view when the session stays open (the SDK)
+    const op = Symbol("edit");
+    this.historyOp = op; // released below when the view stays; a reload replaces the view
     this.setBusy(true);
     this.statusEl.textContent = "Replacing the message…";
     let failure = null;
+    let res = null;
     try {
-      await api.truncateSession(sessionId, { ordinal, text: matchText, where: "beforeUser" }); // main closes it first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes it first
     } catch (e) {
       failure = e;
       await api.closeSession(sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
+    }
+    if (res?.refused) {
+      // the session is open and its history as it was (the SDK): the edit stays, with its text in the box
+      if (this.historyOp === op) this.historyOp = false;
+      this.setBusy(false);
+      this.error(`Could not replace the message: ${res.refused}`);
+      return;
+    }
+    if (res?.inPlace) {
+      if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut, nothing is sent
+      if (span && !this.dead) {
+        // the edited message goes out in the cut view as a plain prompt: no task is continued. Nothing is replayed,
+        // so nothing can arrive between the cut and the prompt (runPrompt is busy before its first await)
+        this.clearEdit();
+        this.cutInPlace(span, res.plan, res.dropped);
+        this.historyOp = false;
+        this.input.value = draft; // what was typed before the edit
+        this.autosize();
+        if (prefix) this.pendingNotes.unshift(prefix); // the replaced message's notes come first, as they did then
+        await this.runPrompt(text, this.userBubble(text), "app");
+        return;
+      }
+      await api.closeSession(sessionId).catch(() => {}); // the view does not match the history: it is reloaded
     }
     // the edited message goes as a plain prompt, also after a failed cut (you have taken over): no task is continued
     const v = await reopenView(this, failure && `Could not replace the message: ${failure.message}`, { holdInbox: true, typed: failure ? text : draft, keepFollowUp: false });

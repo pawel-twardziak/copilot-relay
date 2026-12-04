@@ -1647,14 +1647,119 @@ test("truncate: a close while the history is read makes no cut; a lost read tell
   assert.equal(other.handle.exited, false, "the runtime's end closes it (the exit), not the truncate");
   assert.equal(lease.lostCalls, 0);
 
-  // the cut itself: the event history-cut names, then the handle closes
+  // the cut itself: the event history-cut names; the session stays open (task 4.3)
   s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" });
   let asked;
   other.session.impl["history.truncate"] = async (p) => ((asked = p), { eventsRemoved: 2 });
-  assert.deepEqual(await other.handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" }), { removedUserMessages: 1, reopen: true });
+  assert.deepEqual(await other.handle.truncate({ ordinal: 1, text: "x", where: "beforeUser" }), { removedUserMessages: 1, plan: [] });
   assert.deepEqual(asked, { eventId: "h2" });
-  assert.equal(other.handle.exited, true);
-  assert.ok(s.rt.log.includes(`disconnect ${other.session.sessionId}`));
+  assert.equal(other.handle.exited, false);
+  assert.equal(s.rt.log.includes(`disconnect ${other.session.sessionId}`), false);
+});
+
+// ---- truncate in place (4.3) -----------------------------------------------------------------------------------
+
+const CUT = { ordinal: 1, text: "x", where: "beforeUser" };
+/** Every session answers the stored list STORED (one created here has no journal until its first turn). */
+const storedAll = (s) => (s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" }));
+
+test("after a cut the session goes on: the next prompt is sent on the same SDK session, nothing is closed or resumed", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle } = await created(t, s);
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  const from = s.rt.log.length;
+  handle.prompt([{ type: "text", text: "again" }]).catch(() => {}); // settles when the test's backend stops
+  await until(() => s.rt.log.includes("send again"));
+  assert.deepEqual(s.rt.log.slice(from), ["send again"], "no disconnect, no resume: the same session");
+  assert.equal(s.rt.sessions.length, 1);
+  assert.equal(s.rt.leases[0].released, 0, "the handle keeps its lease");
+});
+
+test("a cut is refused while a sub-agent runs, also after the turn that started it ended; its end, or a root session.idle, lets it through", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session } = await created(t, s);
+  // a background task's sub-agent: its events carry its agentId, and the turn rules ignore them (design 3.3, 3.5)
+  const agent = (type, agentId) => ({ id: `e${++ids}`, type, agentId, data: { toolCallId: `task-${agentId}`, agentName: "explore" } });
+  const WAIT = (e) => e.message === "Wait until Copilot's sub-agents have finished.";
+  session.emit(agent("subagent.started", "A"));
+  session.emit(agent("subagent.started", "B"));
+  assert.equal(handle.busy, false, "not busy: no turn runs");
+  await assert.rejects(handle.truncate(CUT), WAIT);
+  session.emit(agent("subagent.completed", "A"));
+  await assert.rejects(handle.truncate(CUT), WAIT, "B still runs");
+  session.emit(agent("subagent.failed", "B"));
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  // one whose end never came: a root session.idle comes only when nothing runs in the background
+  session.emit(agent("subagent.started", "C"));
+  session.emit({ ...sessionIdle(), agentId: "C" });
+  await assert.rejects(handle.truncate(CUT), WAIT, "a sub-agent's own idle says nothing of the others");
+  session.emit(sessionIdle());
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  assert.equal(session.reads["history.truncate"], 2, "a refused cut sends nothing");
+  assert.equal(handle.exited, false);
+});
+
+test("the sub-agent count skips checkpoint records, and counts a held event the open's replay already showed", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const agent = (type, agentId, extra = {}) => ({ id: `e${++ids}`, type, agentId, data: { toolCallId: `task-${agentId}` }, ...extra });
+  const WAIT = (e) => e.message === "Wait until Copilot's sub-agents have finished.";
+  // a checkpoint record is not news (as for #track): neither a start nor a root idle counts
+  const one = await created(t, s);
+  one.session.emit(agent("subagent.started", "D", { checkpoint: true }));
+  assert.deepEqual(await one.handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  one.session.emit(agent("subagent.started", "E"));
+  one.session.emit({ ...sessionIdle(), checkpoint: true });
+  await assert.rejects(one.handle.truncate(CUT), WAIT, "a checkpoint idle clears nothing");
+
+  // an open: a sub-agent that starts while the history is replayed is held, and shown by the replay too; it still runs
+  const started = agent("subagent.started", "F");
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = async () => [started]), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  s.rt.sessions.at(-1).emit(started);
+  await handle.start();
+  await tick(); // the held events are drained after the replay
+  await assert.rejects(handle.truncate(CUT), WAIT);
+});
+
+test("a cut call that does not answer within the bound closes the session and throws: the history may be cut or not", async (t) => {
+  const s = setup(t, { startTimeoutMs: 100 });
+  storedAll(s);
+  const { handle, session } = await created(t, s);
+  session.impl["history.truncate"] = () => new Promise(() => {});
+  await assert.rejects(handle.truncate(CUT), /did not answer within 0\.1 seconds/);
+  assert.equal(handle.exited, true);
+  assert.ok(s.rt.log.includes(`disconnect ${session.sessionId}`));
+});
+
+test("the rows after a cut: a read that fails or does not answer in time, or a close meanwhile, answers plan null; the cut stands", async (t) => {
+  const s = setup(t, { configReadMs: 100 });
+  storedAll(s);
+  const warned = t.mock.method(console, "warn", () => {});
+  const one = await created(t, s);
+  one.session.impl["plan.readSqlTodos"] = async () => {
+    throw new Error("no rows");
+  };
+  assert.deepEqual(await one.handle.truncate(CUT), { removedUserMessages: 1, plan: null });
+  assert.equal(one.handle.exited, false);
+  assert.ok(warned.mock.calls.some((c) => /plan\.readSqlTodos after a cut: no rows/.test(c.arguments[0])));
+
+  const two = await created(t, s);
+  two.session.impl["plan.readSqlTodos"] = () => new Promise(() => {});
+  assert.deepEqual(await two.handle.truncate(CUT), { removedUserMessages: 1, plan: null });
+  assert.equal(two.handle.exited, false);
+
+  const three = await created(t, s);
+  const read = deferred();
+  three.session.impl["plan.readSqlTodos"] = () => read.promise;
+  const cut = three.handle.truncate(CUT);
+  await until(() => three.session.reads["plan.readSqlTodos"] === 1);
+  await three.handle.close();
+  read.resolve({ rows: [{ id: "t1", title: "Step", status: "pending" }] });
+  assert.deepEqual(await cut, { removedUserMessages: 1, plan: null }, "the history was cut; the handle that ended shows nothing");
+  assert.equal(three.session.reads["history.truncate"], 1);
 });
 
 test("a cancel under way refuses a truncate as a turn does", async (t) => {
