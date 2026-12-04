@@ -543,11 +543,13 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   which main passes as `{ command }` (the command an open of the session would start), else of the default command.
   The ACP backend ignores `command`.
 - A start of a command that failed is held for 60 s (`copilot-runtime.mjs` `failureHoldMs`): a lease of that
-  command meanwhile gets the same failure without a new process. A start the user asked for (Setup's "Save and
-  restart", the context window's restart, a click that reopens a dead view) is not held back: the window's
-  `sessions:open` carries `restart`, main passes `retry` to `openSession`, and the lease (`acquire(command, { retry
-  })`) drops the held failure and starts the command again (task 3.31). Every other start keeps the hold (delegated
-  children, the session list, the quota, an open from the sidebar of a session without a dead view).
+  command meanwhile gets the same failure without a new process. A start the user asked for (a Setup save, the
+  context window's restart, a click that reopens a dead view) is not held back: main passes `retry` to the backend's
+  `openSession`, and the lease (`acquire(command, { retry })`) drops the held failure and starts the command again
+  (task 3.31). A Setup save of an open session restarts it in main (`reopenInPlace`, section 4.5, "Command."); the
+  window's own reopens (a dead view's Setup, a context window's restart, the click) carry `restart` in
+  `sessions:open`. Every other start keeps the hold (delegated children, the session list, the quota, an open from
+  the sidebar of a session without a dead view).
 - **Options of every session:**
 
   ```
@@ -704,7 +706,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   - `sessions:setPrompt` saves both (`saveSetup`), closes the entry (`restartGuards`: refused during a turn, a
     delete, a cut or an open in flight; `historyBusy` while the close runs) and opens the session again at once on
     the command now stored (`reopenInPlace`): `resumeSession` with `inPlace`, the path of the window's
-    `sessions:open` with its guards. So a stored session is resumed on the other runtime, and a session before its
+    `sessions:open` with its guards, and with `retry`: the save is the user's restart (section 4.1, the held failure). So a stored session is resumed on the other runtime, and a session before its
     first turn is deleted by the close and created again there with the same id (section 4.6). Nothing is awaited
     between the close and the open.
   - Of that open's replay main passes only the session's state to the window (`STATE_ONLY`: `session_info_update`,
@@ -810,10 +812,13 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   comes instead of attaching it (`closedWhileOpening`, `stopHandle`). So:
   - the `close()` of a handle whose session another handle, or an open of a known id under way (a resume, a
     recreate), holds on the same runtime (the same client) only gives the lease back: no disconnect, no delete of
-    a turnless session, nothing remembered for a recreate. The SDK session object is left as it is; the client
-    hands the id's events to the newer one. Otherwise the close disconnects as above;
+    a turnless session. A turnless session is still remembered for a recreate: the other holder may be a resume,
+    which fails for a session without a turn, and the next open must create it again (the recreate asks
+    `storedNow` first). The SDK session object is left as it is; the client hands the id's events to the newer one.
+    Otherwise the close disconnects as above;
   - an open of a known id asks Copilot only once a disconnect of that id on its runtime that is still under way has
-    ended (within `closeWaitMs`), so a close just before it cannot cancel its resume;
+    ended, within the open's own bound (the start timeout, not the close's `closeWaitMs`): a resume sent while the
+    detach is on its way would be cancelled or lose its session; a disconnect that does not end fails the open;
   - a create or resume that answers after its bound is disconnected under the same rule.
   The scripted runtime does the same (a detach ends the id for its connection, a resume of it under way is
   cancelled), so the UI check `reopen-while-resuming` (with a prompt after the reopen) fails without the rule.
@@ -1161,8 +1166,9 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   `subagent.selected` there and went without the note (task 3.31). `agent.select` answers the agent with its
   `tools`, and so does `agent.getCurrent()`, as the agent file lists them: `["view", "relay/send_message"]`; `[]`
   for none; no list for a file without `tools:` and for `tools: ["*"]` (all tools) **[run]** (CLI 1.0.119; the live
-  `subagent.selected` says `["*"]` for both). The handle keeps the select's answer and reads `getCurrent()` at start
-  and after every set (a resumed session); main reads the relay tools from that list with the names
+  `subagent.selected` says `["*"]` for both). The handle reads `getCurrent()` at start and after every set (a
+  resumed session) and takes its answer as it is, a missing list too; the select's answer only while that read
+  fails. Main reads the relay tools from that list with the names
   `agentRelayTools` knows (`relay/*`, `relay/<tool>`, `relay-<tool>`, `*`) and reads the history only for an ACP
   handle. `agentSetAt` and its wait stay for ACP.
 - ACP has a sixth option for some models: `contextTier` ("Context Size", values `default (272K)` and
