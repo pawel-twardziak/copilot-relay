@@ -100,6 +100,8 @@ function createChain() {
   let midTurnSent = false; // a queued item was delivered during this chain
   let failedAfterSwitch = false; // a prompt failed after its switch point: the chain ends as failed whichever prompt ends it
   let stopShown = false; // a "Stopped." of this chain was shown: a steering prompt cancelled with the prompt it joined shows none
+  let steered = false; // a steering prompt went out in this chain: the prompts of one run reject with one error, shown once
+  let errorsShown = new Set(); // the error texts shown for prompts of this chain (only read once steered)
 
   const none = { ended: false, stopped: false, failed: false, dropped: [] };
   /** The record's prompt is over; the chain ends with the last one (tools still in flight then are returned when
@@ -130,7 +132,10 @@ function createChain() {
         stopping = false;
         failedAfterSwitch = false;
         stopShown = false;
+        steered = false;
+        errorsShown = new Set();
       }
+      if (steer && !midTurn) steered = true;
       const record = { midTurn, steer: steer && !midTurn, delivery, interrupted: false, interrupts: [] };
       if (midTurn) {
         record.interrupts = records.filter((r) => !r.interrupted);
@@ -144,8 +149,13 @@ function createChain() {
     /** A tool update of the chain; true at a boundary (a tool finished and none is in flight). Ignored outside a chain. */
     toolUpdate: (u) => records.length > 0 && tracker.update(u),
     inFlight: () => tracker.size(),
-    /** Nothing more goes out mid-turn: a switch is pending (the turn's tools are not known to be settled) or you stopped. */
-    midTurnBlocked: () => pendingSwitch !== null || stopping,
+    /** Nothing more of the app's queue goes out mid-turn: a switch is pending (the turn's tools are not known to be
+     *  settled), you stopped, or a message of yours is in Copilot's own queue or joined the turn (steering): the
+     *  interrupt of a mid-turn send would cut it, or run it out of its place (design 4.2, task 4.7). */
+    midTurnBlocked: () => pendingSwitch !== null || stopping || records.some((r) => r.steer),
+    /** No message of yours goes to Copilot's own queue now (canSteer's `blocked`): a mid-turn send of the app's queue
+     *  waits for its switch point, or you stopped. */
+    steerBlocked: () => pendingSwitch !== null || stopping,
     /** An agent chunk: the switch point when it is the abort marker of a pending mid-turn send (it is not shown).
      *  Returns { record, dropped } (the mid-turn record, the tools it killed) or null. */
     marker(text) {
@@ -156,21 +166,24 @@ function createChain() {
     },
     /** The record's prompt answered `stop`. showStopped: a "cancelled" that was a Stop of yours, not an interruption,
      *  once per chain (a steering prompt settles with the prompt it joined: one Stop, one line). steerStopped: a
-     *  steering prompt of yours ended with your Stop (its bubble says so). */
+     *  steering prompt of yours ended with a Stop, not an interruption (its bubble says so). */
     returned(record, stop) {
       const showStopped = stop === "cancelled" && !record.interrupted && !stopShown;
       if (showStopped) stopShown = true;
-      return { showStopped, steerStopped: record.steer && stop === "cancelled", ...finish(record) };
+      return { showStopped, steerStopped: record.steer && !record.interrupted && stop === "cancelled", ...finish(record) };
     },
     /** The record's prompt failed. Before its switch point it never took over: the prompts it was to interrupt are
      *  still running, and a Stop of them is reported again. beforeSwitch: it failed before its switch point. A steering
      *  prompt that fails while another prompt of the chain is pending leaves that one running: the chain is not failed
-     *  by it (its error is shown); as the last one it is. */
-    failed(record) {
+     *  by it (its error is shown); as the last one it is. showError: whether to show `text`, the prompt's error. In a
+     *  chain with a steering prompt the prompts of one run reject with the turn's error: it is shown once. */
+    failed(record, text = "") {
       const beforeSwitch = pendingSwitch === record;
       if (beforeSwitch) for (const r of record.interrupts) r.interrupted = false;
       else if (!record.steer || (records.length === 1 && records[0] === record)) failedAfterSwitch = true;
-      return { ...finish(record), beforeSwitch };
+      const showError = !(steered && text && errorsShown.has(text));
+      if (text) errorsShown.add(text);
+      return { ...finish(record), beforeSwitch, showError };
     },
     /** You stopped the turn (no effect outside a chain). */
     stop() {
@@ -243,13 +256,15 @@ const pauseOnStop = ({ enabled, queued }) => !!(enabled && queued > 0);
 // Copilot at once", docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md section 4.2): the note on its bubble
 const STEER_NOTE = "sent during the turn";
 const STEER_STOPPED = "sent during the turn · stopped with the turn";
+// Copilot never took it: it was still waiting in Copilot's queue when the turn was stopped (no turn of the history)
+const STEER_UNREAD = "sent during the turn · still waiting when the turn was stopped";
 
 /**
  * Whether a message you type now goes to Copilot's own queue at once instead of the app's queue (or the hold of your
  * messages while busy): the option is on (`enabled`: also on the SDK path only), a prompt of this view runs, and it is
  * plain text of yours (`command`: a slash command, /agent or /rename, waits as before). Not during an edit or a
  * fork/delete, nor while a mid-turn send of the app's queue waits for its switch point or after your Stop
- * (`blocked`: chain.midTurnBlocked()), nor in a dead or deleting view.
+ * (`blocked`: chain.steerBlocked()), nor in a dead or deleting view.
  */
 const canSteer = (s) => !!(s.enabled && s.prompting && !s.blocked && !s.command && !s.edit && !s.historyOp && !s.deleting && !s.dead);
 
@@ -274,6 +289,6 @@ function takeBack(queue, draft) {
   return { text: draft.trim() ? `${taken}\n${draft}` : taken, caret: taken.length, rest: queue.filter((item) => item.kind !== "app") };
 }
 
-const MessageQueue = { MARKER, END, END_MORE, OLD_ENDS, CONTINUE_PROMPT, CONTINUE_LABEL, ABORT_TEXT, STEER_NOTE, STEER_STOPPED, wrap, unwrap, isContinuePrompt, isAbortChunk, createToolTracker, createChain, createFollowUp, canDeliverMidTurn, canDeliverIdle, pauseOnStop, canSteer, statusText, takeBack };
+const MessageQueue = { MARKER, END, END_MORE, OLD_ENDS, CONTINUE_PROMPT, CONTINUE_LABEL, ABORT_TEXT, STEER_NOTE, STEER_STOPPED, STEER_UNREAD, wrap, unwrap, isContinuePrompt, isAbortChunk, createToolTracker, createChain, createFollowUp, canDeliverMidTurn, canDeliverIdle, pauseOnStop, canSteer, statusText, takeBack };
 globalThis.MessageQueue = MessageQueue;
 if (typeof module !== "undefined") module.exports = MessageQueue;

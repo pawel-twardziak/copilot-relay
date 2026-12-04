@@ -4,7 +4,11 @@
 // ends the running turn. Where a test needs the runtime to answer otherwise (interrupted: false, a failure, no answer),
 // the session's rpc is wrapped; the wrapping is named in the test. The helpers are in sdk-backend-helper.mjs.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { test } from "node:test";
+import { cutIndex } from "../backend/history-cut.mjs";
 import { unreadText } from "../backend/sdk-backend.mjs";
 import { CANCELLED_TEXT } from "../backend/sdk-events.mjs";
 import { created, scenarioFile, settledState, setup as setupWith, sleep, spyRpc, textOf, until } from "./sdk-backend-helper.mjs";
@@ -189,13 +193,16 @@ test("close while the interrupt never answers: both prompts reject, the wait end
 //   "tool-long"       the same with a long pause in the tool (a Stop comes while the message waits in the lane)
 //   "tool-then-wait"  "tool", then a long pause before the turn's end (a Stop comes after the lane was taken)
 //   "steer…"          " Noted: <text>." with no end of its own: played inside the turn that takes it
+//   "ok"              as "tool-long" (the history of the review's finding: "start the job", "ok", "ok then run the tests")
+// Where a test runs a Stop while a steering message waits, it asserts the double's guess that queue.clear() takes it
+// out of Copilot's queue (the types say "all pending queued items"; never run: backlog A1).
 const STEER_SCENARIO = scenarioFile(`{
   prompts: (text, n) => {
     const chunk = (t, id = "a" + n) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: id, content: { type: "text", text: t } } });
     const call = { u: { sessionUpdate: "tool_call", toolCallId: "t" + n, title: "ls", kind: "execute", status: "pending" } };
     const done = { u: { sessionUpdate: "tool_call_update", toolCallId: "t" + n, status: "completed" } };
     if (text === "tool") return [call, { wait: 600 }, done, chunk("Tool done."), { end: "end_turn" }];
-    if (text === "tool-long") return [call, { wait: 10000 }, done, chunk("Tool done."), { end: "end_turn" }];
+    if (text === "tool-long" || text === "ok") return [call, { wait: 10000 }, done, chunk("Tool done."), { end: "end_turn" }];
     if (text === "tool-then-wait") return [call, { wait: 600 }, done, chunk("Tool done."), { wait: 10000 }, chunk(" More."), { end: "end_turn" }];
     if (text === "short") return [chunk("Short"), { wait: 300 }, chunk(" done."), { end: "end_turn" }];
     if (text.startsWith("steer")) return [chunk(" Noted: " + text + ".", "s" + n)];
@@ -240,17 +247,19 @@ test("steer: in a text-only turn Copilot runs it right after the turn, as a turn
   assert.equal(rec.updates().some((u) => u.content?.text === CANCELLED_TEXT), false);
 });
 
-test("steer + Stop while the message waits for the next model call: both cancelled, the clear takes it, the window is told Copilot did not read it", async (t) => {
+test("steer + Stop while the message waits for the next model call: both cancelled, the clear takes it (the double's guess), the window is told it is unread", async (t) => {
   const s = await setupWith(t, { scenario: STEER_SCENARIO });
   const { sent, calls } = spy(s);
   const { handle, rec } = await created(t, s);
-  const first = handle.prompt(text("tool-long"));
+  const unread = [];
+  const first = handle.prompt(text("tool-long"), { onUnread: () => unread.push("first") });
   await toolStarted(rec);
-  const second = handle.prompt(text("steer never"), { steer: true });
+  const second = handle.prompt(text("steer never"), { steer: true, onUnread: () => unread.push("second") });
   await until(() => sent.length === 2, 5000, "the steering send");
   await sleep(50); // its send() has answered: it waits in Copilot's steering lane
   await handle.cancel();
   assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
+  assert.deepEqual(unread, ["second"], "told before the prompt resolved; the running one was read");
   assert.ok(calls.some(([at]) => at === "queue.clear"));
   await until(() => rec.of("notice").length > 0, 5000, "the notice");
   assert.deepEqual(rec.of("notice").map((n) => n.text), [unreadText("steer never")]);
@@ -262,13 +271,89 @@ test("steer + Stop after the turn took the message: both cancelled, no unread no
   const s = await setupWith(t, { scenario: STEER_SCENARIO });
   spy(s);
   const { handle, rec } = await created(t, s);
-  const first = handle.prompt(text("tool-then-wait"));
+  const unread = [];
+  const first = handle.prompt(text("tool-then-wait"), { onUnread: () => unread.push("first") });
   await toolStarted(rec);
-  const second = handle.prompt(text("steer read"), { steer: true });
+  const second = handle.prompt(text("steer read"), { steer: true, onUnread: () => unread.push("second") });
   await rec.wait((k, u) => k === "update" && u.content?.text === " Noted: steer read.", 5000, "the steered answer");
   await handle.cancel();
   assert.deepEqual(await Promise.all([first, second]), ["cancelled", "cancelled"]);
   await sleep(50);
+  assert.deepEqual(unread, []);
   assert.deepEqual(rec.of("notice"), []);
   assert.ok(userChunk(rec.updates(), "steer read") >= 0);
+});
+
+const MQ = createRequire(import.meta.url)("../renderer/message-queue.js");
+
+test("steer with the app's queue on too (review 4.7, finding 1): while a steering message is pending the window delivers nothing of its queue mid-turn; the relay item goes after the turn and nothing is cut", async (t) => {
+  const s = await setupWith(t, { scenario: STEER_SCENARIO });
+  const { sent, interrupts } = spy(s);
+  const { handle, rec } = await created(t, s);
+  // the window's rules (app.js toolBoundary), both options on: its chain of prompts, a relay item R at the queue's head
+  const chain = MQ.createChain();
+  const recA = chain.start();
+  const first = handle.prompt(text("tool"));
+  await toolStarted(rec);
+  const recS = chain.start({ steer: true });
+  const second = handle.prompt(text("steer me"), { steer: true });
+  await until(() => sent.length === 2, 5000, "the steering send");
+  await sleep(50); // it waits in Copilot's steering lane
+  // a tool boundary of the chain: the tool ends (the window sees its tool_call, then its end)
+  const call = rec.updates().find((u) => u.sessionUpdate === "tool_call");
+  chain.toolUpdate(call);
+  const boundary = chain.toolUpdate({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" });
+  assert.equal(boundary, true);
+  const s0 = { enabled: true, paused: false, prompting: chain.active(), edit: null, historyOp: null, holdInbox: false, deleting: false, dead: false, asking: false };
+  const deliver = !chain.midTurnBlocked() && MQ.canDeliverMidTurn({ ...s0, inFlight: chain.inFlight(), head: { kind: "relay", command: false } });
+  let early = null;
+  if (deliver) {
+    chain.start({ midTurn: true });
+    early = handle.prompt(text("relay R"));
+    early.catch(() => {});
+  }
+  assert.equal(deliver, false, "nothing of the app's queue goes out mid-turn while a steering message is pending");
+  // the turn ends by itself, with the steering message in it; then the window sends R as a prompt of its own
+  const ends = await Promise.all([first, second]);
+  assert.deepEqual(ends, ["end_turn", "end_turn"]);
+  assert.equal(chain.returned(recA, ends[0]).ended, false);
+  const last = chain.returned(recS, ends[1]);
+  assert.deepEqual([last.ended, last.showStopped, last.steerStopped], [true, false, false]);
+  assert.equal(chain.midTurnBlocked(), false, "the chain is over");
+  assert.equal(await handle.prompt(text("relay R")), "end_turn");
+  assert.deepEqual(interrupts(), [], "no interruptMainTurn");
+  assert.equal(textOf(rec.updates()), "Tool done. Noted: steer me.Answer to relay R.");
+  assert.equal(rec.updates().some((u) => u.content?.text === CANCELLED_TEXT), false);
+});
+
+test("an unread steering message is no turn of the history (review 4.7, finding 2): the window drops it from its count and every bubble's cut names its own message", async (t) => {
+  const s = await setupWith(t, { scenario: STEER_SCENARIO });
+  const { sent } = spy(s);
+  const { handle, rec } = await created(t, s);
+  const bubbles = []; // the window's user bubbles, in order: { text, unread }
+  const prompt = (x, how = {}) => {
+    const b = { text: x, unread: false };
+    bubbles.push(b);
+    return handle.prompt(text(x), { ...how, onUnread: () => (b.unread = true) });
+  };
+  assert.equal(await prompt("start the job"), "end_turn");
+  const a = prompt("ok");
+  await toolStarted(rec);
+  const steered = prompt("ok", { steer: true });
+  await until(() => sent.length === 3, 5000, "the steering send");
+  await sleep(50);
+  await handle.cancel();
+  assert.deepEqual(await Promise.all([a, steered]), ["cancelled", "cancelled"]);
+  assert.equal(await prompt("ok then run the tests"), "end_turn");
+  assert.deepEqual(bubbles.map((b) => b.unread), [false, false, true, false]);
+  // the stored history (the double's guess: the clear took the steering message out)
+  const events = readFileSync(path.join(s.home, "session-state", handle.sessionId, "events.jsonl"), "utf8").split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+  const users = events.filter((e) => e.type === "user.message").map((e) => e.data.content);
+  assert.deepEqual(users, ["start the job", "ok", "ok then run the tests"]);
+  const at = (target) => events[cutIndex(events, { ...target, where: "beforeUser" })]?.data?.content;
+  // the window's numbering after the drop (app.js markTurn/dropTurn): each bubble's cut is its own message
+  const numbered = bubbles.filter((b) => !b.unread).map((b, i) => ({ ordinal: i + 1, text: b.text }));
+  for (const b of numbered) assert.equal(at(b), b.text, `ordinal ${b.ordinal}`);
+  // why: kept in the count, the unread "ok" would be ordinal 3, and its Delete would cut the next message
+  assert.equal(at({ ordinal: 3, text: "ok" }), "ok then run the tests");
 });

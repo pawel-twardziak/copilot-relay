@@ -1085,10 +1085,15 @@ class SessionView {
     return c.contains("group") && el._anchored !== false;
   }
 
-  /** Un-number a turn that Copilot did not record (a CLI command such as /context): strip its actions. */
+  /** Un-number a turn that Copilot did not record (a CLI command such as /context, a message Copilot never took): strip
+   *  its actions. One before the latest turn (a message you sent during a turn, task 4.7) also moves the later
+   *  bubbles' ordinals down by one, so that they keep naming their own messages of the history. */
   dropTurn(userEl) {
-    if (userEl._turn !== this.turn) return;
-    for (const el of [userEl, this.turnReplyEl]) {
+    const n = userEl._turn;
+    if (!n || userEl._kind !== "user") return;
+    const latest = n === this.turn;
+    const reply = latest ? this.turnReplyEl : [...this.log.children].find((el) => el._turn === n && el._kind === "reply");
+    for (const el of [userEl, reply]) {
       if (!el) continue;
       for (const bar of el.querySelectorAll(".acts")) {
         if (bar.tagName === "DIV") {
@@ -1100,7 +1105,9 @@ class SessionView {
       delete el._turn;
       delete el._kind;
     }
+    if (!latest) for (const el of this.log.children) if (el._turn > n) el._turn--;
     this.turn--;
+    if (!latest) return;
     this.turnReplied = true;
     this.turnReplyEl = null;
   }
@@ -3106,7 +3113,7 @@ class SessionView {
       const command = SlashCommands.isCommandPrompt(text);
       // the steering setting: plain text of yours goes to Copilot's own queue at once, past the app's queue and the
       // hold of your messages; a command still waits as below
-      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.midTurnBlocked(), command: Boolean(cmd || rename || command) };
+      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.steerBlocked(), command: Boolean(cmd || rename || command) };
       if (MessageQueue.canSteer({ ...steer, edit: this.edit, historyOp: this.historyOp, deleting: this.deleting, dead: this.dead })) {
         this.takeInput();
         this.runPrompt(text, this.userBubble(text), "app", null, { steer: true });
@@ -3321,23 +3328,29 @@ class SessionView {
     let end = null;
     let failed = false; // the chain ended with this prompt's error
     try {
-      const stop = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined, steer ? { steer: true } : undefined);
+      const outcome = await api.prompt(this.sessionId, sent, source, fb.meta ?? undefined, steer ? { steer: true } : undefined);
+      // "unread": a "cancelled" whose message Copilot never took (the Stop took it out of Copilot's queue, or it never
+      // went out): no turn of the history, so its bubble leaves the turn count (design 4.2)
+      const unread = outcome === "unread";
+      const stop = unread ? "cancelled" : outcome;
       delivery?.returned(); // (a mid-turn one whose marker never came is acknowledged here)
       this.flush();
       // a prompt interrupted by a queued one answers "cancelled": that is not a Stop of yours
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
-      // whether Copilot had read it then is told by a line of the backend (a notice) when it had not
-      if (end.steerStopped) this.steerNote(bubble, MessageQueue.STEER_STOPPED);
+      if (unread) this.dropTurn(bubble);
+      if (end.steerStopped) this.steerNote(bubble, unread ? MessageQueue.STEER_UNREAD : MessageQueue.STEER_STOPPED);
     } catch (e) {
       delivery?.failed(); // (nothing once acknowledged at the switch point)
+      let show = true;
       if (!end) {
-        end = this.chain.failed(record); // before its switch point: the prompts it was to interrupt run on
+        end = this.chain.failed(record, e.message); // before its switch point: the prompts it was to interrupt run on
         failed = true;
         if (end.beforeSwitch) undoInterrupt?.(); // the task was not interrupted
+        show = end.showError; // a steering prompt and the prompt it joined reject with the turn's one error
       }
-      this.error(e.message);
+      if (show) this.error(e.message);
     } finally {
       if (end?.ended) await this.chainEnded(before, bubble, end.dropped, end.stopped, failed || end.failed);
     }

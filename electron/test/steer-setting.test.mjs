@@ -64,11 +64,13 @@ test("the window: a message typed while its prompt runs is asked of canSteer fir
   const busy = send.slice(send.indexOf("if (this.busy) {"));
   const check = busy.indexOf("MessageQueue.canSteer(");
   assert.ok(check > 0 && check < busy.indexOf("const holdIt = this.holdsTyped();"), "before the queue and the hold");
-  assert.match(busy, /const steer = \{ enabled: steerMidTurn, prompting: this\.prompting, blocked: this\.chain\.midTurnBlocked\(\), command: Boolean\(cmd \|\| rename \|\| command\) \};/);
+  assert.match(busy, /const steer = \{ enabled: steerMidTurn, prompting: this\.prompting, blocked: this\.chain\.steerBlocked\(\), command: Boolean\(cmd \|\| rename \|\| command\) \};/);
   assert.match(
     busy,
     /\n\s+if \(MessageQueue\.canSteer\(\{ \.\.\.steer, edit: this\.edit, historyOp: this\.historyOp, deleting: this\.deleting, dead: this\.dead \}\)\) \{\n\s+this\.takeInput\(\);\n\s+this\.runPrompt\(text, this\.userBubble\(text\), "app", null, \{ steer: true \}\);\n\s+return;\n\s+\}/,
   );
+  // a command, or a message after your Stop, with the option on: Send is enabled, so the status line says why nothing went
+  assert.match(busy, /\n\s+else if \(steerMidTurn && this\.prompting\) this\.statusEl\.textContent = "Wait until Copilot finishes this turn\.";\n/);
   // the queue and the hold are unchanged behind it
   assert.match(busy, /if \(holdIt\) this\.holdTyped\(text, command\);\n\s+else this\.enqueue\(\{ kind: "app", text, prompt: text, command \}\);/);
   // Send is enabled for it only while a prompt of the view runs
@@ -82,7 +84,7 @@ test("runPrompt: only a steering prompt asks main to steer; it keeps the turn's 
   assert.match(run, /this\.fallbackPrompt\(\{ source, item, midTurn: midTurn \|\| steer, answer, isCmd, isContinue \}\)/);
   assert.match(run, /this\.chain\.start\(\{ midTurn, delivery, steer \}\)/);
   assert.match(run, /if \(steer\) this\.steerNote\(bubble, MessageQueue\.STEER_NOTE\);/);
-  assert.match(run, /if \(end\.steerStopped\) this\.steerNote\(bubble, MessageQueue\.STEER_STOPPED\);/);
+  assert.match(run, /if \(end\.steerStopped\) this\.steerNote\(bubble, unread \? MessageQueue\.STEER_UNREAD : MessageQueue\.STEER_STOPPED\);/);
   // the IPC carries the options to main
   assert.match(preload, /prompt: \(sessionId, text, source = "relay", meta, options\) => call\("sessions:prompt", sessionId, text, source, meta, options\),/);
 });
@@ -91,8 +93,32 @@ test("main hands { steer } to the handle only for text the owner typed, never fo
   const prompt = body(main, 'handle("sessions:prompt"');
   assert.match(prompt, /^handle\("sessions:prompt", async \(sessionId, text, source = "relay", meta = null, options = null\) => \{/);
   assert.match(prompt, /const steer = options\?\.steer === true && source === "app" && !cmd && session\.capabilities\.steering === true;/);
-  assert.match(prompt, /await session\.prompt\(blocks, \{ steer \}\);/);
   // the rest of a prompt is shared: the keeper waits first, the turn counts as one of the app's
   assert.ok(prompt.indexOf("await keeper.whenIdle(sessionId)") < prompt.indexOf("const steer ="));
   assert.ok(prompt.indexOf("const steer =") < prompt.indexOf("if (beginPrompt(entry))"));
+});
+
+test("unread (review 4.7, finding 2): main answers \"unread\" for a message Copilot never took; the window counts it as cancelled and takes the bubble out of the turn count", () => {
+  const prompt = body(main, 'handle("sessions:prompt"');
+  assert.match(prompt, /await session\.prompt\(blocks, \{ steer, onUnread \}\);/);
+  assert.match(prompt, /const onUnread = \(\) => \{\n\s+unread = true;\n\s+\};/);
+  assert.match(prompt, /return unread \? "unread" : stop;/);
+  assert.ok(prompt.indexOf("entry.chain.stopped(stop, chainN)") < prompt.indexOf('return unread ? "unread" : stop;'), "the relay chain hears the handle's stop");
+  const run = method("async runPrompt(");
+  assert.match(run, /const unread = outcome === "unread";\n\s+const stop = unread \? "cancelled" : outcome;/);
+  assert.match(run, /if \(unread\) this\.dropTurn\(bubble\);/);
+  assert.ok(run.indexOf("this.chain.returned(record, stop)") < run.indexOf("if (unread) this.dropTurn(bubble);"));
+  // dropTurn: also a turn before the latest one; the later bubbles' ordinals move down by one
+  const drop = method("dropTurn(userEl) {");
+  assert.match(drop, /const n = userEl\._turn;\n\s+if \(!n \|\| userEl\._kind !== "user"\) return;/);
+  assert.match(drop, /const reply = latest \? this\.turnReplyEl : \[\.\.\.this\.log\.children\]\.find\(\(el\) => el\._turn === n && el\._kind === "reply"\);/);
+  assert.match(drop, /if \(!latest\) for \(const el of this\.log\.children\) if \(el\._turn > n\) el\._turn--;\n\s+this\.turn--;/);
+});
+
+test("one error for one run (review 4.7, finding 3): runPrompt shows a prompt's error only when the chain says so", () => {
+  const run = method("async runPrompt(");
+  assert.match(run, /end = this\.chain\.failed\(record, e\.message\);/);
+  assert.match(run, /show = end\.showError;/);
+  assert.match(run, /if \(show\) this\.error\(e\.message\);/);
+  assert.doesNotMatch(run, /\n\s+this\.error\(e\.message\);/);
 });

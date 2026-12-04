@@ -40,11 +40,13 @@ export const IN_USE_TEXT = "This session is also open in another Copilot. Change
 const CLOSED_TEXT = "The session was closed.";
 
 /** The line for a message sent to Copilot's own queue during a turn (steering, design 4.2) that ended "cancelled"
- *  before Copilot took it: the Stop cleared it from the queue (or cut its send off), so Copilot never read it. */
+ *  before Copilot took it: the Stop's queue.clear() settled it while it waited (or cut its send off). Hedged: that the
+ *  clear takes a steering message out of Copilot's queue is the types' word ("all pending queued items"), not a run
+ *  (backlog 2026-12-04-sdk-native-queue-deferred.md, A1). */
 export function unreadText(prompt) {
   const flat = String(prompt ?? "").replace(/\s+/g, " ").trim();
   const shown = flat.length > 80 ? `${flat.slice(0, 79).trimEnd()}…` : flat;
-  return `Copilot did not read your message "${shown}": the Stop took it out of its queue.`;
+  return `Copilot may not have read your message "${shown}": it was still waiting when the turn was stopped.`;
 }
 
 /** At most `ms`, then go on: the timer does not keep the process alive. Resolves whether `promise` settled in time. */
@@ -637,9 +639,12 @@ class SdkSession extends EventEmitter {
 
   /** A turn: "end_turn", "cancelled", or it throws; settles exactly once (sdk-turns.mjs). `steer`: the owner's Settings
    *  option (design 4.2, task 4.7) for a message typed during a turn: sent while a prompt of the backend runs, it goes
-   *  to Copilot's own queue with mode "immediate" and interrupts nothing. */
+   *  to Copilot's own queue with mode "immediate" and interrupts nothing. `onUnread`: called, before the promise
+   *  resolves, when the prompt settles "cancelled" and Copilot never took its message (sdk-turns token `ran`): no turn
+   *  of the history (main tells the window, which takes the bubble out of the turn count). */
   prompt(blocks, how = null) {
     const steer = how?.steer === true;
+    const onUnread = typeof how?.onUnread === "function" ? how.onUnread : null;
     let options;
     try {
       options = sendOptions(blocks);
@@ -648,12 +653,13 @@ class SdkSession extends EventEmitter {
     }
     const token = this.#turns.queued(this.#shared.newId());
     if (this.#gone) return token.result; // settled already: the session is closed
-    if (steer) {
-      // a Stop that took it out of Copilot's queue before Copilot read it is told: the window shows it went unread
-      token.result.then((stop) => {
-        if (stop === "cancelled" && !token.ran) this.#emit("notice", { text: unreadText(options.prompt) });
-      }, () => {});
-    }
+    // registered before the caller's await on the same promise: onUnread runs first
+    token.result.then((stop) => {
+      if (stop !== "cancelled" || token.ran) return;
+      onUnread?.();
+      // a steering message the Stop's clear settled while it waited: Copilot may not have read it (unreadText)
+      if (steer) this.#emit("notice", { text: unreadText(options.prompt) });
+    }, () => {});
     this.#chain = this.#chain.then(() => this.#link(token, options, steer)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
     return token.result;
   }

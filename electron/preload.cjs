@@ -22,7 +22,8 @@ contextBridge.exposeInMainWorld("api", {
   openSession: (sessionId, cwd, replayId) => call("sessions:open", sessionId, cwd, replayId),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
   // meta: { seq, first, origin } for a prompt of a reply-fallback chain (see fallbackNote), else omitted
-  // options: { steer: true } for a message typed during a turn, to Copilot's own queue (Settings option, task 4.7)
+  // options: { steer: true } for a message typed during a turn, to Copilot's own queue (Settings option, task 4.7).
+  // Answers "end_turn", "cancelled", another stop reason, or "unread" (cancelled before Copilot took the message)
   prompt: (sessionId, text, source = "relay", meta, options) => call("sessions:prompt", sessionId, text, source, meta, options),
   relayRename: (sessionId, name) => call("relay:rename", sessionId, name),
   // the Copilot session's title (Copilot's /rename), not the relay name

@@ -965,6 +965,8 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // meta: { seq, first, origin } when the prompt belongs to a chain of the reply fallback (see chainPrompt)
   // options: { steer: true } for a message the owner typed during a turn of the window with the Settings option
   // "send messages during a turn to Copilot at once" on (design 4.2, task 4.7); the window decides when to ask
+  // Answers the handle's "end_turn" or "cancelled", or "unread": cancelled, and Copilot never took the message (a Stop
+  // took it out of Copilot's queue, or it never went out): the window takes its bubble out of the turn count
   // Images are only ever attached for "app": the broker can't prove who is behind a relay message, and reading
   // local files must never be triggered from outside this window.
   await keeper.whenIdle(sessionId); // a running ping or compaction finishes first (Goal 10 of the cache keeper)
@@ -993,9 +995,13 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks, { steer });
+    let unread = false;
+    const onUnread = () => {
+      unread = true;
+    };
+    const stop = cmd ? await session.command(cmd.name, cmd.input) : await session.prompt(blocks, { steer, onUnread });
     if (chainN) entry.chain.stopped(stop, chainN);
-    return stop;
+    return unread ? "unread" : stop;
   } catch (e) {
     if (chainN) entry.chain.stopped("failed", chainN);
     throw e;
