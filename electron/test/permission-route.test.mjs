@@ -1,7 +1,8 @@
-// Tests for permission-route.mjs: main's handling of a permission request before the window sees it.
+// Tests for permission-route.mjs: main's handling of a permission request, and of a question of the agent, before the
+// window sees it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { routePermission } from "../permission-route.mjs";
+import { KEEPER_QUESTION_ANSWER, routePermission, routeQuestion } from "../permission-route.mjs";
 
 const OPTIONS = [
   { optionId: "allow_once", kind: "allow_once" },
@@ -27,4 +28,14 @@ test("an ACP card keeps the title rule", () => {
   assert.deepEqual(routePermission({ relayOn: true, card: acp, title: "relay-probe_echo" }), { action: "show" });
   assert.deepEqual(routePermission({ relayOn: false, card: acp, title: "relay-send_message" }), { action: "show" });
   assert.deepEqual(routePermission({ relayOn: true, card: acp, title: "rm x" }), { action: "show" });
+});
+
+test("a question of the agent: refused in a keeper turn with the fixed words, shown otherwise (design 5.1)", () => {
+  const refused = routeQuestion({ keeping: true });
+  assert.equal(refused.action, "refuse");
+  assert.deepEqual(refused.answer, { answer: KEEPER_QUESTION_ANSWER.answer, wasFreeform: true });
+  assert.match(refused.answer.answer, /keep-alive turn and the user is away/);
+  assert.notEqual(refused.answer, KEEPER_QUESTION_ANSWER, "a copy");
+  assert.deepEqual(routeQuestion({ keeping: false }), { action: "show" });
+  assert.deepEqual(routeQuestion(), { action: "show" });
 });

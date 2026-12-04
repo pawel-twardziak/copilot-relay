@@ -418,7 +418,6 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-sdk-probe-selftest-")
 const runtimeScript = path.join(tmp, "fake-runtime.mjs");
 const runtimeLines = [
   'import net from "node:net";',
-  'if (process.argv.includes("--acp")) process.exit(3);',
   'const server = net.createServer((c) => c.on("error", () => {}));',
   'server.listen(0, "127.0.0.1", () => console.log("CLI server listening on port " + server.address().port));',
 ];

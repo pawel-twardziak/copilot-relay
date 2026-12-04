@@ -286,15 +286,57 @@ test("setContextTier switches live on the model with the known effort; the windo
   assert.deepEqual(rec.of("notice"), []);
 });
 
-test("setContextTier: a reopen while the model is not known; a refusal with Copilot's reason, or when the model keeps another tier", async (t) => {
+test("setContextTier before the first turn (no model yet): the session's options take the tier live, no reopen; the first turn starts on it", async (t) => {
+  let stored = null;
+  const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }) });
+  const { handle, rec } = await created(t, s, { tierOf: () => stored });
+  assert.equal(cur(handle.configOptions).model, "", "the model is not known yet");
+  assert.equal(handle.capabilities.liveContextTier, true, "live also without a model (task 4.2)");
+  assert.equal(handle.liveTier, "default");
+  const n = configUpdates(rec).length;
+  const id = handle.sessionId;
+  stored = "long_context"; // main stores the tier before it calls the handle (switchTier)
+  const res = await handle.setContextTier("long_context");
+  assert.deepEqual(res, { configOptions: handle.configOptions });
+  assert.equal(handle.sessionId, id, "the same session: nothing was closed or created again");
+  const asked = s.calls.findIndex(([p]) => p === "options.update");
+  assert.deepEqual(s.calls[asked], ["options.update", { inference: { contextTier: "long_context" } }]);
+  assert.deepEqual(switches(s.calls), [], "no switchTo: it needs a model");
+  assert.ok(s.calls.slice(asked + 1).some(([p]) => p === "model.getCurrent"), "getCurrent() is read after it: no event tells the tier");
+  assert.equal(handle.liveTier, "long_context");
+  await sleep(100);
+  assert.equal(configUpdates(rec).length, n + 1, "the options are the same, the live tier is not: main rebuilds the Context select");
+  assert.deepEqual(s.stored(id).starts.map((st) => [st.kind, st.options.inference?.contextTier]), [["create", "default"], ["update", "long_context"]]);
+  // and back, still before the first turn
+  stored = "default";
+  assert.deepEqual(await handle.setContextTier("default"), { configOptions: handle.configOptions });
+  assert.equal(handle.liveTier, "default");
+  stored = "long_context";
+  assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
+  // the first turn starts on it: its startup model change carries the tier (the double's; not measured, it needs a
+  // turn: backlog 2026-12-04-sdk-context-live-deferred.md A1)
+  assert.equal(await handle.prompt(text("hi")), "end_turn");
+  const startup = s.w.raw.find((e) => e.type === "session.model_change" && e.data.source === "startup");
+  assert.deepEqual(startup?.data, { previousModel: null, newModel: "m-a", source: "startup", contextTier: "long_context" });
+  assert.equal(handle.liveTier, "long_context");
+  await until(() => cur(handle.configOptions).model === "m-a", 5000, "the model named");
+  assert.deepEqual(rec.of("tier"), [], "the app's own change is not Copilot's");
+  assert.deepEqual(rec.of("notice"), []);
+  // with the model known, a switchTo on it
+  stored = "default";
+  assert.deepEqual(await handle.setContextTier("default"), { configOptions: handle.configOptions });
+  assert.deepEqual(switches(s.calls), [{ modelId: "m-a", contextTier: "default", requireAvailable: true }]);
+  assert.equal(handle.liveTier, "default");
+});
+
+test("setContextTier: an unknown tier is refused; once the model is known a refusal with Copilot's reason, or when the model keeps another tier", async (t) => {
   let answer = null;
   const s = await setup(t, { scenario: scenario({ model: "", more: `startupModel: "m-a",` }), impl: { "model.switchTo": (p, original) => (answer ? answer(p) : original(p)) } });
   const { handle } = await created(t, s);
-  assert.equal(handle.capabilities.liveContextTier, false);
-  assert.deepEqual(await handle.setContextTier("long_context"), { reopen: true });
   assert.deepEqual(await handle.setContextTier("huge"), { refused: "Unknown context window: huge" });
+  assert.deepEqual(s.calls.filter(([p]) => p === "options.update" || p === "model.switchTo"), [], "nothing was sent");
   assert.equal(await handle.prompt(text("hi")), "end_turn");
-  await until(() => handle.capabilities.liveContextTier, 5000, "the model named");
+  await until(() => cur(handle.configOptions).model === "m-a", 5000, "the model named");
 
   answer = (p) => ({ status: "confirmation_required", modelId: p.modelId, confirmation: { targetLimit: 1 } });
   assert.deepEqual(await handle.setContextTier("long_context"), { refused: "Copilot asks for a confirmation that this window cannot show yet." });
