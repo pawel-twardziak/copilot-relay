@@ -1304,7 +1304,7 @@ class SessionView {
     if (res?.inPlace) {
       if (views.get(sessionId) !== this) return; // you closed the tab meanwhile: the history is cut
       if (span && !this.dead) {
-        this.cutInPlace(span, res.plan);
+        this.cutInPlace(span, res.plan, res.dropped);
         this.setBusy(false);
         return;
       }
@@ -1329,9 +1329,10 @@ class SessionView {
     return span;
   }
 
-  /** The delegation requests whose cards are in `span` (cutSpan) and still open: a cut in place drops them in main. */
+  /** The delegation requests whose cards are in `span` (cutSpan) and not answered yet: a cut in place drops the open
+   *  ones in main, and marks one whose Approve is still starting the child, so that a failed start ends it. */
   cutRequests(span) {
-    return (span ?? []).filter((el) => el._pending?.kind === "create" && this.openCards.has(el)).map((el) => el._pending.id);
+    return (span ?? []).filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);
   }
 
   /**
@@ -1340,16 +1341,18 @@ class SessionView {
    * view would have it. `plan`: the to-do rows after the cut (null: not read), shown at the end when they differ from
    * the last plan the view keeps.
    */
-  cutInPlace(span, plan) {
+  cutInPlace(span, plan, dropped = []) {
     this.flush();
     const top = this.log.scrollTop;
-    const removed = new Set(span.filter((el) => el.parentNode === this.log));
+    // an open card goes only when main dropped its request (`dropped`, its ids): otherwise main still waits for it
+    const gone = new Set(dropped);
+    const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));
     const groups = new Set([...removed].filter((el) => el._info));
-    const dropped = []; // the names of the delegation requests main dropped with the cut (cutRequests)
+    const names = []; // of the delegation requests main dropped with the cut (cutRequests)
     for (const el of removed) {
       if (this.openCards.has(el)) {
         this.closeCard(el);
-        dropped.push(el._pending?.name ?? "");
+        names.push(el._pending?.name ?? "");
       }
       if (groups.has(el)) this.removeGroup(el); // and its entry in the panel
       else el.remove();
@@ -1398,7 +1401,7 @@ class SessionView {
     this.forwards = [];
     this.renderForwards();
     this.refreshBg();
-    for (const name of dropped) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
+    for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);
     this.log.scrollTop = top; // where it was, or the end of a log that is shorter now
     const shown = kept.findLast((el) => el.classList.contains("plan"))?._entries ?? null;
     if (ViewCut.showPlan(shown, plan)) this.plan(plan);
@@ -2536,8 +2539,9 @@ class SessionView {
       let result;
       try {
         const res = await api.answerDelegation(requestId, approved, own, childCommand, fields);
-        if (res?.outcome === "failed" && res.retry) {
-          // the child did not start: the request is still open in main, and so is the card
+        if (res?.outcome === "failed" && res.retry && card.isConnected) {
+          // the child did not start: the request is still open in main, and so is the card (a card a cut took away
+          // during the start is not opened again: main ended its request, delegation:answer)
           for (const c of frozen) c.disabled = false;
           // without the editor there is no command field to change: say so, as the text points at the card
           errorEl.textContent = editor ? res.text : `${res.text}\n\nThis card could not load its command field. Reject it and let the session ask again.`;
@@ -3148,7 +3152,7 @@ class SessionView {
         // the edited message goes out in the cut view as a plain prompt: no task is continued. Nothing is replayed,
         // so nothing can arrive between the cut and the prompt (runPrompt is busy before its first await)
         this.clearEdit();
-        this.cutInPlace(span, res.plan);
+        this.cutInPlace(span, res.plan, res.dropped);
         this.historyOp = false;
         this.input.value = draft; // what was typed before the edit
         this.autosize();

@@ -87,7 +87,7 @@ test("a truncate of an open SDK session runs on its handle and leaves it open; a
 test("a truncate that leaves the SDK session open: the window cuts its view in place, and main's state of its turns follows the cut (4.3)", () => {
   const open = body("async function truncateOpen(");
   // in place only while the entry is still the one cut and its handle is open; the window gets the rows after the cut
-  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+if \(inPlace\) followCut\(sessionId, entry, requests\);\n\s+return \{ removedUserMessages, inPlace, plan \};/);
+  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+const dropped = inPlace \? followCut\(sessionId, entry, requests\) : \[\];\n\s+return \{ removedUserMessages, inPlace, plan, dropped \};/);
   const follow = body("function followCut(");
   // as a reopen starts it: the meter reads the cut file (forget first, or the last turn's live figures stay), the
   // keeper waits for the next turn, the reply fallback's chain is over
@@ -96,26 +96,69 @@ test("a truncate that leaves the SDK session open: the window cuts its view in p
 });
 
 test("a cut in place drops the delegation requests whose cards the window cuts with their turns, as a reload dropped them (4.3)", () => {
-  // the window names them (preload passes them on); main keeps only strings, and drops them once the cut stands
+  // the window names them (preload passes them on); main keeps at most 100 strings, and drops them once the cut stands
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
   assert.match(preload, /truncateSession: \(sessionId, target, opts\) => call\("sessions:truncate", sessionId, target, opts\)/);
   const cut = body('handle("sessions:truncate"');
   assert.match(cut, /^handle\("sessions:truncate", async \(sessionId, target, opts\) => \{/);
-  assert.match(cut, /const requests = Array\.isArray\(opts\?\.requests\) \? opts\.requests\.filter\(\(id\) => typeof id === "string"\)/);
+  assert.ok(cut.includes('const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];'));
   assert.ok(cut.includes("return truncateOpen(sessionId, entry, target, requests);"));
   assert.match(body("async function truncateOpen("), /^async function truncateOpen\(sessionId, entry, target, requests = \[\]\)/);
   const follow = body("function followCut(");
   assert.match(follow, /^function followCut\(sessionId, entry, requests = \[\]\)/);
-  assert.ok(follow.includes("pendingRequests.dropIds(sessionId, requests);"), "dropped");
-  // the window: both flows name the requests of the span; the span takes a delegation card along, and the cut ends it
+  // the answer names the ids really dropped: the window takes only those cards away
+  assert.match(follow, /\n\s+return pendingRequests\.dropIds\(sessionId, requests\);$/);
+  // the window: both flows name the requests of the span; the span takes a delegation card along
   for (const flow of [appMethod("  async deleteFrom("), appMethod("  async sendEdit(")]) {
     assert.ok(flow.includes("await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });"));
   }
   assert.ok(appMethod("  cutSpan(").includes('.filter((el) => !this.openCards.has(el) || el._pending?.kind === "create");'), "only a delegation card of the cut turns goes");
-  assert.ok(appMethod("  cutRequests(").includes('.filter((el) => el._pending?.kind === "create" && this.openCards.has(el)).map((el) => el._pending.id);'));
+  // every card not answered yet: an open one is dropped, one whose Approve is starting the child is marked
+  assert.ok(appMethod("  cutRequests(").includes('.filter((el) => el._pending?.kind === "create" && !el.classList.contains("done")).map((el) => el._pending.id);'));
   const inPlace = appMethod("  cutInPlace(");
-  assert.match(inPlace, /if \(this\.openCards\.has\(el\)\) \{\n\s+this\.closeCard\(el\);\n\s+dropped\.push\(el\._pending\?\.name \?\? ""\);\n\s+\}/);
-  assert.ok(inPlace.includes('for (const name of dropped) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);'));
+  assert.match(inPlace, /^  cutInPlace\(span, plan, dropped = \[\]\) \{/);
+  // an open card main still holds (past the bound, answered meanwhile) stays in the view, answerable
+  assert.ok(inPlace.includes("const removed = new Set(span.filter((el) => el.parentNode === this.log && (!this.openCards.has(el) || gone.has(el._pending?.id))));"));
+  assert.match(inPlace, /if \(this\.openCards\.has\(el\)\) \{\n\s+this\.closeCard\(el\);\n\s+names\.push\(el\._pending\?\.name \?\? ""\);\n\s+\}/);
+  // the line comes after the removal (it is appended to the log the cut left): a text check of the order, until the
+  // hidden-window harness of the backlog (A1) can show it
+  const loop = inPlace.indexOf("for (const el of removed) {");
+  const line = inPlace.indexOf('for (const name of names) this.system(`The request to create session "${name}" was dropped with the deleted messages.`);');
+  assert.ok(loop !== -1 && line > loop, "the line after the removal");
+});
+
+test("a delegation card a cut takes away while its Approve starts the child: a failed start ends the request, the card is not opened again (4.3)", () => {
+  // main: the request being answered is known while the child starts; a cut in place marks it (followCut)
+  const answer = body('handle("delegation:answer"');
+  let at = 0;
+  for (const step of [
+    "answering.set(req.requestId, starting);",
+    "result = await createChild(",
+    "} finally {\n    answering.delete(req.requestId);\n  }",
+    "if (!result.retry) return result;",
+    "if (starting.cut) return { ...result, retry: false };",
+    "pendingRequests.add(req);",
+  ]) {
+    const next = answer.indexOf(step, at);
+    assert.ok(next >= at, `in order: ${step}`);
+    at = next;
+  }
+  assert.match(body("function followCut("), /for \(const id of requests\) \{\n\s+const starting = answering\.get\(id\);\n\s+if \(starting\?\.parentSessionId === sessionId\) starting\.cut = true;\n\s+\}/);
+  // the window: a card no longer in the log is not opened again (it would stay counted as waiting, out of sight)
+  assert.ok(appMethod("  delegationCard(").includes('if (res?.outcome === "failed" && res.retry && card.isConnected) {'));
+});
+
+test("nothing of the view changes before the cut's answer: a refusal leaves it as it was (4.3)", () => {
+  // a text check until the hidden-window harness (backlog A1): nothing before the refusal check removes or closes
+  for (const [name, flow] of [["deleteFrom", appMethod("  async deleteFrom(")], ["sendEdit", appMethod("  async sendEdit(")]]) {
+    const at = flow.indexOf("if (res?.refused) {");
+    assert.ok(at > 0, name);
+    const before = flow.slice(0, at);
+    for (const change of ["closeCard(", ".remove(", "cutInPlace(", "removeGroup("]) assert.ok(!before.includes(change), `${name}: ${change}`);
+  }
+  for (const method of ["  cutSpan(", "  cutRequests("]) {
+    for (const change of ["closeCard(", ".remove(", "removeGroup("]) assert.ok(!appMethod(method).includes(change), `${method}: ${change}`);
+  }
 });
 
 test("a truncate an SDK session refused or failed before its cut answers { refused }: the session is open and untouched, the window keeps its view", () => {
@@ -135,13 +178,13 @@ test("the window cuts its view in place after an SDK truncate, and reloads it ot
     // in place: the cut view stays; a view that does not match is closed and reloaded from the history
     const inPlace = flow.indexOf("if (res?.inPlace) {");
     assert.ok(inPlace !== -1 && inPlace < flow.indexOf("reopenView("), name);
-    assert.match(flow, /if \(span && !this\.dead\) \{\n(\s+\/\/.*\n)*[^]*?this\.cutInPlace\(span, res\.plan\);/, name);
+    assert.match(flow, /if \(span && !this\.dead\) \{\n(\s+\/\/.*\n)*[^]*?this\.cutInPlace\(span, res\.plan, res\.dropped\);/, name);
     assert.match(flow, /await api\.closeSession\(sessionId\)\.catch\(\(\) => \{\}\); \/\/ the view does not match the history: it is reloaded\n\s+\}/, name);
   }
   // the edited text goes out in the cut view, after the edit mode and the lock are released
   const edit = method("  async sendEdit(");
   let at = edit.indexOf("if (span && !this.dead) {");
-  for (const step of ["this.clearEdit();", "this.cutInPlace(span, res.plan);", "this.historyOp = false;", "await this.runPrompt(text, this.userBubble(text), \"app\");"]) {
+  for (const step of ["this.clearEdit();", "this.cutInPlace(span, res.plan, res.dropped);", "this.historyOp = false;", "await this.runPrompt(text, this.userBubble(text), \"app\");"]) {
     const next = edit.indexOf(step, at);
     assert.ok(at !== -1 && next > at, `in order: ${step}`);
     at = next;

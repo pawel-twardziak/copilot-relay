@@ -1098,6 +1098,29 @@ test("a cut is refused while a sub-agent runs, also after the turn that started 
   assert.equal(handle.exited, false);
 });
 
+test("the sub-agent count skips checkpoint records, and counts a held event the open's replay already showed", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const agent = (type, agentId, extra = {}) => ({ id: `e${++ids}`, type, agentId, data: { toolCallId: `task-${agentId}` }, ...extra });
+  const WAIT = (e) => e.message === "Wait until Copilot's sub-agents have finished.";
+  // a checkpoint record is not news (as for #track): neither a start nor a root idle counts
+  const one = await created(t, s);
+  one.session.emit(agent("subagent.started", "D", { checkpoint: true }));
+  assert.deepEqual(await one.handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  one.session.emit(agent("subagent.started", "E"));
+  one.session.emit({ ...sessionIdle(), checkpoint: true });
+  await assert.rejects(one.handle.truncate(CUT), WAIT, "a checkpoint idle clears nothing");
+
+  // an open: a sub-agent that starts while the history is replayed is held, and shown by the replay too; it still runs
+  const started = agent("subagent.started", "F");
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = async () => [started]), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  s.rt.sessions.at(-1).emit(started);
+  await handle.start();
+  await tick(); // the held events are drained after the replay
+  await assert.rejects(handle.truncate(CUT), WAIT);
+});
+
 test("a cut call that does not answer within the bound closes the session and throws: the history may be cut or not", async (t) => {
   const s = setup(t, { startTimeoutMs: 100 });
   storedAll(s);

@@ -1096,11 +1096,12 @@ class SdkSession extends EventEmitter {
     if (this.#agents.size) throw new Error("Wait until Copilot's sub-agents have finished.");
   }
 
-  /** The running sub-agents (#agents), from the live events. */
+  /** The running sub-agents (#agents), from the live events; a `checkpoint: true` record is not news (#track). */
   #trackAgents(event) {
-    if (event?.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
-    else if ((event?.type === "subagent.completed" || event?.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
-    else if (event?.type === "session.idle" && !event.agentId) this.#agents.clear();
+    if (!event || event.checkpoint === true) return;
+    if (event.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
+    else if ((event.type === "subagent.completed" || event.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
+    else if (event.type === "session.idle" && !event.agentId) this.#agents.clear();
   }
 
   /**
