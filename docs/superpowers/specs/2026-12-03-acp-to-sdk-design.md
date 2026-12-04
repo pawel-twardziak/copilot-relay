@@ -741,8 +741,16 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     - The switches of a handle go one at a time, in the order they were asked for, and each is made when its turn
       comes, from the state the answers before it left: a call made at the ask, while another switch waited for the
       catalog, would name the state before that switch and undo it (Model, then Reasoning Effort during the list
-      sent the effort with the old model). A change that is no longer valid then (an effort the new model lacks) is
-      refused, and nothing is sent.
+      sent the effort with the old model). A change that is no longer valid then (an effort the new model lacks,
+      or any effort on a listed model that names none: the Effort select offers none for it) is refused, and
+      nothing is sent. A switch never answered rejects at the handle's end with the end's words (closed, or
+      Copilot stopped), and so do the switches behind it.
+    - The tier a switch names while a live tier switch runs: main stores the new tier before it asks for the live
+      switch and puts its old one back only once a refusal returned (`switchTier`, context-tier.mjs), while a switch
+      queued behind the tier switch is made as soon as that answer came. So from the tier switch's ask until a
+      macrotask after it returned, a switch names the tier the session runs with (`liveTier`) instead of the store
+      (`#switchTier`). Without that, Context 1M on a model without it and then Model m-b at once sent m-b with 1M:
+      the session ran 1M while main's store said 200k.
     - **A model the catalog does not have** answers `{ status: "cancelled", deferred: false, modelId: <the model
       that runs>, modelState: { modelId: <it> } }`: no error, no message **[run]**. The backend refuses a
       `cancelled` switch with "<model> is not available to this session (Copilot cancelled the switch)." (Copilot's

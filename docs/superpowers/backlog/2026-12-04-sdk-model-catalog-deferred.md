@@ -7,10 +7,10 @@ large" line), and the opt-in live turns test failed at its model set. Copilot (C
 no message until the session's own model catalog is resolved, which only `session.rpc.model.list` (or a turn) does.
 
 What the branch does (design 4.5 "The session's model catalog comes first", section 6 "Set results"):
-- `electron/backend/sdk-backend.mjs`, `SdkSession`: `#catalogReady()` (~811) and `#resolveCatalog()` (~820). Before
-  every `model.switchTo` the session sends (`#switch` ~852: the Model and Reasoning Effort selects of
-  `setConfigOption` ~887, the live tier of `setContextTier` ~930, the carry to a recreate through `#setCarried`
-  ~421, and `#resendPending` ~966), once per handle: `model.startupAdmission({})`, then `model.list({})` when it
+- `electron/backend/sdk-backend.mjs`, `SdkSession`: `#catalogReady()` (~829) and `#resolveCatalog()` (~838). Before
+  every `model.switchTo` the session sends (`#switch` ~870: the Model and Reasoning Effort selects of
+  `setConfigOption` ~905, the live tier of `setContextTier` ~950, the carry to a recreate through `#setCarried`
+  ~422, and `#resendPending` ~998), once per handle: `model.startupAdmission({})`, then `model.list({})` when it
   says `catalogReady: false`. One promise shared by concurrent callers (`#catalog` ~162), kept once it succeeded,
   dropped when it failed (the next switch tries again). A list that fails refuses the change with "Copilot could
   not list the models of this session: <its message>" and sends nothing (`pending` stays); a lost connection is
@@ -19,9 +19,11 @@ What the branch does (design 4.5 "The session's model catalog comes first", sect
   caller (`#untilEnd`); `setContextTier` now rejects as closed there instead of answering `{ refused }`. No
   prefetch at the open: most sessions never switch, and the list is a fetch. `requireAvailable: true` stays.
   The switches of a handle go one at a time (`#switches` ~163), each made when its turn comes, from the state the
-  answers before it left; a `cancelled` answer changes nothing the handle knows (both from the review, below).
-- `electron/backend/sdk-config.mjs`: `outcomeOf(id, result, params)` (~340) answers a `cancelled` switch of the
-  model, the effort or the tier `{ status: "not_applied", refused }` with `cancelledText(params.modelId)` (~320):
+  answers before it left; a `cancelled` answer changes nothing the handle knows (both from the review, below). A
+  switch made while a live tier switch runs names the tier the session runs with, an effort on a listed model that
+  names none is refused, and a switch never answered rejects at the end (the re-review, below).
+- `electron/backend/sdk-config.mjs`: `outcomeOf(id, result, params)` (~342) answers a `cancelled` switch of the
+  model, the effort or the tier `{ status: "not_applied", refused }` with `cancelledText(params.modelId)` (~322):
   "<model> is not available to this session (Copilot cancelled the switch)." (Copilot's message when it gives
   one). `setConfigOption` throws it (the window shows "Could not change Model: …" and puts the select back: its own
   `configNotApplied` line blames the context size, which is wrong for `cancelled`), `setContextTier` answers
@@ -77,7 +79,7 @@ Fixed in a fix round on this branch:
    the list was held, sent `{ modelId: "m-b" }` and then `{ modelId: "m-a", reasoningEffort: "high" }` (both made at
    the ask, from the state before either): the session ended on m-a, and the user's change was silently undone.
    `setContextTier` had the same problem. Now the switches of a handle go one at a time, in the order asked for
-   (`#switch` ~852, `#switches` ~163): each goes out once the one before it is answered and the catalog is
+   (`#switch` ~870, `#switches` ~163): each goes out once the one before it is answered and the catalog is
    resolved, and its `build()` (setCall / tierCall on `#switchState`) runs then, on the state that answer left. A
    change that is no longer valid then (an effort the new model lacks) is refused and nothing is sent; the resend
    at the idle sends nothing when a switch before it ended the queue. Making the call after the gate alone would
@@ -98,10 +100,48 @@ the ask; `setContextTier` the same; no chain (only the catalog wait); a `cancell
 read into `current`; the resend's `why = notAppliedReason(result)` (the reviewer's seed that passed); the refused
 branch without its read; the resend's `pending` built on the old queue; the call made in its turn not checked again.
 
+## Re-review (Opus 5.5, high, 2026-12-04)
+
+Of bb5d988 and 35657f2. No must-fix. Verified: the chain is correct and live: a switch that rejects lets the next
+one go; a close and a runtime exit reject the queued switches with the right words; the resend at the idle does not
+deadlock behind a switch in flight; the live tier switch runs inside the chain; `#setCarried` runs through it. The
+paid live turns test ran on a branch with this fix merged: 17 of 17, the model set worked. Its seeded faults: 5 of
+9 caught; the misses are covered by the second fix round below or listed in D5.
+
+Fixed in a second fix round:
+1. **(should fix) A switch queued behind a refused live tier switch named the refused tier.** Main's `switchTier`
+   (`context-tier.mjs` ~181) stores the new tier before `liveTierSwitch` (`main.mjs` ~1726) calls
+   `setContextTier`, and puts the old one back only once a refusal returned; the handle's `#effectiveTier()` (~784)
+   reads that store, and the chain makes the next switch as soon as the tier switch's answer came, before
+   `setContextTier` returned (it reads the options first). Reproduced: on m-a (no long context window) Context 1M,
+   then quickly Model m-b: the tier was refused ("Copilot did not set the long context window for m-a: …"), the
+   model switch went out as `{ m-b, contextTier: "long_context" }` and applied; the session ran 1M while main's
+   store said 200k, and no `tier` event said so. Now `setContextTier` (~950) marks its tier (`#tierAsked` ~164) from
+   its ask until a macrotask after it returned (main puts its tier back synchronously in that time), and
+   `#switchTier()` (~777) gives no tier while the store holds the marked one: such a switch names the tier the
+   session runs with (`liveTier`, `switchBase`), which is the asked one when the tier switch applied. Chosen over a
+   handle that tells main to put its tier back (a new call between main and the handle) and over a mark that lasts
+   until the store reads otherwise (it would outlive a store that comes back to the same tier).
+2. **A `switchTo` that never answers held its caller after the end.** `#switch` (~870) now waits for the call
+   through `#untilEnd`: a close or an exit rejects it with the end's words, and the switches behind it too.
+3. **An effort on a listed model that names no efforts went out.** `#switchState`'s `effortsOf` (~751) gives an
+   empty list for a model the list has without `supportedReasoningEfforts`, and `setCall` (`sdk-config.mjs` ~232)
+   refuses every effort on it: "Reasoning effort was not changed: this model has no reasoning effort levels." (the
+   Effort select offers none for such a model). A model the list does not have is still not checked. The orders
+   test that pinned `{ m-b, reasoningEffort: "high" }` now gives m-b efforts of its own (`EFFORTS_ON_B`).
+4. **The resend's "nothing to send" was not tested.** New test: a queued switch, an effort in flight that ends the
+   queue, then the idle: the resend waits for it and sends nothing.
+5. **`setContextTier` answered "The session was closed." after a runtime exit** (its catch). It now rejects with the
+   end's own error, as `setConfigOption` does ("Copilot stopped (exit code 3).").
+
+Seeded faults of the second round (each undone, run, restored): 6 of 6 caught. `#switchTier` reading the store
+during a tier switch; the mark never ending; the switch call not bounded by the end; a listed model without
+efforts not checked; the resend always sending; the tier's catch saying closed after an exit.
+
 ## A. Worth doing first
 
 1. **A session resumed in a fresh runtime after turns is not measured.**
-   - Where: `#resolveCatalog()` (~820); design 4.5.
+   - Where: `#resolveCatalog()` (~838); design 4.5.
    - Analysis: measured only for sessions without a turn (new, and named at their create then resumed). Whether a
      stored history makes the runtime resolve the catalog at the resume is unknown; the types say only a list or a
      turn does. The backend does not depend on it: `startupAdmission` says whether the list is needed, so either
@@ -111,7 +151,7 @@ branch without its read; the resend's `pending` built on the old queue; the call
      `startupAdmission`, then one `switchTo` with `requireAvailable` before any list. Pin the answer in that test.
 
 2. **What else Copilot answers `cancelled` for is not measured.**
-   - Where: `outcomeOf` (`sdk-config.mjs` ~340), `cancelledText` (~320).
+   - Where: `outcomeOf` (`sdk-config.mjs` ~342), `cancelledText` (~322).
    - Analysis: measured: an id the session's catalog does not have, and any id before the catalog is resolved.
      Not measured: a model whose policy is not enabled (the select leaves those out, but a policy may change while a
      session is open), a model that needs enablement (`startupAdmission`'s `requiresEnablement`, `modelToEnable`,
@@ -131,7 +171,7 @@ branch without its read; the resend's `pending` built on the old queue; the call
      deferred switch to a known model, then one to an unknown id, then the drain's events.
 
 3. **The catalog wait has no bound.**
-   - Where: `#catalogReady()` (~811), `#switch` (~852).
+   - Where: `#catalogReady()` (~829), `#switch` (~870).
    - Analysis: `model.list` is a fetch (CAPI). One that never answers holds the select change until the session
      closes; the select shows the chosen value meanwhile and nothing says why. The `switchTo` itself was unbounded
      before this branch too, but it is a local call. Since the fix round the switches go one at a time, so one
@@ -141,7 +181,7 @@ branch without its read; the resend's `pending` built on the old queue; the call
      wait for the switch before it the same way.
 
 4. **A prompt overtakes a switch** (found by the review).
-   - Where: `send()` / `prompt()` and the send chain (`sdk-turns.mjs`), `#switch` (~852); the select's change
+   - Where: `send()` / `prompt()` and the send chain (`sdk-turns.mjs`), `#switch` (~870); the select's change
      handler (`renderer/app.js` ~2781) does not set busy.
    - Analysis: a prompt sent while the catalog check runs goes out before the switch: `send` does not wait for a
      switch in flight. On the double with the list held the order was `user.message`, `assistant.turn_end`,
@@ -152,6 +192,18 @@ branch without its read; the resend's `pending` built on the old queue; the call
    - Proposal: the send chain waits for the handle's switches in flight (`#switches`, bounded as in A3) before it
      sends; or `#catalogReady()` starts when the Model select is first opened (a prefetch on intent, which keeps
      the open free of the list). The first is the fix, the second only narrows the gap.
+
+5. **The Context select's live-or-reopen choice is made at the ask** (found by the re-review).
+   - Where: `capabilities.liveContextTier` (~250, `#baseModel() !== DEFAULT_MODEL`), read by main's
+     `liveTierSwitch` (`main.mjs` ~1726); the `reopen` that `setContextTier`'s `#liveTier` answers at the ask (~966).
+   - Analysis: both look at the model as it is at the ask, not at a model switch queued in the chain. On a new
+     session (no model yet), Model m-b and then Context 1M within the catalog wait: main sees no live switch and
+     takes the reopen path; the close rejects the queued model switch, and the recreate comes back on Default
+     (the model switch was never applied, so it is not carried). The user's model choice is lost without a word.
+   - Proposal: count a model queued in the chain as known: the handle keeps the model of the switches asked for
+     and not yet answered, `#baseModel()` and `liveContextTier` read it, and `#liveTier` makes its reopen decision in
+     its turn (inside `build()`), not at the ask. Or main waits for the handle's switches in flight before it reads
+     the capability (a handle method that resolves when `#switches` is idle, bounded).
 
 ## B. Window and wording
 
@@ -169,6 +221,11 @@ branch without its read; the resend's `pending` built on the old queue; the call
    size; right for `confirmation_required`, a guess for anything else. Unchanged on the ACP path.
 3. **The list's failure** reads "Copilot could not list the models of this session: Request session.model.list
    failed with message: <why>", with the JSON-RPC layer's prefix in the middle.
+4. **Two quick selects flicker** (found by the re-review). Reasoning Effort to medium, then at once to high: the
+   first set's `#refresh` can finish before the second switch's answer, so the select shows high, falls back to
+   medium, then shows high again. The final state is right. Proposal: a set's `#refresh` does not
+   tell the window while a later switch of the handle is queued (the last one tells it), or the renderer drops a
+   config update older than its last select change.
 
 ## C. Small behaviour
 
@@ -183,6 +240,11 @@ branch without its read; the resend's `pending` built on the old queue; the call
    session in the runtime) and cheap after the first (`startupAdmission`, a read).
 5. **`model.startupAdmission` and `model.list` are `@experimental`** in the SDK types. The live smoke test pins
    `catalogReady` false before the first switch and true after it, so a change of either shows there.
+6. **The tier mark ends on a timing rule** (`setContextTier` ~950, `#switchTier` ~777): a macrotask after
+   `setContextTier` returned. That holds because main's `switchTier` puts its tier back in the same run of
+   microtasks (`tiers.set` is synchronous); a main that awaited something first would let a switch read the refused
+   tier again. While the mark holds, a switch names `liveTier`, which is also what the store would say once the tier
+   switch applied; while `liveTier` is unknown (nothing reported one) such a switch names no tier.
 
 ## D. Tests and housekeeping
 
@@ -206,9 +268,15 @@ branch without its read; the resend's `pending` built on the old queue; the call
    `scripted-runtime`, `sdk-config`, `sdk-options`) 224 tests, 221 pass, 3 skipped; the whole unit suite 2125
    tests, 2098 pass, 20 skipped, 7 fail (the same symlink EPERM failures).
    The live smoke test was not run again: the fix round changes when a switch is made, not which calls go out.
-5. **Test gaps the review left open** (no seed catches them): the `#gone` check after the gate in `#switch` (~856;
-   reachable only within one tick between the gate and the call); `#lostIf` on a failed `startupAdmission` (~826;
+   After the second fix round: the touched files 227 tests, 224 pass, 3 skipped; the whole
+   unit suite 2128 tests, 2101 pass, 20 skipped, 7 fail (the same symlink EPERM failures).
+5. **Test gaps the review left open** (no seed catches them): the `#gone` check after the gate in `#switch` (~874;
+   reachable only within one tick between the gate and the call); `#lostIf` on a failed `startupAdmission` (~844;
    redundant with the list's, which follows); the gate for the resend at the idle (a switch is pending only after
-   `#switch` resolved the catalog of the same handle).
+   `#switch` resolved the catalog of the same handle). Left by the re-review: the `#gone` check after the switch in
+   `setConfigOption` (~921; the end rejects the switch itself first since the second round, so the check is reached
+   only when the end comes between the answer and that line); the resend notice's `asked = call.params` (~1009: the
+   call is made from the queued parameters, so both name the same switch unless a switch before it changed the
+   queue and it was still sent).
 6. **`isUnknownMethod` is written twice**: `sdk-options.mjs` ~98 and `electron/copilot-runtime.mjs` ~44 (the same
    test). The runtime could import the shared one.
