@@ -709,9 +709,10 @@ test("an open waits for a disconnect of its id still on its way after the close 
 });
 
 /** Delays the create and the resume calls of every runtime client from now on, by `delay.create` / `delay.resume` ms
- *  (read at each call). One proxy per runtime client, so the leases of one runtime still share their client. */
+ *  (read at each call), and a resume's answer after the runtime gave it by `delay.resumeAnswer` ms. One proxy per
+ *  runtime client, so the leases of one runtime still share their client. */
 function delayCalls(s) {
-  const delay = { create: 0, resume: 0 };
+  const delay = { create: 0, resume: 0, resumeAnswer: 0 };
   const acquire = s.rt.acquire.bind(s.rt);
   const proxies = new WeakMap();
   s.rt.acquire = async (c, o) => {
@@ -722,7 +723,14 @@ function delayCalls(s) {
         new Proxy(l.client, {
           get(target, key) {
             if (key === "createSession") return async (options) => (await sleep(delay.create), target.createSession(options));
-            if (key === "resumeSession") return async (id, options) => (await sleep(delay.resume), target.resumeSession(id, options));
+            if (key === "resumeSession")
+              return async (id, options) => {
+                const wait = delay.resumeAnswer;
+                await sleep(delay.resume);
+                const session = await target.resumeSession(id, options);
+                await sleep(wait);
+                return session;
+              };
             const v = target[key];
             return typeof v === "function" ? v.bind(target) : v;
           },
@@ -756,6 +764,50 @@ test("a session before its first turn whose recreate main drops while another op
   assert.equal(await again.prompt([{ type: "text", text: "y" }]), "end_turn");
   assert.match(textOf(rec.updates()), /Answer to y\.$/);
   await again.close();
+});
+
+test("a resume that answers after its bound while another handle holds the session on the runtime is not disconnected: that handle goes on", async (t) => {
+  // lateFor: a disconnect detaches the id on the connection [run], so it would end the other handle's session (the
+  // fake SDK, like the real one, hands the id's events to the session object registered last: the other one here)
+  const s = await setup(t, { startTimeoutMs: 800 });
+  const id = await storedSession(t, s);
+  const delay = delayCalls(s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  delay.resumeAnswer = 1500;
+  const late = s.backend.openSession(s.params({ sessionId: id }));
+  await sleep(100);
+  delay.resumeAnswer = 0;
+  const kept = await s.backend.openSession(s.params({ sessionId: id }));
+  const rec = record(kept);
+  await kept.start();
+  await assert.rejects(late, /Copilot did not answer within 0\.8 seconds\./);
+  await sleep(1000); // its resume answers now
+  assert.deepEqual(detaches, [], "no disconnect: it would end the kept handle's session");
+  assert.equal(await kept.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await kept.close();
+  assert.deepEqual(detaches, [id], "the last holder's close disconnects");
+});
+
+test("a handle of the session on another runtime does not hold it on this one: the close disconnects there, and the other handle goes on", async (t) => {
+  // heldElsewhere compares the runtime's client: a disconnect ends the id on its own connection only
+  const s = await setup(t);
+  const id = await storedSession(t, s);
+  const detaches = [];
+  s.w.session.disconnect = (target) => () => (detaches.push(target.sessionId), target.disconnect());
+  const here = await s.backend.openSession(s.params({ sessionId: id }));
+  const own = { command: command("--own"), source: "session" };
+  const there = await s.backend.openSession(s.params({ sessionId: id, command: own }));
+  assert.notEqual(s.leases.at(-1).client, s.leases.at(-2).client, "two runtimes");
+  const rec = record(there);
+  await there.start();
+  await here.close();
+  assert.deepEqual(detaches, [id], "nobody else holds it on this runtime: its close disconnects");
+  assert.equal(await there.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await there.close();
+  assert.deepEqual(detaches, [id, id]);
 });
 
 test("a close before the first turn deletes the session, folder included; one with a turn, or named at its create, is kept and listed", async (t) => {
