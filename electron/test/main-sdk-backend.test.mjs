@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SESSION_STATE, TURN_CONTENT } from "../session-updates.mjs";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const main = readFileSync(path.join(ROOT, "main.mjs"), "utf8").replace(/\r\n/g, "\n");
@@ -16,6 +17,14 @@ function body(start) {
   assert.notEqual(at, -1, `not found: ${start}`);
   const end = main.slice(at).search(/\n\}\)?;?\n/);
   return main.slice(at, at + end);
+}
+
+/** The text of a method of the window's SessionView, from its first line to its closing "  }". */
+function method(start) {
+  const at = appJs.indexOf(start);
+  assert.notEqual(at, -1, `not found: ${start}`);
+  const end = appJs.slice(at).search(/\n {2}\}\n/);
+  return appJs.slice(at, at + end);
 }
 
 test("a failed create or open takes the session out of `open` itself: an SDK close() gives no exit", () => {
@@ -95,7 +104,50 @@ test("a new prompt alone goes to the open session live; the restart stays for th
   assert.match(set, /const entry = open\.get\(sessionId\);/);
   assert.match(set, /await entry\.handle\.setPrompt\(promptFor\(sessionId\)\)/, "the prompt as saved, as a reopen builds it");
   assert.match(set, /if \(res\?\.applied\) keeper\.activity\(sessionId\);/);
-  assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live \}\)/);
+  assert.match(set, /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), sessionId, own, command, prompts, commands, live, reopen \}\)/);
+});
+
+test("Setup's restart of an open session opens it again in main for the view the window keeps: the replay's turns stay out of it (design 4.5)", () => {
+  const set = body('handle("sessions:setPrompt"');
+  // only an open session: one that is not open (a dead view) is opened by the window, which builds its view again
+  assert.match(set, /const reopen = entry \? \(\) => reopenInPlace\(sessionId, entry\.cwd\) : null;/);
+  const again = body("async function reopenInPlace(");
+  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards");
+  assert.match(again, /throw new Error\(friendly\(e\)\);/, "a failure in the window's words (the login hint)");
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace \}\);/);
+  assert.match(body("async function openSession("), /entry\.replayFilter = inPlace \? STATE_ONLY : createReplayFilter\(\);/);
+  // the window's own open builds a new view: it gets the whole replay
+  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd\);/);
+  // the filter itself, run: no turn content (the to-do rows included), the session's state through
+  const src = main.match(/\nconst STATE_ONLY = (\{ pass: .*\});\n/)?.[1];
+  assert.ok(src, "STATE_ONLY");
+  const filter = new Function("TURN_CONTENT", `return ${src};`)(TURN_CONTENT);
+  for (const kind of TURN_CONTENT) assert.equal(filter.pass({ sessionUpdate: kind }), false, kind);
+  for (const kind of SESSION_STATE) assert.equal(filter.pass({ sessionUpdate: kind }), true, kind);
+});
+
+test("Setup in the window: Save, a status that names a restart only for a new command; a restarted session keeps its view", () => {
+  assert.doesNotMatch(appJs, /RESTART_NOTE|Save and restart|Restarting Copilot with the new setup/);
+  const edit = method("  async editPrompt() {");
+  assert.match(edit, /okLabel: PromptEditor\.SETUP_OK, note: PromptEditor\.SETUP_NOTE/);
+  assert.match(edit, /this\.statusEl\.textContent = PromptEditor\.setupSaving\(p\.command, command\);/);
+  assert.match(edit, /const next = PromptEditor\.setupOutcome\(res, \{ dead \}\);/);
+  assert.match(edit, /if \(next\.rebuild\) return void \(rebuild = true\);/);
+  assert.match(edit, /if \(next\.dead\) return void this\.goDead\(next\.dead\);/);
+  assert.match(edit, /if \(next\.moved\) this\.moved\(next\.configOptions\);\n\s+if \(!dead \|\| next\.moved\) this\.setBusy\(false\);/);
+  assert.match(edit, /if \(rebuild\) await this\.restarted\(failure, "the setup"\);/);
+  // nothing in moved() builds a view or replays: the messages, the scroll position, the to-do rows and the meter stay
+  const moved = method("  moved(configOptions) {");
+  assert.doesNotMatch(moved, /reopenView|openSession|toBottom|replaceChildren/);
+  for (const call of ["this.dismissPermissions();", "card._gone?.()", "this.settleGroups();", "this.setConfig(configOptions);", "this.keeperHeldSent = null;", "this.reportKeeperHeld();"]) assert.ok(moved.includes(call), call);
+  assert.match(moved, /if \(this\.dead\) \{\n\s+this\.dead = false;/, "a view that died during the save is alive again");
+  // dead in place: after an exit, and when the restart could not open the session again
+  assert.match(method("  markDead({ code, signal, stderr }) {"), /this\.goDead\(`Copilot process exited/);
+  assert.ok(method("  goDead(text) {").includes("card._gone?.()"), "the delegation cards whose requests main dropped end");
+  // a delegation card can end that way, but not by _dismiss: a turn's end must leave it open
+  const card = appJs.slice(appJs.indexOf("  delegationCard({"), appJs.indexOf("  /** A relative of this session sent a message"));
+  assert.match(card, /card\._gone = \(\) => \{\n\s+this\.closeCard\(card\);\n\s+card\.classList\.add\("done"\);\n\s+opts\.replaceChildren\(h\("span", \{\}, "This request is no longer open\."\)\);/);
+  assert.doesNotMatch(card, /card\._dismiss/);
 });
 
 test("a slash command of the session's list that the owner typed runs as Copilot's command; anything else is a prompt", () => {

@@ -4,8 +4,7 @@
 // `api` is the global exposed by preload.cjs (window.api)
 const $ = (sel, el = document) => el.querySelector(sel);
 
-// under the prompt editor of a running session, and under the prompt fields of Settings
-const RESTART_NOTE = "Saving restarts this session's Copilot. The history stays.";
+// under the prompt fields of Settings (a running session's Setup dialog has its own: PromptEditor.SETUP_NOTE)
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
 const decodeURIComponentSafe = (x) => {
@@ -1329,7 +1328,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
+    // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     renderList();
@@ -2517,6 +2516,13 @@ class SessionView {
       })
       .finally(() => (approveBtn.disabled = false));
     card._pending = { kind: "create", id: requestId, name };
+    // main dropped the request with the session's Copilot (it ended, or Setup restarted it): nothing is left to answer
+    // (the broker does not ask again, as it does for the reopen and link cards). Not _dismiss: a turn's end keeps it
+    card._gone = () => {
+      this.closeCard(card);
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, "This request is no longer open."));
+    };
     this.append(card);
     this.openCard(card);
   }
@@ -2736,18 +2742,40 @@ class SessionView {
     await this.restarted(failure, "the context window");
   }
 
-  /** Main closed the session for a restart (a new context window or prompt), or failed while doing it: the reopen
-   *  replays it, with the failure as an error. */
+  /** Main closed the session for a restart (a new context window, a Setup save of a dead view), or failed while doing
+   *  it: the reopen replays it into a new view, with the failure as an error. */
   async restarted(failure, what) {
     if (failure) await api.closeSession(this.sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
     await reopenView(this, failure && `Could not change ${what}: ${failure.message}`);
   }
 
-  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog; "Save and
-   *  restart" restarts Copilot with them (main closes the session, the reopen replays it). It also works on a dead
-   *  view (a broken command is repaired here): nothing is closed, the reopen starts it again. A refusal keeps the
-   *  dialog open with the text; unchanged values close it and restart nothing
-   *  (on a dead view they reopen it: the cause may have been fixed elsewhere, in Settings). */
+  /** Main restarted the session's Copilot for a new setup and it runs again (design 4.5): this view stays as it is,
+   *  with its messages, scroll position, to-do rows and meter, and nothing is replayed into it. What belonged to the
+   *  old connection ends here: its permission questions, its sub-agents, the delegation requests main dropped (the
+   *  broker asks the reopen and link cards again, with the ids the view knows). The header takes the new handle's
+   *  options; main's keeper starts afresh, so it hears again whether the queue or the box holds text. A view marked
+   *  dead meanwhile (its Copilot ended during the save) is alive again. */
+  moved(configOptions) {
+    if (this.dead) {
+      this.dead = false;
+      this.renderHeld(); // Approve and Send come back
+      this.renderForwards();
+    }
+    this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.();
+    this.settleGroups();
+    this.setConfig(configOptions);
+    this.keeperHeldSent = null;
+    this.reportKeeperHeld();
+  }
+
+  /** The header's Setup button: the session's own prompt part and Copilot command in the prompt dialog (design 4.5).
+   *  A new prompt reaches the running Copilot at once; a new command (or a prompt it could not take) restarts the
+   *  session's Copilot in main, and this view stays as it is (moved); when the restart cannot open the session again,
+   *  the view stays, dead, with the reason. It also works on a dead view (a broken command is repaired here): nothing
+   *  is closed, the view is built again from the history and the session started. A refusal keeps the dialog open
+   *  with the text; unchanged values close it and restart nothing (on a dead view they reopen it: the cause may have
+   *  been fixed elsewhere, in Settings). */
   async editPrompt() {
     if (this.busy || this.deleting || $("#prompt-dialog").open) return;
     let p, s;
@@ -2765,30 +2793,35 @@ class SessionView {
       command: { value: p.command, settings: p.settingsCommand, platform: s.platform },
       h,
     });
-    let restart = false;
+    let rebuild = false;
     let failure = null;
     const onOk = async (own, command) => {
       if (this.deleting || views.get(this.sessionId) !== this) return "This session is no longer open here. Open its setup again.";
       if (this.busy) return "Wait until Copilot finishes this turn.";
       const dead = this.dead; // a dead view has no Copilot to close and no turn to hold off
       if (!dead) {
-        this.setBusy(true); // nothing starts a turn while main closes the session
-        this.statusEl.textContent = "Restarting Copilot with the new setup…";
+        this.setBusy(true); // nothing starts a turn while main saves, and restarts the session for a new command
+        this.statusEl.textContent = PromptEditor.setupSaving(p.command, command);
       }
+      let res;
       try {
-        const res = await api.setPrompt(this.sessionId, own, command);
-        if (res?.reopen || (res?.unchanged && dead)) return void (restart = true); // a dead view reopens even unchanged
-        if (!dead) this.setBusy(false); // refused, unchanged or applied live: nothing was closed
-        if (res?.applied) this.statusEl.textContent = "Session prompt changed (no restart needed).";
-        return res?.refused || undefined;
+        res = await api.setPrompt(this.sessionId, own, command);
       } catch (e) {
-        failure = e; // main may have closed it: the reopen below shows the failure
-        restart = true;
+        failure = e; // main may have closed it: the view is built again below, with the failure
+        rebuild = true;
+        return;
       }
+      const next = PromptEditor.setupOutcome(res, { dead });
+      if (next.rebuild) return void (rebuild = true);
+      if (next.dead) return void this.goDead(next.dead);
+      if (next.moved) this.moved(next.configOptions);
+      if (!dead || next.moved) this.setBusy(false); // refused, unchanged, applied live, or running again
+      if (next.status) this.statusEl.textContent = next.status;
+      return next.refused;
     };
     const title = `Setup: ${this.titleEl.textContent || this.cwd}`;
-    await PromptEditor.openPromptDialog({ title, okLabel: "Save and restart", note: RESTART_NOTE, editor, onOk });
-    if (restart) await this.restarted(failure, "the setup");
+    await PromptEditor.openPromptDialog({ title, okLabel: PromptEditor.SETUP_OK, note: PromptEditor.SETUP_NOTE, editor, onOk });
+    if (rebuild) await this.restarted(failure, "the setup");
   }
 
   setConfig(configOptions) {
@@ -3361,14 +3394,21 @@ class SessionView {
   }
 
   markDead({ code, signal, stderr }) {
+    this.goDead(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+  }
+
+  /** The session has no Copilot any more (its process ended, or a restart for a new setup could not open it again):
+   *  the view stays as it is, dead, with `text` as the reason. A click on the session in the list resumes it. */
+  goDead(text) {
     this.flush();
     this.dead = true;
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
+    for (const card of [...this.openCards]) card._gone?.(); // main dropped their requests with the session
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
-    this.error(`Copilot process exited (${code ?? signal}).${stderr ? "\n" + stderr : ""}\nClick the session in the list to resume it again.`);
+    this.error(text);
     this.setBusy(false);
   }
 }

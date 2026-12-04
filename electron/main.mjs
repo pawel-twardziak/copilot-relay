@@ -702,7 +702,8 @@ handle("sessions:open", async (sessionId, cwd, replayId) => {
   }
 });
 
-async function resumeSession(sessionId, cwd) {
+/** `inPlace`: for a view the window keeps (a restart for a new setup, reopenInPlace): see openSession. */
+async function resumeSession(sessionId, cwd, { inPlace = false } = {}) {
   if (open.has(sessionId)) {
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
@@ -715,7 +716,7 @@ async function resumeSession(sessionId, cwd) {
   if (historyBusy.has(sessionId)) throw new Error("Wait until the delete of a message has finished.");
   opening.set(sessionId, (opening.get(sessionId) ?? 0) + 1);
   try {
-    return await openSession(sessionId, cwd);
+    return await openSession(sessionId, cwd, { inPlace });
   } finally {
     const n = opening.get(sessionId) - 1;
     if (n > 0) opening.set(sessionId, n);
@@ -723,14 +724,19 @@ async function resumeSession(sessionId, cwd) {
   }
 }
 
-async function openSession(sessionId, cwd) {
+/** What of a replay reaches a view the window keeps: the session's state (title, options, commands, the meter's
+ *  figures), none of its turns, which the view shows already (the to-do rows are turn content too). */
+const STATE_ONLY = { pass: (u) => !TURN_CONTENT.has(u?.sessionUpdate) };
+
+/** `inPlace`: the window keeps the view it has (reopenInPlace), so the replay brings it only the session's state. */
+async function openSession(sessionId, cwd, { inPlace = false } = {}) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
   const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
-  entry.replayFilter = createReplayFilter(); // one per replay, used only while it runs
+  entry.replayFilter = inPlace ? STATE_ONLY : createReplayFilter(); // one per replay, used only while it runs
   try {
     const res = await handle.start().finally(() => (entry.replaying = false));
     if (open.get(sessionId) === entry) usage.refresh(sessionId);
@@ -1775,13 +1781,14 @@ handle("sessions:getPrompt", async (sessionId) => {
   return { own: prompts.get(sessionId), command: commands.get(sessionId), settingsCommand: settingsCommand().command, defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), isChild: childLinkOf(sessionId) !== null };
 });
 
-// a new own part or command takes a new Copilot process, as a new context window does (the renderer reopens the
-// session); the same values change nothing
+// a new own part or command restarts the session's Copilot, as a new context window does; the same values change
+// nothing (design 4.5). A new prompt alone goes to the open session live when its handle can (the SDK one); an ACP
+// handle answers { reopen: true } and the session restarts. An open session restarts here and the window keeps its
+// view: { moved, configOptions }, or { closed } when it could not be opened again (it stays closed). One that is not
+// open (a dead view) is opened by the window: { reopen: true }.
 handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
-  // a new prompt alone goes to the open session live when its handle can (the SDK one: design 4.5); an ACP handle
-  // answers { reopen: true } and the session restarts as before
   const entry = open.get(sessionId);
   const live = entry
     ? async () => {
@@ -1790,8 +1797,22 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
         return res;
       }
     : null;
-  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live });
+  const reopen = entry ? () => reopenInPlace(sessionId, entry.cwd) : null;
+  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live, reopen });
 });
+
+/** The session's Copilot again, right after a restart for a new setup closed it (saveSetup calls it with nothing
+ *  awaited between the close and this; while the close ran, historyBusy refused any other open). It opens as
+ *  sessions:open opens it: on the command now stored, a resume, or the create again of a session without a turn
+ *  (design 4.6). But the window keeps its view, so none of the replay's turns reach it (openSession, `inPlace`).
+ *  Resolves the options for the view's header; a failure is worded for the window, and the session stays closed. */
+async function reopenInPlace(sessionId, cwd) {
+  try {
+    return (await resumeSession(sessionId, cwd, { inPlace: true })).configOptions;
+  } catch (e) {
+    throw new Error(friendly(e));
+  }
+}
 
 // `feedback`: the text of the card's "Reject with feedback"; the handle sends it only with a reject (sdk-permissions
 // resultFor), so a dismissal or an approval never carries one
