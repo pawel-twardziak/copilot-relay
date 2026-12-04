@@ -40,7 +40,8 @@ describe("the card's options and their decisions", () => {
     const { card } = decide(event, { start });
     assert.deepEqual(card.options, [
       { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
-      { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" },
+      // a shell approval approves its command identifiers for the session: the option names them
+      { optionId: "allow_session", name: "Allow node this session", kind: "allow_always" },
       { optionId: "reject_once", name: "Deny", kind: "reject_once" },
     ]);
     // a write and an MCP tool keep the plain name
@@ -50,6 +51,23 @@ describe("the card's options and their decisions", () => {
     }
     // the card's buttons: the allow ones are primary
     assert.deepEqual(card.options.map((o) => o.kind.startsWith("allow")), [true, true, false]);
+  });
+
+  test("a shell card's session option names the commands it approves; none, more than five or too long: a generic name", () => {
+    const { event, start } = only("permission-shell", "shell")[0];
+    const shell = (ids) => {
+      const request = { ...event.data.permissionRequest, canOfferSessionApproval: true, commands: ids.map((identifier) => ({ identifier })) };
+      const e = { ...event, data: { ...event.data, permissionRequest: request, promptRequest: { ...event.data.promptRequest, kind: "commands", commandIdentifiers: ids } } };
+      const { card, approval } = decide(e, { start });
+      return { name: card.options.find((o) => o.optionId === ALLOW_SESSION)?.name, approval };
+    };
+    assert.deepEqual(shell(["git", "curl", "sh"]), { name: "Allow git, curl, sh this session", approval: { kind: "commands", commandIdentifiers: ["git", "curl", "sh"] } });
+    assert.equal(shell(["git", "git", "sh"]).name, "Allow git, sh this session", "each once");
+    assert.equal(shell(["a", "b", "c", "d", "e"]).name, "Allow a, b, c, d, e this session");
+    assert.equal(shell(["a", "b", "c", "d", "e", "f"]).name, "Allow these commands this session");
+    assert.equal(shell(["x".repeat(70)]).name, "Allow these commands this session");
+    assert.equal(shell(["  ", "git"]).name, "Allow git this session");
+    assert.equal(shell([]).name, undefined, "no identifiers: no session option at all");
   });
 
   test("every option id maps to its decision", () => {

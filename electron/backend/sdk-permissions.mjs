@@ -62,10 +62,24 @@ export function decide(event, context = {}) {
   };
 }
 
+// A shell approval approves its command identifiers for the session, not this one command line: the option names
+// them (final review 2026-12-04), up to this many; more, or names too long to read on a button, get the generic name
+const NAMED_COMMANDS_MAX = 5;
+const NAMED_COMMANDS_CHARS = 60;
+
 /** "Allow for this session", named for what the approval covers. */
 function sessionOption(approval) {
-  const name = SESSION_NAME[approval.kind];
+  const name = approval.kind === "commands" ? commandsName(approval.commandIdentifiers) : SESSION_NAME[approval.kind];
   return name ? { ...OPTION[ALLOW_SESSION], name } : OPTION[ALLOW_SESSION];
+}
+
+/** "Allow git, curl, sh this session" for a shell approval's identifiers (each once, in order); "Allow these commands
+ *  this session" when there are none to name, too many, or they are too long together. */
+function commandsName(ids) {
+  const named = [...new Set((Array.isArray(ids) ? ids : []).map((id) => text(id).trim()).filter(Boolean))];
+  const list = named.join(", ");
+  if (!named.length || named.length > NAMED_COMMANDS_MAX || list.length > NAMED_COMMANDS_CHARS) return "Allow these commands this session";
+  return `Allow ${list} this session`;
 }
 
 /** The relay's own tool, on the server the app passed: by kind, server name, tool name AND the server's config
