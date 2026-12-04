@@ -180,15 +180,19 @@ async function rawCall(port, method, params = {}) {
   return answer;
 }
 
-test("prints its port line, refuses a wrong token, and writes the argv and env files", async (t) => {
+test("prints its port line, refuses a wrong token, and writes the argv, env and pid files", async (t) => {
   const argvFile = path.join(tmp, `argv-${++dirs}.jsonl`);
   const envFile = path.join(tmp, `env-${dirs}.jsonl`);
-  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
+  const pidDir = path.join(tmp, `pids-${dirs}`); // made by the runtime
+  const rt = await startRuntime(t, { env: { SCRIPTED_ARGV_FILE: argvFile, SCRIPTED_ENV_FILE: envFile, SCRIPTED_PID_DIR: pidDir, COPILOT_RELAY_MANAGED: "1" }, args: ["--tag"] });
   await assert.rejects(rt.connect("wrong"), /Invalid connection token/);
   const client = await rt.connect();
   assert.equal((await client.ping("hi")).protocolVersion, 4);
   assert.deepEqual(readFileSync(argvFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [["--tag", ...HEADLESS]]);
   assert.deepEqual(readFileSync(envFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)), [{ COPILOT_RELAY_MANAGED: "1" }]);
+  // as the scripted agent's: <pid>.json with the process's pid and folder, for the UI-check driver on Windows
+  assert.deepEqual(readdirSync(pidDir), [`${rt.proc.pid}.json`]);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(pidDir, `${rt.proc.pid}.json`), "utf8")), { pid: rt.proc.pid, cwd: process.cwd() });
 });
 
 test("a protocol version the SDK does not speak fails the start in the real SDK's words", async (t) => {
@@ -248,6 +252,37 @@ test("a session before its first turn is not stored: not listed, no resume, no p
   assert.equal((await client.rpc.sessions.readPersistedEvents({ sessionId: named.session.sessionId, max: 1 })).events[0].type, "session.start", "its events answer after the disconnect [run]");
   const again = await client.resumeSession(named.session.sessionId, { workingDirectory: freshDir() });
   assert.deepEqual((await again.getEvents()).map((e) => e.type), ["session.start", "session.shutdown", "session.resume"], "as the real runtime's [run]");
+});
+
+test("a detach ends the id on its connection: a second resume's calls fail after the first one's disconnect, a resume under way is cancelled, another connection keeps its session", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [PROMPTS[1]], load: { delay: 400 } }) });
+  const client = await rt.connect();
+  const cwd = freshDir();
+  const named = await newSession(client, cwd, { name: "Twice" });
+  const id = named.session.sessionId;
+  await named.session.disconnect(); // named at its create: stored at its disconnect [run]
+  const notLoaded = new RegExp(`Session not found for sessionId: ${id}`);
+  // two resumes on one connection, the first one disconnected: the second one's calls fail [run]
+  const first = await client.resumeSession(id, { workingDirectory: cwd });
+  const second = await client.resumeSession(id, { workingDirectory: cwd });
+  await first.disconnect();
+  await assert.rejects(second.rpc.name.set({ name: "x" }), notLoaded);
+  await assert.rejects(second.rpc.model.getCurrent(), notLoaded);
+  // a resume loads it again
+  const third = await client.resumeSession(id, { workingDirectory: cwd });
+  assert.deepEqual(await third.rpc.name.get(), { name: "Twice" });
+  // a detach that comes while a resume of the id on the connection is under way cancels it [run]
+  const pending = client.resumeSession(id, { workingDirectory: cwd });
+  await sleep(100);
+  await third.disconnect();
+  await assert.rejects(pending, (e) => e.code === -32800 && e.message === "session.resume was cancelled");
+  // another connection's session of the id is not touched by this one's detach
+  const other = await rt.connect();
+  const elsewhere = await other.resumeSession(id, { workingDirectory: cwd });
+  const mine = await client.resumeSession(id, { workingDirectory: cwd });
+  await mine.disconnect();
+  assert.deepEqual(await elsewhere.rpc.name.get(), { name: "Twice" });
+  await elsewhere.disconnect();
 });
 
 test("a create with a sessionId takes it: a free id, one whose folder stayed, one that is open, a stored one (replaced, its name kept)", async (t) => {
@@ -1431,7 +1466,8 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   assert.deepEqual(await rpc.commands.invoke({ name: "probe-greet", input: "you" }), { kind: "agent-prompt", prompt: "/probe-greet you", displayPrompt: "/probe-greet you" });
   assert.equal((await rpc.commands.invoke({ name: "compact" })).kind, "text");
   await assert.rejects(rpc.commands.invoke({ name: "nope" }), /Unknown slash command/);
-  assert.equal((await rpc.history.compact({})).success, true);
+  const compacted = await rpc.history.compact({});
+  assert.deepEqual([compacted.success, compacted.messagesRemoved], [true, 0]);
   assert.ok(rec.events.some(isType("session.compaction_complete")));
 
   assert.deepEqual(await rpc.name.get(), { name: null });
@@ -1439,6 +1475,31 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   assert.deepEqual(await rpc.name.get(), { name: "Renamed" });
   assert.deepEqual(rec.events.at(-1).data, { title: "Renamed" });
   await assert.rejects(rpc.name.set({ name: "x".repeat(101) }), /between 1 and 100/);
+});
+
+test("todosRead: the step after a plan holds until the to-dos were read (plan.readSqlTodos), at most its time", async (t) => {
+  const plan = { u: { sessionUpdate: "plan", entries: [{ content: "Read a.txt", status: "pending" }] } };
+  const after = (id, ms) => [plan, { todosRead: ms }, { u: text(id, "after") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [after("m1", 5000), after("m2", 300)] }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const chunk = (id) => (e) => e.data?.messageId === id; // the text step's events
+  await session.send({ prompt: "one" });
+  await rec.waitFor(isType("session.todos_changed"));
+  await sleep(300);
+  assert.equal(rec.events.some(chunk("m1")), false, "held while the to-dos are not read");
+  const read = Date.now();
+  await session.rpc.plan.readSqlTodos();
+  await rec.waitFor(chunk("m1"));
+  assert.ok(Date.now() - read < 1000, "goes on after the read");
+  await rec.waitFor(isType("session.idle"));
+  // nobody reads: the step ends after its time
+  const from = rec.events.length;
+  const sent = Date.now();
+  await session.send({ prompt: "two" });
+  await rec.waitFor(chunk("m2"), from);
+  assert.ok(Date.now() - sent >= 280, "held for its time");
+  await session.disconnect();
 });
 
 test("commandResults: the scenario's own commands are listed as built-ins, and invoke answers their result as given", async (t) => {
@@ -1463,6 +1524,15 @@ test("commandResults: the scenario's own commands are listed as built-ins, and i
   assert.deepEqual(await rpc.commands.invoke({ name: "echo", input: "hi" }), { kind: "text", text: "echo hi" });
   await assert.rejects(rpc.commands.invoke({ name: "echo", input: "bad" }), /failed with message: no echo of bad/);
   assert.equal((await rpc.commands.invoke({ name: "usage" })).kind, "text", "the double's own answers stay for the rest");
+});
+
+test("messagesRemoved: history.compact and its compaction_complete report that many removed messages", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ messagesRemoved: 4 }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const done = await session.rpc.history.compact({ customInstructions: "Keep it short." });
+  assert.deepEqual([done.success, done.messagesRemoved], [true, 4]);
+  assert.equal(rec.events.find(isType("session.compaction_complete")).data.messagesRemoved, 4);
 });
 
 test("prompts as a function play what it returns for each prompt's text and index; a relay step without a relay server says so", async (t) => {

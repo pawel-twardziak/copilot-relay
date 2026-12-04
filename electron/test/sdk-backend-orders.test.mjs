@@ -113,8 +113,8 @@ function fakeSession(id, options, log, noJournal = new Set()) {
 function fakeRuntime() {
   const rt = { log: [], leases: [], sessions: [], impl: {}, stopped: 0, noJournal: new Set() };
   let n = 0;
-  rt.acquire = async (command) => {
-    if (rt.impl.acquire) await rt.impl.acquire(command);
+  rt.acquire = async (command, options) => {
+    if (rt.impl.acquire) await rt.impl.acquire(command, options);
     const listeners = new Set();
     const lease = {
       released: 0,
@@ -496,6 +496,19 @@ test("a delete at the close that fails or does not answer is logged, never throw
   // a delete still under way holds the create (it would remove the new session), within the start's bound
   await assert.rejects(s.backend.openSession(s.params({ sessionId: "s2" })), /did not answer within 0\.15 seconds/);
   assert.equal(s.rt.log.includes("createSession s2"), false);
+});
+
+test("an open the user asked for (`retry`: a Setup save, a dead view's reopen) asks the runtime to start a held failed command again, also as a recreate; other opens and creates keep the hold", async (t) => {
+  const s = setup(t);
+  const acquired = [];
+  s.rt.impl.acquire = async (command, options) => void acquired.push(options ?? null);
+  const turnless = await created(t, s);
+  await turnless.handle.close();
+  const recreated = await s.backend.openSession(s.params({ sessionId: turnless.handle.sessionId, retry: true }));
+  const resumed = await s.backend.openSession(s.params({ sessionId: "x1", retry: true }));
+  const plain = await s.backend.openSession(s.params({ sessionId: "x2" }));
+  assert.deepEqual(acquired, [null, { retry: true }, { retry: true }, null]);
+  for (const h of [recreated, resumed, plain]) await h.close();
 });
 
 test("an open of a session closed before its first turn creates it again: the same id, the open's command and options, the selects and the name set again, nothing replayed; its close deletes it again", async (t) => {

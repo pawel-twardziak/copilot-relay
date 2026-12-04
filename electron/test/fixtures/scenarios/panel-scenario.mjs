@@ -1,6 +1,8 @@
-// The scenario of the UI checks (scripts/ui-check) for the scripted agent (scripted-agent.mjs): three prompts with
-// fixed ids, shaped like what real Copilot sends (see docs/superpowers/specs/2026-11-21-activity-groups-design.md,
-// "What ACP sends").
+// The scenario of the UI checks (scripts/ui-check), played by the scripted runtime (../sdk/scripted-runtime.mjs, as
+// SDK events through ../sdk/from-update.mjs): three prompts with fixed ids, shaped like what real Copilot sends (see
+// docs/superpowers/specs/2026-11-21-activity-groups-design.md, "What ACP sends"). A plan step is followed by a
+// hold until the app read the to-dos (plan.readSqlTodos, which it does when the runtime signals a change; Copilot's
+// next model call takes far longer than that read, design 3.4), at most 2 s.
 const SYNC = "11111111-1111-4111-8111-111111111111"; // prompt 1: the sync task's subagent
 const BG = "22222222-2222-4222-8222-222222222222"; // prompt 1: the background subagent (prompt 2: its tool)
 const PA = "33333333-3333-4333-8333-333333333333"; // prompt 2: the parallel sync subagents
@@ -24,8 +26,10 @@ export default {
       call("t1", { title: "ls", kind: "execute", status: "pending", rawInput: { command: "ls" } }),
       update("t1", { status: "completed", ...result("a.txt\nb.txt") }),
       plan(["Read a.txt", "pending"], ["Summarize it", "pending"]),
+      { todosRead: 2000 },
       call("t2", { title: "cat b.txt", kind: "read", status: "completed", ...result("hello") }),
       plan(["Read a.txt", "completed"], ["Summarize it", "pending"]),
+      { todosRead: 2000 },
       call("t3", task("Summarize a.txt", "Read a.txt\nand summarize it.", "sync")),
       text("s1", "Reading a.txt.", SYNC),
       call("s1t", { title: "view a.txt", kind: "read", status: "pending" }, SYNC),
@@ -47,9 +51,9 @@ export default {
       text("pa1", "up to date.", PA),
       update("t7", { status: "completed", ...result("Tests: all pass.") }),
       update("t6", { status: "completed", ...result("Docs: up to date.") }),
-      // as in a replay, a task's update before its tool_call: the badge it made is replaced by the task's group
-      update("t5", { status: "completed", ...result("Config is fine.") }),
-      call("t5", { ...task("Check the config", "Check the config.", "sync"), status: "completed" }),
+      // a task that comes complete (ACP's replay sent such a task's update before its tool_call; Copilot's SDK events
+      // are in order, start before completion)
+      call("t5", { ...task("Check the config", "Check the config.", "sync"), status: "completed", ...result("Config is fine.") }),
       call("b1t", { title: "echo done > out.txt", kind: "execute", status: "pending" }, BG),
       { perm: { toolCallId: "b1t", title: "echo done > out.txt", kind: "execute", status: "pending" } }, // no _meta, as Copilot asks
       update("b1t", { status: "completed" }, BG),

@@ -28,7 +28,7 @@ import { scheduleInfo } from "./jobs.mjs";
 import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, reloadWarning, resolveConfig, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
-import { fallbackNote, neededTool } from "./relay-tools.mjs";
+import { fallbackNote, listRelayTools, neededTool } from "./relay-tools.mjs";
 import { createHeldCache, createHoldStore, HELD_KINDS, heldKind } from "./held-replies.mjs";
 import { readLinksCache, writeLinksCache } from "./links-cache.mjs";
 import { beginPrompt, endPrompt } from "./prompt-count.mjs";
@@ -731,22 +731,33 @@ handle("sessions:new", async (cwd, own = "", command = "") => {
 // sessions being opened (id -> number of opens in flight) / deleted: a delete must not race a resume that hasn't
 // registered the session in `open` yet
 const opening = new Map();
+// closes the window asked for while opens of the session were in flight (id -> count, dropped with the last open). An
+// SDK open has no handle until Copilot answers its resume (sdk-backend.mjs, resume), so such a close finds no entry to
+// end: the open that started before it drops its handle when the answer comes, instead of attaching it (where it
+// would replay into the next open's view and its entry would be overwritten, its handle never closed). The drop is the
+// handle's close: while the window's next open of the session holds it on the same runtime (under way or done), that
+// close only gives the lease back, as a disconnect would end the next open's session too (sdk-backend.mjs, close)
+const closedWhileOpening = new Map();
 const deleting = new Set();
 const historyBusy = new Set(); // a truncate runs: ACP closes the session and rewrites its files, the SDK cuts it open
 
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
 // failed load.
-handle("sessions:open", async (sessionId, cwd, replayId) => {
+// restart: the user asked for this start (a Setup save or a new context window that reopens the view, the reopen of a
+// dead view): a failed start of the session's command that the runtime module still holds is tried again
+// (copilot-runtime.mjs acquire, `retry`; a Setup save of an open session restarts it in main, reopenInPlace)
+handle("sessions:open", async (sessionId, cwd, replayId, restart = false) => {
   try {
-    return await resumeSession(sessionId, cwd);
+    return await resumeSession(sessionId, cwd, { retry: restart === true });
   } finally {
     send("session:replayed", { replayId });
   }
 });
 
-/** `inPlace`: for a view the window keeps (a restart for a new setup, reopenInPlace): see openSession. */
-async function resumeSession(sessionId, cwd, { inPlace = false } = {}) {
+/** `inPlace`: for a view the window keeps (a restart for a new setup, reopenInPlace): see openSession. `retry`:
+ *  the user's restart (sessions:open `restart`, reopenInPlace): a failed start the runtime module holds is tried again. */
+async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } = {}) {
   if (open.has(sessionId)) {
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
@@ -762,11 +773,14 @@ async function resumeSession(sessionId, cwd, { inPlace = false } = {}) {
   if (historyBusy.has(sessionId)) throw new Error("Wait until the delete of a message has finished.");
   opening.set(sessionId, (opening.get(sessionId) ?? 0) + 1);
   try {
-    return await openSession(sessionId, cwd, { inPlace });
+    return await openSession(sessionId, cwd, { inPlace, retry });
   } finally {
     const n = opening.get(sessionId) - 1;
     if (n > 0) opening.set(sessionId, n);
-    else opening.delete(sessionId);
+    else {
+      opening.delete(sessionId);
+      closedWhileOpening.delete(sessionId);
+    }
   }
 }
 
@@ -775,10 +789,15 @@ async function resumeSession(sessionId, cwd, { inPlace = false } = {}) {
 const STATE_ONLY = { pass: (u) => !TURN_CONTENT.has(u?.sessionUpdate) };
 
 /** `inPlace`: the window keeps the view it has (reopenInPlace), so the replay brings it only the session's state. */
-async function openSession(sessionId, cwd, { inPlace = false } = {}) {
+async function openSession(sessionId, cwd, { inPlace = false, retry = false } = {}) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
-  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
+  const closes = closedWhileOpening.get(sessionId) ?? 0;
+  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server, retry });
+  if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
+    stopHandle(handle); // not attached: no relay client, no entry; the next open's session stays (see closedWhileOpening)
+    throw new Error("The session was closed while it was opening.");
+  }
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
@@ -1117,6 +1136,7 @@ async function closeEntry(sessionId, { wait = false } = {}) {
 }
 
 handle("sessions:close", async (sessionId) => {
+  if (opening.has(sessionId)) closedWhileOpening.set(sessionId, (closedWhileOpening.get(sessionId) ?? 0) + 1);
   const e = open.get(sessionId);
   if (e?.keeping) cancelTurn(sessionId, e); // a ping or compaction is cancelled, as delete cancels a turn
   await closeEntry(sessionId);
@@ -1470,7 +1490,17 @@ const parentKeyOf = (entry) => (entry.parentSessionId ? `cli:${entry.parentSessi
 /** The relay tools of the session's current agent, read now: no cache an agent change could leave stale. */
 function relayToolsOf(sessionId, entry) {
   const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue;
-  return relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
+  return handleRelayTools(entry, agent) ?? relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
+}
+
+/** The relay tools of `agent` as the SDK handle knows them (its currentAgent: agent.select's answer, agent.getCurrent()),
+ *  null when it cannot say (an ACP handle, or another agent than the one shown) and the history is read instead.
+ *  Copilot stores nothing of a session before its first turn (design 4.6), so a delegated child's history has no
+ *  subagent.selected when its first prompt asks for the note. */
+function handleRelayTools(entry, agent) {
+  if (!agent || !("currentAgent" in entry.handle)) return null;
+  const current = entry.handle.currentAgent;
+  return current?.name === agent ? listRelayTools(current.tools) : null;
 }
 
 /** The recipient's name for the note and the card: the sender's, else the parent's relay name, else its id. */
@@ -1504,7 +1534,8 @@ async function sendForward(sessionId, entry, f) {
 
 // The note the window appends to a chain's first prompt when the session cannot answer with the relay tool; null
 // when it can (every text stays unchanged) or the relay is off.
-// Right after the app set the agent, its tools are waited for briefly (relayToolsAfterSet).
+// Right after the app set the agent, its tools are waited for briefly (relayToolsAfterSet); an SDK handle knows them
+// from Copilot's answers (handleRelayTools).
 handle("fallback:note", async (sessionId, origin) => {
   const entry = open.get(checkedSessionId(sessionId));
   if (!entry?.relay) return null;
@@ -1512,7 +1543,7 @@ handle("fallback:note", async (sessionId, origin) => {
   const tool = neededTool({ origin: o, parentKey: parentKeyOf(entry), reported: entry.reported });
   if (!tool) return null;
   const agent = entry.configOptions?.find((c) => c.id === "agent")?.currentValue;
-  const tools = await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt });
+  const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
   if (tools[tool] !== false) return null;
   return fallbackNote({ toName: recipientName(entry, o), kind: tool === "report_result" ? "report" : "message" });
 });
@@ -1924,10 +1955,12 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
  *  awaited between the close and this; while the close ran, historyBusy refused any other open). It opens as
  *  sessions:open opens it: on the command now stored, a resume, or the create again of a session without a turn
  *  (design 4.6). But the window keeps its view, so none of the replay's turns reach it (openSession, `inPlace`).
- *  Resolves the options for the view's header; a failure is worded for the window, and the session stays closed. */
+ *  The save is the user's restart: a failed start of the new command that the runtime module still holds is tried
+ *  again (`retry`, as sessions:open `restart`). Resolves the options for the view's header; a failure is worded for
+ *  the window, and the session stays closed. */
 async function reopenInPlace(sessionId, cwd) {
   try {
-    return (await resumeSession(sessionId, cwd, { inPlace: true })).configOptions;
+    return (await resumeSession(sessionId, cwd, { inPlace: true, retry: true })).configOptions;
   } catch (e) {
     throw new Error(friendly(e));
   }

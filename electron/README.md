@@ -351,8 +351,9 @@ linked, so editing or deleting a template later changes no session.
   own part.
 - On a child's card: the card that asks you to approve a new child has the editor, so you can add to the child's
   prompt before you click **Approve**. It can start with the parent's proposed prompt, marked "from …".
-- In a running session: the **Setup** button. **Save and restart** restarts that session's Copilot with the new
-  prompt; the history is kept. It needs no running turn, and the session's subagents and shell commands stop.
+- In a running session: the **Setup** button, with the session's own part and its Copilot command. **Save** gives a
+  new prompt to the running session at once; a new command restarts that session's Copilot, and the conversation
+  stays as it is in its view. It needs no running turn; a restart stops the session's subagents and shell commands.
 
 Changes in **Settings** (default part, child part, templates) reach a session at its next start; running sessions
 are not restarted. A child's part is also taken at the start after it is adopted (and dropped after it is released).
@@ -486,16 +487,21 @@ npm start
 From the repo root, run `npm run app:install` once and then `npm run app`.
 
 Checks, from the repo root: `npm test` runs the unit tests. `node scripts/ui-check/run.mjs [name…]` runs the UI checks
-(all, or the named ones): it starts the real app against a scripted Copilot
-(`electron/test/fixtures/acp/scripted-agent.mjs`, playing the scenarios of `electron/test/fixtures/scenarios/`), drives its window in each activity panel mode a check lists and exits with 1 if one
-fails. It copies the relay client into `electron/` first, as `npm start` does. On Linux the app runs under Xvfb
+(all, or the named ones): it starts the real app against a scripted Copilot, the SDK double: the app loads the fake
+SDK module (`electron/test/fixtures/sdk/scripted-sdk.mjs`, through `COPILOT_RELAY_SDK_MODULE`, which a packaged app
+ignores) and starts the scripted runtime (`electron/test/fixtures/sdk/scripted-runtime.mjs`) as its Copilot command,
+which plays the scenarios of `electron/test/fixtures/scenarios/`. It drives the window in each activity panel mode a
+check lists and exits with 1 if one fails. A check listed as a known failure (`knownFailure: { item, match }`: its
+backlog item and a RegExp of the failure it explains) prints `known` when it fails with a message `match` finds and
+does not fail the run; any other failure prints `FAIL`, and a pass prints `ok?`: both fail the run, so that the
+item is looked at again. The last line counts the results and gives the time. It copies the relay client into `electron/` first, as `npm start` does. On Linux the app runs under Xvfb
 (`xvfb-run`); all checks take about 4 minutes. On Windows it runs on your desktop while you work, out of your way: its
 window is off the screen, is never activated and has no taskbar button, and its notifications only go to its log (the
 checks set `COPILOT_RELAY_UI_CHECK=1`; a packaged app ignores it). Two checks still write to the clipboard
 (`header-more-menu`, `header-session-id`). Three POSIX-only checks pass there without checking anything
 (`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`), and `changes-opened` leaves out
 its symlink part (a symlink needs a privilege on Windows); the run prints `ok` for them, not `skip`. All checks take
-about 9 minutes on Windows.
+about 10 minutes on Windows.
 
 The first `npm start` downloads the Electron binary (about 100 MB, from GitHub). Behind a corporate proxy, set
 `HTTPS_PROXY`, or point `ELECTRON_MIRROR` at an internal mirror, e.g. `ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/`.

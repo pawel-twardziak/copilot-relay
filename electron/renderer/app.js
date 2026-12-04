@@ -388,7 +388,7 @@ class SessionView {
 
     this.titleEl = h("b", { class: "renamable", onclick: () => this.renameSession() });
     this.selects = h("span", { class: "selects" });
-    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (saving restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
+    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (a new command restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
     this.relayChip = h("button", { class: "relay-chip", hidden: true, onclick: () => this.renameRelay() });
     this.usageFill = h("span", { class: "fill" });
     this.usageLabel = h("span", { class: "label" }, "context: —");
@@ -3125,7 +3125,7 @@ class SessionView {
    *  it: the reopen replays it into a new view, with the failure as an error. */
   async restarted(failure, what) {
     if (failure) await api.closeSession(this.sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
-    await reopenView(this, failure && `Could not change ${what}: ${failure.message}`);
+    await reopenView(this, failure && `Could not change ${what}: ${failure.message}`, { restart: true }); // the user's restart
   }
 
   /** Main restarted the session's Copilot for a new setup and it runs again (design 4.5): this view stays as it is,
@@ -4016,7 +4016,10 @@ let replaySeq = 0;
 const replayEnds = new Map(); // id of an open -> resolves its wait for main's session:replayed (sent after its last update)
 
 /** activate false: resumed in the background (a reopen the user approved in another session's view). */
-async function openSession(s, { activate: show = true } = {}) {
+/** `restart`: the user asked for this start (the reopen after a Setup save or a new context window, the reopen of a
+ *  dead view): main tries a failed start of the session's command again although the runtime module still holds it
+ *  (sessions:open). */
+async function openSession(s, { activate: show = true, restart = false } = {}) {
   const existing = views.get(s.sessionId);
   if (existing && !existing.dead) return show ? activate(s.sessionId) : undefined;
   if (existing) {
@@ -4046,7 +4049,7 @@ async function openSession(s, { activate: show = true } = {}) {
   let opened;
   v.opening = new Promise((resolve) => (opened = resolve)); // settles when the replay is shown (or failed)
   try {
-    const res = await api.openSession(s.sessionId, s.cwd, replayId);
+    const res = await api.openSession(s.sessionId, s.cwd, replayId, restart);
     await replayed; // the answer may overtake the last replayed updates, the marker cannot
     const times = await api.messageTimes(s.sessionId).catch(() => null); // while still resuming: nothing takes the clock meanwhile
     v.resuming = false;
@@ -4136,7 +4139,7 @@ function dropView(id) {
  *  that were waiting in the old view move to the new one, paused if they were (only ▶ or emptying the queue ends a
  *  pause). keepFollowUp: the history is unchanged, so a task waiting to be continued after the answers (paused by
  *  your Stop) still waits; false when the history was cut (the task may be gone with it). */
-async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true } = {}) {
+async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true, restart = false } = {}) {
   const { sessionId, cwd, title, queue, paused, parentSessionId, seenDeliveries, pendingNotes, held, discarded } = old;
   const followUpDue = keepFollowUp && old.followUp.answerDue();
   typed ??= old.recallEl ? old.draft : old.input.value; // what you typed (not a recalled earlier message)
@@ -4147,7 +4150,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
-  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded });
+  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }, { restart });
   const v = views.get(sessionId);
   if (!v) return;
   if (error) v.error(error);
@@ -4294,7 +4297,7 @@ function openRelative(id) {
   if (deleting.has(id)) return setStatus("This session is being deleted.", true);
   const s = sessions.find((x) => x.sessionId === id) ?? (v && { sessionId: id, cwd: v.cwd, title: v.title });
   if (!s) return setStatus("This session is not in Copilot's session list.", true);
-  return openSession(s); // a promise: a caller that needs the opened view awaits it
+  return openSession(s, { restart: Boolean(v?.dead) }); // a promise: a caller that needs the opened view awaits it
 }
 
 /** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
@@ -4313,7 +4316,8 @@ function item(s, v, { showProject = false, depth = 0 } = {}) {
         class: "item" + (s.sessionId === activeId ? " active" : ""),
         title: `${s.title ?? ""}\n${s.cwd}\n${s.sessionId}`,
         // opening it now would only make a dead view (main refuses); a failed delete reopens it itself
-        onclick: () => (deleting.has(s.sessionId) ? setStatus("This session is being deleted.", true) : openSession(s)),
+        // a click on a dead view's session is the user's restart of it
+        onclick: () => (deleting.has(s.sessionId) ? setStatus("This session is being deleted.", true) : openSession(s, { restart: Boolean(views.get(s.sessionId)?.dead) })),
       },
       h(
         "div",

@@ -199,11 +199,13 @@ class SdkSession extends EventEmitter {
     mode: null,
     agents: [],
     agent: null,
+    agentRead: false, // the last agent.getCurrent() answered (currentAgent)
     permissionMode: null,
     permissionCapabilities: null,
     pending: null,
   };
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
+  #selected = null; // the AgentInfo of the last agent.select's answer (currentAgent); null after a deselect
   #shown = null; // the options and the live tier the window was last given, as JSON
   #resending = false; // the switch still pending at an idle is being sent again
   #catalog = null; // the resolve of the session's model catalog (#catalogReady): shared while it runs, kept once done
@@ -307,6 +309,11 @@ class SdkSession extends EventEmitter {
       },
     });
     this.#offExit = lease.onExit((end) => this.#ended(end));
+  }
+
+  /** Internal to the backend: the client of the handle's lease (its runtime's connection), for heldElsewhere. */
+  get _client() {
+    return this.#lease.client;
   }
 
   /** Internal to the backend: the SDK session, once create or resume answered. */
@@ -466,6 +473,20 @@ class SdkSession extends EventEmitter {
 
   get pendingPermissions() {
     return this.#perms.size;
+  }
+
+  /** The session's current agent as Copilot last answered it: { name, tools }, null for the default agent or none
+   *  known. `tools`: the agent's allowed tool names (its file's `tools:`), null when Copilot gave none (all tools).
+   *  From the last answer of agent.getCurrent() (start, after every set), trusted as it is, a missing list too: it
+   *  carries the file's list as select does [run]. Only while that read fails, from the answer of the app's own last
+   *  agent.select (after a deselect, the last getCurrent's agent). Main's reply fallback reads it (relay-tools.mjs
+   *  listRelayTools): the history file of a session Copilot does not store yet (a delegated child before its first
+   *  turn, design 4.6) holds no subagent.selected to read them from. */
+  get currentAgent() {
+    const c = this.#cfg;
+    const agent = c.agentRead ? c.agent : (this.#selected ?? c.agent);
+    if (!agent || typeof agent.name !== "string" || !agent.name) return null;
+    return { name: agent.name, tools: Array.isArray(agent.tools) ? agent.tools.map(String) : null };
   }
 
   /** The questions of the agent asked and not answered (design 5.1); main's "busy" facts read it. */
@@ -991,7 +1012,14 @@ class SdkSession extends EventEmitter {
         if (typeof mode === "string" && mode) c.mode = mode;
       }),
       read("agent.list", () => session.rpc.agent.list({ includeBuiltInAgents: false }), (v) => Array.isArray(v?.agents) && (c.agents = v.agents)),
-      read("agent.getCurrent", () => session.rpc.agent.getCurrent(), (v) => (c.agent = v?.agent ?? null)),
+      read(
+        "agent.getCurrent",
+        () => ((c.agentRead = false), session.rpc.agent.getCurrent()),
+        (v) => {
+          c.agent = v?.agent ?? null;
+          c.agentRead = true;
+        },
+      ),
       read("permissions.getMode", () => session.rpc.permissions.getMode(), (v) => typeof v?.mode === "string" && (c.permissionMode = v.mode)),
       read("permissions.getCapabilities", () => session.rpc.permissions.getCapabilities(), (v) => (c.permissionCapabilities = v && typeof v === "object" ? v : null)),
     ]);
@@ -1240,6 +1268,8 @@ class SdkSession extends EventEmitter {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     if (call.unchanged) return this.configOptions;
     if (call.refused) throw new Error(call.refused);
+    if (call.method === "agent.select") this.#selected = result?.agent && typeof result.agent === "object" ? result.agent : null;
+    else if (call.method === "agent.deselect") this.#selected = null;
     const outcome = outcomeOf(id, result, call.params);
     if (outcome.refused) {
       // a switch Copilot cancelled: the window says why and puts the select back (its own line would blame the context)
@@ -1578,13 +1608,27 @@ class SdkSession extends EventEmitter {
    * Disconnects, gives the lease back and removes the prompt folder; prompts in flight reject. No `exit`. A turnless
    * session (design 4.6) is deleted after the disconnect, on the same lease, bounded and never throwing, and the
    * backend remembers it for a recreate (dropTurnless). Never rejects.
+   *
+   * A disconnect detaches the session id on the connection, whichever SDK session object sends it: another resume of
+   * the id on the same client loses its session with it [run] (design 4.6). So when another handle, or an open under
+   * way, holds this session on the same runtime (main drops an open the window closed while it waited for its resume,
+   * and the window's next open of the session is under way or done), the lease is only given back: no disconnect, no
+   * delete. The SDK session object is left as it is; the client hands the id's events to the newer one. A turnless
+   * session is still remembered for a recreate: the other holder may be a resume, which fails for a session without
+   * a turn, and the next open must create it again (recreate asks Copilot first whether it stores it meanwhile).
    */
   async close() {
     if (this.#gone) return;
+    const heldElsewhere = this.#shared.heldElsewhere(this, this.sessionId, this.#lease.client);
     const turnless = this.#turnless();
     const session = this.#end(new Error(CLOSED_TEXT));
+    if (heldElsewhere) {
+      if (turnless && this.sessionId) this.#shared.rememberTurnless(this.sessionId, this.#carry);
+      this.#lease.release();
+      return;
+    }
     const closing = (async () => {
-      if (session) await atMost(Promise.resolve().then(() => session.disconnect()), this.#shared.closeWaitMs);
+      if (session) await atMost(this.#shared.detach(this.sessionId, this.#lease.client, session), this.#shared.closeWaitMs);
       if (turnless && session) await this.#shared.dropTurnless(this.sessionId, this.#lease.client, this.#carry);
       this.#lease.release();
     })();
@@ -1766,6 +1810,39 @@ export function createSdkBackend({
     // id -> { carry: what the handle carried, deleting: its delete, settled true or false (never rejects) }
     turnless: new Map(),
     closings: new Set(), // the closes of turnless handles under way: a quit waits for them (stopAll)
+    // a disconnect detaches the session id on the connection, not the SDK session object that sends it [run] (design
+    // 4.6): the opens of a known id under way (handle -> session id; resume, recreate), and the disconnects under way
+    // (session id -> client -> its promise), so that a close leaves another holder alone and an open does not ask
+    // while a detach of its id on its runtime is still on the way
+    opening: new Map(),
+    detaching: new Map(),
+    /** Whether a handle other than `self`, or an open under way, holds `sessionId` on `client`. */
+    heldElsewhere(self, sessionId, client) {
+      if (!sessionId) return false;
+      for (const h of shared.handles) if (h !== self && !h.exited && h.sessionId === sessionId && h._client === client) return true;
+      for (const [h, id] of shared.opening) if (h !== self && id === sessionId && h._client === client) return true;
+      return false;
+    },
+    /** `session.disconnect()`, known while it is under way (detached). Rejects as the disconnect does. */
+    detach(sessionId, client, session) {
+      const done = Promise.resolve().then(() => session.disconnect());
+      let byClient = shared.detaching.get(sessionId);
+      if (!byClient) shared.detaching.set(sessionId, (byClient = new Map()));
+      byClient.set(client, done);
+      const forget = () => {
+        if (byClient.get(client) === done) byClient.delete(client);
+        if (!byClient.size && shared.detaching.get(sessionId) === byClient) shared.detaching.delete(sessionId);
+      };
+      done.then(forget, forget);
+      return done;
+    },
+    /** The end of a disconnect of `sessionId` on `client` under way (a failed one ended too), at once when there is
+     *  none. Bounded by the open's own `deadline` only: an open that asked while the detach is on its way would lose
+     *  its session to it [run] (design 4.6), so it fails with the start's timeout instead. */
+    detached(sessionId, client, deadline) {
+      const done = shared.detaching.get(sessionId)?.get(client);
+      return done ? bounded(done.catch(() => {}), deadline, START_TIMEOUT_TEXT) : Promise.resolve();
+    },
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
       shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
     },
@@ -1791,10 +1868,11 @@ export function createSdkBackend({
     },
   };
 
-  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). */
-  async function lease({ command, source }) {
+  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). `retry`:
+   *  the user asked for this start, so a failed start the runtime module still holds is tried again (acquire). */
+  async function lease({ command, source }, { retry = false } = {}) {
     try {
-      return await runtime.acquire(command);
+      return await (retry ? runtime.acquire(command, { retry: true }) : runtime.acquire(command));
     } catch (e) {
       const message = String(e?.message ?? e);
       const exitCode = Number(/exit code (\d+)/.exec(message)?.[1]);
@@ -1821,8 +1899,8 @@ export function createSdkBackend({
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
    *  folder and the handle (`stored`, `carry`: see SdkSession). `lease`: one the caller took of the same command
    *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
-    const held = taken ?? (await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, retry = false }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
+    const held = taken ?? (await bounded(lease(command, { retry }), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
     let promptDir = null;
     try {
       const server = typeof relay === "function" ? relay() : (relay ?? null);
@@ -1843,10 +1921,15 @@ export function createSdkBackend({
     }
   }
 
-  /** The create or resume call; a failure gives everything back, a lost connection is told. */
-  async function open(prepared, call) {
+  /** The create or resume call; a failure gives everything back, a lost connection is told. `sessionId`: the id a
+   *  resume or a recreate opens, known before the call: the open counts as a holder of it on its runtime while it is
+   *  under way, and it asks only once a disconnect of that id on the runtime has ended (heldElsewhere, detached),
+   *  within `deadline`, the call's own bound. */
+  async function open(prepared, call, sessionId = null, deadline = null) {
     const { lease: held, handle, promptDir } = prepared;
+    if (sessionId) shared.opening.set(handle, sessionId);
     try {
+      if (sessionId) await shared.detached(sessionId, held.client, deadline);
       const session = await call();
       if (handle.exited) {
         // the runtime ended while the call was under way and it answered all the same: nobody will hold that session
@@ -1861,8 +1944,17 @@ export function createSdkBackend({
       shared.removeDir(promptDir);
       if (!handle.exited) held.release(); // an ended handle gave its lease back already (#ended)
       throw e;
+    } finally {
+      shared.opening.delete(handle);
     }
   }
+
+  /** The disconnect of a create or resume that answered after its bound (nobody holds it), unless another handle or
+   *  open holds its id on the same runtime: a disconnect would end theirs (close). */
+  const lateFor = (handle, client) => (s) => {
+    if (shared.heldElsewhere(handle, s?.sessionId, client)) return;
+    shared.detach(s.sessionId, client, s).catch(() => {});
+  };
 
   /**
    * An open of a session this backend closed (or saw end) before its first turn, in this run (design 4.6): Copilot
@@ -1883,7 +1975,7 @@ export function createSdkBackend({
     let stored = false;
     try {
       await bounded(closed.deleting, deadline, START_TIMEOUT_TEXT);
-      held = await bounded(lease(command), deadline, START_TIMEOUT_TEXT, (l) => l.release());
+      held = await bounded(lease(command, { retry: params.retry === true }), deadline, START_TIMEOUT_TEXT, (l) => l.release());
       try {
         stored = await storedNow(held.client, sessionId, deadline, START_TIMEOUT_TEXT);
       } catch (e) {
@@ -1900,8 +1992,7 @@ export function createSdkBackend({
       const { handle } = prepared;
       // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
       const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, ...handleCalls(handle), create: true }), sessionId };
-      const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
+      return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, lateFor(handle, taken.client)), sessionId, deadline);
     } catch (e) {
       held?.release();
       if (!stored && !shared.turnless.has(sessionId)) shared.turnless.set(sessionId, closed);
@@ -1925,9 +2016,10 @@ export function createSdkBackend({
     const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, ...handleCalls(handle) });
     // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
     // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
-    // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
-    const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
-    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), Date.now() + startTimeoutMs, START_TIMEOUT_TEXT, late));
+    // (getEvents()), which Close ends. A resume that answers after the bound is disconnected. The bound covers the
+    // wait for a disconnect of the id still on its way (open).
+    const deadline = Date.now() + startTimeoutMs;
+    return open(prepared, () => bounded(held.client.resumeSession(params.sessionId, options), deadline, START_TIMEOUT_TEXT, lateFor(handle, held.client)), params.sessionId, deadline);
   }
 
   /** `work(client)` on a lease for a history call (design 4.1): the runtime of the session when it is open here, else

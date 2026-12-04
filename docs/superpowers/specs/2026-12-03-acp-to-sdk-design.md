@@ -623,6 +623,14 @@ whose first read replaces the list (backlog C10: until then, or when that read f
   session that is not open (a delete always: main closes the handle first), the lease of the session's own command,
   which main passes as `{ command }` (the command an open of the session would start), else of the default command.
   The ACP backend ignores `command`.
+- A start of a command that failed is held for 60 s (`copilot-runtime.mjs` `failureHoldMs`): a lease of that
+  command meanwhile gets the same failure without a new process. A start the user asked for (a Setup save, the
+  context window's restart, a click that reopens a dead view) is not held back: main passes `retry` to the backend's
+  `openSession`, and the lease (`acquire(command, { retry })`) drops the held failure and starts the command again
+  (task 3.31). A Setup save of an open session restarts it in main (`reopenInPlace`, section 4.5, "Command."); the
+  window's own reopens (a dead view's Setup, a context window's restart, the click) carry `restart` in
+  `sessions:open`. Every other start keeps the hold (delegated children, the session list, the quota, an open from
+  the sidebar of a session without a dead view).
 - **Options of every session:**
 
   ```
@@ -837,7 +845,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   - `sessions:setPrompt` saves both (`saveSetup`), closes the entry (`restartGuards`: refused during a turn, a
     delete, a cut or an open in flight; `historyBusy` while the close runs) and opens the session again at once on
     the command now stored (`reopenInPlace`): `resumeSession` with `inPlace`, the path of the window's
-    `sessions:open` with its guards. So a stored session is resumed on the other runtime, and a session before its
+    `sessions:open` with its guards, and with `retry`: the save is the user's restart (section 4.1, the held failure). So a stored session is resumed on the other runtime, and a session before its
     first turn is deleted by the close and created again there with the same id (section 4.6). Nothing is awaited
     between the close and the open.
   - Of that open's replay main passes only the session's state to the window (`STATE_ONLY`: `session_info_update`,
@@ -984,6 +992,26 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 
 - `close()`: `session.disconnect()`, the prompt folder is removed, the lease is released. A session before its
   first turn is deleted between the disconnect and the release (below).
+- **A disconnect ends the session id on the client**, not only the SDK session object that sends it: the runtime
+  holds one session per id and connection. After two resumes of one session on one client and the first one's
+  disconnect, the second one's calls fail "Session not found for sessionId: <id>"; a disconnect that comes while
+  another resume of the id on that client is under way cancels it (code -32800, "session.resume was cancelled")
+  **[run]** (CLI 1.0.119; the first pinned by the live smoke test). Two holders of one session on one runtime come
+  from a close the window sends while the view's open still waits for Copilot's resume (main has no handle before
+  the answer, 4.1), followed by a new open: main counts that close and drops the first open's handle when its answer
+  comes instead of attaching it (`closedWhileOpening`, `stopHandle`). So:
+  - the `close()` of a handle whose session another handle, or an open of a known id under way (a resume, a
+    recreate), holds on the same runtime (the same client) only gives the lease back: no disconnect, no delete of
+    a turnless session. A turnless session is still remembered for a recreate: the other holder may be a resume,
+    which fails for a session without a turn, and the next open must create it again (the recreate asks
+    `storedNow` first). The SDK session object is left as it is; the client hands the id's events to the newer one.
+    Otherwise the close disconnects as above;
+  - an open of a known id asks Copilot only once a disconnect of that id on its runtime that is still under way has
+    ended, within the open's own bound (the start timeout, not the close's `closeWaitMs`): a resume sent while the
+    detach is on its way would be cancelled or lose its session; a disconnect that does not end fails the open;
+  - a create or resume that answers after its bound is disconnected under the same rule.
+  The scripted runtime does the same (a detach ends the id for its connection, a resume of it under way is
+  cancelled), so the UI check `reopen-while-resuming` (with a prompt after the reopen) fails without the rule.
 - **A session before its first turn** (owner's decision of 2026-12-04). Copilot (CLI 1.0.119) stores a session
   from its first turn on. Before it the session is not listed, also while it is open; `resumeSession` fails with
   "Failed to load session events: Session not found: <id>"; `readPersistedEvents` fails with "Persisted event
@@ -1443,8 +1471,16 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
     **[types]**, V24; the model was not available at the drain), the backend sends the switch once more: the
     session is idle, so it applies at once or fails. Then the options are rebuilt from `getCurrent()`, and a
     failure gives the "not changed" notice.
-- After an agent change main records `agentSetAt` as today; the reply fallback keeps reading the agent's tools
-  from `events.jsonl` (task 3.27).
+- The reply fallback takes the agent's tools from the handle (`currentAgent`: `{ name, tools }`), not from
+  `events.jsonl`: Copilot writes that file from the first turn on (4.6), so a delegated child's first prompt found no
+  `subagent.selected` there and went without the note (task 3.31). `agent.select` answers the agent with its
+  `tools`, and so does `agent.getCurrent()`, as the agent file lists them: `["view", "relay/send_message"]`; `[]`
+  for none; no list for a file without `tools:` and for `tools: ["*"]` (all tools) **[run]** (CLI 1.0.119; the live
+  `subagent.selected` says `["*"]` for both). The handle reads `getCurrent()` at start and after every set (a
+  resumed session) and takes its answer as it is, a missing list too; the select's answer only while that read
+  fails. Main reads the relay tools from that list with the names
+  `agentRelayTools` knows (`relay/*`, `relay/<tool>`, `relay-<tool>`, `*`) and reads the history only for an ACP
+  handle. `agentSetAt` and its wait stay for ACP.
 - ACP has a sixth option for some models: `contextTier` ("Context Size", values `default (272K)` and
   `long_context (872K)`), present for GPT-6 Luna and absent for Claude Sonnet 5.5 on this account **[run]**,
   although the SDK accepts `contextTier: "long_context"` for a Claude model and reports a larger window

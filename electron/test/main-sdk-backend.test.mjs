@@ -272,12 +272,12 @@ test("Setup's restart of an open session opens it again in main for the view the
   // only an open session: one that is not open (a dead view) is opened by the window, which builds its view again
   assert.match(set, /const reopen = entry \? \(\) => reopenInPlace\(sessionId, entry\.cwd\) : null;/);
   const again = body("async function reopenInPlace(");
-  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards");
+  assert.match(again, /return \(await resumeSession\(sessionId, cwd, \{ inPlace: true, retry: true \}\)\)\.configOptions;/, "as sessions:open opens it, with its guards; the save is the user's restart (a held failed start is tried again)");
   assert.match(again, /throw new Error\(friendly\(e\)\);/, "a failure in the window's words (the login hint)");
-  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace \}\);/);
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace, retry \}\);/);
   assert.match(body("async function openSession("), /entry\.replayFilter = inPlace \? STATE_ONLY : createReplayFilter\(\);/);
   // the window's own open builds a new view: it gets the whole replay
-  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd\);/);
+  assert.match(body('handle("sessions:open"'), /return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);
   // the filter itself, run: no turn content (the to-do rows included), the session's state through
   const src = main.match(/\nconst STATE_ONLY = (\{ pass: .*\});\n/)?.[1];
   assert.ok(src, "STATE_ONLY");
@@ -448,6 +448,19 @@ test("a delegated child discarded before its task prompt is deleted once its han
   assert.doesNotMatch(del, /\bthrow\b/);
 });
 
+test("a close while the session's open waits for Copilot's resume drops that open's handle when the answer comes (no entry, no replay)", () => {
+  // an SDK open has no handle (so no entry a close could end) until the resume answers: the window's close of a view
+  // that is still resuming is counted, and an open that started before it stops its handle instead of attaching it
+  const close = body('handle("sessions:close"');
+  assert.match(close, /^handle\("sessions:close", async \(sessionId\) => \{\n  if \(opening\.has\(sessionId\)\) closedWhileOpening\.set\(sessionId, \(closedWhileOpening\.get\(sessionId\) \?\? 0\) \+ 1\);/);
+  const openFn = body("async function openSession(");
+  const order = ["const closes = closedWhileOpening.get(sessionId) ?? 0;", "await backend.openSession(", "if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {", "stopHandle(handle);", "throw new Error(", "attach(sessionId, handle, cwd, relay)"].map((s) => openFn.indexOf(s));
+  assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
+  // the count lives as long as an open of the session is in flight
+  const resume = body("async function resumeSession(");
+  assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
+});
+
 test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn and on a handle without it", () => {
   assert.match(body("function attach("), /\n\s+if \(u\?\.sessionUpdate === "mcp_servers_update"\) entry\.mcp = u;/);
   // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
@@ -545,4 +558,30 @@ test("reject with feedback (task 4.6): the window's text reaches the handle; mai
   assert.doesNotMatch(card, /"Reject with feedback…"|\{ onclick: send \}, "Reject"\)/);
   // the other choices answer as before: their option, no text
   assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
+});
+
+test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools come from its handle (currentAgent), the history only when the handle cannot say", () => {
+  // Copilot stores nothing of a session before its first turn, so a delegated child's history has no subagent.selected
+  // when its first prompt asks for the note: the handle knows the tools from agent.select's answer and agent.getCurrent()
+  const helper = body("function handleRelayTools(");
+  assert.match(helper, /if \(!agent \|\| !\("currentAgent" in entry\.handle\)\) return null;/, "an ACP handle has none: the history is read");
+  assert.match(helper, /return current\?\.name === agent \? listRelayTools\(current\.tools\) : null;/, "only for the agent the header shows");
+  assert.match(body("function relayToolsOf("), /return handleRelayTools\(entry, agent\) \?\? relayToolsFor\(/);
+  const note = main.slice(main.indexOf('handle("fallback:note"'), main.indexOf('handle("fallback:chainEnded"'));
+  assert.match(note, /const tools = handleRelayTools\(entry, agent\) \?\? \(await relayToolsAfterSet\(/);
+});
+
+test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime to try a held failed start again; other opens keep the hold (backlog A2 of the UI checks)", () => {
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(preload, /\n  openSession: \(sessionId, cwd, replayId, restart\) => call\("sessions:open", sessionId, cwd, replayId, restart === true\),\n/);
+  assert.match(main, /\nhandle\("sessions:open", async \(sessionId, cwd, replayId, restart = false\) => \{\n  try \{\n    return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ inPlace, retry \}\);/);
+  assert.match(body("async function openSession("), /await backend\.openSession\(\{ [^\n]*relay: \(\) => \(relay = relayPrepare\(\)\)\.server, retry \}\);/);
+  // the window: the restart after a setup or context change, and a click that reopens a dead view
+  assert.match(appJs, /await reopenView\(this, failure && `Could not change \$\{what\}: \$\{failure\.message\}`, \{ restart: true \}\);/);
+  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart \}\);/);
+  assert.match(appJs, /const res = await api\.openSession\(s\.sessionId, s\.cwd, replayId, restart\);/);
+  assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
+  assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);
+  assert.equal((appJs.match(/restart: true/g) ?? []).length, 1, "no other reopen counts as the user's restart");
 });

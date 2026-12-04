@@ -147,6 +147,45 @@ test("a set answers the options after it and tells the window once; a model swit
   await assert.rejects(handle.setConfigOption("nope", "x"), /Unknown option: nope/);
 });
 
+test("currentAgent: the agent Copilot answers with its tools (no list: all tools), none for the default agent; a resumed session's from agent.getCurrent()", async (t) => {
+  // main's reply fallback reads it: the history of a session Copilot does not store yet holds no subagent.selected
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  assert.equal(handle.currentAgent, null, "the default agent");
+  await handle.setConfigOption("agent", "limited");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] });
+  await handle.setConfigOption("agent", "open");
+  assert.deepEqual(handle.currentAgent, { name: "open", tools: null }, "an agent without a tools list has all tools");
+  await handle.setConfigOption("agent", "");
+  assert.equal(handle.currentAgent, null, "deselected");
+  await handle.setConfigOption("agent", "limited");
+  await handle.prompt(text("x")); // stored: its next open is a resume
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd: handle.cwd, sessionId: handle.sessionId }));
+  await again.start();
+  assert.deepEqual(again.currentAgent, { name: "limited", tools: ["read"] }, "from agent.getCurrent()");
+  await again.close();
+});
+
+test("currentAgent: agent.getCurrent()'s answer is trusted, no tools list too (all tools); agent.select's answer counts only while that read fails", async (t) => {
+  // re-review of the UI checks' fix round: a select's list could outlive a getCurrent() that says there is none
+  const strip = (v) => (v?.agent ? { agent: { ...v.agent, tools: undefined } } : v);
+  let failing = false;
+  const s = await setup(t, {
+    impl: { "agent.getCurrent": (p, call) => (failing ? Promise.reject(new Error("scripted getCurrent failure")) : Promise.resolve(call(p)).then(strip)) },
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  const { handle } = await created(t, s);
+  await handle.setConfigOption("agent", "limited");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: null }, "Copilot's answer: no list, all tools");
+  await handle.setConfigOption("agent", "open");
+  assert.deepEqual(handle.currentAgent, { name: "open", tools: null });
+  failing = true;
+  await handle.setConfigOption("agent", "limited");
+  assert.ok(warn.mock.calls.some((c) => /agent\.getCurrent: scripted getCurrent failure/.test(String(c.arguments[0]))), "the read failed");
+  assert.deepEqual(handle.currentAgent, { name: "limited", tools: ["read"] }, "from the select's answer");
+});
+
 test("a switch on a new session resolves its model catalog first, once (Copilot cancels every switch before it); a model Copilot does not have is refused with the reason; after a turn nothing is listed, after an open again", async (t) => {
   const impl = {};
   const s = await setup(t, { impl });

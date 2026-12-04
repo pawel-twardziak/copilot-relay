@@ -13,8 +13,9 @@
 // It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header; the scenarios
 // are in ../scenarios/) unchanged: SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or
 // (text, n) => steps), and the options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`, `early`,
-// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_SESSION_ID and COPILOT_HOME mean
-// what they mean there. The n-th send() of a session plays prompts[n]. Options of its own:
+// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_PID_DIR, SCRIPTED_SESSION_ID and
+// COPILOT_HOME mean what they mean there (the cwd of the pid file is the runtime's own: the app starts it in the home
+// folder, not in a session's). The n-th send() of a session plays prompts[n]. Options of its own:
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
 //   catalogReady: true   every session has its model catalog resolved from the start (default: not until its
 //                        session.model.list or its first turn, as on the real runtime; see below)
@@ -28,6 +29,8 @@
 //                        lists each name (kind "builtin"), and commands.invoke answers the result as given (any kind
 //                        of rpc.d.ts SlashCommandInvocationResult); a function gets the input and may throw (the call
 //                        fails with its message). They win over the double's own answers (compact, usage, the skills)
+//   messagesRemoved: n   what history.compact reports removed (default 0; the measured runs removed 3 and 7: fixture
+//                        compact)
 //   mcp: { servers: [Server] }  the session's MCP servers: each server of the session options (connected, one tool),
 //                        then these (one with the same name replaces it). Server: { name, status = "connected", error?,
 //                        errorClassification?, source? (left out of the list answer and the summary when not given,
@@ -52,6 +55,9 @@
 //                        (session.permissions.handlePendingPermissionRequest), which ends in permission.completed.
 //                        A session whose SDK said it answers no requests gets none: the tool fails at once
 //   { wait: ms }         a pause
+//   { todosRead: ms }    holds until the app read the to-dos of the last plan step (plan.readSqlTodos after it), at
+//                        most ms: the app reads them when the runtime signals a change, and Copilot's next model call
+//                        takes far longer than that read (design 3.4). The scripted ACP agent ignores it
 //   { end: reason }      the turn's end: assistant.turn_end, then the next queued prompt or assistant.idle. The steps
 //                        after it play as a turn nobody sent (their content opens a turn of its own). "cancelled"
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)
@@ -147,6 +153,14 @@
 // refused, as on the real runtime ([run]: over a kept folder, an open session and a stored one): the old session is
 // replaced by a new one, which keeps its name when the create names none ([run], on a stored session).
 //
+// A detach (an SDK session's disconnect) ends the session id on its connection, whichever SDK session object sent it
+// ([run] CLI 1.0.119, design 4.6): the runtime holds one session per id and connection, so after two resumes of an id
+// on one connection and the first one's disconnect, the second one's calls fail "Session not found for sessionId:
+// <id>" until a resume or create loads the id again; a resume of the id on that connection still under way when the
+// detach comes fails with code -32800 "session.resume was cancelled" (here only a resume that waits, the scenario's
+// load.delay; whether the real runtime words it with the JSON-RPC layer's prefix was not recorded). Another
+// connection's session of the id is not touched.
+//
 // What stays different from the real runtime on purpose: the session id is scripted-<folder> (the folder name when it
 // is a UUID, or $SCRIPTED_SESSION_ID) when the create names none, chosen by the runtime, not by the SDK; ephemeral
 // events are only the ones the app's backend reads; each tool call that follows no text gets its own announcing
@@ -184,6 +198,12 @@ const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
+// and the same pid file: the UI-check driver on Windows finds the runtimes of its launch by it (it cannot read another
+// process's environment)
+if (process.env.SCRIPTED_PID_DIR) {
+  mkdirSync(process.env.SCRIPTED_PID_DIR, { recursive: true });
+  writeFileSync(path.join(process.env.SCRIPTED_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+}
 const logRead = (message) => {
   if (process.env.SCRIPTED_LOG_FILE) appendFileSync(process.env.SCRIPTED_LOG_FILE, JSON.stringify({ pid: process.pid, message }) + "\n");
 };
@@ -204,6 +224,8 @@ const fail = (message) => new Error(message);
 /** An error that goes out as it is, with its code (method not found, the handshake). */
 const wireError = (message, code) => Object.assign(new Error(message), { code, wire: true });
 const notFound = (id) => fail(`Session not found: ${id}`); // the wording is a guess
+// a session call with an id the connection does not hold: never loaded, deleted, or detached ([run] CLI 1.0.119)
+const notLoaded = (id) => fail(`Session not found for sessionId: ${id}`);
 // the resume of a session without stored events, and its readPersistedEvents ([run] CLI 1.0.119, design 4.6)
 const notStored = (id) => fail(`Failed to load session events: Session not found: ${id}`);
 const noJournal = (id) => fail(`Persisted event journal is unavailable for session ${id}`);
@@ -362,6 +384,8 @@ function hold(record, events, conn, options) {
     planExits: new Map(),
     mcpServers: options.mcp?.servers ?? {},
     queue: [], turn: null, players: new Set(), waiters: [], perms: new Map(), questions: new Map(), admitting: new Set(), idleOwed: false, idleAborted: false,
+    detachedBy: new Set(), // the connections whose detach ended this session for them (see the header)
+    todoReads: 0, planAt: null, todoWaiters: [], // plan.readSqlTodos calls, their count at the last plan step ({ todosRead })
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
     steering: [], // messages sent "immediate" during a turn, until the turn takes them (see the header)
     catalog: Boolean(catalogReady), // the session's model catalog is resolved (see the header)
@@ -759,6 +783,7 @@ function createPlayer(s, steps, text) {
         if (stopped) return;
         await exitPlan(step.planExit ?? {});
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
+      else if ("todosRead" in step) await Promise.race([todosRead(s), sleep(step.todosRead), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
       else if ("switch" in step) {
         emitAll(s, s.converter.flush());
@@ -943,6 +968,10 @@ function createPlayer(s, steps, text) {
   return player;
 }
 
+/** A { todosRead } step: settles once plan.readSqlTodos came after the last plan step (at once when it did, or when
+ *  no plan step came). */
+const todosRead = (s) => (s.planAt == null || s.todoReads > s.planAt ? Promise.resolve() : new Promise((r) => s.todoWaiters.push(r)));
+
 // ---- MCP servers (the `mcp` option; design 3.7) ------------------------------------------------------------------
 
 /** A server as mcp.list and session.mcp_servers_loaded name it ([run]: no tool count; no source for the options' own). */
@@ -994,7 +1023,10 @@ function mcpChange(s, change = {}) {
 
 /** What a { u } step changes besides its events: the state the runtime's calls answer from. */
 function sideEffects(s, u) {
-  if (u.sessionUpdate === "plan") s.record.todos = todoRows(u);
+  if (u.sessionUpdate === "plan") {
+    s.record.todos = todoRows(u);
+    s.planAt = s.todoReads;
+  }
   else if (u.sessionUpdate === "available_commands_update") s.record.commands = commandRows(u);
   else if (u.sessionUpdate === "session_info_update" && u.title) s.record.summary = u.title;
   else if (u.sessionUpdate === "usage_update") s.usage = { used: u.used, size: u.size };
@@ -1083,7 +1115,7 @@ function agentInfo(option, value) {
 
 function compact(s) {
   emit(s, { type: "session.compaction_start", data: { trigger: "manual", currentTokens: s.usage?.used ?? 0, tokenLimit: s.usage?.size ?? 0 } });
-  const done = { success: true, tokensRemoved: 0, messagesRemoved: 0, summaryContent: "Scripted summary." };
+  const done = { success: true, tokensRemoved: 0, messagesRemoved: scenario.messagesRemoved ?? 0, summaryContent: "Scripted summary." };
   emit(s, { type: "session.compaction_complete", data: { ...done, trigger: "manual", preCompactionTokens: s.usage?.used ?? 0, postCompactionTokens: s.usage?.used ?? 0 } });
   return done;
 }
@@ -1199,6 +1231,9 @@ const sessionCalls = {
     // a disconnect only adds session.shutdown to the history (design 7, [run])
     emit(s, { type: "session.shutdown", data: { shutdownType: "routine" } });
     if (s.conn === conn) s.conn = null;
+    // the id is gone for this connection, whichever of its resumes the client meant; one still under way is cancelled
+    s.detachedBy.add(conn);
+    conn.detaches.set(s.id, (conn.detaches.get(s.id) ?? 0) + 1);
     return { success: true };
   },
   "model.getCurrent": (s) => modelState(s),
@@ -1382,7 +1417,13 @@ const sessionCalls = {
     emit(s, { type: "session.snapshot_rewind", data: { upToEventId: p.eventId, eventsRemoved }, ephemeral: true });
     return { eventsRemoved };
   },
-  "plan.readSqlTodos": (s) => ({ rows: s.record.todos }),
+  "plan.readSqlTodos": (s) => {
+    s.todoReads++;
+    // a { todosRead } step goes on after this answer is on its way, so the app shows the rows before the next step
+    const waiters = s.todoWaiters.splice(0);
+    if (waiters.length) setImmediate(() => waiters.forEach((w) => w()));
+    return { rows: s.record.todos };
+  },
   // the load's events go out before the answer, as the runtime's do ([run], see `mcp` in the header)
   "mcp.list"(s) {
     loadMcp(s);
@@ -1512,7 +1553,9 @@ const serverCalls = {
     const stored = recordOf(id);
     // no events stored: a session that never was, and one without a turn (its folder kept or not) [run]
     if (!stored || !isStored(stored.record)) throw notStored(id);
+    const detaches = conn.detaches.get(id) ?? 0;
     if (load.delay) await sleep(load.delay);
+    if ((conn.detaches.get(id) ?? 0) !== detaches) throw wireError("session.resume was cancelled", -32800); // [run], see the header
     if (load.error) throw fail(String(load.error));
     // [run] spec2.log D, spec6.log G: the tier of the options is set; a resume without one keeps the session's tier,
     // where "default" is reported as no tier (getCurrent() then has no contextTier key)
@@ -1618,7 +1661,7 @@ async function call(method, params, conn) {
     const name = method.slice("session.".length);
     if (sessionCalls[name]) {
       const s = live.get(params?.sessionId);
-      if (!s) throw notFound(params?.sessionId);
+      if (!s || s.detachedBy.has(conn)) throw notLoaded(params?.sessionId);
       return sessionCalls[name](s, params ?? {}, conn);
     }
   }
@@ -1655,6 +1698,7 @@ const server = net.createServer((socket) => {
   idleWatch();
   const conn = {
     connected: false,
+    detaches: new Map(), // session id -> how many detaches of it this connection sent (a resume under way is cancelled)
     send: (msg) => {
       if (!socket.destroyed) socket.write(JSON.stringify(msg) + "\n");
     },
