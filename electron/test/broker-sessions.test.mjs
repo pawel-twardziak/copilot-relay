@@ -3,7 +3,7 @@
 // one (COPILOT_RELAY_SDK_MODULE). The page's routes, the events it reads from /events, the auto-approval of relay
 // tools, the end of a session whose runtime died, and the runtime's end with the broker's (W6).
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -200,6 +200,47 @@ test("a runtime that cannot start: the page gets 502 with the reason, and no ses
   assert.match(made.body.error, /^Failed to start eve.*not signed in/s);
   assert.equal((await b.health()).brokerSessions, 0);
   assert.deepEqual(b.events.of("peer_removed").map((e) => e.reason), ["user"]);
+});
+
+// the test double's path stands for the package: a checkout pulled without `npm ci` has none, or a broken one (a
+// package without its files, a missing dependency: the module fails to load)
+const BROKEN_SDKS = {
+  "a missing file": () => file("no-sdk.mjs"),
+  "a folder": () => {
+    const dir = file("sdk-folder");
+    mkdirSync(dir);
+    return dir;
+  },
+  "a module that fails to load": () => {
+    const f = file("broken-sdk.mjs");
+    writeFileSync(f, 'import "./no-such-dependency.mjs";\nexport const CopilotClient = null;\n');
+    return f;
+  },
+};
+for (const [what, make] of Object.entries(BROKEN_SDKS)) {
+  test(`a broker with ${what} for the Copilot SDK refuses sessions with the install command, starts no runtime, and holds no command failure`, async (t) => {
+    const b = await broker(t, { env: { COPILOT_RELAY_SDK_MODULE: make() } });
+    for (const name of ["gus", "gus"]) {
+      const made = await b.call("POST", "/api/sessions", { name });
+      assert.equal(made.status, 503);
+      assert.match(made.body.error, /^The Copilot SDK is not installed: run `npm ci --omit=optional --ignore-scripts` in .+, then restart the broker\.$/);
+      assert.doesNotMatch(made.body.error, /Could not start|Failed to start|runtime/);
+    }
+    assert.equal((await b.health()).brokerSessions, 0);
+    assert.deepEqual(b.events.of("peer_removed"), [], "no session was made");
+    assert.throws(() => b.runtimeEnv(), /ENOENT/, "the Copilot command was never started");
+    // the warning at the start names the reason and the restart
+    assert.match(b.stderr(), /\[broker\] The Copilot SDK is not installed: .*, then restart the broker\. \(.+\) The broker's own sessions are refused until then\./);
+  });
+}
+
+test("the broker approves by itself only a card of its own relay server (relay: true), never by the tool's name alone", () => {
+  // a repository's own MCP server called "relay" gives the same tool names: its card must wait for the page
+  const server = readFileSync(path.join(HERE, "..", "..", "server.mjs"), "utf8").replace(/\r\n/g, "\n");
+  const wire = server.slice(server.indexOf("function wireAgent("), server.indexOf("\n}\n", server.indexOf("function wireAgent(")));
+  const approvals = [...wire.matchAll(/answerPermission\(/g)];
+  assert.equal(approvals.length, 1, "one approval path");
+  assert.match(wire, /\n    if \(p\.relay && AUTO_APPROVE\.names\.has\(p\.tool\)\) \{\n\s+const opt = p\.options\?\.find\(\(o\) => o\.kind === "allow_once"\);\n\s+if \(opt && agent\.answerPermission\(p\.reqId, opt\.optionId\)\) return;/);
 });
 
 // W6: a runtime that does not watch its stdin (as the real CLI is assumed to) is started through the shell; on

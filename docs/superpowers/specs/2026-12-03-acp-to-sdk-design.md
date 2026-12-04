@@ -1756,6 +1756,7 @@ Found while writing this spec, not in the plan's list:
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
 | V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none. Measured (live turns run 2): a read outside the folder comes as a `read` prompt, and a read approval covers it; the read card names the option "Allow all file reads this session" |
+| V26 | Is the runtime's TCP listener (`copilot --headless --no-auto-update --port 0` with `COPILOT_CONNECTION_TOKEN`) reachable from other machines, and does it take a client without the token? | nothing. Measured 2026-12-04 on Windows 11 ARM64, CLI 1.0.119, no session and no model request: an SDK client with no token and with a wrong one is refused (`AUTHENTICATION_FAILED`), the right one is answered (`sessions.list`); a TCP connect to the machine's LAN IPv4 address on that port gets `ECONNREFUSED` (bound to loopback only). Linux and macOS not run |
 
 The open rows do not block Phase 1 or 2. V10 was answered before task 4.1 (its open items are a paid run's), V17
 must be before 3.34. The **[company]**
