@@ -4065,7 +4065,7 @@ export const checks = [
       assert.deepEqual(startsOf(app, fork.sessionId).map((s) => [s.kind, s.instructions]), [["resume", ["D\n\nO2"]]]);
       // 5. deleting the fork drops its own part
       const deleted = await app.ev(`api.deleteSession(${JSON.stringify(fork.sessionId)})`);
-      assert.ok(!deleted?.refused && !deleted?.stuck, JSON.stringify(deleted));
+      assert.ok(!deleted?.refused, JSON.stringify(deleted));
       assert.equal(fork.sessionId in ownParts(), false);
       assert.equal(ownParts()[HISTORY_ID], "O2");
       // 6. no prompt folder outlives the processes
@@ -4967,7 +4967,7 @@ export const checks = [
       assert.notEqual(fork.sessionId, HISTORY_ID);
       assert.equal(stored()[fork.sessionId], command);
       const deleted = await app.ev(`api.deleteSession(${JSON.stringify(fork.sessionId)})`);
-      assert.ok(!deleted?.refused && !deleted?.stuck, JSON.stringify(deleted));
+      assert.ok(!deleted?.refused, JSON.stringify(deleted));
       assert.equal(fork.sessionId in stored(), false);
       assert.equal(stored()[HISTORY_ID], command);
     },

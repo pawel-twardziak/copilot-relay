@@ -36,7 +36,6 @@
     ],
     "files": [
       "main.mjs",
-      "acp.mjs",
       "backend/**",
       "history.mjs",
       "content-search.mjs",
@@ -61,7 +60,6 @@
       "repo-records.mjs",
       "repo-changes.mjs",
       "repo-track.mjs",
-      "session-list.mjs",
       "last-activity.mjs",
       "activity-panel.mjs",
       "comms-forward.mjs",

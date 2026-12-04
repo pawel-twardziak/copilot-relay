@@ -1,7 +1,7 @@
 // The packaged app contains only the files listed in package.json's build.files: every module main.mjs loads,
 // directly or through other modules, has to be listed, or the installed app fails at start (ERR_MODULE_NOT_FOUND).
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,13 @@ test("every module main.mjs loads is in build.files", () => {
   }
   const missing = [...seen].filter((rel) => !listed(rel));
   assert.deepEqual(missing, [], `add to electron/package.json build.files: ${missing.join(", ")}`);
+});
+
+test("every file build.files names exists: a deleted module leaves the list too", () => {
+  // relay-client.mjs is copied from the extension before a start or a build (npm run copy-relay)
+  const named = files.filter((f) => !f.startsWith("!") && !f.includes("*") && f !== "relay-client.mjs");
+  const gone = named.filter((f) => !existsSync(path.join(ROOT, f)));
+  assert.deepEqual(gone, [], `remove from electron/package.json build.files: ${gone.join(", ")}`);
 });
 
 test("the SDK is pinned and its platform runtimes are excluded", () => {

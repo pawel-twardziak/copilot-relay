@@ -9,8 +9,8 @@ import { normalizeCommand } from "./copilot-command.mjs";
  * changed: { unchanged: true }, nothing closed. A failed close restores both and rethrows; if saving the second
  * throws, the first is restored.
  * Only the prompt changed and `live` is given (the session is open): the prompt is saved and `live()` applies it to
- * the running session: { applied: true }, nothing closed. When it answers { reopen: true } (an ACP handle) or fails
- * (the failure is logged), the session restarts as for any other change: the restart passes the saved prompt.
+ * the running session: { applied: true }, nothing closed. When it answers anything else or fails (the failure is
+ * logged), the session restarts as for any other change: the restart passes the saved prompt.
  * The restart closes the session (`close`). With `reopen` (the session was open) it is opened again at once, on the
  * command now saved, for the view the window keeps: { moved: true, configOptions } with what `reopen()` resolves. A
  * `reopen()` that throws leaves the session closed and the new setup saved: { closed: <its message> }. Without

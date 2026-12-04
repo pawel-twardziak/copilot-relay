@@ -1,5 +1,5 @@
-// What main.mjs must do because an SDK handle differs from an ACP one, read from main's text (main cannot be loaded
-// without Electron; see backend-seam.test.mjs for the same approach).
+// What main.mjs must do because an SDK handle differs from the ACP one it replaced (deleted in task 3.33), read from
+// main's text (main cannot be loaded without Electron; see backend-seam.test.mjs for the same approach).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -45,13 +45,13 @@ test("a failed create or open takes the session out of `open` itself: an SDK clo
 test("a delete cancels a running turn, also one the app did not start, closes the session, then asks the backend", () => {
   const del = body('handle("sessions:delete"');
   assert.doesNotMatch(del, /unbuilt/, "the SDK backend's delete is built (3.25)");
-  // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded; ACP's is not
+  // an SDK handle's close is a detach that sends no clear or abort: its cancel is awaited first, bounded
   assert.match(
     del,
-    /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+if \(e\.handle\.capabilities\?\.nativeHistory\) await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
+    /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{\n\s+const cancelling = cancelTurn\(sessionId, e\);\n(\s+\/\/.*\n)*\s+await settledOrAfter\(cancelling, DELETE_CANCEL_WAIT_MS\);\n\s+\}\n/,
   );
   assert.match(body("function cancelTurn("), /\n  return e\.handle\.cancel\(\);$/, "the handle's cancel promise is handed on");
-  const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeAndWait(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
+  const order = ["deleting.add(sessionId)", "if (turnRunning(e)", "await settledOrAfter(cancelling", "await closeEntry(sessionId)", "await backend.delete(sessionId", "records.forget(sessionId)"].map((s) => del.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
   // longer than the handle's own wait for a send under way (5 s, design 4.2), so its clear and abort still go out
   const wait = Number(/\nconst DELETE_CANCEL_WAIT_MS = ([\d_]+);/.exec(main)?.[1].replaceAll("_", ""));
@@ -73,12 +73,12 @@ test("a fork, a delete and a count of a session that is not open run on its own 
 
 test("a truncate of an open SDK session runs on its handle and leaves it open; a cut call that failed closes it, main cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
-  // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
-  const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);");
+  // after the prompt refusal and inside historyOp; a session that is not open is refused before anything changes
+  const native = cut.indexOf("return truncateOpen(sessionId, entry, target, requests);");
   assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return await historyOp(sessionId"));
-  assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
-  assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
-  assert.match(cut, /if \(!backend\.truncate\) throw new Error\("This session is not open\./, "a session that is not open is refused before anything changes");
+  assert.match(cut, /const entry = open\.get\(sessionId\);\n(\s+\/\/.*\n)*\s+if \(!entry\) throw new Error\("This session is not open\.[^\n]*\n\s+return truncateOpen\(sessionId, entry, target, requests\);/);
+  // the ACP path (close, cut the files, reopen) went in task 3.33
+  for (const gone of ["closeAndWait", "backend.truncate", "backend.countFrom"]) assert.ok(!cut.includes(gone), gone);
   const open = body("async function truncateOpen(");
   assert.match(open, /const \{ removedUserMessages, plan = null \} = await entry\.handle\.truncate\(target\);/);
   assert.match(open, /pendingForwards\.drop\(sessionId\)/);
@@ -167,10 +167,10 @@ test("a truncate an SDK session refused or failed before its cut answers { refus
   const cut = body('handle("sessions:truncate"');
   // every refusal: the prompt refusal, historyOp's, the handle's (a turn, a target not found, a history not read whole)
   assert.ok(cut.indexOf("try {") < cut.indexOf("await refuseWhilePrompting(sessionId);"));
-  assert.match(cut, /\} catch \(err\) \{\n(\s+\/\/.*\n)*\s+const e = open\.get\(sessionId\);\n\s+if \(e\?\.handle\.capabilities\?\.nativeHistory && !e\.handle\.exited\) return \{ refused: friendly\(err\) \};\n\s+throw err;\n\s+\}/);
+  assert.match(cut, /\} catch \(err\) \{\n(\s+\/\/.*\n)*\s+const e = open\.get\(sessionId\);\n\s+if \(e && !e\.handle\.exited\) return \{ refused: friendly\(err\) \};\n\s+throw err;\n\s+\}/);
 });
 
-test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (ACP, a view that does not match, a failed cut)", () => {
+test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (a view that does not match, a failed cut)", () => {
   for (const [name, flow, error] of [["deleteFrom", method("  async deleteFrom("), "Could not delete"], ["sendEdit", method("  async sendEdit("), "Could not replace the message"]]) {
     // what the cut removes is taken before the history is cut: what arrives meanwhile stays
     assert.ok(flow.indexOf("const span = this.cutSpan(") !== -1 && flow.indexOf("const span = this.cutSpan(") < flow.indexOf("await api.truncateSession("), name);
@@ -239,16 +239,16 @@ test("the context tier: the handle reads main's stored tier, the Context select 
   assert.match(body("async function createSession("), /tierOf: sessionTier,/);
   assert.match(body("async function openSession("), /tierOf: sessionTier,/);
   const live = body("function liveTierSwitch(");
-  assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(res\.reopen \|\| !Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
+  assert.match(live, /if \(res\.refused\) throw new Error\(res\.refused\);\n\s+(\/\/.*\n\s+)*if \(!Array\.isArray\(res\.configOptions\)\) throw new Error\(LIVE_TIER_LOST\);/);
 });
 
 test("the Context select of an SDK session always switches live (task 4.2): no reopen, and no restart in its wording", () => {
   // the handle's capability decides the select's wording (context-tier.mjs contextOption) and its _meta.liveSwitch
   assert.match(body("const viewConfig = "), /handle\?\.liveTier, handle\?\.capabilities\?\.liveContextTier === true\);/);
-  // the SDK handle has no canSetContextTier: its capability (always true) makes the switch live, so switchTier never
-  // takes the reopen for an open SDK session
+  // the handle's capability (always true) makes the switch live, so switchTier never takes the reopen for an open
+  // SDK session
   const live = body("function liveTierSwitch(");
-  assert.match(live, /const live = entry && \(entry\.handle\.canSetContextTier \? entry\.handle\.canSetContextTier\(tier\) : entry\.handle\.capabilities\.liveContextTier\);\n\s+if \(!live\) return null;/);
+  assert.match(live, /const live = entry && entry\.handle\.capabilities\.liveContextTier;\n\s+if \(!live\) return null;/);
   assert.match(body('handle("sessions:setContextTier"'), /live: liveTierSwitch\(sessionId, value\)/);
   // the window: the select's flag goes to switchContext, whose line after a live change then names no restart
   assert.match(appJs, /if \(c\.id === "context_tier"\) return this\.switchContext\(sel, c\.currentValue, c\._meta\?\.liveSwitch === true\);/);
@@ -256,7 +256,7 @@ test("the Context select of an SDK session always switches live (task 4.2): no r
   assert.notEqual(at, -1, "switchContext takes the flag");
   const fn = appJs.slice(at, appJs.indexOf("\n  }\n", at));
   assert.match(fn, /this\.statusEl\.textContent = live \? "Context window changed\." : "Context window changed \(no restart needed\)\.";/);
-  assert.deepEqual(fn.match(/"[^"\n]*restart[^"\n]*"/g), ['"Context window changed (no restart needed)."'], "the only restart wording is the ACP line");
+  assert.deepEqual(fn.match(/"[^"\n]*restart[^"\n]*"/g), ['"Context window changed (no restart needed)."'], "the only restart wording is the line without the flag");
 });
 
 test("a new prompt alone goes to the open session live; the restart stays for the rest", () => {
@@ -313,7 +313,7 @@ test("Setup in the window: Save, a status that names a restart only for a new co
 test("a slash command of the session's list that the owner typed runs as Copilot's command; anything else is a prompt", () => {
   // which text is a command is sdk-commands.mjs commandCall's (tested there): the owner's sources, the session's names
   const prompt = body('handle("sessions:prompt"');
-  assert.match(prompt, /const cmd = session\.capabilities\.commands \? commandCall\(\{ source, text, names: entry\.commandNames \}\) : null;/);
+  assert.match(prompt, /const cmd = commandCall\(\{ source, text, names: entry\.commandNames \}\);/);
   assert.match(prompt, /const stop = cmd \? await session\.command\(cmd\.name, cmd\.input\) : await session\.prompt\(blocks, \{ steer, onUnread \}\);/);
   // a command takes no images and makes no notes about them
   assert.match(prompt, /cmd\n\s+\? \{ blocks: \[\], notes: \[\] \}\n\s+: await promptBlocks\(text, cwd,/);
@@ -369,7 +369,6 @@ test("a question of the agent (design 5.1): refused at once in a keeper turn and
   assert.match(on, /\n\s+send\("session:question", \{ sessionId, \.\.\.card \}\);$/);
   assert.match(attach, /handle\.on\("questionDone", \(\{ reqId, reason \}\) => send\("session:questionDone", \{ sessionId, reqId, reason \}\)\);/);
   const answer = body('handle("question:answer"');
-  assert.match(answer, /if \(typeof session\.answerQuestion !== "function"\) return false;/, "an ACP handle asks none");
   assert.match(answer, /return session\.answerQuestion\(String\(reqId\), answer \?\? null\);/);
   // the keeper does not ping while a question waits for its answer; a delete cancels first (a subagent's question
   // outlives its turn: no queue.clear or abort would go out otherwise); the broker counts the session as working
@@ -402,7 +401,6 @@ test("a plan-mode exit request (design 5.2): the plan kept at once in a keeper t
   assert.match(on, /\n\s+send\("session:planExit", \{ sessionId, \.\.\.card \}\);$/);
   assert.match(attach, /handle\.on\("planExitDone", \(\{ reqId, reason \}\) => send\("session:planExitDone", \{ sessionId, reqId, reason \}\)\);/);
   const answer = body('handle("planExit:answer"');
-  assert.match(answer, /if \(typeof session\.answerPlanExit !== "function"\) return false;/, "an ACP handle has no plan exit");
   assert.match(answer, /return session\.answerPlanExit\(String\(reqId\), decision \?\? null\);/);
   // the keeper does not ping while the request waits; a delete cancels first; the broker counts the session as working
   assertWaitsForUser();
@@ -424,6 +422,40 @@ test("quitting: the handles are closed first, the runtimes stop after the backen
   assert.match(kill, /\(runtimeStopping = Promise\.all\(\[runtimeStopping, backendStopped\.then\(\(\) => runtime\.stopAll\(\)\)\]\)\.catch\(\(\) => \{\}\)\)/, "the runtimes' stop waits for the backend's, and will-quit for both");
   assert.match(kill, /const backendStopped = Promise\.resolve\(\)\n\s+\.then\(\(\) => backend\.stopAll\(\)\)\n\s+\.catch\(\(\) => \{\}\);/, "a backend stop that throws or rejects still stops the runtimes");
   assert.equal((kill.match(/runtime\.stopAll\(\)/g) ?? []).length, 1);
+  // pending from the call until the last stop settles (a second killAll adds its stop to the pending one)
+  assert.match(kill, /^function killAll\(\) \{\n\s+runtimeStopPending = true;\n/);
+  assert.match(kill, /stopping\.then\(\(\) => \{\n\s+if \(runtimeStopping === stopping\) runtimeStopPending = false;\n\s+\}\);/);
+  // will-quit holds the quit back once while that stop is pending, and quits again when it has settled: without the
+  // wait a session without a turn would not be deleted on its runtime, and a runtime's CLI would be left running
+  const at = main.indexOf('app.on("will-quit", (e) => {');
+  assert.notEqual(at, -1, "will-quit");
+  const quit = main.slice(at, main.indexOf("\n  });", at));
+  assert.match(quit, /\{\n\s+if \(runtimesAwaited \|\| !runtimeStopPending\) return;\n\s+runtimesAwaited = true;\n\s+e\.preventDefault\(\);\n\s+runtimeStopping\.then\(\(\) => app\.quit\(\)\);$/);
+  assert.match(main, /\n {2}let runtimesAwaited = false;\n {2}app\.on\("will-quit", /);
+  // and killAll runs before it: in before-quit, once the user confirmed leaving the delegated children
+  const before = main.slice(main.indexOf('app.on("before-quit", (e) => {'));
+  assert.match(before, /^app\.on\("before-quit", \(e\) => \{\n\s+if \(confirmLeavingChildren\(\)\) \{\n\s+killAll\(\);/);
+});
+
+test("a restart for a new context window or setup is refused while the session is busy, deleted, opening or cut", () => {
+  // restartGuards: the refusal switchTier and saveSetup ask before they close the session. A restart during a delete
+  // would close the session and open it again under the delete
+  const guards = body("function restartGuards(");
+  const refusal = guards.slice(guards.indexOf("const refusal = () => {"), guards.indexOf("const close = async () => {"));
+  for (const line of [
+    'if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";',
+    'if (deleting.has(sessionId)) return "This session is being deleted.";',
+    'if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";',
+    'if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";',
+  ]) {
+    assert.ok(refusal.includes(line), line);
+  }
+  // the close is marked in historyBusy, so a delete or a cut of the session is refused meanwhile
+  assert.match(guards, /historyBusy\.add\(sessionId\);\n\s+try \{\n\s+await closeEntry\(sessionId\);\n\s+\} finally \{\n\s+historyBusy\.delete\(sessionId\);/);
+  assert.match(body('handle("sessions:delete"'), /if \(historyBusy\.has\(sessionId\)\) return \{ refused: /);
+  // both restarts ask it
+  assert.match(body('handle("sessions:setContextTier"'), /switchTier\(\{ sessionId, value, tiers, \.\.\.restartGuards\(sessionId\), live: liveTierSwitch\(sessionId, value\) \}\)/);
+  assert.match(body('handle("sessions:setPrompt"'), /saveSetup\(\{ \.\.\.restartGuards\(sessionId\), /);
 });
 
 test("a delegated child discarded before its task prompt is deleted once its handle is closed, only without a turn, bounded and logged (design 4.6)", () => {
@@ -432,12 +464,11 @@ test("a delegated child discarded before its task prompt is deleted once its han
   const discard = create.slice(from, create.indexOf("\n  };", from));
   const order = ["const { handle } = child.entry;", "const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);", "closeEntry(child.sessionId)", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
-  // only a child without a turn (the user may have typed into it meanwhile), read from the SDK handle after the close;
-  // never while its ACP process lingers, and never on ACP (its handle has no hadTurn: undefined is not false)
+  // only a child without a turn (the user may have typed into it meanwhile), read from the SDK handle after the close,
   // and only the entry createChild made, read before the close: a restart during the registration wait reopened
   // the session under the same id (a resume the user may work in), and that one is never deleted
   assert.match(discard, /\n\s+if \(own && closed && handle\.hadTurn === false\) await deleteDiscarded\(child\.sessionId\);/);
-  assert.doesNotMatch(discard, /closeEntry\(child\.sessionId, \{ wait: true \}\)/, "no wait: ACP never deletes, the SDK close ignores it");
+  assert.doesNotMatch(discard, /closeEntry\(child\.sessionId, \{/, "a plain close");
   assert.equal((discard.match(/deleteDiscarded\(/g) ?? []).length, 1);
   // every discard goes through it: the card's choice refused, the relay not registered in time, a setup error
   assert.equal((create.match(/await discard\(\);/g) ?? []).length, 3);
@@ -461,14 +492,14 @@ test("a close while the session's open waits for Copilot's resume drops that ope
   assert.match(resume, /else \{\n\s+opening\.delete\(sessionId\);\n\s+closedWhileOpening\.delete\(sessionId\);\n\s+\}/);
 });
 
-test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn and on a handle without it", () => {
+test("the MCP servers (design 3.7): main keeps the last list for a window that reloads; the reload is refused during a turn", () => {
   assert.match(body("function attach("), /\n\s+if \(u\?\.sessionUpdate === "mcp_servers_update"\) entry\.mcp = u;/);
   // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
   const resume = body("async function resumeSession(");
   const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
   assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
   const reload = body('handle("sessions:mcpReload"');
-  const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", 'typeof entry.handle.reloadMcp !== "function"', "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
+  const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
   assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
@@ -564,7 +595,7 @@ test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools
   // Copilot stores nothing of a session before its first turn, so a delegated child's history has no subagent.selected
   // when its first prompt asks for the note: the handle knows the tools from agent.select's answer and agent.getCurrent()
   const helper = body("function handleRelayTools(");
-  assert.match(helper, /if \(!agent \|\| !\("currentAgent" in entry\.handle\)\) return null;/, "an ACP handle has none: the history is read");
+  assert.match(helper, /if \(!agent\) return null;/);
   assert.match(helper, /return current\?\.name === agent \? listRelayTools\(current\.tools\) : null;/, "only for the agent the header shows");
   assert.match(body("function relayToolsOf("), /return handleRelayTools\(entry, agent\) \?\? relayToolsFor\(/);
   const note = main.slice(main.indexOf('handle("fallback:note"'), main.indexOf('handle("fallback:chainEnded"'));

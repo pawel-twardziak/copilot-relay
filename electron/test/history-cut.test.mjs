@@ -10,7 +10,6 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { NOT_FOUND, completeSnapshot, countFrom, cutAt, cutIndex, isUserMessage } from "../backend/history-cut.mjs";
 import { keepAliveText } from "../cache-keeper.mjs";
-import * as acpHistory from "../history.mjs";
 
 const dir = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "sdk", "events");
 const load = (name) =>
@@ -86,13 +85,17 @@ describe("compaction-history: the cuts the probe made, with tools and a compacti
     assert.equal(cutAt(unanswered, { ordinal: 5, text: "one more", where: "afterReply" }).eventId, null);
   });
 
-  test("the same cut indexes as history.mjs (no sub-agent and no injected message in this session)", () => {
-    for (const where of ["beforeUser", "beforeReply", "afterReply"]) {
-      for (const [ordinal, text] of [[1, "ALPHA-1"], [2, "BRAVO-2"], [3, "CHARLIE-3"], [4, "DELTA-4"], [2, ""]]) {
-        const target = { ordinal, text, where };
-        const idx = cutIndex(events, target);
-        assert.equal(idx, acpHistory.cutIndex(events, target), `${where} ${ordinal}`);
-        assert.equal(countFrom(events, idx), acpHistory.countFrom(events, idx));
+  test("the cut indexes and counts of the ACP path (no sub-agent and no injected message in this session)", () => {
+    // [index, removed user messages] per target, as history.mjs's cutIndex and countFrom gave them until task 3.33
+    const expected = {
+      beforeUser: [[5, 4], [11, 3], [23, 2], [37, 1], [11, 3]],
+      beforeReply: [[6, 3], [12, 2], [24, 1], [38, 0], [12, 2]],
+      afterReply: [[11, 3], [23, 2], [37, 1], [45, 0], [23, 2]],
+    };
+    for (const [where, rows] of Object.entries(expected)) {
+      for (const [i, [ordinal, text]] of [[1, "ALPHA-1"], [2, "BRAVO-2"], [3, "CHARLIE-3"], [4, "DELTA-4"], [2, ""]].entries()) {
+        const idx = cutIndex(events, { ordinal, text, where });
+        assert.deepEqual([idx, countFrom(events, idx)], rows[i], `${where} ${ordinal}`);
       }
     }
   });
@@ -115,27 +118,25 @@ describe("history: three turns, a fork and a truncate", () => {
     assert.equal(typeOf(events, cut.eventId), "user.message");
     assert.equal(cut.removedUserMessages, 1);
     assert.equal(cut.prefill, "List every code word I asked you to remember so far, comma separated, nothing else. Do not use any tools.");
-    for (const where of ["beforeUser", "beforeReply", "afterReply"]) {
-      for (const ordinal of [1, 2]) {
-        const target = { ordinal, text: "", where };
-        assert.equal(cutIndex(events, target), acpHistory.cutIndex(events, target), `${where} ${ordinal}`);
+    // the indexes of the ACP path (history.mjs's cutIndex until task 3.33)
+    const expected = { beforeUser: [5, 11], beforeReply: [6, 12], afterReply: [11, 16] };
+    for (const [where, indexes] of Object.entries(expected)) {
+      for (const [i, ordinal] of [1, 2].entries()) {
+        assert.equal(cutIndex(events, { ordinal, text: "", where }), indexes[i], `${where} ${ordinal}`);
       }
     }
   });
 });
 
-describe("sub-agent events are skipped (a fix of history.mjs, section 7)", () => {
+describe("sub-agent events are skipped (a fix of the ACP path's rule, section 7)", () => {
   test("subagents: the task's prompt is no user message, and the reply ends at the end of the turn", () => {
     const events = stored(load("subagents"));
     const sub = events.filter((e) => e.type === "user.message" && e.agentId);
     assert.equal(sub.length, 1, "the fixture stores the sub-agent's prompt");
     assert.equal(events.filter(isUserMessage).length, 1);
     const target = { ordinal: 1, text: "Delegate this", where: "afterReply" };
+    // the ACP path cut inside the turn, at the sub-agent's prompt, and counted two messages
     assert.equal(cutAt(events, target).eventId, null);
-    // history.mjs cuts inside the turn, at the sub-agent's prompt
-    const old = acpHistory.cutIndex(events, target);
-    assert.equal(events[old], sub[0]);
-    assert.equal(acpHistory.countFrom(events, 0), 2);
     assert.equal(countFrom(events, 0), 1);
   });
 
@@ -143,9 +144,8 @@ describe("sub-agent events are skipped (a fix of history.mjs, section 7)", () =>
     const events = stored(load("subagents-failed"));
     assert.equal(events.filter((e) => e.type === "user.message").length, 3);
     assert.equal(events.filter(isUserMessage).length, 1);
-    // the bubble's ordinal 2 does not exist; history.mjs would take the first sub-agent's prompt for it
+    // the bubble's ordinal 2 does not exist; the ACP path took the first sub-agent's prompt for it
     assert.throws(() => cutIndex(events, { ordinal: 2, text: "", where: "beforeUser" }), new RegExp(NOT_FOUND));
-    assert.equal(events[acpHistory.cutIndex(events, { ordinal: 2, text: "", where: "beforeUser" })].agentId !== undefined, true);
   });
 });
 
@@ -183,7 +183,6 @@ describe("slash commands, injected messages, keep-alives, bookkeeping (hand-writ
     assert.equal(cut.eventId, events[3].id);
     assert.equal(cut.prefill, "/probe-greet hello there");
     assert.equal(cut.removedUserMessages, 2);
-    assert.equal(acpHistory.cutIndex(events, { ordinal: 2, text: "probe-greet", where: "beforeUser" }), 4, "history.mjs leaves the skill behind");
     // the reply before it ends before the skill as well: the kept history does not end with an orphan skill.invoked
     assert.equal(cutAt(events, { ordinal: 1, text: "first", where: "afterReply" }).eventId, events[3].id);
   });
@@ -204,17 +203,15 @@ describe("slash commands, injected messages, keep-alives, bookkeeping (hand-writ
     assert.equal(cutIndex(owned, { ordinal: 2, text: "b", where: "beforeUser" }), 3);
   });
 
-  test("an injected message neither counts nor ends the reply; a keep-alive ends it, as in history.mjs", () => {
+  test("an injected message neither counts nor ends the reply; a keep-alive ends it, as on the ACP path", () => {
     const events = session();
     assert.equal(cutIndex(events, { ordinal: 2, text: "probe-greet", where: "afterReply" }), 12);
     const cut = cutAt(events, { ordinal: 2, text: "probe-greet", where: "afterReply" });
     assert.equal(cut.eventId, events[12].id);
     assert.equal(cut.removedUserMessages, 1);
     assert.equal(cut.removedEvents, 5, "bookkeeping events count as events");
-    // history.mjs counts the injected messages as the user's, and stops at the first of them
-    assert.equal(acpHistory.cutIndex(events, { ordinal: 2, text: "probe-greet", where: "afterReply" }), 5);
+    // the ACP path counted the injected messages as the user's, and stopped at the first of them (5 for both)
     assert.equal(cutIndex(events, { ordinal: 3, text: "", where: "beforeUser" }), 15);
-    assert.equal(acpHistory.cutIndex(events, { ordinal: 3, text: "", where: "beforeUser" }), 5);
   });
 
   test("the prefill drops the relay's folder line and keeps [from …]", () => {
@@ -233,9 +230,21 @@ describe("slash commands, injected messages, keep-alives, bookkeeping (hand-writ
     assert.equal(cutIndex(events, { ordinal: 2, text: "one two   three", where: "beforeUser" }), 1);
     assert.equal(cutIndex(events, { ordinal: 1, text: "  two\n\tthree ", where: "beforeUser" }), 1);
   });
+
+  test("the bubble's text matches a message with the relay's [from …] and folder lines, also at a wrong ordinal", () => {
+    // the window's bubble shows the message without the relay's lines; when the message at the ordinal does not
+    // match, the only message that does is taken (the case history.test had for the ACP path's cutIndex)
+    const relayed = '[from tester]\n[folder "/a b"]\nhello';
+    const events = [ev("session.start"), ev("user.message", { content: "first" }), ev("assistant.message", { content: "a" }), ev("user.message", { content: relayed }), ev("assistant.message", { content: "b" })];
+    assert.equal(cutIndex(events, { ordinal: 2, text: "hello", where: "beforeUser" }), 3);
+    assert.equal(cutIndex(events, { ordinal: 7, text: "hello", where: "beforeUser" }), 3, "an ordinal past the end");
+    assert.equal(cutIndex(events, { ordinal: 1, text: "hello", where: "beforeUser" }), 3, "the ordinal's message does not match");
+    const twice = [...events, ev("user.message", { content: relayed })];
+    assert.throws(() => cutIndex(twice, { ordinal: 7, text: "hello", where: "beforeUser" }), new RegExp(NOT_FOUND), "two matches: none is guessed");
+  });
 });
 
-describe("history.mjs's guards", () => {
+describe("the ACP path's guards", () => {
   test("a list that does not start with session.start is refused", () => {
     const events = [ev("user.message", { content: "hi" }), ev("assistant.message", { content: "x" })];
     assert.throws(() => cutAt(events, { ordinal: 1, text: "hi", where: "beforeUser" }), /^Error: Unrecognized session history format \(no session\.start\)$/);
@@ -244,7 +253,8 @@ describe("history.mjs's guards", () => {
 
   test("a cut never names the session's start", () => {
     // with session.start first, the first message (and a command's skill before it) is at index 1 or later; the
-    // start-of-session guard of truncateSession stays in cutAt as the last line, unreachable after the check above
+    // start-of-session guard of the ACP path's truncate stays in cutAt as the last line, unreachable after the check
+    // above
     const events = [ev("session.start"), ev("user.message", { content: "hi" })];
     assert.equal(cutAt(events, { ordinal: 1, text: "hi", where: "beforeUser" }).eventId, events[1].id);
     const skillFirst = [ev("session.start"), ev("skill.invoked", { name: "x", path: "p", content: "c", trigger: "user-invoked" }), ev("user.message", { content: "/x" })];

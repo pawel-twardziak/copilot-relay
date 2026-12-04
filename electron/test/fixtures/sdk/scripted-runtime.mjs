@@ -10,12 +10,25 @@
 // the real runtime's JSON-RPC layer words both. The first request must be `connect` with the token of
 // $COPILOT_CONNECTION_TOKEN (any token when that is not set).
 //
-// It plays the scenario format of the scripted ACP agent (../acp/scripted-agent.mjs; read its header; the scenarios
-// are in ../scenarios/) unchanged: SCRIPTED_SCENARIO is a module whose default export has `prompts` (an array, or
-// (text, n) => steps), and the options `load`, `uniqueIds`, `configOptions`, `agentTools`, `refuse`, `early`,
-// `setDelay`. SCRIPTED_ARGV_FILE, SCRIPTED_ENV_FILE, SCRIPTED_LOG_FILE, SCRIPTED_PID_DIR, SCRIPTED_SESSION_ID and
-// COPILOT_HOME mean what they mean there (the cwd of the pid file is the runtime's own: the app starts it in the home
-// folder, not in a session's). The n-th send() of a session plays prompts[n]. Options of its own:
+// It plays the scenarios in ../scenarios/, written for the scripted ACP agent of the UI checks (deleted in task 3.33)
+// and played here unchanged. SCRIPTED_SCENARIO is the path of a module whose default export has `prompts`: an array
+// whose n-th entry is the steps the n-th send() of a session plays, or a function (text, n) => steps for the prompt's
+// text and its index n (from 0). The scenario's options:
+//   load: { delay, error }  holds the answer of a resume back for delay ms, and makes it that error
+//   uniqueIds: true      every create after the first one in a folder gets its own id (scripted-<folder>-2, ...), for
+//                        a delegated child, which starts in its parent's folder
+//   configOptions        the session's config options in ACP's shape (an array, or (cwd) => array for options per
+//                        folder): the model, mode, agent and permission states are made from them (none: no options)
+//   agentTools: { [name]: string[] }  the tools of a custom agent (its subagent.selected and agent.getCurrent())
+//   refuse: { [configId]: values[] }  a set to one of those values is not applied (see the method of each)
+//   early: [update]      session updates the create sends before it answers
+//   setDelay: ms         holds the answer of a model, mode, agent or permissions set back (a slow switch)
+// The process's files: SCRIPTED_ARGV_FILE gets its arguments and SCRIPTED_ENV_FILE its relay variable
+// ({ COPILOT_RELAY_MANAGED }), one JSON line per start; SCRIPTED_LOG_FILE every message it read, one JSON line
+// { pid, message } each; SCRIPTED_PID_DIR <pid>.json { pid, cwd } at start, by which the UI-check driver on Windows
+// finds the runtimes of its launch (the cwd is the runtime's own: the app starts it in the home folder, not in a
+// session's). SCRIPTED_SESSION_ID (a UUID) is the id of a session whose create names none, for checks that need
+// Copilot's history files of a known session; COPILOT_HOME is where those files go (below). Options of its own:
 //   models: [Model]      the account's model list as models.list answers it (default: made from the model option)
 //   catalogReady: true   every session has its model catalog resolved from the start (default: not until its
 //                        session.model.list or its first turn, as on the real runtime; see below)
@@ -57,7 +70,7 @@
 //   { wait: ms }         a pause
 //   { todosRead: ms }    holds until the app read the to-dos of the last plan step (plan.readSqlTodos after it), at
 //                        most ms: the app reads them when the runtime signals a change, and Copilot's next model call
-//                        takes far longer than that read (design 3.4). The scripted ACP agent ignores it
+//                        takes far longer than that read (design 3.4)
 //   { end: reason }      the turn's end: assistant.turn_end, then the next queued prompt or assistant.idle. The steps
 //                        after it play as a turn nobody sent (their content opens a turn of its own). "cancelled"
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)

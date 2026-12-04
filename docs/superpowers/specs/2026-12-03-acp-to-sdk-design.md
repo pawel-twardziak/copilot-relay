@@ -204,9 +204,19 @@ with `reopen: true`; that is today's behaviour behind the interface. Its `start(
 Phase 1 was built before this section was final, and keeps a few members this table does not have, because
 today's behaviour needs them (`kill()`, `close({ wait })`, `canSetContextTier()`, an `exit` for every end of the
 process, `truncate` on the backend for a session that is not open, the lister's paging). They are ACP's; the SDK
-backend implements the table, and what main still calls of the extras is settled in task 3.33 when the ACP backend
-is deleted. The keeper-turn refusal and the relay approval of a permission request stayed in main in Phase 1,
-behind the `permission` event; section 5 says where each lives on the SDK path.
+backend implements the table, and the extras main still called went with the ACP backend in task 3.33. The
+keeper-turn refusal and the relay approval of a permission request stayed in main in Phase 1, behind the
+`permission` event; section 5 says where each lives on the SDK path.
+
+**Task 3.33 (2026-12-04).** The ACP backend is deleted: `backend/acp-backend.mjs`, `acp.mjs`, `session-list.mjs`,
+the writers of `history.mjs` (fork, truncate, delete, `purgeDeleted`, `forgetInStore`), the ACP tier helpers of
+`context-tier.mjs` (`tierArgs`, `nativeContextOption` and its siblings), `instructionsEnv`, and main's
+`closeAndWait`, `lingering` and every branch that served only an ACP handle (`kill()`, `close({ wait })`,
+`canSetContextTier()`, `truncate` of a session that is not open, `waitForExits`, `purgeDeleted`, `settingsChanged`,
+the permission title rule, the checks for members an ACP handle lacked). Their tests, the ACP fixtures and the
+scripted agent went with them; the scenario files stay, played by the scripted runtime. The prompt folders stay
+(they are the SDK path's). The capability flags main no longer reads (`nativeHistory`, `commands`, `steering`) stay
+in the SDK handle for now; what was kept and why is in the backlog `2026-12-04-sdk-remove-acp-deferred.md`.
 
 ---
 
@@ -819,7 +829,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
 - `rename(name)`: `session.rpc.name.set({ name })`; the title arrives as `session.title_changed` **[run]**. The SDK
   takes 1 to 100 characters and refuses more with a message; main allows 200 today. The backend cuts a name to 100
   characters and returns the name as set, so a long name is shortened and not refused **[owner]**. No reply line to
-  swallow, so main's `renaming` filter goes away with the ACP backend.
+  swallow, so main's `renaming` filter went with the ACP backend.
 - A delegated child is created with `name`; when the relay assigns it another final name after registration, main
   calls `rename(finalName)` as it sends `/rename` today.
 - Keeper ping: `prompt()` with the ping text, as today; main's keeper filter is unchanged.
@@ -835,7 +845,7 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
   - The backend owns the folders: one per handle (`run/p-XXXX`, written by today's `writePromptDir`), made before
     create or resume, removed by `close()` and by `stopAll()`. Today the folder belongs to the session's process
     and dies with it; the handle takes that role. `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` is not set for a runtime: it
-    would be one value for all its sessions. `instructionsEnv` goes away with the ACP backend.
+    would be one value for all its sessions. `instructionsEnv` went with the ACP backend (task 3.33).
   - `setPrompt(promptText)` writes a **new** folder, calls `session.rpc.options.update({ instructions:
     { directories: [newDir] } })`, removes the old folder and answers `{ applied: true }` **[run]**: no reopen. A
     new folder, not the same one rewritten, because whether the runtime reads a folder again is not known.
@@ -1124,7 +1134,7 @@ knows about the tool call from its `tool.execution_start` (owner, MCP source), t
    with one name the runtime keeps is not known (section 9, open). The title map main keeps today (`toolTitles`)
    is not needed, and main's rule on a card's title (`isRelayTool(title)`) must not approve anything on this
    path: a repository's own server named `relay` gets the same title. Main approves a card only by `relay: true`;
-   the title rule serves the ACP backend, whose cards have no such field, and goes with it (task 3.33).
+   the title rule served the ACP backend, whose cards had no such field, and went with it (task 3.33).
    - The approval is not made inside the backend, because rule 2 has to come first: a relay tool called during a
      keeper turn is refused today and stays refused.
    - `"user"` is also the source of a server in the user's own global MCP configuration; a server named `relay`
@@ -1199,7 +1209,7 @@ false`) **[run]**.
   text on those).
 - The card's payload stays `{ reqId, toolCall, options }`: no new field. The window offers the choice on every card
   with a `reject_once` option, which on this build is every SDK card. The ACP backend (not wired since Phase 3,
-  deleted in task 3.33) ignores the text: its reject stays plain.
+  deleted in task 3.33) ignored the text: its reject stayed plain.
 - The broker's own sessions (`src/sdk-agent.mjs`) keep a plain reject: they call `resultFor` with two arguments, and
   the page's `POST /api/permission { agent, reqId, optionId }` has no text. The app's sessions have no remote path
   that answers a permission (a relay tool of the app's own server is approved by main, never by the broker).
@@ -1487,8 +1497,8 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
   **[run]**. The window never shows that option today (`context-tier.mjs`), and the SDK backend does not build it.
 - The Context select stays main's synthetic option (`withContextOption`), fed with the handle's `liveTier` where
   it reads Copilot's own context option today (`withContextOption` gets a parameter for it in task 3.20). The helpers that looked for that option in ACP's list
-  (`nativeContextOption`, `nativeValueFor`, `followedTier`) have nothing to find on this path and go away with the
-  ACP backend.
+  (`nativeContextOption`, `nativeValueFor`, `followedTier`) have nothing to find on this path and went with the
+  ACP backend (task 3.33).
 
 ---
 
@@ -1499,7 +1509,7 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
 
 - **`backend/history-cut.mjs`** (pure): the stored events of the session and a target give `{ eventId | null,
   removedUserMessages, removedEvents, prefill }`. It uses today's `cutIndex` and `countFrom` (copied from
-  `history.mjs`, which keeps its own until task 3.33) and returns the `id` of the event at the cut index; `null` when the index is the end of the
+  `history.mjs`, which kept its own until task 3.33 deleted them) and returns the `id` of the event at the cut index; `null` when the index is the end of the
   list.
 - **The stored events come from the SDK**, not from a second reader of the file:
   `client.rpc.sessions.readPersistedEvents({ sessionId })`, paged by its `cursor` while `hasMore`. It answers
@@ -1571,7 +1581,7 @@ The app's cut target stays `{ ordinal, text, where }`: the user-message bubble a
     the last message kept (`ViewCut.turnAfterCut`); the follow-up, the fallback's sequence and the forwards are
     cleared; the rows of the answer are shown when they differ from the last plan kept (`ViewCut.showPlan`). A view
     without the message named (or closed meanwhile) is reloaded instead. An edit sends its text in the cut view.
-  - The ACP path keeps the close and the reload until task 3.33. The confirm text of a truncate promises a backup
+  - The ACP path kept the close and the reload until task 3.33 deleted it. The confirm text of a truncate promises a backup
     file (`events.jsonl.bak`), which this path does not write: the text changes with task 3.24.
 - **After a compaction:** a cut before the compaction works and removes the compaction too **[run]**; no special
   case.
@@ -1725,7 +1735,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
 | 4.5 | plan mode stays in the Mode select, so the card is built (section 5.2): the exit-plan-mode handler at every create, resume and recreate, the questions' machinery for both kinds, a config read after an approval; its UI check waits for 3.31 (backlog `2026-12-04-sdk-plan-exit-deferred.md`, D1) |
-| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP keeps the reload until 3.33 (section 7) |
+| 4.3 | the SDK's truncate leaves the session open and answers the to-do rows after the cut; main answers `{ removedUserMessages, inPlace, plan, dropped }` or `{ refused }` and follows the cut (meter, keeper, fallback chain, forwards, the delegation requests of the cut turns); a truncate is refused while a sub-agent runs; the window cuts its view in place at its scroll position (`view-cut.js`); ACP kept the reload until 3.33 deleted it (section 7) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit. Built (the owner's pick, 2026-12-04): Copilot's own queue (steering) as a Settings option, off by default (section 4.2) |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
