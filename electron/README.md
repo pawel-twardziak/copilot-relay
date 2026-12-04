@@ -53,8 +53,9 @@ It runs on Windows, macOS and Linux.
   double-click switches between fit and 100 %, `+` / `-` / `0`, `F` or ⛶ for full screen, `←` / `→` for the other
   images of the message, `Esc` closes. Local images in the session folder or the paste folder load by themselves;
   any other local file shows **Click to load** and is read only when you click it (a path in a relay message or an
-  answer must not make the app read files on its own). Network paths and SVG are never shown. A web image in an
-  answer is never loaded by the app: it shows as a chip that opens it in your browser.
+  answer must not make the app read files on its own). Network paths and SVG are never shown. A web image written
+  in Markdown in an answer is never loaded by the app: it shows as a chip that opens it in your browser. An HTML
+  `<img>` in an answer is removed.
 - **Text size**: **Left Ctrl + mouse wheel** or **Left Ctrl + `+` / `-`** makes the chat text bigger or smaller
   (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered.
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
@@ -92,10 +93,10 @@ It runs on Windows, macOS and Linux.
   **Compact and switch** first has Copilot summarize the earlier messages: a model request that replaces them with the
   summary, takes a while and cannot be undone (Stop ends the wait). **Use the long context window** is there only when
   Copilot offers it for the new model; it may count more per request.
-- **Permission cards** offer **Allow once**, **Allow for this session** and **Deny**, plus **Deny with feedback…**: a
-  line for the reason, which Copilot reads with the rejection (`Enter` sends, an empty line is a plain Deny, `Esc` goes
-  back). For a file read the session option is **Allow all file reads this session**: it covers reads anywhere, not
-  only in the session folder.
+- **Permission cards** offer **Allow once** and **Deny**, **Allow for this session** when Copilot gives an approval the
+  session can remember (not on every card), and **Deny with feedback…**: a line for the reason, which Copilot reads
+  with the rejection (`Enter` sends, an empty line is a plain Deny, `Esc` goes back). For a file read the session
+  option is **Allow all file reads this session**: it covers reads anywhere, not only in the session folder.
 - **Questions**: when Copilot asks you something, a card shows the question with its choices as buttons and, when it
   takes your own words, a text box. Your answer goes back to Copilot and the turn goes on. Stop (or `Esc`) cancels the
   question. The question is shown as plain text.

@@ -1,6 +1,6 @@
 // copilot-relay broker: registry + router for Copilot sessions, GUI, MCP endpoint and extension API.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import http from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -102,21 +102,20 @@ const loadSdk = () => {
   const file = process.env.COPILOT_RELAY_SDK_MODULE;
   return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
 };
-// The SDK, resolved once at the start: a checkout updated by `git pull` without `npm ci` has none, and a session
-// would then fail as a failed start of the Copilot command (spawned, killed, and its failure held). Without the SDK
-// every session is refused with this text instead, and no command is started.
-const SDK_MISSING = (() => {
-  const file = process.env.COPILOT_RELAY_SDK_MODULE;
-  try {
-    if (file) {
-      if (!existsSync(file)) throw new Error(`${file} does not exist`);
-    } else import.meta.resolve("@microsoft/copilot-sdk");
-    return null;
-  } catch {
-    return `The Copilot SDK is not installed: run \`npm ci --omit=optional --ignore-scripts\` in ${ROOT}.`;
-  }
-})();
-if (SDK_MISSING) console.warn(`[broker] ${SDK_MISSING} The broker's own sessions are refused until then.`);
+// The SDK, loaded once at the start: a checkout updated by `git pull` without `npm ci` has none (or a broken one: a
+// package without its files, a missing dependency), and a session would then fail as a failed start of the Copilot
+// command (spawned, killed, and its failure held). Without a loadable SDK every session is refused with this text
+// instead, and no command is started. It is read once: after an `npm ci` the broker must be restarted.
+let sdkProblem = null;
+try {
+  await loadSdk(); // a folder, a missing file or a module that throws on load fails here too
+} catch (e) {
+  sdkProblem = String(e?.message ?? e).split(/\r?\n/)[0].slice(0, 200) || String(e?.code ?? "unknown error");
+}
+const SDK_MISSING = sdkProblem
+  ? `The Copilot SDK is not installed: run \`npm ci --omit=optional --ignore-scripts\` in ${ROOT}, then restart the broker.`
+  : null;
+if (SDK_MISSING) console.warn(`[broker] ${SDK_MISSING} (${sdkProblem}) The broker's own sessions are refused until then.`);
 const runtime = createCopilotRuntime({ loadSdk });
 
 const registry = new Registry({

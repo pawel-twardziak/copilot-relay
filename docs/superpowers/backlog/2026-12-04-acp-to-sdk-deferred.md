@@ -587,16 +587,17 @@ the driver's leftover launch folder. What is left:
   "ping, autonomous work, ping again" cannot repeat.
 - Known limits: (1) an autonomous run that follows a ping is not stopped: its tool calls run (only the keeper's own
   turn stops at a tool call); with the Mode guard a ping in Autopilot does not happen, but a mode the runtime changes
-  by itself between the ping's start and its end is not watched. (2) After a keeper turn, a turn of another client
-  (a terminal on the same session) also starts no pause until the app prompts again: fewer pings, never more. (3)
+  by itself between the ping's start and its end is not watched. (2) After a keeper turn, any turn the app did not start
+  starts no pause until the app prompts again: a turn of another client (a terminal on the same session), and also
+  Copilot's own background-completion turns after a ping, in any mode. Fewer pings, never more. (3)
   Leaving Autopilot starts nothing: the next pause comes with the next turn. (4) A Mode changed by Copilot itself
   (a plan approval to Autopilot) is seen through the config options; whether the runtime always sends
   `session.mode_changed` for it is a guess of the double (`plan-exit` A4).
 - A11 (the keeper pings after another client's turn) is not fixed by this guard except after a keeper turn: the owner
   decision of A11 stays.
-- Not verified: no Autopilot run was observed (V23); the tests read main's text (`main-sdk-backend.test.mjs` "V23")
-  and `autopilotOn` (`cache-keeper.test.mjs`); no UI check runs a keeper ping in Autopilot (the double has no
-  autonomous continuation).
+- Not verified: no Autopilot run was observed (V23). The fix has text pins only (`main-sdk-backend.test.mjs` "V23")
+  and a unit test of `autopilotOn` (`cache-keeper.test.mjs`): no behavioural test sends a `busy` event after a keeper
+  turn, and no UI check runs a keeper ping in Autopilot (the double has no autonomous continuation).
 
 ### B. Window and wording
 
@@ -616,8 +617,10 @@ the driver's leftover launch folder. What is left:
    built-ins are refused by the backend's own change (wt-fa, same review); the rest of the runtime's commands (a
    skill, `/compact`, `/model`) still run from a message the broker marks `human`. Whoever reaches the broker's page
    can run them.
-2. **The broker resolves the SDK once, at its start**: an `npm ci` after the start is seen only after a broker
-   restart. A `COPILOT_RELAY_SDK_MODULE` that names a missing file is refused with the same words (the test uses it).
+2. **The broker loads the SDK once, at its start** (`server.mjs` `SDK_MISSING`, a real `import()`): an `npm ci` after
+   the start is seen only after a broker restart, which the refusal and the start warning say. A
+   `COPILOT_RELAY_SDK_MODULE` that names a missing file, a folder or a module that fails to load is refused with the
+   same words (the tests use it); the real package's broken-install case is covered only by the same code path.
 3. **The UI-check runtime ends by itself when its launch folder is gone** (`scripted-runtime.mjs`, `SCRIPTED_PID_DIR`
    written without `recursive`): the driver's `close()` is unchanged. A runtime that starts while `close()` runs and
    was not seen by `runtimesOf` exits once it finds the folder gone; one started after the folder check and before its
@@ -639,7 +642,11 @@ the driver's leftover launch folder. What is left:
    `<style>`, a borrowed class, `style`, `id` and `data-path`, a Markdown web image); `model-html.test.mjs` holds the
    lists. `plan-exit-card` reads the Mode select's change after an approval from the double's guess (`plan-exit` A4). `question-card` expects the
    cancel's empty answer (`""`) for the stopped question, as the code does today (`user-input` A2): a decision
-   there changes the check.
+   there changes the check. Their "nothing of the stopped turn played" step looks after a fixed 300 ms: a chunk that
+   comes later could make it pass falsely.
+5. **The new pin tests are brittle by design**: they read main's and the broker's text with exact indentation, and
+   `createWindow`'s pin depends on the order of the `webPreferences` keys. A reformat fails them (none can hang: the
+   backtracking regex found while seeding was replaced by a text slice).
 
 ### Measured, not open
 
