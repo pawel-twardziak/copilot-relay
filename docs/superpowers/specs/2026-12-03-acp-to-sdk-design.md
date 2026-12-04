@@ -948,6 +948,14 @@ a `{ kind: "read" }` sent for one path outside the workspace could allow every r
 `canOfferSessionApproval: false` wins over the request's flag, and a shell approval that would name no command is
 not offered.
 
+**A read approval covers every read (measured 2026-12-04, live turns run 2).** Copilot asks for a read outside the
+working folder with a `read` tool prompt, not a `path` prompt, and offers the session option on it; once a
+`{ kind: "read" }` approval is given (here for a file in the folder), a later read outside the folder asks nothing
+and runs. So the option on a read card says what it does: "Allow all file reads this session" (`SESSION_NAME` in
+`sdk-permissions.mjs`; the owner's choice, 2026-12-04, over dropping the option for reads). The write and MCP
+cards keep "Allow for this session"; whether a write approval also covers writes outside the folder was not
+measured (backlog `2026-12-04-sdk-live-turns-deferred.md` A7).
+
 `answerPermission(reqId, null)` (the card was dismissed: a mid-turn switch, a dead session) answers `{ kind:
 "reject" }` unless the request is already settled **[owner]**. Today's answer is ACP's "cancelled". The SDK has a
 decision of that name and takes it from a client, but it does not end anything: the tool call fails with
@@ -1292,7 +1300,7 @@ Found while writing this spec, not in the plan's list:
 | V22 | Do events and RPC answers of one connection arrive in the order the runtime sent them? Section 3.5 assumes it (the queue rule of `cancel()`, the safety net of `session.idle`). Measured so far: `user.message` echoes `clientTurnId`; overlapping sends are answered and run out of order (so sends are chained); `queue.clear`'s answer, a cut-off `send()`'s error and the `abort` event came in the runtime's order. A prompt sent at a turn's `assistant.idle` is answered after that turn's `session.idle` (section 3.5). Not measured: a `send()` answer after its `user.message`. | 3.5 and 3.10: the double of Phase 2 keeps the order and echoes `clientTurnId`; nothing in 3.5 depends on the open case |
 | V23 | What an autonomous run (Mode `autopilot`) sends: its continuation messages, its idles, and whether `busy` covers it. | 3.5: run it once before the task is closed |
 | V24 | Does `queue.clear()` or an abort drop a deferred `switchTo` (it has a `queueId`)? | nothing: section 6 sends a pending switch again at the idle either way |
-| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none |
+| V25 | What a session approval does for a request whose prompt is a `path` or `url` prompt (a path outside the workspace). | nothing: section 5 offers none. Measured (live turns run 2): a read outside the folder comes as a `read` prompt, and a read approval covers it; the read card names the option "Allow all file reads this session" |
 
 The open rows do not block Phase 1 or 2. V10 must be answered before task 4.1, V17 before 3.34. The **[company]**
 rows are checks on the company account before the cut-over is released there; none of them changes a rule of this

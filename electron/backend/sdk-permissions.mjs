@@ -27,6 +27,11 @@ const OPTION = {
   [REJECT_ONCE]: { optionId: REJECT_ONCE, name: "Deny", kind: "reject_once" },
 };
 
+// The session option's name where the approval is wider than the card: a read approval names no path, and Copilot
+// then reads any file without asking, outside the working folder too (measured 2026-12-04, live turns run 2: the
+// read outside the folder comes as a `read` prompt, not a `path` prompt). The owner chose to keep the option and
+// say so (2026-12-04).
+const SESSION_NAME = { read: "Allow all file reads this session" };
 const OWNER_KEY = "github.com/copilot";
 const text = (v) => (typeof v === "string" ? v : "");
 const firstLine = (s) => text(s).split(/\r?\n/)[0];
@@ -50,11 +55,17 @@ export function decide(event, context = {}) {
     card: {
       reqId: data.requestId ?? null,
       toolCall: toolCallOf(request, owner),
-      options: [OPTION[ALLOW_ONCE], ...(approval ? [OPTION[ALLOW_SESSION]] : []), OPTION[REJECT_ONCE]].map((o) => ({ ...o })),
+      options: [OPTION[ALLOW_ONCE], ...(approval ? [sessionOption(approval)] : []), OPTION[REJECT_ONCE]].map((o) => ({ ...o })),
     },
     approval,
     relay: Boolean(context?.relay) && isRelayRequest(request, start),
   };
+}
+
+/** "Allow for this session", named for what the approval covers. */
+function sessionOption(approval) {
+  const name = SESSION_NAME[approval.kind];
+  return name ? { ...OPTION[ALLOW_SESSION], name } : OPTION[ALLOW_SESSION];
 }
 
 /** The relay's own tool, on the server the app passed: by kind, server name, tool name AND the server's config
