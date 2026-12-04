@@ -1,0 +1,181 @@
+# Plan-mode exit requests on the SDK path: deferred findings
+
+Branch `feat/sdk-plan-exit`, on `feat/sdk-backend` (3730f13). Task 4.5 of
+`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`: the plan-mode exit request card (V8), "if plan mode
+stays in the Mode select". It does: `MODES` in `electron/backend/sdk-config.mjs` (~13) has `plan` ("Plan"), and
+without a handler the model is never offered `exit_plan_mode` (design 4.1 **[run]**), so a session set to Plan could
+not leave plan mode by itself. The flow is design section 5.2 (`docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md`).
+
+What was built:
+- `electron/backend/sdk-plan-exit.mjs` (pure): `planExitCard`, `decisionFor`, `CANCELLED` (`{ approved: false }`).
+  Shared pure parts: `feedbackText` (`sdk-permissions.mjs` ~86, also used by `resultFor`), `askToolCall` and `texts`
+  (`sdk-questions.mjs` ~20 to ~28, also used by `questionCard`).
+- `electron/backend/sdk-backend.mjs`: the questions' machinery of task 4.4 is now one machinery for what the agent
+  asks (`ASKS` ~119, `ASK_EVENTS` ~124, `#asks`, `#ask` ~289, `#showAsk`, `#settleAsk`, `#cancelAsks` ~325,
+  `#answerStopped`, `#askEvent` ~351, `#answerAsk`, `#pending`); `_exitPlanMode` (~277), `answerPlanExit` (~844),
+  `pendingPlanExits` (~407), the events `planExit` and `planExitDone`; `handleCalls` (~1432) gives the handlers at
+  every create, resume and recreate. A root `exit_plan_mode.completed` with `approved: true` reads the config options
+  again (`#askEvent`).
+- `electron/backend/sdk-options.mjs` (`sessionOptions` ~24): `onExitPlanMode` becomes
+  `interaction.onExitPlanModeRequest`. `electron/backend/sdk-events.mjs`: the `planExit` signal of
+  `exit_plan_mode.requested` and `.completed`, also a sub-agent's (`ANYONE` ~64).
+- `electron/permission-route.mjs`: `routePlanExit`, `KEEPER_PLAN_EXIT_ANSWER` (~15). `electron/main.mjs`:
+  `waitsForUser` (~428, read by `keeperFacts`, the delete and `broker:status`), the `planExit` and `planExitDone`
+  handlers in `attach` (~597), `planExit:answer` (~1873). `electron/preload.cjs`: `answerPlanExit`, `onPlanExit`,
+  `onPlanExitDone`.
+- `electron/renderer/plan-exit-card.js` (pure) and `planExit()` / `planExitDone()` in `renderer/app.js` (~2503,
+  ~2601); `asking` in `toolBoundary` (~2231) counts a plan card; `comms-text.js` names "a plan to approve"; styles in
+  `style.css` (`.perm.plan-exit`).
+- The double: the fake SDK answers `exitPlanMode.request` (client.js's checks and words, `{ approved: true }` without
+  a handler) and sends `interaction.requestExitPlanMode`; the scripted runtime's `{ planExit }` step (`exitPlan`
+  ~794, `endPlanExits` ~527, `changeMode` ~541, `PLAN_EXIT_MODES` ~537) and its record of every decision
+  (`scripted-runtime.json` `answers`). A scenario for the UI check: `electron/test/fixtures/scenarios/plan-exit-scenario.mjs`.
+
+**One run had a request; no run approved one.** The probe run `20261202-234341` (fixture `plan-mode`) answered the
+request with a refusal and feedback. Everything about an approval (the mode change, its event, the tool's result) is
+from the SDK 2.0.1 types and code, and the double's behaviour is a guess where the header of `scripted-runtime.mjs`
+says so. The live smoke test (3.32) makes no model request; every request needs a model turn in plan mode (a premium
+request on the Copilot Pro account).
+
+## A. Worth doing first
+
+### A1. Measure an approval on the real runtime (needs a paid turn)
+
+What no run has shown:
+- whether the runtime changes the mode after `{ approved: true, selectedAction }` and says so with
+  `session.mode_changed`, and in which order with `exit_plan_mode.completed` and the tool's completion (the backend
+  reads the config options at the completed event and on `session.mode_changed`; if the mode changes after the first
+  read and no event comes, the Mode select keeps showing Plan: A4);
+- which mode each action leads to: `exit_only` (the double: `interactive`), `autopilot_fleet` (the double:
+  `autopilot`; the Mode select has no value of its own for it), and `{ approved: true }` without an action;
+- the tool's result for an approval and for a refusal without words (the double's words are guesses);
+- whether the runtime checks `selectedAction` against `actions`, and whether it reads `feedback` on an approval;
+- the order of `exit_plan_mode.requested` and the `exitPlanMode.request` request (the card names its tool call and
+  owner only when the event comes first; the run's event came at the tool's start, the request's time was not
+  logged);
+- whether a sub-agent can call `exit_plan_mode`, and its envelope `agentId`;
+- what the runtime does with a request still waiting at `abort()` and at `interruptMainTurn()` (the double sends
+  `exit_plan_mode.completed { requestId }` and plays nothing more), and with a decision that comes after the abort;
+- what the model does with the cancel answer and with the keeper's words (A2).
+
+Proposal: three opt-in runs of the live turns test the owner agreed to (2026-12-04), each in a session set to plan
+mode with the probe's prompt ("Plan how to create a file hello.txt … Then ask to leave plan mode"): one approved with
+`interactive`, one with `exit_only`, one stopped while the request waits. Read `mode.get()` after each, keep the raw
+events as fixtures (`electron/test/fixtures/sdk/events/`), then pin the double's guesses (`PLAN_EXIT_MODES`, the
+approval words, the end at a Stop) to what was measured and remove the "a guess" notes.
+
+### A2. The cancel answer
+
+Analysis: `ExitPlanModeResult` has no cancel. A Stop, the close, the runtime's end, Copilot's own end and a dismissed
+card (the end of a turn that left a sub-agent's card, a mid-turn switch, a dead session) all answer `{ approved:
+false }`: the plan is kept, as a refusal without words. For a Stop, the close and the end nobody reads it. For a
+dismissed card the model may read "not approved" as "change the plan" and ask again with another plan, where the user
+only went away.
+
+Proposal: for a dismissal that is not a Stop, words such as "The user has not decided. Stay in plan mode and wait
+for the user." (`feedback`); decide after A1 shows what the model does with each.
+
+### A3. A plan card is lost when the window reloads
+
+Analysis: as the question cards (backlog `2026-12-04-sdk-user-input-deferred.md`, A3): main resends only reopen and
+link cards. The turn waits for the decision, `pendingPlanExits > 0` keeps the keeper's "busy" on, and only a Stop
+frees the session.
+
+Proposal: the one of the questions' A3, for both kinds: main keeps the open cards per session (`question` and
+`planExit` events, removed at their done events, at an answer the handle took and at the session's end) and resends
+them in the "already open" branch of `resumeSession`; the view ignores a `reqId` it shows already.
+
+### A4. The Mode select after an approval rests on one read or one event
+
+Analysis: the select follows `session.mode_changed` (the config signal) and the read at the approved
+`exit_plan_mode.completed` (`#askEvent`). If the runtime changes the mode after that read and sends no event, the
+select shows Plan while Copilot runs in Agent mode, until the next config read (another select's change, a reopen).
+`session.idle` carries `mode` **[run]** (fixture `plan-mode`), and `assistant.turn_start` carries `agentMode`.
+
+Proposal: after A1, if the event does not come, let `observe` (`sdk-config.mjs`) take the mode from a root
+`session.idle { mode }` (and rebuild the options when it differs), or read the options once more at the turn's end
+after an approval.
+
+## B. Window and wording
+
+- **B1. Wording** not checked by a UI check yet: "Copilot wants to leave plan mode", the buttons ("Implement in Agent
+  mode", "Implement on Autopilot", "Implement on Autopilot, in parallel", "Leave plan mode only", "Approve: <action>",
+  "Approve") and their tooltips, "Keep planning with feedback…", the field's placeholder "What should change? Copilot
+  reads this. Enter sends, Esc goes back", "Keep planning", "Back", the status line "Copilot asks to leave plan
+  mode…", the done lines ("→ <button>", "→ Keep planning with feedback: <words>", "→ Keep planning", "→ cancelled",
+  "→ no longer asked"), the notification "A delegated session asks to leave plan mode", the corner's "a plan to
+  approve", and the keeper's words in `KEEPER_PLAN_EXIT_ANSWER` (permission-route.mjs ~15).
+- **B2. The summary is plain text.** In the run it was Markdown ("- Create `hello.txt` …"), so the card shows the
+  dashes and backticks. Rendering it with `md()` as the plan would read better; it was kept plain as the question
+  card's text is.
+- **B3. The plan box** renders Markdown with `md()` (marked, then DOMPurify) as a reply is: links work as in a reply,
+  code blocks get the copy button, a table scrolls. Markdown images stay empty placeholders (`img-ref`): a reply's
+  thumbnails are made when the reply ends (`finishReply`), which a card never does. A long plan scrolls at 320 px.
+- **B4. No "Approve" when actions are offered.** An approval picks one of the offered actions; `{ approved: true }`
+  alone is taken only for a request that offers none. `autoApproveEdits` (the RPC path's `handlePendingExitPlanMode`)
+  is not offered: the handler's result has no such field.
+- **B5. The recommended action is the primary button, not the first**: the buttons keep the request's order
+  (`autopilot` first in the run). Enter on the card itself does nothing; Tab reaches the buttons.
+- **B6. A card without an owner** (the request before its `exit_plan_mode.requested`): as the questions' B3, the
+  card has `toolCall: { toolCallId: null }`, no tool group shows the wait, and a sub-agent's request counts as the
+  main agent's. Depends on A1.
+- **B7. Switching to a session with an open plan card** puts the focus in the composer (the questions' B6).
+
+## C. Small behaviour
+
+- **C1. The config read at an approved `exit_plan_mode.completed`** also runs for an approval another client made,
+  and for every approved completion of the root: one extra read (`#refresh`, coalesced) per approval. A sub-agent's
+  approval reads nothing.
+- **C2. The keeper's refusal goes before the keeper's Stop**, as a question's (the questions' C2): the model may act
+  on the words in the `queue.clear` round trip.
+- **C3. A request Copilot drops without `exit_plan_mode.completed`** stays open until a Stop, the close or the end;
+  `pendingPlanExits` keeps the keeper's "busy" on. Same as a question and a permission request.
+- **C4. `#asked`** (sdk-backend.mjs, `ASKED_MAX` ~112) now keeps up to 32 `.requested` events of both kinds whose
+  request never came; they go at the end only. A `user_input.completed` cannot end a plan exit of the same id, nor
+  the other way round (`#askEvent` checks the kind).
+- **C5. `decisionContext` is not sent** (the questions' C8): label permissions, questions and plan reviews together
+  if assisted mode needs it.
+- **C6. An approval carries no words**, though `ExitPlanModeResult` allows `feedback` with `approved: true`
+  (`decisionFor` drops it; the card has no field for it).
+- **C7. A `requestId` already in use** gets an id of its own (`plan-exit-<uuid>`); Copilot's end for that `requestId`
+  then ends the first request, not the second. Only if the runtime reused ids.
+
+## D. Tests and housekeeping
+
+- **D1. UI check to add after 3.31 lands** (`scripts/ui-check/*` belongs to task 3.31 now). On the SDK double with
+  `electron/test/fixtures/scenarios/plan-exit-scenario.mjs` (every prompt asks to leave plan mode with the run's
+  actions, a two-line summary and a three-step plan in Markdown, then answers "Plan step done (n)."):
+  1. Set the Mode select to Plan and send a prompt: a card "Copilot wants to leave plan mode" with the summary, the
+     plan rendered (a heading, a numbered list), the buttons "Implement on Autopilot", "Implement in Agent mode"
+     (primary), "Leave plan mode only" and "Keep planning with feedback…"; the status line says "Copilot asks to leave
+     plan mode…"; the Communication panel's corner badge names "a plan to approve"; the card has the focus (Esc on it
+     would stop).
+  2. Click "Implement in Agent mode": the card shows "→ Implement in Agent mode", **the Mode select shows Agent**,
+     the reply "Plan step done (1)." follows, and the runtime's record (`scripted-runtime.json` `answers`) has
+     `{ approved: true, selectedAction: "interactive" }`.
+  3. Set Plan again, send, click "Keep planning with feedback…", type words, press Enter: "→ Keep planning with
+     feedback: <words>", **the tool's result shows "Plan not approved. User feedback: <words> … try again."**, the
+     Mode select stays Plan, and the record has `{ approved: false, feedback: "<words>" }`. Esc in the field with
+     words clears them; Esc on the empty field goes back to the buttons.
+  4. Send again, press Stop while the card is open: **the card shows "→ cancelled"**, the turn ends cancelled, no
+     "Plan step done" follows, the Mode select stays Plan, and the record has `{ approved: false }`.
+  Pin the wording of B1 there.
+- **D2. No DOM test of the card.** The renderer has no DOM harness: the pure part is tested in
+  `plan-exit-card.test.mjs`, main's wiring and the window's subscriptions by text in `main-sdk-backend.test.mjs`, and
+  the card's wiring in `app.js` by text in `plan-exit-card.test.mjs` (`_dismiss` cancels, `planExitDone()` takes the
+  card away, the plan is the only `innerHTML` and goes through `md()`, the focus, Esc, the script order in
+  `index.html`). The card's behaviour in a window waits for D1.
+- **D3. The double's guesses** (header of `scripted-runtime.mjs`, `{ planExit }`): `PLAN_EXIT_MODES`, the approval
+  words ("Plan approved. …", "✅ Plan approved"), the words of a refusal without feedback, "Failed to get plan
+  approval: <why>" with code `failure`, `exit_plan_mode.completed { requestId }` at a Stop and an interrupt, the
+  `session.mode_changed` after `exit_plan_mode.completed` and before the tool's completion. Measured and pinned: the
+  tool's name, arguments and title, the request's fields, the refusal-with-feedback words, no tool without a handler.
+  The step does not check that the session is in plan mode. The fake SDK sends `interaction` only when the options
+  have it, and `requestExitPlanMode` only when the handler is given; the real SDK always sends both flags (D3 of the
+  questions' backlog).
+- **D4. Not run**: the Electron app (no UI check, D1), macOS and Linux; the tests ran on Windows 11 ARM64 only. No
+  model request was made.
+- **D5. Housekeeping done here**: the questions' machinery in `sdk-backend.mjs` serves both kinds (the 4.4 tests pass
+  unchanged except the recorded `interaction` flags, which now include `requestExitPlanMode`); main's text tests read
+  `waitsForUser`; `question-card.test.mjs` reads the `asking` rule with plan cards; `from-update.test.mjs` knows the
+  `planExit` step (`PLAYED`), which the ACP agent does not play (`plan-exit-scenario.mjs` is for the SDK double only).

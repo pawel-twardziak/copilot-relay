@@ -385,7 +385,8 @@ All rows are root only.
 - `session.todos_changed` has no data **[run]**. The to-do rows are read on the signal and once after a replay.
   Their statuses beyond a fresh row are **[types]**; the mapping treats `done` and `completed` as `completed`,
   `in_progress` as itself and anything else as `pending`.
-- The plan file (`plan.read()`) is not shown in parity scope: ACP did not show it either.
+- The plan file (`plan.read()`) is not shown in parity scope: ACP did not show it either. The plan-exit card
+  (section 5.2) shows the plan the request carries (`planContent`, the file's content), not a read of the file.
 
 ### 3.5 Turns (task 3.5)
 
@@ -565,7 +566,9 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   a request to switch models after a rate limit **[types]**. That is what ACP sessions do today. Questions from
   the agent, the plan-exit card and the automatic model switch are tasks 4.4, 4.5 and a new candidate in 4.7.
   Task 4.4 registers the user-input handler (`interaction.onUserInputRequest`) at every create, resume and
-  recreate (section 5.1); the other two handlers are still not registered.
+  recreate (section 5.1), task 4.5 the exit-plan-mode handler (`interaction.onExitPlanModeRequest`, section 5.2):
+  with it the model is offered `exit_plan_mode`, so a session in plan mode can ask to leave it. Only the automatic
+  model switch's handler is still not registered.
 - `createSession`: `client.createSession(options)`, bounded by the start timeout (ACP's `session/new` had no
   bound). Events that arrive before it resolves are held (A10) and emitted by `start()`.
 - `openSession`: `client.rpc.sessions.checkInUse({ sessionIds: [id] })` first; when the session is in use the
@@ -1047,6 +1050,90 @@ permission cards: main resends only reopen and link cards); no Skip button (the 
 `decisionContext` is not sent. The backlog `2026-12-04-sdk-user-input-deferred.md` lists these and what a paid run
 has to measure.
 
+### 5.2 Plan-mode exit requests (task 4.5)
+
+Plan mode is in the Mode select on the SDK path (`interactive` "Agent", `plan` "Plan", `autopilot` "Autopilot",
+section 6), and a session set to it plans: no edits, a plan file and to-do rows **[run]** (fixture `plan-mode`). It
+leaves plan mode when the model calls `exit_plan_mode` and the user approves. Without a handler the model is never
+offered that tool **[run]** (section 4.1), so before this task a session in plan mode stayed there until the user
+changed the select. One run had a request, answered with a refusal and feedback **[run]**; no run approved one.
+
+**The request.** With `interaction.onExitPlanModeRequest` in the session options the SDK sends
+`interaction.requestExitPlanMode: true` at create and resume. When the model calls `exit_plan_mode` (a tool call of
+kind `other`, titled "Plan ready for review" **[run]**) the runtime sends `exit_plan_mode.requested { requestId,
+summary, planContent, actions, recommendedAction, toolCallId, model? }` (ephemeral; `toolCallId` is not in the types
+but was in the run **[run]**) and the JSON-RPC request `exitPlanMode.request { sessionId, requestId, summary,
+planContent, actions, recommendedAction }`; the SDK checks it and calls the handler with `{ summary, planContent,
+actions, recommendedAction, requestId }` (client.js `handleExitPlanModeRequest`). In the run `actions` was
+`["autopilot", "interactive", "exit_only"]` and `recommendedAction` `interactive`; the types add `autopilot_fleet`
+**[types]**. The handler's answer is `ExitPlanModeResult { approved, selectedAction?, feedback? }`. Then the runtime
+sends `exit_plan_mode.completed { requestId, approved?, selectedAction?, feedback? }` (ephemeral) and completes the
+tool; for a refusal with feedback the result was "Plan not approved. User feedback:\n\n<feedback>\n\nPlease update the
+plan based on this feedback and try again." **[run]**, and the session stayed in plan mode **[run]**. A session
+without the handler that still got a request would be approved by the SDK itself (`{ approved: true }`, session.js).
+`ui.handlePendingExitPlanMode` (an answer by RPC, with `autoApproveEdits`) exists; the handler path is the one the
+SDK documents and the one 5.1 uses, so the backend uses it.
+
+**The handle** (`backend/sdk-plan-exit.mjs` is the pure part) uses the questions' machinery of section 5.1: one map
+of what the agent asks (`#asks`, by kind, `ASKS` in `sdk-backend.mjs`), one hold until `start()`, one Stop path.
+
+- The handler (`_exitPlanMode`) keeps the request open and emits `planExit { reqId, summary, planContent, actions,
+  recommendedAction, toolCall }`. `reqId` is the request's `requestId` (a new id `plan-exit-<uuid>` when it has none
+  or it is in use). `actions` are the texts that are not blank, each once, in order; `recommendedAction` is the
+  request's when it is one of them, else null. `toolCall` as a question's: the tool call and owner from the request's
+  `exit_plan_mode.requested`, when that event came first.
+- `answerPlanExit(reqId, decision)` takes exactly what `ExitPlanModeResult` allows (`decisionFor`): `{ approved: true,
+  selectedAction }` with one of the card's actions (`{ approved: true }` without one only for a card that offers
+  none); `{ approved: false, feedback? }`, the words trimmed and cut at `FEEDBACK_MAX` (1000) code points as the
+  permission card's (`feedbackText`, section 5), blank words none; `null` cancels. An approval carries no words.
+  Anything else is no decision: false, and the request stays open. A question's id is not a plan exit's: each
+  answer call settles its own kind only.
+- **The cancel answer** is `{ approved: false }`: the plan is kept, the session stays in plan mode. The result has no
+  cancel; what the model is told for a refusal without words was not measured.
+- **Stop, Copilot's end, the close, the runtime's end** as for a question (section 5.1): a Stop takes every open
+  request at once (`planExitDone { reqId, reason: "cancelled" }`) and its cancel answer goes with the abort; one that
+  arrives during the Stop's gate gets no card and the same answer; `exit_plan_mode.completed` for a request still open
+  settles it with the cancel answer and emits `planExitDone { reqId, reason: "ended" }`; the close and the runtime's
+  end answer it as cancelled without `planExitDone`.
+- **The Mode select follows an approval.** The runtime is expected to change the session's mode and say so with
+  `session.mode_changed` (as `mode.set` does **[run]**), which rebuilds the config options (section 6). No run approved
+  a plan, so the backend also reads the config options again on a root `exit_plan_mode.completed` with `approved:
+  true` (also one another client approved): the select follows even if the event does not come, as long as the mode
+  has changed by the time `mode.get()` answers. The double changes the mode by the action (`interactive` and
+  `exit_only` to `interactive`, `autopilot` and `autopilot_fleet` to `autopilot`: a guess).
+- `pendingPlanExits` counts the open requests; main reads it with `pendingPermissions` and `pendingQuestions`
+  (`waitsForUser` in main.mjs): the keeper's "busy" facts, the delete's cancel first, the broker's `working` count.
+
+**Main**: the `planExit` event goes through `routePlanExit` (`permission-route.mjs`). In a keeper turn the request is
+answered at once with `KEEPER_PLAN_EXIT_ANSWER` (`{ approved: false, feedback: "Nobody can answer now: this is an
+automatic keep-alive turn and the user is away. Stay in plan mode and end the turn." }`), no card and no
+notification, and the keeper turn is stopped, as for a question. Otherwise the keeper hears the activity, a delegated
+session's request notifies when the window is not focused ("A delegated session asks to leave plan mode"), and the
+window gets `session:planExit`. `planExit:answer` (the preload's `answerPlanExit`) calls `answerPlanExit`; an ACP
+handle has none and answers false. `planExitDone` becomes `session:planExitDone`.
+
+**The window** (`renderer/plan-exit-card.js` is the pure part): a card "Copilot wants to leave plan mode" with the
+summary as plain text and the plan as Markdown, rendered as the agent's replies are (`md()`: marked, then
+DOMPurify), in a box that scrolls. A button per offered action, the recommended one primary: "Implement in Agent
+mode" (`interactive`), "Implement on Autopilot" (`autopilot`), "Implement on Autopilot, in parallel"
+(`autopilot_fleet`), "Leave plan mode only" (`exit_only`), "Approve: <action>" for one the window has no words for,
+and one "Approve" for a request that offers none. "Keep planning with feedback…" turns the row of buttons into a
+one-line field (at most 1000 characters) with "Keep planning" and "Back", as the permission card's "Deny with
+feedback…" (section 5): Enter sends, a blank line keeps the plan without words. The done card says "→ <button>",
+"→ Keep planning with feedback: <words>" or "→ Keep planning"; `session:planExitDone` takes it away with "→
+cancelled" or "→ no longer asked". It shares the question card's ways out (a Stop, the end of the turn, a mid-turn
+switch for a main agent's card, a dead session cancel it), its focus rule (the card itself takes the focus when it
+opens in the session shown and the composer is empty and has the focus or nothing has; never a button; a log
+scrolled up is not scrolled; a card that closes with the focus gives it to the composer) and Esc: on the buttons Esc
+stops, as in the composer; in the feedback line Esc clears the words, and on an empty line goes back to the buttons;
+nothing while an input method composes. While a main agent's card is open nothing queued goes out mid-turn
+(`asking` in `toolBoundary`). The Communication panel's corner names "a plan to approve".
+
+**Not built**: the card is not sent again when the window reloads (nor are question and permission cards, 5.1);
+`decisionContext` is not sent; `autoApproveEdits` (the RPC path's) is not offered; the plan box does not show
+Markdown images (the reply's thumbnails are made when a reply ends). The backlog
+`2026-12-04-sdk-plan-exit-deferred.md` lists these and what a paid run has to measure.
+
 ---
 
 ## 6. Config options (tasks 3.12, 3.13)
@@ -1270,7 +1357,7 @@ holds before the first turn was not looked at (backlog).
 | V5 | The tier is kept across a disconnect and a runtime restart; a tier-only change works on the current model; it can be set at creation and at a resume with `inference.contextTier`; a model-only switch drops it. Section 4.5. | |
 | V6 | An answer after 330 s works by handler and by RPC; no handler means an immediate refusal; `abort()` cancels open requests itself. Section 5. | |
 | V7 | `mode: "immediate"` steers during tool calls; `interruptMainTurn({ flushQueued: true })` gives today's mid-turn behaviour. Section 4.2. | |
-| V8 | The plan is a file, no `session.plan_changed` came; to-dos are rows plus `session.todos_changed`; the exit request exists only with a handler registered. Section 3.4; the card is task 4.5. | to-do row statuses **[types]** |
+| V8 | The plan is a file, no `session.plan_changed` came; to-dos are rows plus `session.todos_changed`; the exit request exists only with a handler registered. Section 3.4; the card is section 5.2 (task 4.5). | to-do row statuses **[types]**; what an approval does (the mode change, the tool's result) **[types]** |
 | V9 | `rpc.sessions.list` has `name`; `client.listSessions()` drops it. Section 4.1. | speed with hundreds of sessions **[company]** |
 | V10 | Not run: it fills a whole context window. | `model-overflow` with `--overflow`, before task 4.1 |
 | V11 | `deleteSession` removes folder, list entry and store rows, also when connected. Section 7. | |
@@ -1337,6 +1424,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
 | 3.33 | the prompt folders stay (they are the SDK path's too); the ACP-only members of the handle and the backend go |
 | 3.25 | delete cancels a running turn first, as today; `forgetInStore` and `purgeDeleted` are not used |
+| 4.5 | plan mode stays in the Mode select, so the card is built (section 5.2): the exit-plan-mode handler at every create, resume and recreate, the questions' machinery for both kinds, a config read after an approval; its UI check waits for 3.31 (backlog `2026-12-04-sdk-plan-exit-deferred.md`, D1) |
 | 4.7 | new candidates: link a task to its sub-agent by `subagent.started`; show work the app did not start (background shells, notifications); the automatic model switch after a rate limit |
 | 0.2, 0.3 | done on 2026-12-03 on the Pro account: the probe scenarios `turn-error` and `subagent-background` and their fixtures. Still open as probe items: a discovered server named `relay` (V18), `model-overflow` (V10) |
 | section 3.2 (V5, V10, V13 rows) | V5 answered; the rows that named the company PC for other models are answered on the Pro account; V22 and V23 are new |
@@ -1352,7 +1440,7 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | O5 | A model switch asked during a turn is shown as done at once and corrected by the event (section 6). | Show the old model until the switch happens, with a notice. |
 | O6 | A name over 100 characters is cut, not refused (section 4.4). | Refuse with Copilot's message; or lower main's limit from 200 to 100 in the rename box. |
 | O7 | Turns the app did not start show their updates without a "working" state (section 3.5). | Add a busy state for them now; it changes the renderer, so it was left for Phase 4. |
-| O8 | No questions from the agent, no plan-exit card, no automatic model switch until Phase 4 (section 4.1). Task 4.4 built the questions (section 5.1). | Pull task 4.4 or 4.5 into Phase 3. |
+| O8 | No questions from the agent, no plan-exit card, no automatic model switch until Phase 4 (section 4.1). Task 4.4 built the questions (section 5.1), task 4.5 the plan-exit card (section 5.2). | Pull task 4.4 or 4.5 into Phase 3. |
 | O9 | The Model select of a new session shows "Default" until the first turn names the model (section 6). | Create every session with an explicit model (the one the user chose last), so the select is right from the start; it changes which model a new session uses. |
 
 ## Left to the builder
