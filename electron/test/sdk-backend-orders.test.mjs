@@ -90,6 +90,7 @@ function fakeSession(id, options, log, noJournal = new Set()) {
       commands: { list: call("commands.list", { commands: [] }), invoke: call("commands.invoke", { kind: "completed" }) },
       options: { update: call("options.update", { success: true }) },
       history: { truncate: call("history.truncate", { eventsRemoved: 0 }) },
+      mcp: { list: call("mcp.list", { servers: [] }), reload: call("mcp.reload", {}) },
     },
   };
   return s;

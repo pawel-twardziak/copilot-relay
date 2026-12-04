@@ -24,7 +24,10 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
  *   every run, so its data is not used);
  * - `turn`: the events the prompt rules of section 3.5 read;
  * - `permission`: a request or its end, also a sub-agent's (section 5);
- * - `session`: the start, a resume or the shutdown of the session (its tier and model, an exit; sections 4.5, 4.6).
+ * - `session`: the start, a resume or the shutdown of the session (its tier and model, an exit; sections 4.5, 4.6);
+ * - `mcp`: an MCP server's status, tools or removal, or the summary of all (section 3.7): the backend keeps the
+ *   session's servers (sdk-mcp.mjs) and sends `mcp_servers_update` when they changed. Every MCP event is ephemeral, so
+ *   a replay has none.
  * A thrown error in the translator becomes the signal `error` with the event, next to the event's own signals, and no
  * updates.
  */
@@ -50,6 +53,11 @@ const SIGNALS = {
   "session.start": "session",
   "session.resume": "session",
   "session.shutdown": "session",
+  "session.mcp_servers_loaded": "mcp",
+  "session.mcp_server_status_changed": "mcp",
+  "session.mcp_server_tools_loaded": "mcp",
+  "session.mcp_server_removed": "mcp",
+  "session.mcp_server_needs_reconnect": "mcp",
 };
 
 const TODO_STATUS = { done: "completed", completed: "completed", in_progress: "in_progress" };
@@ -282,7 +290,7 @@ export function createTranslator() {
         }
         return;
       default:
-        return; // most events are nobody's business here (model.*, system.message, …)
+        return; // most events are nobody's business here (model.*, system.message, …); MCP events are signals only
     }
   }
 
