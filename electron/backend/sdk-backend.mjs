@@ -1255,14 +1255,17 @@ class SdkSession extends EventEmitter {
    * the id on the same client loses its session with it [run] (design 4.6). So when another handle, or an open under
    * way, holds this session on the same runtime (main drops an open the window closed while it waited for its resume,
    * and the window's next open of the session is under way or done), the lease is only given back: no disconnect, no
-   * delete, nothing remembered. The SDK session object is left as it is; the client hands the id's events to the newer one.
+   * delete. The SDK session object is left as it is; the client hands the id's events to the newer one. A turnless
+   * session is still remembered for a recreate: the other holder may be a resume, which fails for a session without
+   * a turn, and the next open must create it again (recreate asks Copilot first whether it stores it meanwhile).
    */
   async close() {
     if (this.#gone) return;
     const heldElsewhere = this.#shared.heldElsewhere(this, this.sessionId, this.#lease.client);
-    const turnless = !heldElsewhere && this.#turnless();
+    const turnless = this.#turnless();
     const session = this.#end(new Error(CLOSED_TEXT));
     if (heldElsewhere) {
+      if (turnless && this.sessionId) this.#shared.rememberTurnless(this.sessionId, this.#carry);
       this.#lease.release();
       return;
     }

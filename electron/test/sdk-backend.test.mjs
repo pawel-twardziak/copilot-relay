@@ -675,6 +675,56 @@ test("an open whose resume is under way holds the session on its runtime: a clos
   await reopened.close();
 });
 
+/** Delays the create and the resume calls of every runtime client from now on, by `delay.create` / `delay.resume` ms
+ *  (read at each call). One proxy per runtime client, so the leases of one runtime still share their client. */
+function delayCalls(s) {
+  const delay = { create: 0, resume: 0 };
+  const acquire = s.rt.acquire.bind(s.rt);
+  const proxies = new WeakMap();
+  s.rt.acquire = async (c, o) => {
+    const l = await acquire(c, o);
+    if (!proxies.has(l.client))
+      proxies.set(
+        l.client,
+        new Proxy(l.client, {
+          get(target, key) {
+            if (key === "createSession") return async (options) => (await sleep(delay.create), target.createSession(options));
+            if (key === "resumeSession") return async (id, options) => (await sleep(delay.resume), target.resumeSession(id, options));
+            const v = target[key];
+            return typeof v === "function" ? v.bind(target) : v;
+          },
+        }),
+      );
+    return { ...l, client: proxies.get(l.client) };
+  };
+  return delay;
+}
+
+test("a session before its first turn whose recreate main drops while another open of it resumes: still remembered, so a later open creates it again", async (t) => {
+  // the recreate claims the id, so the second open is a resume (it fails: Copilot resumes no session without a turn);
+  // the dropped recreate's close sees that open under way and leaves the session alone, but remembers it (re-review
+  // of the UI checks' fix round, finding 1: without that every later open was a failing resume)
+  const s = await setup(t);
+  const { handle: first } = await created(t, s);
+  const id = first.sessionId;
+  await first.close(); // deleted and remembered
+  const delay = delayCalls(s);
+  Object.assign(delay, { create: 300, resume: 1000 });
+  const recreating = s.backend.openSession(s.params({ sessionId: id }));
+  const resuming = s.backend.openSession(s.params({ sessionId: id }));
+  const dropped = await recreating;
+  await dropped.close(); // main drops it (closed while opening)
+  await assert.rejects(resuming, /Failed to load session events/);
+  Object.assign(delay, { create: 0, resume: 0 });
+  const again = await s.backend.openSession(s.params({ sessionId: id }));
+  const rec = record(again);
+  await again.start();
+  assert.equal(again.sessionId, id);
+  assert.equal(await again.prompt([{ type: "text", text: "y" }]), "end_turn");
+  assert.match(textOf(rec.updates()), /Answer to y\.$/);
+  await again.close();
+});
+
 test("a close before the first turn deletes the session, folder included; one with a turn, or named at its create, is kept and listed", async (t) => {
   const s = await setup(t);
   const turnless = await created(t, s);
