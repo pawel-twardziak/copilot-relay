@@ -278,6 +278,22 @@ test("a queue.clear() that never answers: Stop still sends the abort, and the ga
   assert.equal(await state(p), "pending");
 });
 
+test("a queue.clear() that answers after its bound settles nothing: a prompt sent after the Stop keeps waiting", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  const clear = deferred();
+  session.impl.clear = () => clear.promise;
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  await stopping;
+  await until(() => s.rt.log.includes("send after"));
+  await tick();
+  clear.resolve(); // late: the gate is open, "after" waits in Copilot's queue
+  await tick();
+  await tick();
+  assert.equal(await state(p), "pending");
+});
+
 test("an abort() that never answers does not keep the gate shut", async (t) => {
   const s = setup(t, { cancelWaitMs: 100 });
   const { handle, session } = await created(t, s);

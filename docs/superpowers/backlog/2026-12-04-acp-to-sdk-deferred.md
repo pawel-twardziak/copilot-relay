@@ -552,6 +552,9 @@ part: an RPC answer is never a lost connection and `lost()` confirms with a ping
 `abort()`; Close ends `start()` of an opened session; a turnless close remembers its id at once; the slash popup leaves
 out `every`, `after`, `autopilot`, `allow-all`, `permissions`, `plugin`, `mcp` and `command()` refuses them; the shell
 card's session option names its commands; a cut resets the translator's message state; four seeded rules are pinned.
+The re-review round (Opus) added: `lost()` resolves whether it stopped the runtime and the broker agent goes on when
+it did not (`src/sdk-agent.mjs`); the cut's reset before the truncate request; `reset-allowed-tools`, and only
+built-ins refused; no control, bidi or zero-width characters in the shell option's name; two more pinning tests.
 What it left:
 
 ### A. Worth doing first
@@ -571,6 +574,12 @@ What it left:
    wait in the queue by then). The prompts that waited in Copilot's queue at the Stop then settle only by their own
    events (or the close). Proposal: remember which prompts were waiting at the Stop and settle only those on a late
    answer; measure how long a real `queue.clear()` takes on a busy runtime (not run).
+   - A late `abort()` has the same shape: the gate opens after `cancelWaitMs` even when the abort has not answered
+     (`cancel()`, `sdk-backend.mjs` ~1005). If the Stop's turn is still running then, the next prompt goes out as
+     `enqueue` and `#interrupt` sends `interruptMainTurn` on the turn being aborted; when the abort lands late it may
+     hit the turn of that prompt instead of the stopped one. Unmeasured; measure it with the late clear (a runtime
+     that holds the clear and the abort answers past 5 s), then decide whether the gate should stay shut until the
+     abort's turn ended (`abort` event / `session.idle`) rather than for a fixed bound.
 
 ### B. Window and wording
 
@@ -589,9 +598,10 @@ What it left:
    directly (the late one of `lateFor` goes through `shared.detach`), so a following open of the same id
    on that runtime does not wait for them (`shared.detached`) and can lose its session to the detach [run, design
    4.6]. Found by reading; no test plays it. Proposal: route both through `shared.detach`.
-2. **The refused built-ins are by name, not by kind.** A skill named `mcp` or `after` would be left out and refused
-   too (`sdk-commands.mjs` `REFUSED`). The names are CLI 1.0.119's; a later CLI may add runtime-wide built-ins or
-   rename these: the live turns test prints the list on each run, look at it after a CLI update (`commands` A3).
+2. **The refused built-ins are CLI 1.0.119's names.** Since the re-review only rows of kind `builtin` are hidden and
+   refused (`sdk-commands.mjs` `isBuiltin`; a skill named `goal` or `mcp` runs), and `reset-allowed-tools` was added.
+   A later CLI may add runtime-wide built-ins or rename these: the live turns test prints the list on each run, look
+   at it after a CLI update (`commands` A3).
 3. **Whether the refused built-ins really act runtime-wide was not measured** (`acp-to-sdk` A6). They are left out
    until it is; A6's measurement can bring some back.
 4. **`lost()` now pings first.** A client that answers a ping is not stopped even when a session call failed with a
