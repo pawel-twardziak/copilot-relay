@@ -1005,7 +1005,9 @@ permissions) exists, but the handler path is the one the SDK documents, so the b
   has none or it is in use). `choices` are the texts that are not blank, each once; `allowFreeform` is true also
   when there are no choices (nothing else could answer). `toolCall` is `{ toolCallId, _meta? }`: the tool call and
   its owner from the question's `user_input.requested`, when that event came before the request (which names
-  neither); else `{ toolCallId: null }`. The window treats the card like a permission card of that tool call.
+  neither), also when both came while the events were held (before `start()`, during an open's replay: the held
+  event gives them to the held card, task 4.5's fix round); else `{ toolCallId: null }`. The window treats the card
+  like a permission card of that tool call.
 - `answerQuestion(reqId, answer)` sends `{ answer, wasFreeform: false }` for one of the card's choices, or
   `{ answer, wasFreeform: true }` for words that are not blank (also where the card offered no text box: the
   keeper's refusal is words). `null` cancels.
@@ -1081,7 +1083,7 @@ of what the agent asks (`#asks`, by kind, `ASKS` in `sdk-backend.mjs`), one hold
   recommendedAction, toolCall }`. `reqId` is the request's `requestId` (a new id `plan-exit-<uuid>` when it has none
   or it is in use). `actions` are the texts that are not blank, each once, in order; `recommendedAction` is the
   request's when it is one of them, else null. `toolCall` as a question's: the tool call and owner from the request's
-  `exit_plan_mode.requested`, when that event came first.
+  `exit_plan_mode.requested`, when that event came first (held or not).
 - `answerPlanExit(reqId, decision)` takes exactly what `ExitPlanModeResult` allows (`decisionFor`): `{ approved: true,
   selectedAction }` with one of the card's actions (`{ approved: true }` without one only for a card that offers
   none); `{ approved: false, feedback? }`, the words trimmed and cut at `FEEDBACK_MAX` (1000) code points as the
@@ -1114,7 +1116,7 @@ handle has none and answers false. `planExitDone` becomes `session:planExitDone`
 
 **The window** (`renderer/plan-exit-card.js` is the pure part): a card "Copilot wants to leave plan mode" with the
 summary as plain text and the plan as Markdown, rendered as the agent's replies are (`md()`: marked, then
-DOMPurify), in a box that scrolls. A button per offered action, the recommended one primary: "Implement in Agent
+DOMPurify with the options of `renderer/model-html.js`, below), in a box that scrolls. A button per offered action, the recommended one primary: "Implement in Agent
 mode" (`interactive`), "Implement on Autopilot" (`autopilot`), "Implement on Autopilot, in parallel"
 (`autopilot_fleet`), "Leave plan mode only" (`exit_only`), "Approve: <action>" for one the window has no words for,
 and one "Approve" for a request that offers none. "Keep planning with feedback…" turns the row of buttons into a
@@ -1128,6 +1130,23 @@ scrolled up is not scrolled; a card that closes with the focus gives it to the c
 stops, as in the composer; in the feedback line Esc clears the words, and on an empty line goes back to the buttons;
 nothing while an input method composes. While a main agent's card is open nothing queued goes out mid-turn
 (`asking` in `toolBoundary`). The Communication panel's corner names "a plan to approve".
+
+**Model-written HTML** (task 4.5's fix round). `md()` (app.js) renders every Markdown the app did not write: the
+agent's replies, the plan on this card, a scheduled run's details and a Markdown file in the preview. DOMPurify
+(3.4.17) with its defaults removes scripts, event handlers and `javascript:` links, but keeps what lets a reply or a
+plan written under a prompt injection pose as the app: a `<style>` element (when it is not the first element) and the
+`style` attribute restyle every card (the words of a button, an overlay with `pointer-events: none`), form controls
+look like the app's own, a `<label for>` clicks one of the app's controls by its id (the settings' checkboxes), an
+`id` shadows one the app looks up, an open `<dialog>` is positioned over the log, and a raw `<img src="https://…">`
+(the CSP allows https images) sends data to a server as it renders. `md()` therefore forbids these elements
+(`style`, `link`, `button`, `input`, `select`, `textarea`, `option`, `optgroup`, `datalist`, `form`, `fieldset`,
+`label`, `output`, `dialog`, `img`, `picture`, `source`, `video`, `audio`, `track`, `svg`, `math`, `image`, and
+`iframe`, `object`, `embed` in case a caller adds them) and these attributes (`style`, `id`, `for`, `src`, `srcset`,
+`background`, `poster`); a caller's lists add to them (the file preview forbids more). Markdown images are not
+affected: marked's renderer never makes an `<img>`, only the `.img-ref` placeholder (`ModelHtml.imageRef`), a span
+with a class and data attributes that a finished reply turns into a thumbnail. Links, code blocks, tables and
+`<details>` render as before. Checked with the real DOMPurify in a hidden Electron window (the unit tests check the
+options, DOMPurify's default lists and marked's output: no DOM library is installed).
 
 **Not built**: the card is not sent again when the window reloads (nor are question and permission cards, 5.1);
 `decisionContext` is not sent; `autoApproveEdits` (the RPC path's) is not offered; the plan box does not show

@@ -12,8 +12,8 @@ What was built:
   (`sdk-questions.mjs` ~20 to ~28, also used by `questionCard`).
 - `electron/backend/sdk-backend.mjs`: the questions' machinery of task 4.4 is now one machinery for what the agent
   asks (`ASKS` ~119, `ASK_EVENTS` ~124, `#asks`, `#ask` ~289, `#showAsk`, `#settleAsk`, `#cancelAsks` ~325,
-  `#answerStopped`, `#askEvent` ~351, `#answerAsk`, `#pending`); `_exitPlanMode` (~277), `answerPlanExit` (~844),
-  `pendingPlanExits` (~407), the events `planExit` and `planExitDone`; `handleCalls` (~1432) gives the handlers at
+  `#answerStopped`, `#askEvent` ~352, `#answerAsk`, `#pending`); `_exitPlanMode` (~277), `answerPlanExit` (~851),
+  `pendingPlanExits` (~414), the events `planExit` and `planExitDone`; `handleCalls` (~1439) gives the handlers at
   every create, resume and recreate. A root `exit_plan_mode.completed` with `approved: true` reads the config options
   again (`#askEvent`).
 - `electron/backend/sdk-options.mjs` (`sessionOptions` ~24): `onExitPlanMode` becomes
@@ -23,8 +23,8 @@ What was built:
   `waitsForUser` (~428, read by `keeperFacts`, the delete and `broker:status`), the `planExit` and `planExitDone`
   handlers in `attach` (~597), `planExit:answer` (~1873). `electron/preload.cjs`: `answerPlanExit`, `onPlanExit`,
   `onPlanExitDone`.
-- `electron/renderer/plan-exit-card.js` (pure) and `planExit()` / `planExitDone()` in `renderer/app.js` (~2503,
-  ~2601); `asking` in `toolBoundary` (~2231) counts a plan card; `comms-text.js` names "a plan to approve"; styles in
+- `electron/renderer/plan-exit-card.js` (pure) and `planExit()` / `planExitDone()` in `renderer/app.js` (~2504,
+  ~2602); `asking` in `toolBoundary` (~2232) counts a plan card; `comms-text.js` names "a plan to approve"; styles in
   `style.css` (`.perm.plan-exit`).
 - The double: the fake SDK answers `exitPlanMode.request` (client.js's checks and words, `{ approved: true }` without
   a handler) and sends `interaction.requestExitPlanMode`; the scripted runtime's `{ planExit }` step (`exitPlan`
@@ -108,9 +108,12 @@ after an approval.
 - **B2. The summary is plain text.** In the run it was Markdown ("- Create `hello.txt` …"), so the card shows the
   dashes and backticks. Rendering it with `md()` as the plan would read better; it was kept plain as the question
   card's text is.
-- **B3. The plan box** renders Markdown with `md()` (marked, then DOMPurify) as a reply is: links work as in a reply,
-  code blocks get the copy button, a table scrolls. Markdown images stay empty placeholders (`img-ref`): a reply's
-  thumbnails are made when the reply ends (`finishReply`), which a card never does. A long plan scrolls at 320 px.
+- **B3. The plan box** renders Markdown with `md()` (marked, then DOMPurify with `model-html.js`'s options) as a
+  reply is: links work as in a reply, code blocks get the copy button, a table scrolls. Markdown images stay empty
+  placeholders (`img-ref`): a reply's thumbnails are made when the reply ends (`imageRefs`, called by `finishReply`),
+  which a card never does (confirmed by the review). Proposal: call `this.imageRefs(plan)` in `planExit()` after
+  `linkify` (the plan is rendered once, not streamed); thumbnails go through main's `images:load` as a reply's do.
+  A long plan scrolls at 320 px.
 - **B4. No "Approve" when actions are offered.** An approval picks one of the offered actions; `{ approved: true }`
   alone is taken only for a request that offers none. `autoApproveEdits` (the RPC path's `handlePendingExitPlanMode`)
   is not offered: the handler's result has no such field.
@@ -118,7 +121,10 @@ after an approval.
   (`autopilot` first in the run). Enter on the card itself does nothing; Tab reaches the buttons.
 - **B6. A card without an owner** (the request before its `exit_plan_mode.requested`): as the questions' B3, the
   card has `toolCall: { toolCallId: null }`, no tool group shows the wait, and a sub-agent's request counts as the
-  main agent's. Depends on A1.
+  main agent's: a turn end that is not a Stop dismisses it with `{ approved: false }` (A2) while the sub-agent
+  waits. Depends on A1. The case the review found, a request and its event that both came while the handle held
+  its events (before `start()`, during an open's replay), is fixed: the held event gives its tool call and owner to
+  the held card (`#askEvent`, sdk-backend.mjs ~362; both kinds). Left: the request live before its event.
 - **B7. Switching to a session with an open plan card** puts the focus in the composer (the questions' B6).
 
 ## C. Small behaviour
@@ -179,3 +185,42 @@ after an approval.
   unchanged except the recorded `interaction` flags, which now include `requestExitPlanMode`); main's text tests read
   `waitsForUser`; `question-card.test.mjs` reads the `asking` rule with plan cards; `from-update.test.mjs` knows the
   `planExit` step (`PLAYED`), which the ACP agent does not play (`plan-exit-scenario.mjs` is for the SDK double only).
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Verdict: no must-fix. Verified by the review: the `ASKS` refactor changes no 4.4 behaviour (the Stop's order, the
+gate, the kind check, the cancel shapes at the close and the runtime's end, `pendingQuestions`); `decisionFor` takes
+exactly what `ExitPlanModeResult` allows; the keeper refusal and `waitsForUser`; a sub-agent's card is kept at a turn
+end that is not a Stop, as 4.4's. Its 23 seeded faults were all caught.
+
+Fixed after it:
+- **Model-written HTML (should fix, security, older than this branch).** `md()` (app.js) used DOMPurify 3.4.17 with
+  its defaults for every agent reply, and now for the plan: they keep `<style>` (when not the first element), the
+  `style` attribute, form controls, `<label for>`, `id`, an open `<dialog>`, `svg`, and a raw `<img src="https://…">`
+  (the CSP allows https images). A plan or a reply written under a prompt injection could restyle the card's buttons
+  ("Implement on Autopilot" reading "Keep planning"), lay a `pointer-events: none` box over them, toggle a setting
+  through a label pointed at its checkbox, shadow `#prompt-dialog`, or send data to a server as it renders. The new
+  pure `renderer/model-html.js` gives `md()` its options: those elements and attributes are forbidden (design 5.2,
+  "Model-written HTML", has the lists), a caller's lists add to them (`file-preview.js` keeps its stricter ones), and
+  marked's image placeholder moved there (`imageRef`). Every `md()` caller gets it: replies (`renderRun`), the plan
+  card, a scheduled run's details (`schedule-run.js`, through `AppUi.md`) and the file preview. The plan file panel
+  and the Communication panel set text only. Markdown images are unchanged (they never were an `<img>`). Tests:
+  `model-html.test.mjs` (the options; DOMPurify's default tag list read from the installed copy, so a new default
+  tag fails until reviewed; marked's placeholder; app.js uses the options; every `innerHTML` in the window is `md()`
+  or highlight.js). No DOM library is installed, so DOMPurify does not run in the unit tests: a one-off script ran
+  the real DOMPurify and marked in a hidden Electron 45 window on 15 cases (each attack above removed; Markdown
+  images, code blocks, links with `target`, tables, `<details>` unchanged; the file preview's options give the same
+  output on them). Seeded faults: 16, all caught.
+- **A held request without its tool call and owner** (B6): fixed for both kinds; two tests in
+  `sdk-backend-orders.test.mjs`, seeded faults 2 of 2 caught (a third, a guard for a card already shown, could not
+  be caught: the card that went was a copy, so the guard was dropped).
+
+Open from it:
+- B3 (images in the plan box, confirmed) and B6 (a request live before its event).
+- What `md()` still lets through: `class` (a reply can borrow the app's classes, `perm` or `primary`, to look like a
+  card, without controls), `tabindex`, `popover`, ARIA attributes; and a raw `<span class="img-ref" data-src="…">`
+  written by the model becomes a thumbnail when the reply ends, as a Markdown image does (main's `images:load`
+  decides what it reads). Proposal if wanted: forbid `class` except on `code` (marked's `language-*`) with an
+  `uponSanitizeAttribute` hook, and build the placeholder's marker from a property instead of a class.
+- Not verified: the window itself after the `md()` change (no UI check ran; a short re-review of the change
+  follows); replies with raw HTML in real sessions that relied on inline styles now render without them.
