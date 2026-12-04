@@ -11,15 +11,17 @@ What the branch does:
   named: none is known before the model.
 - `electron/backend/sdk-backend.mjs`:
   - `capabilities.liveContextTier` (~245) is always `true`.
-  - `setContextTier` (~853) sends that call through `#tierOption` (~890). Its rules:
-    - `success: true` counts as the tier set: `liveTier` takes it (~905).
+  - `setContextTier` (~853) sends that call through `#tierOption` (~892). Its rules:
+    - `success: true` counts as the tier set: `liveTier` takes it (~908). So does an answer without the key
+      (`undefined`, `{}`): only `success: false` is a refusal.
     - Then the options are read again. The `getCurrent()` of that read says what runs.
     - Another tier there is `{ refused: "Copilot did not set the <tier words>: the session runs with the <tier
       words>." }`.
     - A read that fails keeps the tier of the answer.
     - `success: false` is `{ refused: "Copilot kept the setting." }`.
     - A call that throws is `{ refused }` with its message; a lost connection is told to the lease.
-    - A close meanwhile rejects with "The session was closed.".
+    - A close meanwhile rejects with "The session was closed.": one that cuts the call off (fix round), one that
+      lands after its answer, and one during the read after it.
   - The handle never answers `{ reopen: true }`.
 - `electron/main.mjs`:
   - `viewConfig` (~126) passes the handle's `capabilities.liveContextTier` to `withContextOption`.
@@ -30,8 +32,8 @@ What the branch does:
   `_meta: { liveSwitch: true }`. Without it (an ACP handle without Copilot's own context option), the old wording
   stays.
 - `electron/renderer/app.js`:
-  - `setConfig` (~2783) passes the select's `_meta.liveSwitch` to `switchContext` (~2669).
-  - The line after a live change (~2694) is "Context window changed." with the flag, and "Context window changed (no
+  - `setConfig` (~2784) passes the select's `_meta.liveSwitch` to `switchContext` (~2670).
+  - The line after a live change (~2695) is "Context window changed." with the flag, and "Context window changed (no
     restart needed)." without it, as on the ACP path today.
 - The double, `fixtures/sdk/scripted-runtime.mjs`, `"options.update"` (~1036): `inference.contextTier` now sets the
   session's tier, as a create does. `getCurrent()` then reports it, with no event, and the `startup` change of the
@@ -70,7 +72,8 @@ script was in the session's scratchpad and is not kept. The seeds:
 Tests:
 - The touched files and the double's own tests (`sdk-config`, `sdk-backend`, `sdk-backend-config`,
   `sdk-backend-orders`, `main-sdk-backend`, `context-tier`, `sdk-backend-live` without the variable,
-  `scripted-runtime`): 251 tests, 248 passed, 3 skipped, none failed.
+  `scripted-runtime`): 251 tests, 248 passed, 3 skipped, none failed. After the fix round: 254 tests, 251 passed,
+  3 skipped, none failed.
 - The whole suite, once: 2119 tests, 2092 passed, 20 skipped (the two live tests among them), 7 failed. All 7 are
   the known symlink EPERM tests of `file-access.test.mjs` (5) and `history.test.mjs` (2).
 
@@ -132,6 +135,30 @@ Tests:
         the same line.
    - A variant on a stored session (a turn first, then the change) covers the `switchTo` path in the window.
 
+4. **A refusal after `success: true` leaves the asked tier in the runtime's options** (review).
+   - Where: `sdk-backend.mjs`, `#tierOption` (~911-912): `getCurrent()` reports another tier than the one asked for,
+     and the handle answers `{ refused }`; main puts the stored tier back (`switchTier`).
+   - But the runtime has answered `success: true`, so its options may still hold the asked tier. The first turn may
+     then run on a window the user was told was not set.
+   - It would show: the first turn's `startup` change carries the tier it runs with, `observe` reads it into
+     `liveTier`, and the Context select shows it when it differs from the stored tier. No `tier` event (source
+     `startup`), so the stored choice stays.
+   - Not seen: the real runtime's `getCurrent()` always reported the asked tier in the runs.
+   - Proposal: measure first whether such a mismatch can happen at all. If it can, send `options.update` again with
+     the tier `getCurrent()` reported, so the options and the answer agree, before refusing.
+
+5. **No time limit on `options.update`, nor on `switchTo`** (review).
+   - Where: `sdk-backend.mjs`, `#tierOption` (~896) and `#switch` (`setContextTier` ~860) call `#rpcCall` (~790)
+     directly: not bounded, and not through `#untilEnd` (~983), which at least rejects when the handle ends.
+   - Effect: a runtime that never answers keeps `historyBusy` set for the session (`liveTierSwitch`, `main.mjs`
+     ~1739), so a delete and a restart of that session are refused, and the view stays on "Changing the context
+     window…" (busy) until the app quits. A close during it leaves the call waiting too (the hand-made fake answers
+     after the close; the real SDK's connection is the runtime's, shared, so the request may stay open).
+   - ACP had a bound for this: `liveTierTimeoutMs` (`acp-backend.mjs`, `LIVE_TIER_TIMEOUT_MS` 15 s).
+   - Proposal: bound both with the same limit (a `bounded` around `#rpcCall` for the tier and the selects), refusing
+     with "Copilot did not answer within 15 seconds." and reading the options again, and run them through
+     `#untilEnd` so a close ends the wait. A late answer is then only read by the next refresh.
+
 ## B. Window and wording
 
 1. **Not seen in a window.** The UI checks cannot run on this machine, and 3.31 owns them. The window's line and the
@@ -164,10 +191,13 @@ Tests:
    true when Copilot's own context option exists. Such a session gets the SDK wording, although `canSetContextTier`
    is per tier: a tier the option has no value for still restarts, with no warning in the title. The build runs
    the SDK backend only (`backend/index.mjs`), so no window shows this today.
+   - Review: so on ACP every tier gets the no-restart wording (the description and the line after a live change)
+     whenever Copilot's own option exists, though `canSetContextTier` (`acp-backend.mjs`) answers per tier. Left
+     until task 3.33 deletes the ACP backend.
 
 ## C. Small behaviour
 
-1. **A read that fails keeps the tier of the answer** (`#tierOption` ~905). If Copilot said `success: true` but did
+1. **A read that fails keeps the tier of the answer** (`#tierOption` ~908). If Copilot said `success: true` but did
    not apply the tier, the select shows the asked tier until the next read. That read comes with the next config
    signal, the first turn's `startup` change (which `observe` reads), or the next set. The answer said success, and
    the real runtime's read never failed in the runs, so this is accepted.
@@ -187,6 +217,11 @@ Tests:
 5. **A model withdrawn after turns also takes the options path.** A `session.model_deselected` clears the tracked
    model, and when `getCurrent()` then names none, the tier goes through `options.update`. This was not measured on a
    session that had turns (A1 of the live smoke test measured one without).
+6. **Unmeasured: whether a later `options.update({ instructions })` keeps a tier set through `options.update`**
+   (review). `setPrompt` (`sdk-backend.mjs` ~953) sends one for a new session prompt. The double keeps the tier (it
+   applies only the keys it is sent; `scripted-runtime.test.mjs` pins that), but the real runtime was not asked: the
+   live test sets the tier back to `default` before its prompt change. Proposal: in the live test, change the prompt
+   while the tier is `long_context` and read `getCurrent()` after it (free).
 
 ## D. Tests and housekeeping
 
@@ -200,10 +235,13 @@ Tests:
      - `sdk-backend-live.test.mjs`: the capability, the tier both ways, no warning;
      - `main-sdk-backend.test.mjs`: the `viewConfig` text.
    - New:
-     - three on the hand-made fake in `sdk-backend-orders.test.mjs` (the order of the update and its read; the
-       refusals and the failed read; a close during the update);
+     - five on the hand-made fake in `sdk-backend-orders.test.mjs` (the order of the update and its read; the
+       refusals and the failed read; a close during the update; in the fix round, a close that cuts the update off
+       or comes during the read after it, and an answer without `success`);
      - one in `main-sdk-backend.test.mjs` (the capability to the select, the live switch, the window's line);
-     - one in `context-tier.test.mjs` (the wording and the flag).
+     - one in `context-tier.test.mjs` (the wording and the flag);
+     - one in `scripted-runtime.test.mjs` (fix round: the double's `options.update` sets the tier, `getCurrent()`
+       reports it, no event, an update without the tier keeps it, the first turn's `startup` change carries it).
 2. **The double has no failing `options.update`.** Its refusals (`success: false`, a throw, another tier in
    `getCurrent()`) are tested on the hand-made fake only. A scenario option for a refusing `options.update` could be
    added to the double when a UI check needs one (additively, after 3.31).
@@ -211,3 +249,39 @@ Tests:
    A1's open measurement, and it is noted at `"options.update"` in `scripted-runtime.mjs`.
 4. **Not verified:** the window (A3, B1); macOS and Linux (the tests ran on Windows 11 ARM64 only); the packaged
    Electron app; another account or CLI version (Copilot Pro, CLI 1.0.119, SDK 2.0.1 only).
+5. **Test gaps, with no wrong behaviour found** (review). No test fails when one of these is removed:
+   - `this.#knownTier = asked` in `#tierOption` (~913). It matters only for a handle without main's `tierOf` (the
+     effective tier for the `tier` event and the next switch); main always gives one.
+   - The `#refresh()` after a throw (~900) or after `success: false` (~905): the header would keep showing the
+     options of the last read, which nothing changed.
+   - `?? "default"` at ~911 is unreachable: `liveTier` was set to the asked tier just before, and a read sets a tier
+     or the default, never `null`.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Nothing must-fix. What the review verified:
+- the error paths of `#tierOption` (a throw, a lost connection, `success: false`, another tier in `getCurrent()`, a
+  failed read, a close);
+- the keeper: `liveTierSwitch` still calls `keeper.activity` and `sessions:setContextTier` waits for
+  `keeper.whenIdle`, as before;
+- the recreate: a session without a turn that is closed and opened again gets the stored tier as its create option
+  (main stores it before the call), so the carried selects need no tier;
+- the reopen path left in main (C3) is reachable on the SDK path only in a race;
+- the live smoke test: it passes, with 14 of 14 folders in Copilot's `session-state` before and after;
+- seeded faults of its own: 7 caught.
+
+Fixed in the fix round (same day):
+- A close that cuts `options.update` off now rejects with "The session was closed." (the catch checks `#gone`
+  first), as one that lands after its answer does; before, it answered `{ refused }` with Copilot's words. Tested,
+  with a close during the read after the update (that check was untested).
+- An answer without `success` counts as set: pinned by a test.
+- The double's `options.update` tier: a test in `scripted-runtime.test.mjs`.
+- The comment of `switchContext` (`app.js` ~2666): `_meta.liveSwitch` comes from the handle's capability, also over
+  ACP, not only on the SDK path.
+- Seeded faults of the fix round: 5 of 5 caught (no closed check after the read; none in the catch; an answer
+  without `success` refused; the double ignoring the tier; the double clearing the tier on an update without it).
+
+Recorded above: A4 (a refusal after `success: true`), A5 (no time limit), B5 (ACP wording per tier), C6 (a prompt
+change after the tier, unmeasured), D5 (test gaps). The known merge item stays A2: task 3.31's `header-one-context`
+check (`scripts/ui-check/checks.mjs` ~5034) expects "Context window changed (no restart needed)."; whichever of 3.31
+and 4.2 merges second changes it to "Context window changed.".
