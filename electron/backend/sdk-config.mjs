@@ -330,8 +330,9 @@ export const cancelledText = (modelId) => `${isString(modelId) && modelId ? mode
  * - deferred (a switchTo during a turn: `deferred: true`, with status "applied" too): the switch is queued, not
  *   applied. The backend shows the requested value at once (withCurrentValue), keeps the call with pendingAfter and
  *   waits for the change; the result's modelState is the old state (observeResult skips it).
- * - not_applied: the options stay. For the model the window's own "not changed" line fires (configNotApplied knows
- *   only the model), so `notice` is left out there; every other option gets one.
+ * - not_applied: the options stay. For the model `notice` is left out: a confirmation becomes the window's dialog
+ *   (confirmationOf, task 4.1), any other status the window's own "not changed" line (configNotApplied knows only the
+ *   model); every other option gets one.
  * - not_applied with `refused` (the model, the effort, the tier): a switchTo answered `cancelled`. Copilot answers so,
  *   with no message, for a model id the session's catalog does not have, and for every id while that catalog is not
  *   resolved ([run] CLI 1.0.119; the backend resolves it before a switch). The backend refuses the change with
@@ -373,6 +374,70 @@ export function outcomeOf(id, result, params = null) {
     default:
       return { status: "applied" };
   }
+}
+
+// ---- a model switch Copilot asks to confirm (task 4.1, design 4.5) -------------------------------------------------
+
+/** The answers to a model switch Copilot asks to confirm: compact the conversation, use the target's long context
+ *  window, or leave the model as it is. */
+export const DECISIONS = ["compact", "long_context", "cancel"];
+
+const positive = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+
+/**
+ * The confirmation a switchTo answered (`status: "confirmation_required"` with `confirmation { targetModelDisplayName,
+ * currentTokens, targetLimit, longContextLimit? }`, rpc.d.ts ModelSwitchConfirmation; [run] CLI 1.0.117, 136k tokens
+ * into a 128k model), or null for any other answer. The status decides, as in outcomeOf. A figure that is not a
+ * positive number is null. `longContextLimit` is the offer of the target's long context window: Copilot sends it
+ * "only when that tier can fit the conversation and managed policy permits it" (the types); the model list names no
+ * model's tiers (ModelCapabilitiesLimits has only token limits), so this is the only source. One below the
+ * conversation's tokens is not offered.
+ */
+export function confirmationOf(result) {
+  const r = result && typeof result === "object" ? result : null;
+  if (!r || !(r.status === "confirmation_required" || (r.status === undefined && r.confirmation))) return null;
+  const c = r.confirmation && typeof r.confirmation === "object" ? r.confirmation : {};
+  const currentTokens = positive(c.currentTokens);
+  const long = positive(c.longContextLimit);
+  return {
+    name: isString(c.targetModelDisplayName) && c.targetModelDisplayName ? c.targetModelDisplayName : null,
+    currentTokens,
+    targetLimit: positive(c.targetLimit),
+    longContextLimit: long && !(currentTokens && long < currentTokens) ? long : null,
+  };
+}
+
+/** A token count as the context meter shows it (usage.mjs formatTokens): 999, 22.9k, 128k, 1.25M. */
+export function tokensText(n) {
+  if (n < 1000) return String(Math.round(n));
+  const trim = (x, d) => x.toFixed(d).replace(/\.?0+$/, "");
+  return n < 1e6 ? `${trim(n / 1e3, 1)}k` : `${trim(n / 1e6, 2)}M`;
+}
+
+/** Why the switch needs an answer, in words: "the conversation (136k tokens) is larger than GPT-5 mini's context
+ *  window (128k)"; a figure Copilot did not give is left out. */
+export function overflowText(confirmation, name) {
+  const c = confirmation ?? {};
+  const tokens = c.currentTokens ? ` (${tokensText(c.currentTokens)} tokens)` : "";
+  const limit = c.targetLimit ? ` (${tokensText(c.targetLimit)})` : "";
+  return `the conversation${tokens} is larger than ${name}'s context window${limit}`;
+}
+
+/**
+ * The switchTo of an answer to a confirmation of a switch to `modelId` (DECISIONS), from `state` as for setCall:
+ * - "cancel": `{ modelId, compactionDecision: "cancel", requireAvailable }`: the model stays ([run] CLI 1.0.117);
+ * - "compact": the switch as setCall makes it (the tier, a queued effort) with `compactionDecision: "compact"`:
+ *   Copilot compacts, then switches ([run]: 135k tokens down to 22k, the next turn worked);
+ * - "long_context": the switch as setCall makes it with `contextTier: "long_context"` and no decision: "long_context"
+ *   is no decision value ([run]); the caller sends "cancel" first, as the CLI's own model picker does.
+ * Exactly the two decision values the CLI's picker sends; another answer is { refused }.
+ */
+export function decisionCall(decision, modelId, state = {}) {
+  if (!DECISIONS.includes(decision)) return { refused: `Unknown answer to a model switch: ${decision}` };
+  if (decision === "cancel") return { method: "model.switchTo", params: { modelId, compactionDecision: "cancel", requireAvailable: true } };
+  const call = setCall("model", modelId, state);
+  if (!call.method) return call;
+  return { method: call.method, params: decision === "compact" ? { ...call.params, compactionDecision: "compact" } : { ...call.params, contextTier: "long_context" } };
 }
 
 /** The options with option `id` showing `value` (a deferred switch); a value the list lacks is added. */

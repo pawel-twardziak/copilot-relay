@@ -781,7 +781,7 @@ test("every member is built: the capabilities say so and main's delete is not re
   // commands and compaction (3.9a, 3.15, sdk-backend-commands.test.mjs), fork, truncate and delete (3.22 to 3.25,
   // sdk-backend-history.test.mjs) are built; the tier switches live also while the model is not known (no model option
   // here: before the first turn), through the session's options (task 4.2, sdk-backend-config.test.mjs)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: false, commands: true });
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true });
   assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
   assert.equal(handle.liveTier, "long_context");
   assert.equal(s.backend.unbuilt, undefined, "no refusal of main's delete");

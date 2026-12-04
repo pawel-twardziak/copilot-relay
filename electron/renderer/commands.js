@@ -77,7 +77,10 @@ function agentPickerModel(option) {
  *  model switch that would need compaction (the context is larger than the target model's window) with the old model
  *  and no error: the CLI's "compact / long context / cancel" question does not reach an ACP client. During a turn
  *  Copilot may only defer the switch to the turn's end, hence the softer wording when `busy`. Only the model: another
- *  option Copilot may answer first and apply a moment later (a config_option_update), which would read as a refusal. */
+ *  option Copilot may answer first and apply a moment later (a config_option_update), which would read as a refusal.
+ *  The SDK path asks that question itself (task 4.1): main answers it as { configOptions, confirm } and the window
+ *  shows the model switch dialog (model-switch.js) instead of this line, which stays for ACP (until task 3.33) and for
+ *  any other answer that kept the old model. */
 function configNotApplied({ option, requested, updated, busy = false }) {
   if (option.id !== "model") return null;
   const now = Array.isArray(updated) ? updated.find((c) => c.id === option.id) : null;

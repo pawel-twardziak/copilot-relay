@@ -33,7 +33,7 @@ import { createHeldCache, createHoldStore, HELD_KINDS, heldKind } from "./held-r
 import { readLinksCache, writeLinksCache } from "./links-cache.mjs";
 import { beginPrompt, endPrompt } from "./prompt-count.mjs";
 import { normalizePanelMode } from "./activity-panel.mjs";
-import { createTierStore, effectiveTier, normalizeTier, switchTier, withContextOption } from "./context-tier.mjs";
+import { createTierStore, effectiveTier, longContextSwitch, normalizeTier, switchTier, withContextOption } from "./context-tier.mjs";
 import { saveSetup } from "./session-setup.mjs";
 import { CHILD_PART, DEFAULT_PART, applyPromptSettings, clearPromptDirs, composePrompt, createPromptStore, effectiveChildPart, effectiveDefaultPart, migratePromptDefault, normalizeTemplates } from "./session-prompts.mjs";
 import { createRestarter, realEffects, reconnectClients } from "./broker-restart.mjs";
@@ -130,6 +130,13 @@ const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSetti
 const viewConfig = (sessionId, configOptions) => {
   const handle = open.get(sessionId)?.handle;
   return withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, handle?.liveTier, handle?.capabilities?.liveContextTier === true);
+};
+/** A set's answer as the window gets it: the options (an array), or an object whose `configOptions` are (a model
+ *  switch's question, `confirm`, and the answers to it, task 4.1), through viewConfig. */
+const viewSet = (sessionId, res) => {
+  if (Array.isArray(res)) return viewConfig(sessionId, res);
+  if (!res || typeof res !== "object") return res;
+  return Array.isArray(res.configOptions) ? { ...res, configOptions: viewConfig(sessionId, res.configOptions) } : res;
 };
 // The system prompt per session: the Settings parts plus the session's own part, given to each Copilot process in an
 // instructions folder of its own under promptRoot/run (see session-prompts.mjs)
@@ -1219,9 +1226,10 @@ function waitRegistered(client, ms) {
 
 /** Set a config option (a model, an agent): Copilot may reset its own context option in the answer, and the stored
  *  override follows that (the handle's `tier` event, followNativeTier). Not for the live context switch: it stores
- *  its own. */
-async function setConfigFollowing(sessionId, entry, configId, value) {
-  const updated = await entry.handle.setConfigOption(configId, value);
+ *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1;
+ *  ACP's handle takes none). */
+async function setConfigFollowing(sessionId, entry, configId, value, opts = undefined) {
+  const updated = await (opts ? entry.handle.setConfigOption(configId, value, opts) : entry.handle.setConfigOption(configId, value));
   // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note waits for it
   if (configId === "agent") entry.agentSetAt = { value, at: Date.now() };
   return updated;
@@ -1766,8 +1774,47 @@ handle("sessions:setConfig", async (sessionId, configId, value) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
   keeper.activity(sessionId); // a new model or agent has no fresh cache entry: the keeper waits for a turn
-  const updated = await setConfigFollowing(sessionId, entry, configId, value);
-  return updated && viewConfig(sessionId, updated);
+  // the window shows a model switch's question as a dialog (task 4.1): the SDK handle answers it as { configOptions,
+  // confirm }, the options as they are and the question, whose answer comes as sessions:confirmModelSwitch
+  const confirm = entry.handle.capabilities?.modelConfirmation === true;
+  const updated = await setConfigFollowing(sessionId, entry, configId, value, confirm ? { confirm: true } : undefined);
+  return updated && viewSet(sessionId, updated);
+});
+
+// The window's answer to a model switch's question (task 4.1, design 4.5): "compact", "long_context" or "cancel".
+// The answer as the handle gives it (confirmModelSwitch), its options through viewConfig; null when the question is
+// not open (any more), or the handle asks none (ACP). A keeper turn never switches models: no keeper path. The
+// compaction is a model call that takes a while: counted as a prompt, as the keeper's own compaction is, so the window
+// and main's refusals see the session busy (a cut, a rename); a Stop ends the wait for it (the handle's cancel). The
+// long context window is stored for the session while it is asked for, and stays only when it applied
+// (longContextSwitch), so the Context select follows it.
+handle("sessions:confirmModelSwitch", async (sessionId, confirmId, decision) => {
+  await keeper.whenIdle(sessionId);
+  const entry = getOpen(sessionId);
+  if (typeof entry.handle.confirmModelSwitch !== "function") return null;
+  keeper.activity(sessionId); // a new model has no fresh cache entry: the keeper waits for a turn
+  const ask = (answer) => entry.handle.confirmModelSwitch(String(confirmId), answer);
+  if (decision === "long_context") {
+    historyBusy.add(sessionId); // as a live tier switch: a delete or a restart is refused meanwhile
+    try {
+      return viewSet(sessionId, await longContextSwitch({ sessionId, tiers, run: () => ask(decision), cancel: () => ask("cancel") }));
+    } finally {
+      historyBusy.delete(sessionId);
+    }
+  }
+  if (decision !== "compact") return viewSet(sessionId, await ask(decision));
+  if (beginPrompt(entry)) entry.relay?.state(true);
+  try {
+    return viewSet(sessionId, await ask(decision));
+  } finally {
+    if (endPrompt(entry)) {
+      entry.relay?.state(false);
+      if (open.get(sessionId) === entry) {
+        usage.refresh(sessionId); // the conversation is smaller now: the meter reads it again
+        keeper.replan(sessionId);
+      }
+    }
+  }
 });
 
 // a new context window: live when the open session's handle can switch it ({ configOptions }: no restart). An SDK

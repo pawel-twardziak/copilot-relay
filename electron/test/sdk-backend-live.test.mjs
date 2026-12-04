@@ -241,7 +241,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
 
   // the handle's state (2, 4.5)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: false, commands: true }, "the capabilities (liveContextTier also without a model: task 4.2)");
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true }, "the capabilities (liveContextTier also without a model: task 4.2; the model switch dialog: task 4.1)");
   assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
   assert.equal(handle.busy, false);
   assert.equal(handle.pendingPermissions, 0);

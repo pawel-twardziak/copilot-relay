@@ -28,6 +28,21 @@
 //                        lists each name (kind "builtin"), and commands.invoke answers the result as given (any kind
 //                        of rpc.d.ts SlashCommandInvocationResult); a function gets the input and may throw (the call
 //                        fails with its message). They win over the double's own answers (compact, usage, the skills)
+//   overflow: { tokens, limits: { id: n }, longContext: { id: n }, compactedTokens, compactMs }
+//                        a model switch the conversation does not fit (design 4.5, task 4.1; measured on CLI 1.0.117,
+//                        the probe's model-overflow on the company account, no fixture): a switchTo to a model of
+//                        refuse.model (always), or to one whose limits[id] is below the conversation's tokens (the
+//                        last usage figure of a turn, else `tokens`, else 150000), answers confirmation_required with
+//                        { targetModelDisplayName, currentTokens, targetLimit: limits[id] (else 128000) } and
+//                        longContextLimit: longContext[id] when that holds the tokens; the same switch with
+//                        contextTier long_context then applies. A switchTo with compactionDecision answers it:
+//                        "compact" plays a compaction (session.compaction_start and session.compaction_complete with
+//                        trigger "model_switch", then session.usage_info, as fixture compact has them; compactMs
+//                        apart, which nothing ends: [run] an abort does not stop a compaction) down to
+//                        compactedTokens (default 22000), then the switch applies as any switch does; "cancel" changes
+//                        nothing and answers status "cancelled" (the run saw the model unchanged; the status is a
+//                        guess); another value fails (a guess). Every switchTo is recorded, its parameters as they
+//                        came, in scripted-runtime.json `switches`
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -131,7 +146,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {} } = scenario;
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
@@ -845,6 +860,39 @@ function compact(s) {
   return done;
 }
 
+/** What a switch to `modelId` finds (the scenario's `overflow`, see the header): null when the conversation fits the
+ *  model's window, else the confirmation the runtime answers with. */
+function overflowOf(s, modelId) {
+  const tokens = s.usage?.used ?? overflow.tokens ?? 150000;
+  const limit = overflow.limits?.[modelId];
+  if (!refuse.model?.includes(modelId) && !(typeof limit === "number" && tokens > limit)) return null;
+  const long = overflow.longContext?.[modelId];
+  const targetModelDisplayName = optionOf(s, "model")?.options?.find((o) => o.value === modelId)?.name ?? modelId;
+  return { targetModelDisplayName, currentTokens: tokens, targetLimit: limit ?? 128000, ...(typeof long === "number" && long >= tokens ? { longContextLimit: long } : {}) };
+}
+
+/** The compaction of a switch's "compact" answer (see the header): its events in the order and shape of fixture
+ *  compact, with the trigger and the fields rpc.d.ts gives a model switch's compaction; the conversation is smaller
+ *  after it. */
+async function switchCompaction(s, modelId, over) {
+  const compactionAttemptId = randomUUID();
+  const pre = over.currentTokens;
+  const post = Math.min(pre, overflow.compactedTokens ?? 22000);
+  const tokenLimit = over.targetLimit;
+  const model = modelState(s).modelId ?? "";
+  emit(s, { type: "session.compaction_start", data: { compactionAttemptId, model, currentTokens: pre, tokenLimit, trigger: "model_switch", execution: "direct", switchTargetModel: modelId, targetPromptTokenLimit: tokenLimit } });
+  if (overflow.compactMs) await sleep(overflow.compactMs);
+  emit(s, {
+    type: "session.compaction_complete",
+    data: {
+      success: true, outcome: "applied", compactionAttemptId, messagesRemoved: 0, preCompactionTokens: pre, postCompactionTokens: post, tokensRemoved: pre - post,
+      summaryContent: "Scripted summary.", trigger: "model_switch", switchTargetModel: modelId,
+    },
+  });
+  s.usage = { used: post, size: tokenLimit };
+  emit(s, { type: "session.usage_info", data: { tokenLimit, currentTokens: post, messagesLength: 2 }, ephemeral: true });
+}
+
 function sessionEntry(record, events) {
   return {
     sessionId: record.sessionId, startTime: record.startTime, modifiedTime: events.at(-1)?.timestamp ?? record.startTime,
@@ -973,6 +1021,9 @@ const sessionCalls = {
     };
   },
   async "model.switchTo"(s, p) {
+    // every switch as it came, for tests and the UI checks (see the header: overflow)
+    (s.record.switches ??= []).push(structuredClone(p ?? null));
+    save(s);
     if (typeof p.modelId !== "string") throw fail("missing string parameter 'modelId'"); // [run] spec2.log E
     const option = optionOf(s, "model");
     const values = option?.options?.map((o) => o.value) ?? [];
@@ -982,10 +1033,18 @@ const sessionCalls = {
       return { status: "cancelled", deferred: false, ...(now.modelId ? { modelId: now.modelId } : {}), modelState: now };
     }
     await slowly();
-    if (refuse.model?.includes(p.modelId)) {
-      // design section 6, "Set results": a switch the context does not fit is not applied; the figures are made up
-      const targetModelDisplayName = option?.options?.find((o) => o.value === p.modelId)?.name ?? p.modelId;
-      return { status: "confirmation_required", modelId: p.modelId, confirmation: { targetModelDisplayName, currentTokens: s.usage?.used ?? 150000, targetLimit: 128000 } };
+    // design section 6, "Set results", and 4.5: a switch the conversation does not fit asks for a decision (see the
+    // header: overflow); the answer to it comes as compactionDecision
+    const over = overflowOf(s, p.modelId);
+    if (p.compactionDecision !== undefined) {
+      if (p.compactionDecision === "cancel") {
+        const now = modelState(s);
+        return { status: "cancelled", deferred: false, ...(now.modelId ? { modelId: now.modelId } : {}), modelState: now };
+      }
+      if (p.compactionDecision !== "compact") throw fail(`Unknown compactionDecision: ${p.compactionDecision}`); // a guess
+      if (over) await switchCompaction(s, p.modelId, over);
+    } else if (over && !(p.contextTier === "long_context" && over.longContextLimit)) {
+      return { status: "confirmation_required", modelId: p.modelId, confirmation: over };
     }
     const target = resolveSwitch(s, p);
     const { before } = target;

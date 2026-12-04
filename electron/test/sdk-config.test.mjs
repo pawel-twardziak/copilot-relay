@@ -12,19 +12,24 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  DECISIONS,
   DEFAULT_MODEL,
   buildConfigOptions,
   cancelledText,
+  confirmationOf,
   currentModelId,
+  decisionCall,
   observe,
   observeCurrent,
   observeResult,
   outcomeOf,
+  overflowText,
   pendingAfter,
   pendingSeen,
   setCall,
   tierCall,
   tierEvent,
+  tokensText,
   withCurrentValue,
 } from "../backend/sdk-config.mjs";
 import { CONTEXT_OPTION_ID, nativeContextOption, withContextOption } from "../context-tier.mjs";
@@ -607,6 +612,52 @@ describe("what a set's answer means", () => {
     assert.equal(byId(options, "model").currentValue, "claude-haiku-5.5", "the input is not changed");
     assert.equal(byId(withCurrentValue(options, "model", "mystery-9"), "model").options.at(-1).value, "mystery-9");
     assert.deepEqual(withCurrentValue(null, "model", "x"), []);
+  });
+});
+
+describe("a model switch Copilot asks to confirm (task 4.1)", () => {
+  // [run] CLI 1.0.117, the probe's model-overflow on the company account: 136k tokens into a 128k model
+  const asked = { status: "confirmation_required", modelId: "gpt-5-mini", confirmation: { targetModelDisplayName: "GPT-5 mini", currentTokens: 136000, targetLimit: 128000 } };
+
+  test("confirmationOf: the question's figures; the long context window only when it holds the conversation", () => {
+    assert.deepEqual(confirmationOf(asked), { name: "GPT-5 mini", currentTokens: 136000, targetLimit: 128000, longContextLimit: null });
+    const offered = { ...asked, confirmation: { ...asked.confirmation, longContextLimit: 1000000 } };
+    assert.equal(confirmationOf(offered).longContextLimit, 1000000);
+    assert.equal(confirmationOf({ ...asked, confirmation: { ...asked.confirmation, longContextLimit: 100000 } }).longContextLimit, null, "one it does not fit is no offer");
+    // what is not a positive number is null; the status decides, as in outcomeOf
+    assert.deepEqual(confirmationOf({ status: "confirmation_required", confirmation: { targetModelDisplayName: "", currentTokens: "136000", targetLimit: -1, longContextLimit: 0 } }), {
+      name: null,
+      currentTokens: null,
+      targetLimit: null,
+      longContextLimit: null,
+    });
+    assert.deepEqual(confirmationOf({ status: "confirmation_required" }), { name: null, currentTokens: null, targetLimit: null, longContextLimit: null });
+    assert.equal(confirmationOf({ confirmation: asked.confirmation }).currentTokens, 136000, "no status: the object is the sign");
+    for (const other of [{ status: "applied", confirmation: asked.confirmation }, { status: "cancelled" }, null, undefined, "x"]) assert.equal(confirmationOf(other), null);
+  });
+
+  test("tokensText and overflowText: the meter's figures, a figure Copilot did not give left out", () => {
+    assert.deepEqual([999, 22899, 128000, 136000, 200000, 1000000, 1250000].map(tokensText), ["999", "22.9k", "128k", "136k", "200k", "1M", "1.25M"]);
+    assert.equal(overflowText(confirmationOf(asked), "GPT-5 mini"), "the conversation (136k tokens) is larger than GPT-5 mini's context window (128k)");
+    assert.equal(overflowText({}, "GPT-5 mini"), "the conversation is larger than GPT-5 mini's context window");
+  });
+
+  test("decisionCall: cancel and compact are the two decision values; long context is the switch again with the tier", () => {
+    const state = { modelId: "claude-sonnet-5", tier: "default", pending: null, targetEfforts: ["low", "medium"] };
+    assert.deepEqual(DECISIONS, ["compact", "long_context", "cancel"]);
+    assert.deepEqual(decisionCall("cancel", "gpt-5-mini", state), { method: "model.switchTo", params: { modelId: "gpt-5-mini", compactionDecision: "cancel", requireAvailable: true } });
+    assert.deepEqual(decisionCall("compact", "gpt-5-mini", state), {
+      method: "model.switchTo",
+      params: { modelId: "gpt-5-mini", contextTier: "default", requireAvailable: true, compactionDecision: "compact" },
+    });
+    // a queued effort the target has is named, as for any switch (setCall)
+    const queued = { ...state, pending: { params: { modelId: "claude-sonnet-5", reasoningEffort: "low" }, count: 1 } };
+    assert.equal(decisionCall("compact", "gpt-5-mini", queued).params.reasoningEffort, "low");
+    const long = decisionCall("long_context", "gpt-5-mini", state);
+    assert.deepEqual(long, { method: "model.switchTo", params: { modelId: "gpt-5-mini", contextTier: "long_context", requireAvailable: true } });
+    assert.equal("compactionDecision" in long.params, false, "long_context is no decision value ([run])");
+    assert.deepEqual(decisionCall("later", "gpt-5-mini", state), { refused: "Unknown answer to a model switch: later" });
+    assert.deepEqual(decisionCall("compact", DEFAULT_MODEL, state), { unchanged: true }, "Default is no model");
   });
 });
 

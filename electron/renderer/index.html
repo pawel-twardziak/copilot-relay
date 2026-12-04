@@ -162,6 +162,21 @@
       </form>
     </dialog>
 
+    <!-- a model switch Copilot asks to confirm (task 4.1, model-switch.js): Cancel first and focused, as in the
+         delete dialog; Esc is Cancel -->
+    <dialog id="model-switch">
+      <form method="dialog">
+        <h2 id="ms-title"></h2>
+        <p id="ms-text"></p>
+        <p class="hint" id="ms-hint"></p>
+        <div class="dialog-actions">
+          <button value="cancel" id="ms-cancel" autofocus>Cancel</button>
+          <button value="long_context" id="ms-long" hidden></button>
+          <button value="compact" id="ms-compact" class="primary">Compact and switch</button>
+        </div>
+      </form>
+    </dialog>
+
     <!-- the prompt editor (prompt-editor.js: openPromptDialog fills the title, the body, the note and the OK label) -->
     <dialog id="prompt-dialog">
       <form method="dialog">
@@ -257,6 +272,7 @@
     <script src="stream-runs.js"></script>
     <script src="tool-calls.js"></script>
     <script src="question-card.js"></script>
+    <script src="model-switch.js"></script>
     <script src="activity.js"></script>
     <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js"></script>
     <script src="diff-view.js"></script>

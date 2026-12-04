@@ -3063,6 +3063,12 @@ class SessionView {
               const requested = sel.value;
               const busy = this.busy;
               const updated = await api.setConfig(this.sessionId, c.id, requested);
+              // Copilot asks to confirm the switch (the SDK path, task 4.1): the options as they are (the Model select
+              // shows the old model), then the dialog; its answer says what changed
+              if (updated?.confirm) {
+                this.setConfig(updated.configOptions);
+                return this.confirmModelSwitch(updated.confirm);
+              }
               if (updated) this.setConfig(updated);
               // Copilot may answer without applying it (a model the context does not fit): say so, the select went back
               const notApplied = SlashCommands.configNotApplied({ option: c, requested, updated, busy });
@@ -3076,6 +3082,56 @@ class SessionView {
           return sel;
         }),
     );
+  }
+
+  /**
+   * A model switch Copilot asks to confirm (task 4.1, model-switch.js): the dialog, then its answer through main
+   * (sessions:confirmModelSwitch). The Model select shows the old model until an answer applied; it goes back on a
+   * cancel or a refusal. Esc and a closed view answer "cancel" (a dead view's handle answered it at its close). A
+   * compaction takes a while: the view is busy meanwhile, and Stop ends the wait (not the compaction).
+   */
+  async confirmModelSwitch(confirm) {
+    const dlg = $("#model-switch");
+    if (dlg.open || this.dead) {
+      // the dialog is modal: only a question that came while another one is shown (none known) gets here
+      api.confirmModelSwitch(this.sessionId, confirm.id, "cancel").catch(() => {});
+      if (!this.dead) this.error(`Copilot asked to confirm the switch to ${ModelSwitch.view(confirm).name} while another question was open: choose the model again.`);
+      return;
+    }
+    const v = ModelSwitch.view(confirm);
+    $("#ms-title").textContent = v.title;
+    $("#ms-text").textContent = v.text;
+    $("#ms-hint").textContent = v.hint;
+    const long = $("#ms-long");
+    long.hidden = !v.longLabel;
+    long.textContent = v.longLabel ?? "";
+    dlg.returnValue = ""; // Escape keeps the previous value: Esc is Cancel
+    this.modelQuestion = dlg; // goDead closes it
+    dlg.showModal();
+    const answer = await new Promise((resolve) => dlg.addEventListener("close", () => resolve(dlg.returnValue), { once: true }));
+    this.modelQuestion = null;
+    if (this.dead) return; // the handle is gone: its close answered the question "cancel"
+    const decision = ModelSwitch.decisionOf(answer, confirm);
+    const working = ModelSwitch.workingText(decision, confirm);
+    if (working) {
+      this.setBusy(true); // Stop ends the wait for a compaction
+      this.statusEl.textContent = working;
+    }
+    let res = null;
+    let failure = null;
+    try {
+      res = await api.confirmModelSwitch(this.sessionId, confirm.id, decision);
+    } catch (e) {
+      failure = e;
+    }
+    if (this.dead) return; // goDead said why
+    if (working) this.setBusy(false);
+    if (failure) return this.error(`Could not change Model: ${failure.message}`);
+    if (res?.configOptions) this.setConfig(res.configOptions);
+    const out = ModelSwitch.outcome(res, confirm, decision);
+    if (out.again) return this.confirmModelSwitch(out.again);
+    if (out.error) this.error(out.error);
+    else if (out.line) this.system(out.line);
   }
 
   setAgent(option) {
@@ -3643,6 +3699,7 @@ class SessionView {
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
     for (const card of [...this.openCards]) card._gone?.(); // main dropped their requests with the session
+    if (this.modelQuestion?.open) this.modelQuestion.close("cancel"); // a model switch's question: the handle's close answered it
     this.renderHeld(); // Approve is off in a dead view; Discard stays
     this.renderForwards(); // Send too; Don't send stays
     this.error(text);

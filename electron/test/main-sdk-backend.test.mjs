@@ -441,3 +441,33 @@ test("reject with feedback (task 4.6): the window's text reaches the handle; mai
   // the other choices answer as before: their option, no text
   assert.match(card, /await api\.answerPermission\(this\.sessionId, reqId, o\.optionId\)\.catch/);
 });
+
+test("a model switch Copilot asks to confirm (task 4.1): the window's set asks with confirm; the answer through main, its options as viewConfig makes them", () => {
+  const set = body('handle("sessions:setConfig"');
+  assert.match(set, /const confirm = entry\.handle\.capabilities\?\.modelConfirmation === true;/);
+  assert.match(set, /await setConfigFollowing\(sessionId, entry, configId, value, confirm \? \{ confirm: true \} : undefined\);\n\s+return updated && viewSet\(sessionId, updated\);/);
+  // the delegated child's sets and every other caller ask without it: nobody to show a question there (the handle
+  // answers it "cancel" and refuses), and an ACP handle takes no third argument
+  assert.match(body("async function setConfigFollowing("), /await \(opts \? entry\.handle\.setConfigOption\(configId, value, opts\) : entry\.handle\.setConfigOption\(configId, value\)\);/);
+  assert.match(main, /for \(const \{ configId, value \} of config\.sets\) await withDeadline\(setConfigFollowing\(sessionId, entry, configId, value\), deadline, SETUP_TIMEOUT_TEXT\);/);
+  // a set's answer: the options, or an object whose options go through viewConfig (the Context select with them)
+  const view = body("const viewSet = ");
+  assert.match(view, /if \(Array\.isArray\(res\)\) return viewConfig\(sessionId, res\);/);
+  assert.match(view, /return Array\.isArray\(res\.configOptions\) \? \{ \.\.\.res, configOptions: viewConfig\(sessionId, res\.configOptions\) \} : res;/);
+
+  const answer = body('handle("sessions:confirmModelSwitch"');
+  assert.match(answer, /^handle\("sessions:confirmModelSwitch", async \(sessionId, confirmId, decision\) => \{\n\s+await keeper\.whenIdle\(sessionId\);\n\s+const entry = getOpen\(sessionId\);\n\s+if \(typeof entry\.handle\.confirmModelSwitch !== "function"\) return null;/, "an ACP handle asks none");
+  assert.match(answer, /const ask = \(answer\) => entry\.handle\.confirmModelSwitch\(String\(confirmId\), answer\);/);
+  // the long context window: stored while it is asked for, kept only when it applied (longContextSwitch), a restart or
+  // a delete refused meanwhile, as for a live tier switch
+  assert.match(answer, /if \(decision === "long_context"\) \{\n\s+historyBusy\.add\(sessionId\);[^\n]*\n\s+try \{\n\s+return viewSet\(sessionId, await longContextSwitch\(\{ sessionId, tiers, run: \(\) => ask\(decision\), cancel: \(\) => ask\("cancel"\) \}\)\);\n\s+\} finally \{\n\s+historyBusy\.delete\(sessionId\);/);
+  // the compaction: counted as a prompt (the session is busy for the window, a cut and a rename), the meter and the
+  // keeper's plan after it, as after the keeper's own compaction
+  assert.match(
+    answer,
+    /if \(beginPrompt\(entry\)\) entry\.relay\?\.state\(true\);\n\s+try \{\n\s+return viewSet\(sessionId, await ask\(decision\)\);\n\s+\} finally \{\n\s+if \(endPrompt\(entry\)\) \{\n\s+entry\.relay\?\.state\(false\);\n\s+if \(open\.get\(sessionId\) === entry\) \{\n\s+usage\.refresh\(sessionId\);[^\n]*\n\s+keeper\.replan\(sessionId\);/,
+  );
+  assert.ok(answer.indexOf('if (decision !== "compact") return viewSet(sessionId, await ask(decision));') < answer.indexOf("beginPrompt(entry)"), "a cancel is no prompt");
+  // a Stop reaches the handle's cancel(), which ends the wait for the compaction
+  assert.match(body('handle("sessions:cancel"'), /cancelTurn\(sessionId, getOpen\(sessionId\)\);/);
+});

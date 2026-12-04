@@ -760,6 +760,76 @@ test("config options: the model list, model switches as the runtime reports them
   assert.deepEqual(rec.events.at(-1).data, { previousMode: "manual", mode: "allow-all" });
 });
 
+test("overflow: a switch the conversation does not fit asks for a decision; cancel changes nothing, compact compacts then switches, long_context applies; every switchTo is recorded", async (t) => {
+  const home = freshDir("home");
+  const rt = await startRuntime(t, {
+    home,
+    scenario: scenarioFile({
+      configOptions: [MODELS],
+      refuse: { model: ["m-b"] },
+      overflow: { tokens: 136000, limits: { small: 128000 }, longContext: { small: 400000 }, compactedTokens: 22000 },
+      prompts: [[{ u: { sessionUpdate: "usage_update", used: 136000, size: 200000 } }, { u: text("a1", "big") }, { end: "end_turn" }]],
+    }),
+  });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const rpc = session.rpc;
+  await rpc.model.list({});
+  // the figures of the conversation before a turn: the scenario's tokens; the long window only where it holds them
+  const asked = await rpc.model.switchTo({ modelId: "small", requireAvailable: true });
+  assert.deepEqual(asked, { status: "confirmation_required", modelId: "small", confirmation: { targetModelDisplayName: "SMALL", currentTokens: 136000, targetLimit: 128000, longContextLimit: 400000 } });
+  // refuse.model asks always, with the made-up limit and no long window
+  assert.deepEqual((await rpc.model.switchTo({ modelId: "m-b" })).confirmation, { targetModelDisplayName: "M-B", currentTokens: 136000, targetLimit: 128000 });
+  let from = rec.events.length;
+  assert.deepEqual(await rpc.model.switchTo({ modelId: "small", compactionDecision: "cancel", requireAvailable: true }), { status: "cancelled", deferred: false, modelId: "m-a", modelState: { modelId: "m-a" } });
+  await assert.rejects(rpc.model.switchTo({ modelId: "small", compactionDecision: "later" }), /Unknown compactionDecision: later/);
+  assert.equal(rec.events.length, from, "neither sends an event");
+  assert.deepEqual(await rpc.model.getCurrent(), { modelId: "m-a" });
+
+  // a turn's usage figure is the conversation's size from then on
+  await session.send({ prompt: "fill" });
+  await rec.waitFor(isType("session.idle"), from);
+  // long_context, as the CLI's picker does it: the switch again with the tier and no decision
+  from = rec.events.length;
+  const long = await rpc.model.switchTo({ modelId: "small", contextTier: "long_context", requireAvailable: true });
+  assert.deepEqual([long.status, long.modelState], ["applied", { modelId: "small", contextTier: "long_context" }]);
+  assert.deepEqual(rec.types(from), ["session.model_change"]);
+  await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true });
+
+  // compact: the compaction's events (stored, but the usage figure), the smaller conversation, then the switch
+  from = rec.events.length;
+  const compacted = await rpc.model.switchTo({ modelId: "small", compactionDecision: "compact", requireAvailable: true });
+  assert.deepEqual([compacted.status, compacted.modelState], ["applied", { modelId: "small" }]);
+  assert.deepEqual(rec.types(from), ["session.compaction_start", "session.compaction_complete", "session.usage_info", "session.model_change"]);
+  const [start, complete, usage] = rec.events.slice(from);
+  assert.deepEqual([start.data.trigger, start.data.switchTargetModel, start.data.model, start.data.currentTokens, start.data.tokenLimit], ["model_switch", "small", "m-a", 136000, 128000]);
+  assert.deepEqual([complete.data.success, complete.data.trigger, complete.data.preCompactionTokens, complete.data.postCompactionTokens], [true, "model_switch", 136000, 22000]);
+  assert.deepEqual([usage.ephemeral, usage.data.currentTokens, usage.data.tokenLimit], [true, 22000, 128000]);
+  assert.equal(start.ephemeral, undefined, "the compaction is stored");
+  // the smaller conversation fits the window now: no question
+  await rpc.model.switchTo({ modelId: "m-a", requireAvailable: true });
+  assert.equal((await rpc.model.switchTo({ modelId: "small", requireAvailable: true })).status, "applied");
+
+  // every switchTo as it came, the refused and the failed ones included
+  const { switches } = JSON.parse(readFileSync(path.join(home, "session-state", session.sessionId, "scripted-runtime.json"), "utf8"));
+  assert.deepEqual(switches.map((p) => [p.modelId, p.compactionDecision ?? p.contextTier ?? "-"]), [
+    ["small", "-"], ["m-b", "-"], ["small", "cancel"], ["small", "later"], ["small", "long_context"], ["m-a", "-"], ["small", "compact"], ["m-a", "-"], ["small", "-"],
+  ]);
+});
+
+test("overflow: a compaction takes compactMs, and an abort meanwhile does not end it", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], refuse: { model: ["small"] }, overflow: { compactMs: 300 } }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  await session.rpc.model.list({});
+  const from = rec.events.length;
+  const started = Date.now();
+  const compacting = session.rpc.model.switchTo({ modelId: "small", compactionDecision: "compact", requireAvailable: true });
+  await rec.waitFor(isType("session.compaction_start"), from);
+  await session.abort();
+  assert.equal((await compacting).status, "applied");
+  assert.ok(Date.now() - started >= 280, "the compaction took its time");
+  assert.deepEqual(rec.types(from).filter((type) => type !== "abort"), ["session.compaction_start", "session.compaction_complete", "session.usage_info", "session.model_change"]);
+});
+
 test("a switch during a turn is deferred: the state before in the answer, one model_change per switch after the turn's end, each as of its call", async (t) => {
   const turn = [{ u: text("w1", "working") }, { wait: 400 }, { end: "end_turn" }];
   const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], prompts: [turn, turn] }) });
