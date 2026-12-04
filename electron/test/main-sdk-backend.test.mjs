@@ -541,7 +541,7 @@ test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools
   assert.match(note, /const tools = handleRelayTools\(entry, agent\) \?\? \(await relayToolsAfterSet\(/);
 });
 
-test("an explicit restart (Save and restart, a dead view's reopen) asks the runtime to try a held failed start again; other opens keep the hold (backlog A2 of the UI checks)", () => {
+test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime to try a held failed start again; other opens keep the hold (backlog A2 of the UI checks)", () => {
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
   assert.match(preload, /\n  openSession: \(sessionId, cwd, replayId, restart\) => call\("sessions:open", sessionId, cwd, replayId, restart === true\),\n/);
   assert.match(main, /\nhandle\("sessions:open", async \(sessionId, cwd, replayId, restart = false\) => \{\n  try \{\n    return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);

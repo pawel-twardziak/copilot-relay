@@ -351,8 +351,9 @@ linked, so editing or deleting a template later changes no session.
   own part.
 - On a child's card: the card that asks you to approve a new child has the editor, so you can add to the child's
   prompt before you click **Approve**. It can start with the parent's proposed prompt, marked "from …".
-- In a running session: the **Setup** button. **Save and restart** restarts that session's Copilot with the new
-  prompt; the history is kept. It needs no running turn, and the session's subagents and shell commands stop.
+- In a running session: the **Setup** button, with the session's own part and its Copilot command. **Save** gives a
+  new prompt to the running session at once; a new command restarts that session's Copilot, and the conversation
+  stays as it is in its view. It needs no running turn; a restart stops the session's subagents and shell commands.
 
 Changes in **Settings** (default part, child part, templates) reach a session at its next start; running sessions
 are not restarted. A child's part is also taken at the start after it is adopted (and dropped after it is released).

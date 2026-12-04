@@ -374,7 +374,7 @@ export function createCopilotRuntime({
    * say; a real problem shows at the first session call); one that does not is unusable, its process is stopped and
    * the acquire rejects. lost() is for a lost connection only: a holder whose session call fails with an answer of
    * the CLI (signed out, a refused request) must not call it, or one such answer would end every session.
-   * `retry`: the user asked for this start (Save and restart, the reopen of a dead view): a failed start the module
+   * `retry`: the user asked for this start (a Setup save, the reopen of a dead view): a failed start the module
    * still holds (failureHoldMs) is dropped and the command started again; every other acquire keeps the hold.
    */
   async function acquire(command, { retry = false } = {}) {

@@ -498,7 +498,7 @@ test("a delete at the close that fails or does not answer is logged, never throw
   assert.equal(s.rt.log.includes("createSession s2"), false);
 });
 
-test("an open the user asked for (`retry`: Save and restart, a dead view's reopen) asks the runtime to start a held failed command again, also as a recreate; other opens and creates keep the hold", async (t) => {
+test("an open the user asked for (`retry`: a Setup save, a dead view's reopen) asks the runtime to start a held failed command again, also as a recreate; other opens and creates keep the hold", async (t) => {
   const s = setup(t);
   const acquired = [];
   s.rt.impl.acquire = async (command, options) => void acquired.push(options ?? null);

@@ -26,7 +26,7 @@ const ENV_FILE = path.join(os.tmpdir(), `ui-check-env-${process.pid}.jsonl`);
 
 // the notes of the prompt editor in a running session and of Settings (PromptEditor.SETUP_NOTE, app.js SETTINGS_NOTE)
 const SETUP_NOTE = "A new prompt applies at once. A new command restarts this session's Copilot; the conversation stays.";
-const SETUP_TITLE = "This session's prompt and Copilot command (saving restarts its Copilot)";
+const SETUP_TITLE = "This session's prompt and Copilot command (a new command restarts its Copilot)";
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");

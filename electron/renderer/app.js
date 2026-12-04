@@ -390,7 +390,7 @@ class SessionView {
 
     this.titleEl = h("b", { class: "renamable", onclick: () => this.renameSession() });
     this.selects = h("span", { class: "selects" });
-    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (saving restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
+    this.promptBtn = h("button", { class: "prompt-btn", title: "This session's prompt and Copilot command (a new command restarts its Copilot)", onclick: () => this.editPrompt() }, "Setup");
     this.relayChip = h("button", { class: "relay-chip", hidden: true, onclick: () => this.renameRelay() });
     this.usageFill = h("span", { class: "fill" });
     this.usageLabel = h("span", { class: "label" }, "context: —");
