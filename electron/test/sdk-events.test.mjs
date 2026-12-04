@@ -678,6 +678,27 @@ describe("3.4 session state", () => {
     assert.deepEqual(run(events, { replay: true }).signals, []);
   });
 
+  test("plan-exit signals (design 5.2): the run's request and its end (fixture plan-mode), also a sub-agent's; no update, nothing in a replay", () => {
+    const events = load("plan-mode");
+    const live = run(events);
+    const planExits = live.signals.filter((s) => s.type === "planExit").map((s) => [s.event.type, s.event.data.requestId]);
+    assert.deepEqual(planExits, [
+      ["exit_plan_mode.requested", "ade29da7-135f-4d5f-a1f6-3245963cc4de"],
+      ["exit_plan_mode.completed", "ade29da7-135f-4d5f-a1f6-3245963cc4de"],
+    ]);
+    // the request names its tool call (not in the types, in the run)
+    assert.equal(live.signals.find((s) => s.type === "planExit").event.data.toolCallId, "call_a5a2612b16284255a32887d7915277ed");
+    // hand-written: a sub-agent's request gives its signals too, and the events no update
+    const sub = [
+      { id: "p1", type: "exit_plan_mode.requested", agentId: "sub-1", ephemeral: true, data: { requestId: "r2", summary: "S", actions: [], recommendedAction: "interactive", planContent: "" } },
+      { id: "p2", type: "exit_plan_mode.completed", agentId: "sub-1", ephemeral: true, data: { requestId: "r2", approved: true } },
+    ];
+    const subRun = run(sub);
+    assert.deepEqual(subRun.updates, []);
+    assert.deepEqual(subRun.signals.map((s) => [s.type, s.event.id]), [["planExit", "p1"], ["planExit", "p2"]]);
+    assert.deepEqual(run(sub, { replay: true }).signals, []);
+  });
+
   test("commandsUpdate: name, description, the input hint and the aliases; the rest is left out", () => {
     const list = [
       { name: "compact", aliases: ["c"], description: "Compact the conversation", kind: "builtin", allowDuringAgentExecution: false },

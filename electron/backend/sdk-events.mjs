@@ -16,8 +16,8 @@ const chunk = (kind, t, messageId, owner) => ({ sessionUpdate: kind, content: te
 const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
 
 /**
- * The events the backend acts on, by signal. A signal is `{ type, event }`; all but `permission` and `question` are
- * taken from root events only. None comes from a replay.
+ * The events the backend acts on, by signal. A signal is `{ type, event }`; all but `permission`, `question` and
+ * `planExit` (ANYONE) are taken from root events only. None comes from a replay.
  * - `config`: rebuild the config options (section 6) and send them when they changed;
  * - `todos`: read `plan.readSqlTodos()` and send planUpdate(rows);
  * - `commands`: read `commands.list(...)` and send commandsUpdate(commands) (`commands.changed` carried an empty list in
@@ -26,6 +26,8 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
  * - `permission`: a request or its end, also a sub-agent's (section 5);
  * - `question`: a question of the agent was asked (its tool call and owner) or ended, also a sub-agent's (section
  *   5.1); the question itself reaches the backend through the SDK's user-input handler, not as an event;
+ * - `planExit`: a plan-mode exit request was made (its tool call and owner) or ended, also a sub-agent's (section
+ *   5.2); the request itself reaches the backend through the SDK's exit-plan-mode handler;
  * - `session`: the start, a resume or the shutdown of the session (its tier and model, an exit; sections 4.5, 4.6).
  * A thrown error in the translator becomes the signal `error` with the event, next to the event's own signals, and no
  * updates.
@@ -51,10 +53,15 @@ const SIGNALS = {
   "permission.completed": "permission",
   "user_input.requested": "question",
   "user_input.completed": "question",
+  "exit_plan_mode.requested": "planExit",
+  "exit_plan_mode.completed": "planExit",
   "session.start": "session",
   "session.resume": "session",
   "session.shutdown": "session",
 };
+
+// the signals of a sub-agent's events too: a sub-agent's tool may ask the user
+const ANYONE = new Set(["permission", "question", "planExit"]);
 
 const TODO_STATUS = { done: "completed", completed: "completed", in_progress: "in_progress" };
 
@@ -296,7 +303,7 @@ export function createTranslator() {
     if (!Object.hasOwn(SIGNALS, e.type)) return []; // "constructor" is no event of ours
     const type = SIGNALS[e.type];
     const owned = typeof e.agentId === "string" && e.agentId;
-    return type === "permission" || type === "question" || !owned ? [{ type, event: e }] : [];
+    return ANYONE.has(type) || !owned ? [{ type, event: e }] : [];
   }
 
   /** A known tool runs: `in_progress` once, never after it finished. A stored history has no use for it. */

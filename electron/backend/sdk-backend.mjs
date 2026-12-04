@@ -13,8 +13,9 @@
 // history-cut.mjs says, on the stored events read with readPersistedEvents; delete is the runtime's deleteSession.
 // A session before its first turn (design 4.6): Copilot stores nothing of it, so its close deletes it and an open of
 // it in the same run creates it again with the same id (recreate), once Copilot has said it stores nothing of it.
-// Questions from the agent (4.4, design 5.1, sdk-questions.mjs): the SDK's user-input handler, a card for main, the
-// answer back; a Stop, the close and the runtime's end answer an open question as cancelled.
+// Questions from the agent (4.4, design 5.1, sdk-questions.mjs) and plan-mode exit requests (4.5, design 5.2,
+// sdk-plan-exit.mjs): the SDK's handler, a card for main, the answer back; a Stop, the close and the runtime's end
+// answer an open one as cancelled. Both go through one machinery (ASKS, #ask).
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -26,6 +27,7 @@ import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
+import { CANCELLED as PLAN_KEPT, decisionFor, planExitCard } from "./sdk-plan-exit.mjs";
 import { answerFor, CANCELLED, questionCard } from "./sdk-questions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
 
@@ -105,13 +107,28 @@ const TIER_WORDS = { default: "default context window", long_context: "long cont
 /** A switch's parameters in words, for a notice: "gpt-6 (high, long_context)". */
 const switchText = (p = {}) => `${p.modelId ?? "?"}${[p.reasoningEffort, p.contextTier].some(Boolean) ? ` (${[p.reasoningEffort, p.contextTier].filter(Boolean).join(", ")})` : ""}`;
 
-/** How many `user_input.requested` events a handle keeps for a question whose request has not come yet. */
+/** How many `user_input.requested` and `exit_plan_mode.requested` events a handle keeps for a request that has not
+ *  come yet. */
 const ASKED_MAX = 32;
+
+/**
+ * What the agent asks the user besides permissions, by kind (design 5.1, 5.2): the handle's events for a card and its
+ * end, the pure module's card and answer, the answer a cancel sends, the id prefix of a request without an id of its
+ * own, and the runtime's events of the request.
+ */
+const ASKS = {
+  question: { shown: "question", done: "questionDone", card: questionCard, answer: answerFor, cancelled: CANCELLED, prefix: "question", requested: "user_input.requested" },
+  planExit: { shown: "planExit", done: "planExitDone", card: planExitCard, answer: decisionFor, cancelled: PLAN_KEPT, prefix: "plan-exit", requested: "exit_plan_mode.requested" },
+};
+// the kind of an event of the translator's `question` and `planExit` signals
+const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed": "question", "exit_plan_mode.requested": "planExit", "exit_plan_mode.completed": "planExit" };
 
 /**
  * One open session. Emits `update`, `permission` ({ reqId, toolCall, options, relay }), `question` ({ reqId,
  * question, choices, allowFreeform, toolCall }: a question of the agent, design 5.1), `questionDone` ({ reqId,
- * reason }: a question shown is no longer asked, "cancelled" by a Stop or "ended" by Copilot), `notice` ({ text }),
+ * reason }: a question shown is no longer asked, "cancelled" by a Stop or "ended" by Copilot), `planExit` ({ reqId,
+ * summary, planContent, actions, recommendedAction, toolCall }: a plan-mode exit request, design 5.2), `planExitDone`
+ * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
  * the app did not start began or ended, design 3.5) and `exit` ({ code, signal, stderr }: only for an end the app
  * did not ask for), nothing before start().
@@ -139,14 +156,16 @@ class SdkSession extends EventEmitter {
   #translator = createTranslator();
   #turns;
   #busy = false;
-  #held = []; // before start(), and while an open replays: { event }, { notice } or { question: reqId }, in order
+  #held = []; // before start(), and while an open replays: { event }, { notice } or { ask: reqId }, in order
   #holding = true;
   #started = null;
   #replay = false; // start() replays the stored history (an opened session)
   #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
-  #questions = new Map(); // reqId -> { card, resolve, shown }: the questions of the agent not answered (design 5.1)
-  #asked = new Map(); // requestId -> { toolCallId, agentId } of a user_input.requested whose request has not come
-  #stopping = null; // a Stop's gate before its abort went out: the questions it answers as cancelled after the abort
+  // reqId -> { kind, card, resolve, shown }: the questions of the agent (design 5.1) and the plan-mode exit requests
+  // (5.2) not answered; `kind` is a key of ASKS
+  #asks = new Map();
+  #asked = new Map(); // requestId -> { toolCallId, agentId } of a user_input or exit_plan_mode .requested whose request has not come
+  #stopping = null; // a Stop's gate before its abort went out: the cancel answers of the asks it took, sent after the abort
   #chain = Promise.resolve(); // the send chain: one send() at a time
   #underWay = null; // the promise of the send() under way, or of a mid-turn send's interrupt (#interrupt)
   #giveUp = null; // ends the link of the send() (or interrupt) under way unanswered (Stop's bounded wait passed, or close)
@@ -249,85 +268,119 @@ class SdkSession extends EventEmitter {
     this.#held.push({ notice: text });
   }
 
-  /**
-   * Internal to the backend: the SDK's user-input handler of this session (design 5.1). Resolves the SDK's answer:
-   * the one answerQuestion() takes, or CANCELLED when a Stop, the close, the runtime's end or Copilot's own end of the
-   * question comes first. The card is the `question` event, held like an event until start() has run; its id is the
-   * request's `requestId` (a new one when the request has none). A question that comes while a Stop is under way gets
-   * no card and is answered as cancelled with the Stop's abort (at once after it, and after the end).
-   */
+  /** Internal to the backend: the SDK's user-input handler of this session (design 5.1): #ask's question. */
   _userInput(request) {
-    if (this.#gone) return Promise.resolve({ ...CANCELLED });
-    if (this.#gate) return this.#stopping ? new Promise((resolve) => this.#stopping.push(resolve)) : Promise.resolve({ ...CANCELLED });
+    return this.#ask("question", request);
+  }
+
+  /** Internal to the backend: the SDK's exit-plan-mode handler of this session (design 5.2): #ask's plan exit. */
+  _exitPlanMode(request) {
+    return this.#ask("planExit", request);
+  }
+
+  /**
+   * A handler of what the agent asks (`kind`, a key of ASKS). Resolves the SDK's answer: the one answerQuestion() or
+   * answerPlanExit() takes, or the kind's cancel answer when a Stop, the close, the runtime's end or Copilot's own
+   * end of the request comes first. The card is the kind's event, held like an event until start() has run; its id
+   * is the request's `requestId` (a new one when the request has none or it is in use). A request that comes while a
+   * Stop is under way gets no card and is answered as cancelled with the Stop's abort (at once after it, and after
+   * the end).
+   */
+  #ask(kind, request) {
+    const { card: cardOf, cancelled, prefix } = ASKS[kind];
+    if (this.#gone) return Promise.resolve({ ...cancelled });
+    if (this.#gate) return this.#stopping ? new Promise((resolve) => this.#stopping.push(() => resolve({ ...cancelled }))) : Promise.resolve({ ...cancelled });
     const asked = typeof request?.requestId === "string" && request.requestId ? request.requestId : null;
-    const reqId = asked && !this.#questions.has(asked) ? asked : `question-${randomUUID()}`;
-    // the tool call and owner, when its user_input.requested came first (the request names neither)
+    const reqId = asked && !this.#asks.has(asked) ? asked : `${prefix}-${randomUUID()}`;
+    // the tool call and owner, when the request's event came first (the request names neither)
     const seen = asked ? this.#asked.get(asked) : null;
     if (asked) this.#asked.delete(asked);
-    const card = questionCard(request, { reqId, toolCallId: seen?.toolCallId, owner: seen?.agentId });
+    const card = cardOf(request, { reqId, toolCallId: seen?.toolCallId, owner: seen?.agentId });
     return new Promise((resolve) => {
-      const open = { card, resolve, shown: false };
+      const open = { kind, card, resolve, shown: false };
       // before the card goes out: main may answer it while it is emitted (the keeper's refusal)
-      this.#questions.set(reqId, open);
-      if (this.#holding) this.#held.push({ question: reqId });
-      else this.#showQuestion(open);
+      this.#asks.set(reqId, open);
+      if (this.#holding) this.#held.push({ ask: reqId });
+      else this.#showAsk(open);
     });
   }
 
-  /** The card of an open question goes to main (a copy: main may keep it). */
-  #showQuestion(open) {
+  /** The card of an open ask goes to main (a copy: main may keep it). */
+  #showAsk(open) {
     open.shown = true;
-    const { card } = open;
-    this.#emit("question", { ...card, choices: [...card.choices], toolCall: { ...card.toolCall } });
+    this.#emit(ASKS[open.kind].shown, structuredClone(open.card));
   }
 
-  /** The question's handler promise resolves with `answer`; false when it is not open. */
-  #settleQuestion(reqId, answer) {
-    const open = this.#questions.get(reqId);
+  /** The ask's handler promise resolves with `answer`; false when it is not open. */
+  #settleAsk(reqId, answer) {
+    const open = this.#asks.get(reqId);
     if (!open) return false;
-    this.#questions.delete(reqId);
+    this.#asks.delete(reqId);
     open.resolve({ ...answer });
     return true;
   }
 
-  /** A Stop: every open question is no longer open, a card that was shown is told to go (`questionDone`), and the
+  /** A Stop: every open ask is no longer open, a card that was shown is told to go (its kind's done event), and the
    *  answer, cancelled, goes with the Stop's abort (#answerStopped; at once when the abort went out already). */
-  #cancelQuestions(reason) {
-    for (const [reqId, open] of [...this.#questions]) {
-      this.#questions.delete(reqId);
-      if (this.#stopping) this.#stopping.push(open.resolve);
-      else open.resolve({ ...CANCELLED });
-      if (open.shown) this.#emit("questionDone", { reqId, reason });
+  #cancelAsks(reason) {
+    for (const [reqId, open] of [...this.#asks]) {
+      this.#asks.delete(reqId);
+      const { cancelled, done } = ASKS[open.kind];
+      const answer = () => open.resolve({ ...cancelled });
+      if (this.#stopping) this.#stopping.push(answer);
+      else answer();
+      if (open.shown) this.#emit(done, { reqId, reason });
     }
   }
 
-  /** The questions a Stop took are answered as cancelled: with its abort (or when the gate ended without one). */
+  /** The asks a Stop took are answered as cancelled: with its abort (or when the gate ended without one). */
   #answerStopped() {
     const waiting = this.#stopping ?? [];
     this.#stopping = null;
-    for (const resolve of waiting) resolve({ ...CANCELLED });
+    for (const answer of waiting) answer();
   }
 
   /**
-   * A question's event (design 5.1). `user_input.requested` names the question's tool call and owner, which the
-   * request the handler gets does not: kept for a request that comes after it (a few at most). `user_input.completed`
-   * ends the question, also when another client of the session answered it or the runtime ended it: a question still
-   * open here is settled as cancelled (the runtime has its answer already) and its card goes.
+   * An event of a question (design 5.1) or of a plan-mode exit request (5.2). The `.requested` event names the tool
+   * call and owner, which the request the handler gets does not: kept for a request that comes after it (a few at
+   * most). The `.completed` event ends it, also when another client of the session answered it or the runtime ended
+   * it: one still open here is settled as cancelled (the runtime has its answer already) and its card goes. A plan
+   * approved by anyone may have changed the session's mode: the config options are read again (the runtime's
+   * `session.mode_changed` does that too, when it comes; whether it does after an approval was not run).
    */
-  #questionEvent(event) {
+  #askEvent(event) {
+    const kind = ASK_EVENTS[event.type];
     const data = event.data ?? {};
     const id = data.requestId;
-    if (typeof id !== "string" || !id) return;
-    if (event.type === "user_input.requested") {
-      if (this.#questions.has(id)) return; // its request came first: the card went without them
+    if (!kind || typeof id !== "string" || !id) return;
+    if (event.type === ASKS[kind].requested) {
+      if (this.#asks.has(id)) return; // its request came first: the card went without them
       this.#asked.set(id, { toolCallId: typeof data.toolCallId === "string" ? data.toolCallId : null, agentId: event.agentId ?? null });
       while (this.#asked.size > ASKED_MAX) this.#asked.delete(this.#asked.keys().next().value);
       return;
     }
-    if (event.type !== "user_input.completed") return;
     this.#asked.delete(id);
-    const open = this.#questions.get(id);
-    if (this.#settleQuestion(id, CANCELLED) && open.shown) this.#emit("questionDone", { reqId: id, reason: "ended" });
+    if (kind === "planExit" && data.approved === true && !event.agentId) this.#refresh();
+    const open = this.#asks.get(id);
+    if (open?.kind !== kind) return; // an id this handle never had, or one of the other kind
+    if (this.#settleAsk(id, ASKS[kind].cancelled) && open.shown) this.#emit(ASKS[kind].done, { reqId: id, reason: "ended" });
+  }
+
+  /** The answer to an open ask of `kind`: false when it is not (or no longer) open, or the answer is none it can
+   *  take (the kind's pure module says: answerFor, decisionFor): it stays open. */
+  #answerAsk(kind, reqId, answer) {
+    const open = this.#asks.get(reqId);
+    if (!open || open.kind !== kind || this.#gone) return false;
+    const result = ASKS[kind].answer(open.card, answer);
+    if (!result) return false;
+    return this.#settleAsk(reqId, result);
+  }
+
+  /** How many asks of `kind` are open. */
+  #pending(kind) {
+    let n = 0;
+    for (const open of this.#asks.values()) if (open.kind === kind) n++;
+    return n;
   }
 
   get capabilities() {
@@ -347,7 +400,12 @@ class SdkSession extends EventEmitter {
 
   /** The questions of the agent asked and not answered (design 5.1); main's "busy" facts read it. */
   get pendingQuestions() {
-    return this.#questions.size;
+    return this.#pending("question");
+  }
+
+  /** The plan-mode exit requests made and not answered (design 5.2); main reads it with pendingQuestions. */
+  get pendingPlanExits() {
+    return this.#pending("planExit");
   }
 
   get busy() {
@@ -394,7 +452,7 @@ class SdkSession extends EventEmitter {
     this.#turns.event(event);
     for (const s of signals) {
       if (s.type === "permission") this.#permission(event);
-      else if (s.type === "question") this.#questionEvent(event);
+      else if (s.type === "question" || s.type === "planExit") this.#askEvent(event);
       else if (s.type === "session") {
         this.#sessionEvent(event);
         this.#build(); // a start or resume names the model and the tier: what `observe` took from it, no RPC needed
@@ -618,9 +676,9 @@ class SdkSession extends EventEmitter {
     while (this.#held.length && !this.#gone) {
       const h = this.#held.shift();
       if (h.notice) this.#emit("notice", { text: h.notice });
-      else if (h.question) {
-        const open = this.#questions.get(h.question);
-        if (open) this.#showQuestion(open); // not when a Stop answered it meanwhile
+      else if (h.ask) {
+        const open = this.#asks.get(h.ask);
+        if (open) this.#showAsk(open); // not when a Stop answered it meanwhile
       } else this.#live(h.event, { shown: Boolean(replayed && h.event?.id && replayed.has(h.event.id)) });
     }
   }
@@ -709,14 +767,15 @@ class SdkSession extends EventEmitter {
 
   /** Stop: the gate of the turn rules' header, not a link of the chain. Open permission requests are cancelled by
    *  the runtime itself (V6); their entries go when permission.completed arrives. Open questions of the agent (design
-   *  5.1) are no longer open from here, their cards go at once, and their answer, cancelled, waits for the abort:
-   *  an answer before the clear's round trip would let the model go on until the abort comes (whether the runtime
-   *  ends a question by itself at an abort was not run; the SDK has to have an answer all the same). Never rejects. */
+   *  5.1) and plan-mode exit requests (5.2) are no longer open from here, their cards go at once, and their answer,
+   *  cancelled, waits for the abort: an answer before the clear's round trip would let the model go on until the
+   *  abort comes (whether the runtime ends a question or a plan exit by itself at an abort was not run; the SDK has
+   *  to have an answer all the same). Never rejects. */
   cancel() {
     if (this.#gone) return Promise.resolve();
     this.#stops++; // a command invoked before this Stop sends no prompt after it (command())
     if (!this.#gate) this.#stopping ??= [];
-    this.#cancelQuestions("cancelled");
+    this.#cancelAsks("cancelled");
     this.#turns.cancelling(); // also for a second Stop while one runs: what was queued since then is cancelled too
     if (this.#gate) return this.#gate;
     const underWay = this.#underWay;
@@ -775,11 +834,15 @@ class SdkSession extends EventEmitter {
    *  words), or null to cancel it. false when the question is not (or no longer) open, or the answer is none it can
    *  take (sdk-questions.mjs answerFor): it stays open. */
   answerQuestion(reqId, answer) {
-    const open = this.#questions.get(reqId);
-    if (!open || this.#gone) return false;
-    const result = answerFor(open.card, answer);
-    if (!result) return false;
-    return this.#settleQuestion(reqId, result);
+    return this.#answerAsk("question", reqId, answer);
+  }
+
+  /** The decision on a plan-mode exit request (design 5.2): `{ approved: true, selectedAction }` (one of the card's
+   *  actions; none when it offers none), `{ approved: false, feedback? }` (the plan is kept, the words go to the
+   *  model), or null to cancel it. false when the request is not (or no longer) open, or the decision is none it
+   *  can take (sdk-plan-exit.mjs decisionFor): it stays open. */
+  answerPlanExit(reqId, decision) {
+    return this.#answerAsk("planExit", reqId, decision);
   }
 
   /** The session's connection is gone while the process may live: the runtime stops it, every lease hears it. */
@@ -1259,10 +1322,11 @@ class SdkSession extends EventEmitter {
     this.#offExit();
     this.#turns.closed(error);
     this.#perms.clear();
-    // a question still asked is answered as cancelled (design 5.1): its handler must not wait for ever
-    for (const { resolve } of this.#questions.values()) resolve({ ...CANCELLED });
-    this.#questions.clear();
-    this.#asked.clear(); // the questions a Stop took are answered by its gate, which ends at the end too
+    // a question still asked, a plan exit still requested, is answered as cancelled (design 5.1, 5.2): its handler
+    // must not wait for ever
+    for (const { kind, resolve } of this.#asks.values()) resolve({ ...ASKS[kind].cancelled });
+    this.#asks.clear();
+    this.#asked.clear(); // the asks a Stop took are answered by its gate, which ends at the end too
     this.#held = [];
     this.#shared.handles.delete(this);
     this.#shared.removeDir(this.#promptDir);
@@ -1362,6 +1426,10 @@ async function listEntry(client, sessionId) {
     return null;
   }
 }
+
+/** What a session's options call on its handle (sessionOptions): its events, the questions of the agent (design 5.1)
+ *  and the plan-mode exit requests (5.2), at every create, resume and recreate. */
+const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r), onExitPlanMode: (r) => handle._exitPlanMode(r) });
 
 /**
  * @param {object} deps
@@ -1544,7 +1612,7 @@ export function createSdkBackend({
       const prepared = await prepare(params, { deadline, replay: false, carry: closed.carry, lease: taken });
       const { handle } = prepared;
       // no name: a name at create makes Copilot store the session [run]; the carried one is set by name.set
-      const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r), create: true }), sessionId };
+      const options = { ...sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, ...handleCalls(handle), create: true }), sessionId };
       const late = (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {});
       return await open(prepared, () => bounded(taken.client.createSession(options), deadline, START_TIMEOUT_TEXT, late));
     } catch (e) {
@@ -1567,7 +1635,7 @@ export function createSdkBackend({
     } catch (e) {
       console.warn(`[sdk] checkInUse: ${e?.message ?? e}`); // only the notice is lost
     }
-    const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r) });
+    const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, ...handleCalls(handle) });
     // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
     // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
     // (getEvents()), which Close ends. A resume that answers after the bound is disconnected.
@@ -1624,7 +1692,7 @@ export function createSdkBackend({
       // a session named at create (a delegated child) is stored from the start: listed and resumed without a turn [run]
       const prepared = await prepare(params, { deadline, replay: false, stored: Boolean(cutName(params.name)) });
       const { handle, lease: held } = prepared;
-      const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, name: params.name, onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r), create: true });
+      const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, name: params.name, ...handleCalls(handle), create: true });
       // a create that answers after the deadline: nobody holds that session, it is disconnected
       return open(prepared, () => bounded(held.client.createSession(options), deadline, text, (s) => Promise.resolve().then(() => s.disconnect()).catch(() => {})));
     },

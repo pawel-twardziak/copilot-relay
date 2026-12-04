@@ -30,6 +30,17 @@ test("the user-input handler (design 5.1): the interaction option only when the 
   assert.equal("interaction" in sessionOptions({ cwd: "/w", onEvent, onUserInput: "no function" }), false);
 });
 
+test("the plan-mode exit handler (design 5.2): in the interaction option with the user-input handler, on create and resume", () => {
+  const onUserInput = () => ({ answer: "", wasFreeform: false });
+  const onExitPlanMode = () => ({ approved: false });
+  for (const create of [true, false]) {
+    assert.deepEqual(sessionOptions({ cwd: "/w", onEvent, onUserInput, onExitPlanMode, create }).interaction, { onUserInputRequest: onUserInput, onExitPlanModeRequest: onExitPlanMode });
+    assert.deepEqual(sessionOptions({ cwd: "/w", onEvent, onExitPlanMode, create }).interaction, { onExitPlanModeRequest: onExitPlanMode });
+  }
+  assert.deepEqual(sessionOptions({ cwd: "/w", onEvent, onUserInput, onExitPlanMode: {} }).interaction, { onUserInputRequest: onUserInput });
+  assert.equal("interaction" in sessionOptions({ cwd: "/w", onEvent, onExitPlanMode: "no function" }), false);
+});
+
 test("the relay server only when the relay is on, always named relay, all its tools", () => {
   assert.equal("mcp" in sessionOptions({ cwd: "/w", relay: null, onEvent }), false);
   const relay = { name: "something-else", url: "http://127.0.0.1:7777/mcp?peer=app%3A1", headers: { a: "b" } };

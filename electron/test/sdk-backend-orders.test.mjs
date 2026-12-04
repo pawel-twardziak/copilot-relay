@@ -1473,3 +1473,184 @@ test("a question held before start() that a Stop answered meanwhile is not shown
   await handle.start();
   assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
 });
+
+// ---- Plan-mode exit requests (design 5.2) ----------------------------------------------------------------------
+
+/** The exit-plan-mode handler the backend gave the SDK, and what the handle emits for plan exits: [kind, payload]. */
+function planning(handle, session) {
+  const told = [];
+  handle.on("planExit", (c) => told.push(["planExit", c]));
+  handle.on("planExitDone", (d) => told.push(["planExitDone", d]));
+  const exit = (request) => session.options.interaction.onExitPlanModeRequest(request, { sessionId: session.sessionId });
+  return { told, exit };
+}
+const PLAN = { summary: "- Make hello.txt", planContent: "# Plan\n\n1. Make it.", actions: ["autopilot", "interactive", "exit_only"], recommendedAction: "interactive" };
+const KEPT = { approved: false };
+
+test("a plan exit: the handler is given at create, open and recreate; its card is held until start(), its decision goes back; one the card cannot take keeps it open", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  assert.equal(typeof session.options.interaction?.onExitPlanModeRequest, "function");
+  assert.equal(typeof session.options.interaction?.onUserInputRequest, "function", "next to the questions' handler");
+  const decision = exit({ ...PLAN, requestId: "p1" });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  assert.equal(handle.pendingPlanExits, 1);
+  assert.equal(handle.pendingQuestions, 0, "not a question");
+  await handle.start();
+  assert.deepEqual(told, [["planExit", { reqId: "p1", ...PLAN, toolCall: { toolCallId: null } }]]);
+  assert.equal(handle.answerPlanExit("p1", { approved: true, selectedAction: "autopilot_fleet" }), false, "not offered");
+  assert.equal(handle.answerPlanExit("p1", { approved: true }), false, "an approval picks an action");
+  assert.equal(handle.answerPlanExit("p1", "yes"), false);
+  assert.equal(handle.answerQuestion("p1", { answer: "x", wasFreeform: true }), false, "a plan exit is not a question");
+  assert.equal(handle.pendingPlanExits, 1);
+  assert.equal(handle.answerPlanExit("p1", { approved: true, selectedAction: "interactive" }), true);
+  assert.deepEqual(await decision, { approved: true, selectedAction: "interactive" });
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p1", { approved: false }), false, "decided already");
+  // no requestId, or one in use: an id of its own; words keep the plan; null cancels
+  const plain = exit({ summary: "S", actions: ["interactive"], recommendedAction: "interactive" });
+  const twin = exit({ ...PLAN, requestId: "p2" });
+  const busy = exit({ ...PLAN, requestId: "p2" });
+  await tick();
+  const ids = told.slice(1).map(([, c]) => c.reqId);
+  assert.equal(ids[1], "p2");
+  assert.match(ids[0], /^plan-exit-[0-9a-f-]{36}$/);
+  assert.match(ids[2], /^plan-exit-[0-9a-f-]{36}$/);
+  assert.equal(handle.answerPlanExit(ids[0], null), true);
+  assert.deepEqual(await plain, KEPT);
+  assert.equal(handle.answerPlanExit("p2", { approved: false, feedback: "  Add a test step. " }), true);
+  assert.equal(handle.answerPlanExit(ids[2], { approved: false, feedback: "   " }), true);
+  assert.deepEqual([await twin, await busy], [{ approved: false, feedback: "Add a test step." }, KEPT]);
+  assert.deepEqual(told.filter(([k]) => k === "planExitDone"), []);
+  // a question's answer cannot settle a plan exit, nor a plan exit's a question
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q1" }, { sessionId: session.sessionId });
+  await tick();
+  assert.deepEqual([handle.pendingQuestions, handle.pendingPlanExits], [1, 0], "a question is not a plan exit");
+  assert.equal(handle.answerPlanExit("q1", { approved: false }), false);
+  assert.equal(handle.answerQuestion("q1", { answer: "a", wasFreeform: true }), true);
+  assert.deepEqual(await asked, { answer: "a", wasFreeform: true });
+  // a resume and a recreate are given the handler too
+  await handle.close();
+  const reopened = await s.backend.openSession(s.params({ sessionId: "s1" }));
+  assert.equal(s.rt.log.at(-1), "createSession s1");
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onExitPlanModeRequest, "function", "recreate");
+  await reopened.close();
+  await (await s.backend.openSession(s.params({ sessionId: "stored-1" }))).close();
+  assert.ok(s.rt.log.includes("resumeSession stored-1"));
+  assert.equal(typeof s.rt.sessions.at(-1).options.interaction?.onExitPlanModeRequest, "function", "resume");
+});
+
+test("a plan exit's event names its tool call and owner for the request after it; Copilot's end takes the card away; an approval reads the config options again", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, exit } = planning(handle, session);
+  session.emit({ id: "x1", type: "exit_plan_mode.requested", data: { requestId: "p3", ...PLAN, toolCallId: "t9" }, agentId: "sub-1", ephemeral: true });
+  await tick();
+  const decision = exit({ ...PLAN, requestId: "p3" });
+  await tick();
+  assert.deepEqual(told, [["planExit", { reqId: "p3", ...PLAN, toolCall: { toolCallId: "t9", _meta: { "github.com/copilot": { agentId: "sub-1" } } } }]]);
+  // a question's events do not touch a plan exit of the same id
+  session.emit({ id: "x2", type: "user_input.completed", data: { requestId: "p3" }, ephemeral: true });
+  await tick();
+  assert.equal(handle.pendingPlanExits, 1);
+  const reads = session.reads["mode.get"] ?? 0;
+  session.emit({ id: "x3", type: "exit_plan_mode.completed", data: { requestId: "p3", approved: true, selectedAction: "interactive" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(await decision, KEPT, "the runtime has its decision already");
+  assert.deepEqual(told.at(-1), ["planExitDone", { reqId: "p3", reason: "ended" }]);
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p3", { approved: true, selectedAction: "interactive" }), false);
+  await until(() => (session.reads["mode.get"] ?? 0) > reads);
+  // a plan kept, and a sub-agent's approval, change no mode: no read
+  const after = session.reads["mode.get"];
+  session.emit({ id: "x4", type: "exit_plan_mode.completed", data: { requestId: "zz", approved: false }, ephemeral: true });
+  session.emit({ id: "x5", type: "exit_plan_mode.completed", agentId: "sub-1", data: { requestId: "zy", approved: true }, ephemeral: true });
+  await sleep(50);
+  assert.equal(session.reads["mode.get"], after);
+  // the request's event after its request changes nothing
+  const later = exit({ ...PLAN, requestId: "p4" });
+  await tick();
+  session.emit({ id: "x6", type: "exit_plan_mode.requested", data: { requestId: "p4", ...PLAN, toolCallId: "t10" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(told.at(-1)[1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerPlanExit("p4", { approved: true, selectedAction: "exit_only" }), true);
+  assert.deepEqual(await later, { approved: true, selectedAction: "exit_only" });
+});
+
+test("Stop: open plan exits and questions go at once, before the clear, each with its own end; their answers, cancelled, wait for the abort; a plan exit during the gate gets no card", async (t) => {
+  const s = setup(t);
+  const { handle, session } = await created(t, s);
+  const { told, exit } = planning(handle, session);
+  handle.on("questionDone", (d) => told.push(["questionDone", d]));
+  const decision = exit({ ...PLAN, requestId: "p5" });
+  decision.then(() => s.rt.log.push("answered p5"));
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q5" }, { sessionId: session.sessionId });
+  await tick();
+  const clear = deferred();
+  const abort = deferred();
+  session.impl.clear = () => (s.rt.log.push(`open at the clear: ${handle.pendingPlanExits + handle.pendingQuestions}`), clear.promise);
+  session.impl.abort = () => abort.promise;
+  const stopping = handle.cancel();
+  assert.deepEqual(told.slice(-2), [["planExitDone", { reqId: "p5", reason: "cancelled" }], ["questionDone", { reqId: "q5", reason: "cancelled" }]]);
+  assert.equal(handle.pendingPlanExits, 0);
+  assert.equal(handle.answerPlanExit("p5", { approved: true, selectedAction: "interactive" }), false, "no longer open");
+  const during = exit({ ...PLAN, requestId: "p6" });
+  await tick();
+  assert.equal(await state(decision), "pending", "not before the abort");
+  assert.equal(await state(during), "pending");
+  clear.resolve();
+  await until(() => s.rt.log.includes("abort"));
+  assert.deepEqual(await decision, KEPT);
+  assert.deepEqual(await during, KEPT);
+  assert.deepEqual(await asked, { answer: "", wasFreeform: false }, "the question its own cancel answer");
+  const at = (l) => s.rt.log.indexOf(l);
+  assert.ok(at("clear") < at("abort") && at("abort") < at("answered p5"), s.rt.log.join(", "));
+  assert.ok(s.rt.log.includes("open at the clear: 0"), s.rt.log.join(", "));
+  assert.deepEqual(await exit({ ...PLAN, requestId: "p6b" }), KEPT, "after the abort went out: at once");
+  abort.resolve();
+  await stopping;
+  assert.deepEqual(told.filter(([k, c]) => k === "planExit" && c.reqId !== "p5"), [], "no card during the gate");
+  const after = exit({ ...PLAN, requestId: "p7" });
+  await tick();
+  assert.equal(told.at(-1)[1].reqId, "p7");
+  assert.equal(handle.answerPlanExit("p7", { approved: true, selectedAction: "autopilot" }), true);
+  assert.deepEqual(await after, { approved: true, selectedAction: "autopilot" });
+});
+
+test("close and the runtime's end keep the plan of an open plan exit, without a card's end; a plan exit after them is answered at once", async (t) => {
+  const s = setup(t);
+  const a = await created(t, s);
+  const one = planning(a.handle, a.session);
+  const closing = one.exit({ ...PLAN, requestId: "p8" });
+  await tick();
+  await a.handle.close();
+  assert.deepEqual(await closing, KEPT);
+  assert.deepEqual(await one.exit(PLAN), KEPT);
+  assert.equal(a.handle.answerPlanExit("p8", { approved: true, selectedAction: "interactive" }), false);
+  assert.deepEqual(one.told.map(([k]) => k), ["planExit"]);
+
+  const b = await created(t, s);
+  const two = planning(b.handle, b.session);
+  const ending = two.exit({ ...PLAN, requestId: "p9" });
+  await tick();
+  b.lease.exit({ code: 3, signal: null, stderr: "" });
+  assert.deepEqual(await ending, KEPT);
+  assert.equal(b.handle.pendingPlanExits, 0);
+  assert.deepEqual(await two.exit(PLAN), KEPT);
+  assert.deepEqual(two.told.map(([k]) => k), ["planExit"]);
+});
+
+test("a plan exit held before start() that a Stop answered meanwhile is not shown", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  const decision = exit({ ...PLAN, requestId: "p10" });
+  await handle.cancel();
+  assert.deepEqual(await decision, KEPT);
+  await handle.start();
+  assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
+});
