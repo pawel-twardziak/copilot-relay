@@ -18,6 +18,7 @@ import {
   resolvePreview,
   resolveTarget,
 } from "../file-access.mjs";
+import { dirLinkKinds, fileLinkSkip, linkDir } from "./fixtures/links.mjs";
 
 test("linux table keeps only network mounts", () => {
   const t = "36 25 0:32 / /mnt/nfs rw - nfs4 srv:/x rw\n37 25 8:1 / / rw - ext4 /dev/sda1 rw\n38 25 0:40 / /net rw - autofs auto rw\n39 25 0:41 / /mnt/s rw - fuse.sshfs h:/ rw\n";
@@ -81,12 +82,13 @@ test("guard refuses before lstat of the starting path", async () => {
 test("default allow keeps a missing path as null", async () => {
   assert.equal(await localRealpath("/definitely/missing/path"), null);
 });
-test("guard refuses a symlink into a network location", async () => {
+// a folder link: a symbolic link, and on Windows a junction (anyone can make one), see fixtures/links.mjs
+for (const kind of dirLinkKinds()) test(`guard refuses a link into a network location (${kind})`, async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "fa-"));
   try {
     await mkdir(path.join(dir, "net"));
     await writeFile(path.join(dir, "net", "f.txt"), "x");
-    await symlink(path.join(dir, "net"), path.join(dir, "link"));
+    await linkDir(path.join(dir, "net"), path.join(dir, "link"), kind);
     const allow = (p) => !p.startsWith(path.join(dir, "net"));
     await assert.rejects(localRealpath(path.join(dir, "link", "f.txt"), { allow }), /Network paths/);
   } finally {
@@ -122,12 +124,12 @@ test("an unresolved .. counts as network", () => {
   assert.equal(allowsAutomaticCheck("/mnt/nfs/sub/../a", o), false);
   assert.equal(allowsAutomaticCheck("/home/../mnt/nfs/a", o), false);
 });
-test("guard refuses a link to an ancestor followed by the mount", async () => {
+for (const kind of dirLinkKinds()) test(`guard refuses a link to an ancestor followed by the mount (${kind})`, async () => {
   const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), "fa-")));
   try {
     await mkdir(path.join(dir, "net"));
     await writeFile(path.join(dir, "net", "f.txt"), "x");
-    await symlink(dir, path.join(dir, "link"));
+    await linkDir(dir, path.join(dir, "link"), kind);
     const table = { mounts: [path.join(dir, "net")] };
     const allow = (p) => !isNetworkLocation(p, table, "linux");
     await assert.rejects(localRealpath(path.join(dir, "link", "net", "f.txt"), { allow }), /Network paths/);
@@ -183,11 +185,11 @@ test("allow is consulted before the disk", async () => {
     assert.deepEqual(asked, [path.join(dir, "a.txt")]); // refused at the first question: nothing was lstat()ed
   });
 });
-test("allow guards every step of the walk", async () => {
+for (const kind of dirLinkKinds()) test(`allow guards every step of the walk (${kind})`, async () => {
   await withDir(async (dir) => {
     await mkdir(path.join(dir, "net"));
     await writeFile(path.join(dir, "net", "f.txt"), "x");
-    await symlink(dir, path.join(dir, "link"));
+    await linkDir(dir, path.join(dir, "link"), kind);
     const allow = (p) => !p.startsWith(path.join(dir, "net"));
     const got = await checkCandidates([path.join(dir, "link", "net", "f.txt")], { base: null, home: dir, allow, platform: process.platform });
     assert.deepEqual(got, []);
@@ -306,7 +308,7 @@ test("a folder that only shares a name prefix is outside", async () => {
     assert.equal(r.outside, true);
   });
 });
-test("symlink pointing outside needs confirmation", async () => {
+test("symlink pointing outside needs confirmation", { skip: fileLinkSkip }, async () => {
   await withDir(async (dir) => {
     await mkdir(path.join(dir, "view"));
     await writeFile(path.join(dir, "o.txt"), "secret");
@@ -315,11 +317,11 @@ test("symlink pointing outside needs confirmation", async () => {
     assert.deepEqual(await resolvePreview(args, { isNetwork: notNetwork }), { outside: true, path: path.join(dir, "o.txt") });
   });
 });
-test("a symlinked viewing folder is compared by real paths", async () => {
+for (const kind of dirLinkKinds()) test(`a linked viewing folder is compared by real paths (${kind})`, async () => {
   await withDir(async (dir) => {
     await mkdir(path.join(dir, "real"));
     await writeFile(path.join(dir, "real", "a.txt"), "hi");
-    await symlink(path.join(dir, "real"), path.join(dir, "alias"));
+    await linkDir(path.join(dir, "real"), path.join(dir, "alias"), kind);
     const r = await resolvePreview({ baseCwd: dir, target: "real/a.txt", viewingCwd: path.join(dir, "alias") }, { isNetwork: notNetwork });
     assert.equal(r.text, "hi");
   });
