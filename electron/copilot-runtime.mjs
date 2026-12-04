@@ -367,7 +367,8 @@ export function createCopilotRuntime({
    * once when the process ends for any reason, also when the app stops it; not after release(). It returns its own
    * remover. lost(): the holder found the client unusable (its calls fail with a lost connection while the process
    * lives); a ping confirms it (a client that answers is left alone), then the process is stopped, every lease hears
-   * the end, and the next acquire starts a new one.
+   * the end, and the next acquire starts a new one. It resolves true when the process is stopped (or had ended),
+   * false when the client answered and nothing was stopped (no end comes).
    * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
    * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
    * acquire and is not held as a failed start: after `copilot login` the next try works. When the question itself
@@ -424,13 +425,18 @@ export function createCopilotRuntime({
         },
         lost() {
           // not from a lease that was given back: its session is closed, and others may still work
-          if (lease.released || entry.end) return Promise.resolve();
+          // resolves whether the process is stopped (or ended): false when the client still answers, and no end comes
+          if (lease.released || entry.end) return Promise.resolve(Boolean(entry.end));
           // confirmed first (design 4.6: lost "after the lease confirms the client is unusable"): a client that still
           // answers a ping is not stopped, so one session's failed call cannot end every session of the command.
           // One check at a time per entry: a second caller joins it
           entry.confirming ??= answers(entry)
-            .then((ok) => (ok || entry.end ? undefined : stop(entry)))
-            .catch(() => {})
+            .then((ok) => {
+              if (entry.end) return true;
+              if (ok) return false;
+              return stop(entry).then(() => true);
+            })
+            .catch(() => true)
             .finally(() => (entry.confirming = null));
           return entry.confirming;
         },

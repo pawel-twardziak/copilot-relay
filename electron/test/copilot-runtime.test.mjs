@@ -763,12 +763,26 @@ test("lost() of a client that still answers a ping stops nothing: one session's 
   const b = await h.rt.acquire("copilot");
   let end = null;
   b.onExit((e) => { end = e; });
-  await a.lost();
+  assert.equal(await a.lost(), false, "nothing was stopped");
   assert.equal(h.pings, 1, "the ping confirms");
   assert.equal(end, null);
   assert.equal(h.clients[0].stopped, 0);
   assert.equal(h.kills.length, 0);
   assert.equal(h.rt.size(), 1);
+});
+
+test("two lost() calls at once share one ping; a dead client's lost() resolves true", async () => {
+  let answer;
+  const h = harness({ ping: () => new Promise((_, no) => { answer = no; }) });
+  const a = await leased(h);
+  const b = await h.rt.acquire("copilot");
+  const first = a.lost();
+  const second = b.lost();
+  await tick();
+  assert.equal(h.pings, 1, "one check for both");
+  answer(new Error("Connection is disposed."));
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(h.clients[0].stopped, 1);
 });
 
 test("lost() of a client whose ping does not answer in time stops the process", async () => {
