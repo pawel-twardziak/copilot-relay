@@ -39,8 +39,7 @@ export function routePlanExit({ keeping = false } = {}) {
  * { action: "show" }.
  *
  * The card says itself whether it is the relay's (`relay: true`, checked by the backend by server, tool and config
- * source): a tool's title approves nothing, since a repository's own server named "relay" gets the same title. (The
- * title rule of the ACP backend's cards, which had no `relay` field, went with that backend in task 3.33.)
+ * source): a tool's title approves nothing, since a repository's own server named "relay" gets the same title.
  */
 export function routePermission({ keeping = false, relayOn = false, card }) {
   if (keeping) return { action: "refuse" };

@@ -12,7 +12,7 @@ const REFUSED_LONG = `The command is longer than ${CHILD_COMMAND_MAX} characters
 const REFUSED_EMPTY = "The command is empty.";
 
 // the app sets these itself: the flags of the headless runtime a session runs in (RUNTIME_ARGS of copilot-command.mjs),
-// the ACP ones (the broker's sessions, and an ACP server is no runtime), and the context tier (the `context` parameter)
+// the ACP server's, as the app ran Copilot before the SDK (with them Copilot is no runtime), and the context tier (the `context` parameter)
 const APP_FLAGS = new Set(["--headless", "--no-auto-update", "--port", "--acp", "--stdio", "--context"]);
 const isAppFlag = (word) => APP_FLAGS.has(word.split("=")[0]);
 

@@ -262,7 +262,7 @@ function ago(iso) {
 // ---------------------------------------------------------------------------
 // state
 
-let sessions = []; // from session/list: { sessionId, cwd, title, updatedAt } plus lastActivityAt (main)
+let sessions = []; // from Copilot's session list: { sessionId, cwd, title, updatedAt } plus lastActivityAt (main)
 let links = []; // the broker's sub-session links (api.getLinks / api.onLinks), keys "cli:<sessionId>"
 let tree = SessionTree.index(links); // parent/child index over `links` (bare session ids)
 let heldByKey = {}; // the broker's count of held messages per key "cli:<sessionId>" (for sessions not open here)
@@ -421,7 +421,7 @@ class SessionView {
       h("div", { class: "mcp-pop-head" }, h("span", { class: "title" }, "MCP servers"), this.mcpReloadBtn),
       this.mcpRows,
     );
-    // hidden with no server (always over ACP): no empty slot in the header
+    // hidden with no server: no empty slot in the header
     this.mcpBox = h("div", { class: "mcp", hidden: true }, this.mcpChip, this.mcpPop);
     this.mcpPop.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
@@ -498,7 +498,7 @@ class SessionView {
       "Close all sub-sessions",
     );
     this.relationsEl = h("div", { class: "relations", hidden: true });
-    this.agentOption = undefined; // latest ACP "agent" config option
+    this.agentOption = undefined; // latest "agent" config option
     this.agentPicker = h("select", { class: "agent-picker", hidden: true });
     this.agentPicker.addEventListener("change", () => this.chooseAgent(this.agentPicker.value));
     this.commands = []; // Copilot's availableCommands
@@ -2347,7 +2347,7 @@ class SessionView {
     const text = u.content?.type === "text" ? u.content.text : "";
     switch (u.sessionUpdate) {
       case "user_message_chunk":
-        // our own prompt is already shown; only replayed history (session/load) is rendered
+        // our own prompt is already shown; only replayed history (an opened session's) is rendered
         if (!this.prompting) this.stream("user", text, u.messageId);
         break;
       case "agent_message_chunk": {
@@ -3084,9 +3084,9 @@ class SessionView {
   }
 
   /** A new context window: live when the session's Copilot can switch it (main answers { configOptions }); otherwise
-   *  it needs a new Copilot process: main closes the session, the reopen replays it. `live`: the select's
-   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on the SDK path; over
-   *  ACP while Copilot's own context option is there), so the line after it speaks of no restart. */
+   *  main closes the session and opens it again, and the reopen replays it. `live`: the select's
+   *  _meta.liveSwitch, which main sets from the handle's capabilities.liveContextTier (always on an open SDK
+   *  session), so the line after it speaks of no restart. */
   async switchContext(sel, previous, live = false) {
     if (this.busy || this.dead || this.deleting) {
       sel.value = previous;
@@ -3376,7 +3376,7 @@ class SessionView {
 
   // --- the header's MCP servers (mcp-status.js)
 
-  /** The servers of the last mcp_servers_update: the chip shows them, hidden when there is none (always over ACP). */
+  /** The servers of the last mcp_servers_update: the chip shows them, hidden when there is none. */
   setMcp(servers) {
     this.mcpServers = Array.isArray(servers) ? servers : [];
     const sum = McpStatus.summary(this.mcpServers);
@@ -5041,7 +5041,7 @@ async function openSettings() {
   $("#set-queue").checked = s.queueMidTurn;
   steerAvailable = s.steerAvailable === true;
   $("#set-steer").checked = s.steerMidTurn === true;
-  $("#set-steer").disabled = !steerAvailable; // the ACP path has no such queue: the stored value is kept as it is
+  $("#set-steer").disabled = !steerAvailable; // a backend without Copilot's own queue: the stored value is kept as it is
   $("#set-fallback").checked = s.approveFallback !== false;
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
   $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
@@ -5222,7 +5222,7 @@ api.onNotice((n) => {
   if (!closedIds.has(n.sessionId)) forView(n.sessionId, (v) => v.system(n.text));
 });
 
-// relay events can arrive before the view exists (right after session/new) – keep them until it does
+// relay events can arrive before the view exists (right after a create) – keep them until it does
 const early = new Map();
 const forView = (sessionId, fn) => {
   const v = views.get(sessionId);

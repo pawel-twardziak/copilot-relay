@@ -15,8 +15,8 @@
  * @typedef {{ "github.com/copilot"?: { agentId?: string } }} UpdateMeta  the sub-agent that owns an update
  *
  * @typedef {{ sessionUpdate: "user_message_chunk", content: TextContent, messageId?: string }} UserMessageChunk
- *   never owned; with a messageId (the SDK backend) each message is a block of its own in the window, without one
- *   (ACP) chunks continue the current user block
+ *   never owned; with a messageId (the SDK backend sends one) each message is a block of its own in the window,
+ *   without one chunks continue the current user block
  * @typedef {{ sessionUpdate: "agent_message_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentMessageChunk
  * @typedef {{ sessionUpdate: "agent_thought_chunk", content: TextContent, messageId?: string, _meta?: UpdateMeta }} AgentThoughtChunk
  * @typedef {{ sessionUpdate: "tool_call", toolCallId: string, title: string, kind?: ToolKind, status?: ToolStatus,
@@ -34,7 +34,7 @@
  * @typedef {{ sessionUpdate: "usage_update", used: number, size: number }} UsageUpdate
  * @typedef {{ sessionUpdate: "mcp_servers_update", servers: { name: string, status: string, error?: string,
  *   toolCount?: number, source?: string, displayName?: string, reconnect?: true, own?: true }[] }} McpServersUpdate
- *   the session's MCP servers as a whole (SDK backend only; ACP sends none): `status` is the runtime's
+ *   the session's MCP servers as a whole: `status` is the runtime's
  *   (connected, failed, needs-auth, pending, disabled, stopped, not_configured), `own` marks the relay's server
  *
  * @typedef {UserMessageChunk | AgentMessageChunk | AgentThoughtChunk | ToolCall | ToolCallUpdate | Plan

@@ -1,4 +1,4 @@
-// Electron main process: owns the `copilot --acp` processes and bridges them to the window over IPC.
+// Electron main process: owns the Copilot sessions (through the backend, backend/index.mjs) and bridges them to the window over IPC.
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, Notification, safeStorage, shell } from "electron";
 import { allowsAutomaticCheck, checkCandidates, createFileWatcher, createLocationTable, expandHome, isNetworkLocation, isRemote, localRealpath, passesAutomaticCheck, resolvePreview, resolveTarget } from "./file-access.mjs";
 import { isInside, lexicalPath } from "./paths.mjs";
@@ -130,7 +130,7 @@ const viewConfig = (sessionId, configOptions) => {
   const handle = open.get(sessionId)?.handle;
   return withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, handle?.liveTier, handle?.capabilities?.liveContextTier === true);
 };
-// The system prompt per session: the Settings parts plus the session's own part, given to each Copilot process in an
+// The system prompt per session: the Settings parts plus the session's own part, given to each session in an
 // instructions folder of its own under promptRoot/run (see session-prompts.mjs)
 const prompts = createPromptStore(path.join(app.getPath("userData"), "session-prompts.json"));
 // The session's own Copilot command, kept the same way (see copilot-command.mjs)
@@ -159,9 +159,9 @@ function friendly(err) {
 // ---------- copilot-relay ----------
 //
 // The app does what the extension does in a terminal (and keeps the extension out of the Copilot it starts, which may
-// load it even with --acp: COPILOT_RELAY_MANAGED, see copilotEnv): it registers each open session with the relay
+// load it: COPILOT_RELAY_MANAGED, see copilotEnv): it registers each open session with the relay
 // broker under the same key (cli:<sessionId>, so the session keeps its relay name) and gives Copilot the relay tools as an MCP server. The MCP URL needs the identity
-// before session/new returns the session ID, so it carries a random alias that the broker maps to the key.
+// before the create returns the session ID, so it carries a random alias that the broker maps to the key.
 
 function relayConfig() {
   const home = process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot");
@@ -357,7 +357,7 @@ function childLinkOf(sessionId) {
 /** The default part a session starts with: the Settings text, else the built-in one when the relay is on. */
 const defaultPartOf = (s) => effectiveDefaultPart(s.promptDefault, { relay: relayConfig().enabled });
 
-/** The prompt a Copilot process of the session starts with: own defaults to the stored part, isChild to its link. */
+/** The prompt the session is opened with: own defaults to the stored part, isChild to its link. */
 function promptFor(sessionId, { own = prompts.get(sessionId), isChild = childLinkOf(sessionId) !== null } = {}) {
   const s = loadSettings();
   return composePrompt({ defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), own, isChild });
@@ -662,7 +662,7 @@ handle("sessions:list", async () => (await listSessions()).sessions);
 // the sidebar's refresh: only a complete list may prune the sub-session tree
 handle("sessions:listChecked", listSessions);
 
-/** Start a Copilot process with a new session and attach it. `link` ({ name, parentKey }) is for delegated sessions;
+/** Create a new session on its command's Copilot runtime and attach it. `link` ({ name, parentKey }) is for delegated sessions;
  *  `tier` is the context tier to start with (null: the Settings default); `own` the session's own prompt part;
  *  `command` its own Copilot command ("" = Settings), `commandSource` where it comes from ("card" for a child: its approval card). */
 async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session") {
@@ -686,7 +686,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     prompts.set(handle.sessionId, own); // throws when it can't be saved: the next start would lose it
     commands.set(handle.sessionId, command);
     const entry = attach(handle.sessionId, handle, cwd, relay, link);
-    // the agent may send updates (available_commands_update…) before it answers session/new: start() plays them
+    // the agent may send updates (available_commands_update…) before the create answers: start() plays them
     await handle.start();
     usage.refresh(handle.sessionId);
     return { sessionId: handle.sessionId, cwd, configOptions: entry.configOptions, entry };
@@ -907,8 +907,8 @@ async function isOwnPasteDir(dir) {
   return Boolean(parent?.isDirectory() && (parent.uid === process.getuid() || (parent.mode & 0o1000 && parent.uid === 0)));
 }
 
-// `@path` / `@"path with spaces"` mentions. The terminal UI expands them itself; over ACP the agent only sees
-// the text, so images are attached here as ACP image blocks. Other files stay as text: the agent reads them with its tools.
+// `@path` / `@"path with spaces"` mentions. The terminal UI expands them itself; a prompt sent from here is only
+// text, so images are attached here as image blocks (attachments of the send: sdk-options.mjs sendOptions). Other files stay as text: the agent reads them with its tools.
 const MENTION_RE = /(?:^|\s)@(?:"([^"]+)"|(\S+))/g;
 
 // Open flags: non-blocking, so a FIFO swapped in for the image can't hang the prompt.
@@ -959,7 +959,7 @@ function sniffImage(buf) {
   return null;
 }
 
-/** Build the ACP prompt. Returns the blocks plus notes about mentioned images that could not be attached. */
+/** Build the prompt's blocks (the text, then the images). Returns the blocks plus notes about mentioned images that could not be attached. */
 async function promptBlocks(text, cwd, { attachImages, imagesSupported }) {
   const blocks = [{ type: "text", text }];
   const notes = [];
@@ -976,7 +976,7 @@ async function promptBlocks(text, cwd, { attachImages, imagesSupported }) {
     files.add(path.resolve(cwd, expandHome(raw)));
   }
   if (files.size && !imagesSupported) {
-    notes.push("This Copilot CLI does not accept images over ACP; image mentions were sent as text only.");
+    notes.push("The model of this session does not take images; image mentions were sent as text only.");
     return { blocks, notes };
   }
   // one file after another, so the total limit is enforced against what was actually read
@@ -1767,7 +1767,7 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`), and so would
+    // a running turn would delay the close (also one the app did not start: an SDK handle's `busy`), and so would
     // a request, question or plan exit still waiting after its turn (a subagent's card is kept then)
     if (turnRunning(e) || waitsForUser(e?.handle)) {
       const cancelling = cancelTurn(sessionId, e);

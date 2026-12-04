@@ -1,4 +1,4 @@
-// Where each ACP session/update goes: the log (main text), the main agent's work group or a subagent's group (no DOM).
+// Where each session update goes (session-updates.mjs): the log (main text), the main agent's work group or a subagent's group (no DOM).
 // Loaded as a classic <script> (sets globalThis.Activity) and via require() in tests.
 "use strict";
 

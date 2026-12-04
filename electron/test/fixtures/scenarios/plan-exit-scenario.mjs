@@ -1,5 +1,5 @@
-// A scenario for a UI check of the plan-mode exit requests (design 5.2, task 4.5), on the SDK double only (the ACP
-// agent has no { planExit } step): every prompt asks to leave plan mode with the run's actions (autopilot,
+// A scenario for a UI check of the plan-mode exit requests (design 5.2, task 4.5), on the SDK double (its
+// { planExit } step): every prompt asks to leave plan mode with the run's actions (autopilot,
 // interactive, exit_only; interactive recommended) and a short plan in Markdown, and waits for the decision before it
 // answers. Set the Mode select to Plan first: the step does not check the mode, but an approval changes it (from plan
 // to the mode the action names), which is what the check looks at. A Stop while the card is open cancels it. Not used

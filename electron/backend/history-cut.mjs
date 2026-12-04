@@ -15,7 +15,7 @@
 import { isKeepAlive } from "../cache-keeper.mjs";
 
 export const NOT_FOUND = "Could not find this message in the session history";
-// the errors the ACP path gave for a list it could not cut
+// the errors for a list that cannot be cut (history.mjs's words for them until task 3.33)
 const FORMAT_ERROR = "Unrecognized session history format";
 const START_ERROR = "Refusing to remove the start of the session";
 const WHERE = ["beforeUser", "beforeReply", "afterReply"];
@@ -34,8 +34,8 @@ const isInjected = (e) => Boolean(e?.data?.source) || Boolean(e?.data?.isAutopil
 /** A message the user wrote (as history.mjs's isUser): root, not the keeper's ping, not injected. */
 export const isUserMessage = (e) => isRootMessage(e) && !isInjected(e) && !isKeepAlive(content(e));
 
-/** Ends the reply to a user message: the next root message that is not injected, a keep-alive ping too (as on the
- *  ACP path: a cut "after the reply" removes the pings that follow it). An injected message belongs to the
+/** Ends the reply to a user message: the next root message that is not injected, a keep-alive ping too (a cut
+ *  "after the reply" removes the pings that follow it). An injected message belongs to the
  *  turn it continues, and a sub-agent's prompt to the task that sent it. */
 const endsReply = (e) => isRootMessage(e) && !isInjected(e);
 
@@ -103,7 +103,7 @@ const withoutFolderLine = (s) => s.replace(/^(\[from [^\]\n]*\]\n)\[folder "(?:[
  */
 export function cutAt(events, target) {
   const list = Array.isArray(events) ? events : [];
-  // the ACP path's guards: a history without session.start (history.mjs's readEvents), a cut at the session's start
+  // the guards of history.mjs's cut until task 3.33: a history without session.start (as readEvents refuses it), a cut at the session's start
   if (list.length && list[0]?.type !== "session.start") throw new Error(`${FORMAT_ERROR} (no session.start)`);
   const { idx, u } = locate(list, target);
   if (idx <= 0) throw new Error(START_ERROR);

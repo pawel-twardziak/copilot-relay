@@ -987,7 +987,7 @@ describe("fix round: replay, state, signals", () => {
     assert.deepEqual(userBubbles(updates), ["A", "B", "C"]);
   });
 
-  test("M1: ACP's user chunks (no message id) join as before until something else is appended; an id after them starts a block", () => {
+  test("M1: user chunks without a message id join until something else is appended; an id after them starts a block", () => {
     const user = (t, messageId) => ({ sessionUpdate: USER, content: { type: "text", text: t }, ...(messageId ? { messageId } : {}) });
     assert.deepEqual(userBubbles([user("A"), user("B")]), ["AB"]);
     assert.deepEqual(userBubbles([user("A"), user("B"), user("C", "u3"), user("D", "u3"), user("E")]), ["AB", "CD", "E"]);

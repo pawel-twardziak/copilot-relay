@@ -9,7 +9,7 @@ const McpStatus = createRequire(import.meta.url)("../renderer/mcp-status.js");
 const relay = { name: "relay", status: "connected", toolCount: 9, source: "user", own: true };
 const github = { name: "github-mcp-server", status: "connected", toolCount: 6, source: "builtin", displayName: "GitHub MCP Server" };
 
-test("no server, nothing shown: an empty or broken list gives no chip (ACP sends no list at all)", () => {
+test("no server, nothing shown: an empty or broken list gives no chip", () => {
   for (const v of [undefined, null, [], "x", [null, {}, { name: "a" }, { status: "connected" }]]) assert.equal(McpStatus.summary(v), null);
   assert.deepEqual(McpStatus.rows(undefined), []);
 });

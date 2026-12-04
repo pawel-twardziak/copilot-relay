@@ -76,7 +76,7 @@ async function setup(t, { scenario: sc = scenario(), impl = {}, ...deps } = {}) 
 
 // ---- config options (3.12, 3.13) --------------------------------------------------------------------------------
 
-test("start: Copilot's options in ACP's order and shape, read from the RPCs; the answer carries them, no update does", async (t) => {
+test("start: Copilot's options in the window's order and shape, read from the RPCs; the answer carries them, no update does", async (t) => {
   const s = await setup(t);
   const handle = await s.backend.createSession(s.params());
   const rec = record(handle);

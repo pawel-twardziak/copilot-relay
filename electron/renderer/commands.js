@@ -73,9 +73,9 @@ function agentPickerModel(option) {
 }
 
 /** The line for a select change Copilot answered without applying it (its option in `updated` still holds another
- *  value), or null when it was applied or there is nothing to compare with. ACP's session/set_config_option answers a
- *  model switch that would need compaction (the context is larger than the target model's window) with the old model
- *  and no error: the CLI's "compact / long context / cancel" question does not reach an ACP client. During a turn
+ *  value), or null when it was applied or there is nothing to compare with. The backend answers a model switch
+ *  that would need compaction (the context is larger than the target model's window) with the old model: Copilot
+ *  asks for a confirmation there, which the window does not show (sdk-config.mjs). During a turn
  *  Copilot may only defer the switch to the turn's end, hence the softer wording when `busy`. Only the model: another
  *  option Copilot may answer first and apply a moment later (a config_option_update), which would read as a refusal. */
 function configNotApplied({ option, requested, updated, busy = false }) {
