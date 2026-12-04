@@ -1227,14 +1227,17 @@ async function createChild(req, own = "", command = undefined, fields) {
   let announced = false; // the renderer knows this child and has to be told when it goes away
   const discard = async () => {
     if (!child) return;
+    const { handle } = child.entry;
     // closed until its process is gone (ACP: it could write the folder again); a process that lingers keeps it
     const closed = await closeEntry(child.sessionId, { wait: true }).then(
       () => true,
       () => false,
     );
-    // it never got its task, so it had no turn: deleted, folder included (owner's decision of 2026-12-04, design 4.6).
-    // Named at its create, Copilot would keep it as an empty session it lists
-    if (closed) await deleteDiscarded(child.sessionId);
+    // a child without a turn (it never got its task) is deleted, folder included (owner's decision of 2026-12-04,
+    // design 4.6): named at its create, Copilot would keep it as an empty session it lists. One the user typed into
+    // meanwhile keeps that work. Only the SDK handle says (hadTurn, read after the close: a send it cut off counts);
+    // an ACP child, whose handle has no such field, is kept as before
+    if (closed && handle.hadTurn === false) await deleteDiscarded(child.sessionId);
     if (announced) send("delegation:closed", { sessionId: child.sessionId });
     // its link was made on registration: a child that never came to be must not stay in the tree (best effort)
     await brokerPost("/api/links/forget", { keys: [`cli:${child.sessionId}`] }).then(refreshLinks, (e) => console.warn(`[links] forget: ${e.message}`));

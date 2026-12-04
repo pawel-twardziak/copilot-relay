@@ -690,6 +690,43 @@ test("a first send() given up on or failed makes the session maybe stored: its c
   assert.deepEqual(opens(s), ["resumeSession s1", "resumeSession s2", "resumeSession s3"]);
 });
 
+test("hadTurn (main's discard of a delegated child reads it): false after a create, a named one too; true from a root user.message, a send() answered, under way, given up on or failed; a resume counts", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const plain = await created(t, s);
+  const named = await created(t, s, { name: "Child" });
+  assert.equal(plain.handle.hadTurn, false);
+  assert.equal(named.handle.hadTurn, false, "a name at the create makes Copilot store the session, but is no turn");
+  plain.session.emit({ ...userMessage("sub"), agentId: "sub-1" });
+  assert.equal(plain.handle.hadTurn, false, "a sub-agent's user.message is no turn of the session");
+  named.session.emit(userMessage("other"));
+  assert.equal(named.handle.hadTurn, true, "a root user.message (here of a turn the app did not start)");
+
+  const answered = await created(t, s);
+  const p1 = answered.handle.prompt([{ type: "text", text: "one" }]);
+  await until(() => s.rt.log.includes("send one"));
+  await tick();
+  assert.equal(answered.handle.hadTurn, true, "a send() the runtime answered");
+  const under = await created(t, s);
+  under.session.impl.send = () => new Promise(() => {});
+  const p2 = under.handle.prompt([{ type: "text", text: "two" }]);
+  await until(() => s.rt.log.includes("send two"));
+  assert.equal(under.handle.hadTurn, true, "a send() under way");
+  await under.handle.cancel(); // gives up on it after cancelWaitMs
+  assert.equal(await p2, "cancelled");
+  assert.equal(under.handle.hadTurn, true, "a send() given up on: maybe stored");
+  const failed = await created(t, s);
+  failed.session.impl.send = () => Promise.reject(new Error("Request session.send failed with message: busy"));
+  await assert.rejects(failed.handle.prompt([{ type: "text", text: "three" }]), /busy/);
+  assert.equal(failed.handle.hadTurn, true, "a send() that failed: maybe stored");
+  const resumed = await s.backend.openSession(s.params({ sessionId: "stored-elsewhere" }));
+  assert.equal(resumed.hadTurn, true, "a resumed session counts: its history is not looked at");
+
+  for (const x of [plain, named, answered, under, failed]) await x.handle.close();
+  await resumed.close();
+  await assert.rejects(p1, /closed/);
+  assert.deepEqual([plain, named, answered, under, failed].map((x) => x.handle.hadTurn), [false, true, true, true, true], "read after the close as before it");
+});
+
 test("stopAll: a session before its first turn is closed and deleted before the runtimes stop; a stored one is dropped; the wait is bounded", async (t) => {
   const s = setup(t, { closeWaitMs: 2000 });
   const turnless = await created(t, s);

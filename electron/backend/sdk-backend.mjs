@@ -185,6 +185,7 @@ class SdkSession extends EventEmitter {
   #waits = new Set(); // the rejects of the calls that wait outside the send chain (#untilEnd): the end rejects them
   #stored; // Copilot stores this session (see the class comment); false: turnless
   #maybeStored = false; // a send() went out and was not answered: Copilot may store the session (class comment)
+  #turned; // a root user.message or an answered send() was seen, or the session was resumed (hadTurn)
   // what a recreate sets again (design 4.6): the name rename() set, and the selects setConfigOption() set, by option id
   // in the order of their last change (a model before its effort, an agent after a model the user chose before it)
   #carry = { name: null, sets: new Map() };
@@ -200,6 +201,7 @@ class SdkSession extends EventEmitter {
     this.#relayOn = relayOn;
     this.#replay = replay;
     this.#stored = Boolean(replay || stored);
+    this.#turned = Boolean(replay);
     this.#recreated = Boolean(carry);
     if (carry) this.#carry = { name: carry.name ?? null, sets: new Map(carry.sets ?? []) };
     this.cwd = cwd;
@@ -226,7 +228,7 @@ class SdkSession extends EventEmitter {
     if (this.#gone) return;
     // Copilot stores a session from its first turn on (design 4.6): the turn's root user.message, also of a turn the
     // app did not start
-    if (event?.type === "user.message" && !event.agentId) this.#stored = true;
+    if (event?.type === "user.message" && !event.agentId) this.#stored = this.#turned = true;
     if (this.#holding) this.#held.push({ event });
     else this.#live(event);
   }
@@ -263,6 +265,14 @@ class SdkSession extends EventEmitter {
 
   get exited() {
     return this.#gone;
+  }
+
+  /** Whether the session had a turn, as far as this handle knows (design 4.6): the facts of the stored rule without
+   *  the name at the create. A root user.message, a send() the runtime answered, one under way, one not answered
+   *  (maybe stored); a resumed session counts (its history is not looked at for this). Main deletes a delegated child
+   *  it discards only when this is false. */
+  get hadTurn() {
+    return this.#turned || this.#maybeStored || Boolean(this.#underWay);
   }
 
   /** A listener that throws (main's) must not cut the event short: the SDK's onEvent would swallow the throw, and the
@@ -553,7 +563,7 @@ class SdkSession extends EventEmitter {
       }
       // the runtime took the message: its user.message (and the stored session) follow; a close before that event
       // must not delete a session that is being stored (design 4.6)
-      this.#stored = true;
+      this.#stored = this.#turned = true;
       this.#turns.sent(token, answer);
     } catch (e) {
       // a send() that failed may have reached the runtime before its answer was lost (a dropped connection): maybe
