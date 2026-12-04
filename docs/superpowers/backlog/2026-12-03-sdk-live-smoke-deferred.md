@@ -100,6 +100,25 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
    - The test asserts the measured behaviour: not listed, the folder kept after the close, the open refused, and the
      refused open leaves nothing behind. Each assertion message points here. When a later CLI stores a session at
      create, the test fails there. Then the open with the replay can be checked live (D2).
+   - **Status 2026-12-04: proposals 2 and 3 decided by the owner and done** (branch `feat/sdk-turnless`, design
+     section 4.6; what is still open is in `2026-12-04-sdk-turnless-deferred.md`):
+     - Proposal 3: the close of a session that has had no turn deletes it, folder included (after the disconnect,
+       on the handle's lease, bounded, logged on failure, never thrown). A quit does the same within the close's
+       bound.
+     - Proposal 2, decided as: an open of such a session in the same run creates it again with the same id
+       (`createSession({ sessionId, ... })`) on the runtime of the command it is opened with, with the open's
+       options, and sets again the selects and the name it had. The window keeps its id and its view. So the
+       Context select and a command change of a session without a turn reopen it as before, without the failure.
+       Measured first (free calls, CLI 1.0.119): a create with the id of a session just deleted works and keeps the
+       id; so does one over a kept folder and one with the id of a session open on the same client; a create with
+       the id of a stored session replaces its history, so only ids the backend closed itself are created again.
+     - Proposal 4 (D3): done, see D3.
+     - Proposal 1 stays with task 4.2.
+     - The live test now checks: the close deletes the session and its folder; the open creates it again with the
+       same id, replays nothing, sets the mode and the name again, the session is still not listed, and its close
+       deletes it again. The pins of this finding (not listed while open and after the disconnect, the folder kept,
+       the resume refused with "Failed to load session events: Session not found") run on a session the test makes
+       on the runtime itself, through `rpc.sessions.list` and `resumeSession` directly (D5).
 
 2. **The three session approvals of section 5 are still not run.**
    - Section 8 of the design gives them to this test: "the live smoke test (3.32) covers … the three session
@@ -124,10 +143,14 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
    session events: Session not found: <id>" is no sentence for the user. It goes away with A1's proposal. If a
    reopen of such a session can still happen, the backend's `openSession` could word it ("This session was closed
    before its first prompt; Copilot did not keep it.").
+   - Status 2026-12-04: a reopen in the same run no longer gets there (A1, proposal 2). It still can for a session
+     without a turn of an earlier run whose delete did not land; carried to `2026-12-04-sdk-turnless-deferred.md`.
 
 2. **Not seen in a window:** whether the sidebar shows a new session's row before its first turn, and what the row
    does after a refresh that no longer lists it (A1). The UI checks cannot run on this machine, and the double lists
    such a session (D3).
+   - Status 2026-12-04: the double no longer lists it (D3 done); the window itself is still not seen (carried to
+     `2026-12-04-sdk-turnless-deferred.md`).
 
 ## C. Small behaviour
 
@@ -168,6 +191,13 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
    `"sessions.list"` (~1113) and `"session.resume"` (~1083), works from its record, written at create. The real
    runtime has neither. Proposal: the double lists a session only once it has stored a `user.message`, and refuses
    its resume with the measured text, so the backend tests and the UI checks see A1.
+   - **Done 2026-12-04** (branch `feat/sdk-turnless`): the double stores a session from its first root
+     `user.message` on (writing `events.jsonl` then, with the events so far), or at its disconnect when it was named
+     at the create. Before that it does not list it, refuses its resume ("Failed to load session events: Session not
+     found: <id>") and its `readPersistedEvents` and `fork` ("Persisted event journal is unavailable for session
+     <id>"), and keeps its folder until a delete. A create takes a given `sessionId` and refuses no id that exists,
+     as measured. Tests that relied on the old behaviour were changed to give their session a turn first (listed in
+     `2026-12-04-sdk-turnless-deferred.md`, D).
 
 4. **Side effects of a live run in Copilot's home folder.** The CLI rewrites its own `config.json` at every start
    (the file says "managed automatically"; `trustedFolders` did not get the temporary folder), and touches
@@ -193,5 +223,5 @@ What did not hold, or is not in the design: A1. What the test cannot check: A2 a
      count a child only if its `CreationDate` is later than its parent's.
    - "Not listed" goes through `sessionEntries`, which drops entries without `context.cwd`: a later CLI that lists
      a session without a turn but without a `cwd` would still pass. Calling `rpc.sessions.list` directly would pin
-     A1 at the level described (review).
+     A1 at the level described (review). Done 2026-12-04: the pins of A1 call `rpc.sessions.list` directly.
    - Ctrl+C on the test process skips `t.after`.
