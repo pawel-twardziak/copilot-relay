@@ -63,7 +63,9 @@
 // disconnect adds session.shutdown. Fork copies the folder, truncate rewrites the file, delete removes the folder.
 // What the runtime knows besides the events is in scripted-runtime.json in the same folder (written atomically, only
 // when it changed): the prompt count, the config options, the options of every create, resume and options.update in
-// `starts` (as the fake SDK sends them: handlers as flags). Without $COPILOT_HOME the sessions live in this process.
+// `starts` (as the fake SDK sends them: handlers as flags), and every permission answer in `answers` ({ requestId,
+// result as sent, settled }; a reject's feedback is in its result). Without $COPILOT_HOME the sessions live in this
+// process.
 //
 // A session before its first turn is not stored, as on the real runtime ([run] CLI 1.0.119, design 4.6): its folder
 // (scripted-runtime.json) is written at the create and stays after the disconnect until a delete, but it has no
@@ -959,6 +961,10 @@ const sessionCalls = {
   },
   "permissions.handlePendingPermissionRequest"(s, p) {
     const open = s.perms.get(p.requestId);
+    // every answer as it reached the runtime, a late one too (`settled`: it decided an open request), for tests and
+    // the UI checks: the feedback of a reject is in its `result`
+    (s.record.answers ??= []).push({ requestId: p.requestId ?? null, result: p.result ?? null, settled: Boolean(open) });
+    save(s);
     if (!open) return { success: false }; // already settled (design section 5, [run])
     s.perms.delete(p.requestId);
     emit(s, { type: "permission.completed", data: { requestId: p.requestId, toolCallId: open.toolCallId, result: completedResult(p.result) }, ...(open.agentId ? { agentId: open.agentId } : {}) });

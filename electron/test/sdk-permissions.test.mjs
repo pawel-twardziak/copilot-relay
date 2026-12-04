@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ALLOW_ONCE, ALLOW_SESSION, REJECT_ONCE, decide, isRelayRequest, resultFor } from "../backend/sdk-permissions.mjs";
+import { ALLOW_ONCE, ALLOW_SESSION, FEEDBACK_MAX, REJECT_ONCE, decide, isRelayRequest, resultFor } from "../backend/sdk-permissions.mjs";
 import { createTranslator } from "../backend/sdk-events.mjs";
 import { editPaths } from "../repo-track.mjs";
 
@@ -70,6 +70,40 @@ describe("the card's options and their decisions", () => {
     assert.equal(resultFor(shell, "cancelled"), null);
     assert.equal(resultFor(null, "allow_session"), null);
     assert.equal(resultFor({}, 42), null);
+  });
+
+  test("reject with feedback (task 4.6): the reject carries the text, trimmed; a blank or missing text is a plain reject", () => {
+    const decided = decide(only("permission-shell", "shell")[0].event, {});
+    assert.deepEqual(resultFor(decided, REJECT_ONCE, "Use the test folder, not the root."), { kind: "reject", feedback: "Use the test folder, not the root." });
+    assert.deepEqual(resultFor(decided, REJECT_ONCE, "  \n not now \t"), { kind: "reject", feedback: "not now" });
+    for (const blank of ["", "   ", "\n\t", undefined, null, 42, {}, ["x"]]) {
+      const result = resultFor(decided, REJECT_ONCE, blank);
+      assert.deepEqual(result, { kind: "reject" }, JSON.stringify(blank));
+      assert.equal(Object.hasOwn(result, "feedback"), false, "no feedback key at all");
+    }
+  });
+
+  test("the feedback is cut at FEEDBACK_MAX code points, never inside a pair (review of 4.6: main passes it as it came)", () => {
+    const decided = decide(only("permission-shell", "shell")[0].event, {});
+    assert.equal(FEEDBACK_MAX, 1000, "as many as the card's field takes");
+    const whole = "a".repeat(FEEDBACK_MAX);
+    assert.deepEqual(resultFor(decided, REJECT_ONCE, whole), { kind: "reject", feedback: whole }, "a text the field allows is kept whole");
+    assert.equal(resultFor(decided, REJECT_ONCE, "b".repeat(FEEDBACK_MAX * 5)).feedback, "b".repeat(FEEDBACK_MAX));
+    const pairs = resultFor(decided, REJECT_ONCE, "\u{1F600}".repeat(FEEDBACK_MAX + 1)).feedback;
+    assert.equal([...pairs].length, FEEDBACK_MAX);
+    assert.equal(pairs, "\u{1F600}".repeat(FEEDBACK_MAX), "no half of a pair at the end");
+    // the cut comes after the trim: leading blanks do not count
+    assert.equal(resultFor(decided, REJECT_ONCE, `   ${"c".repeat(FEEDBACK_MAX)}x`).feedback, "c".repeat(FEEDBACK_MAX));
+  });
+
+  test("only the user's reject carries feedback: approvals and a dismissal send none, an option not offered is still no answer", () => {
+    const decided = decide(only("permission-shell", "shell")[0].event, {});
+    assert.deepEqual(resultFor(decided, ALLOW_ONCE, "why"), { kind: "approve-once" });
+    assert.deepEqual(resultFor(decided, ALLOW_SESSION, "why"), { kind: "approve-for-session", approval: { kind: "commands", commandIdentifiers: ["node"] } });
+    for (const dismissed of [null, undefined, ""]) assert.deepEqual(resultFor(decided, dismissed, "why"), { kind: "reject" }, String(dismissed));
+    const shell = decide(handWritten({ kind: "shell", fullCommandText: "x", intention: "", commands: [], canOfferSessionApproval: false }), {});
+    assert.equal(resultFor(shell, ALLOW_SESSION, "why"), null);
+    assert.equal(resultFor(shell, "reject_with_feedback", "why"), null);
   });
 });
 

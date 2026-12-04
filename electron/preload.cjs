@@ -48,7 +48,8 @@ contextBridge.exposeInMainWorld("api", {
   // a new own part and Copilot command ("" = the Settings command):
   // { refused } | { unchanged: true } | { reopen: true } (closed for the restart; the caller reopens it)
   setPrompt: (sessionId, own, command = "") => call("sessions:setPrompt", sessionId, own, command),
-  answerPermission: (sessionId, reqId, optionId) => call("permission:answer", sessionId, reqId, optionId),
+  // feedback: the text of "Reject with feedback" (sent with the reject option only); absent for every other answer
+  answerPermission: (sessionId, reqId, optionId, feedback) => call("permission:answer", sessionId, reqId, optionId, feedback),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
