@@ -58,7 +58,7 @@ test("describeTool: apply_patch is an edit, a delete when it only deletes, a mov
 test("describeTool: search, shell, task, read_agent, MCP and the rest", () => {
   assert.deepEqual(describeTool({ toolName: "rg", toolTitle: "Searching files", arguments: { pattern: "x" } }), { title: "Searching files", kind: "search", locations: [] });
   assert.equal(describeTool({ toolName: "glob", arguments: {} }).title, "glob");
-  // a shell tool shows its command (the first line), as ACP did
+  // a shell tool shows its command (the first line), not Copilot's generic title
   const shell = { toolName: "powershell", toolTitle: "Running command", arguments: { command: "node --version\nnpm -v" }, shellToolInfo: { possiblePaths: [] } };
   assert.deepEqual(describeTool(shell), { title: "node --version", kind: "execute", locations: [] });
   assert.equal(describeTool({ toolName: "zsh", toolTitle: "Running command", arguments: { command: "ls" }, shellToolInfo: {} }).kind, "execute");

@@ -1,6 +1,6 @@
 // Copilot session history files (session-state/<id>/events.jsonl + workspace.yaml), read only: counts, message times,
 // the content search, the creation date. Pure Node built-ins, no Electron. Fork, truncate and delete are calls of the
-// SDK backend (backend/sdk-backend.mjs); the writers that edited these files for the ACP backend went in task 3.33.
+// SDK backend (backend/sdk-backend.mjs): nothing here writes these files.
 import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";

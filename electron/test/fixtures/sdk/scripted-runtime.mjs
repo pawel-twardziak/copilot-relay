@@ -17,7 +17,7 @@
 //   load: { delay, error }  holds the answer of a resume back for delay ms, and makes it that error
 //   uniqueIds: true      every create after the first one in a folder gets its own id (scripted-<folder>-2, ...), for
 //                        a delegated child, which starts in its parent's folder
-//   configOptions        the session's config options in ACP's shape (an array, or (cwd) => array for options per
+//   configOptions        the session's config options as the window gets them (an array, or (cwd) => array for options per
 //                        folder): the model, mode, agent and permission states are made from them (none: no options)
 //   agentTools: { [name]: string[] }  the tools of a custom agent (its subagent.selected and agent.getCurrent())
 //   refuse: { [configId]: values[] }  a set to one of those values is not applied (see the method of each)
@@ -1190,7 +1190,7 @@ function sessionEntry(record, events) {
 }
 
 /** The model list: the scenario's `models`, else one entry per value of the model option, its fields read from the
- *  option entry as ACP gave it (description "Versatile · Medium cost", _meta copilotUsage, copilotPriceCategory,
+ *  option entry as the window gets it (description "Versatile · Medium cost", _meta copilotUsage, copilotPriceCategory,
  *  copilotEnablement) and the efforts of the reasoning_effort option. Shapes of rpc.d.ts `Model`. */
 function modelList() {
   if (models) return structuredClone(models);

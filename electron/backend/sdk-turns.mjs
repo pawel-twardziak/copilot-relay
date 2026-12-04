@@ -1,5 +1,5 @@
 // When each prompt of the SDK backend settles, and how (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md,
-// section 3.5). With ACP a prompt was one request that answered with a stop reason. With the SDK, `session.send()`
+// section 3.5). The backend's prompt() answers with a stop reason, but `session.send()`
 // answers a message id at once and the end of the turn has to be read from the event stream. This module holds
 // every rule of that reading; the backend only feeds it calls and events. It is pure: no I/O, no timers, no SDK.
 //

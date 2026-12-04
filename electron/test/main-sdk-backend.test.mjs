@@ -1,4 +1,4 @@
-// What main.mjs must do because an SDK handle differs from the ACP one it replaced (deleted in task 3.33), read from
+// What main.mjs must do with an SDK session handle, read from
 // main's text (main cannot be loaded without Electron; see backend-seam.test.mjs for the same approach).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -518,7 +518,7 @@ test("the window's MCP chip: shown from mcp_servers_update, kept for a view not 
   assert.match(method("  goDead(text) {"), /this\.error\(text\);\n\s+lastMcp\.delete\(this\.sessionId\);[^\n]*\n\s+this\.setMcp\(\[\]\);/);
   // the relay's line may come before a new session's view: kept for it as the relay's messages are
   assert.match(appJs, /api\.onNotice\(\(n\) => \{\n\s+if \(!closedIds\.has\(n\.sessionId\)\) forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\);\n\}\);/);
-  // the chip sits beside the selects, in a box hidden without servers (no empty slot over ACP); mcp-status.js is
+  // the chip sits beside the selects, in a box hidden without servers (no empty slot); mcp-status.js is
   // loaded before app.js
   assert.match(appJs, /this\.mcpBox = h\("div", \{ class: "mcp", hidden: true \}, this\.mcpChip, this\.mcpPop\);/);
   assert.match(appJs, /\n\s+this\.mcpBox,\n\s+this\.selects,/);
@@ -665,4 +665,11 @@ test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime 
   assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
   assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);
   assert.equal((appJs.match(/restart: true/g) ?? []).length, 1, "no other reopen counts as the user's restart");
+});
+
+test("images a session's model does not take: the notice names the model (the handle's capabilities.images), and the images are not read", () => {
+  const blocks = body("async function promptBlocks(");
+  assert.match(blocks, /if \(files\.size && !imagesSupported\) \{\n\s+notes\.push\("The model of this session does not take images; image mentions were sent as text only\."\);\n\s+return \{ blocks, notes \};/);
+  assert.doesNotMatch(blocks, /\bACP\b|Copilot CLI does not/);
+  assert.match(main, /imagesSupported: session\.capabilities\.images,/);
 });

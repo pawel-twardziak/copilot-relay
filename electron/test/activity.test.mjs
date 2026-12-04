@@ -1,4 +1,4 @@
-// Tests for routing ACP updates to the log, work and subagent groups (electron/renderer/activity.js).
+// Tests for routing session updates to the log, work and subagent groups (electron/renderer/activity.js).
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";

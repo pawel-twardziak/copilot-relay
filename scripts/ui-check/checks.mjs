@@ -706,7 +706,7 @@ function heldTypedCheck(queue) {
       await app.ev(`reopenView(${V})`, "the reopen");
       await app.check(`${V}.dead && !${V}.resuming`, "the dead view");
       // the runtime's refusal of the resume, worded by its JSON-RPC layer ("Request session.resume failed with message:
-      // …"; ACP showed the agent's session/load error alone)
+      // …")
       const dead = await app.ev(`${V}.log.textContent`);
       assert.match(dead, /Could not resume this session: (Request session\.resume failed with message: )?scripted load failure/, `the failure came from the runtime's resume: ${dead.slice(-300)}`);
       assert.equal((await app.ev(`${V}.log.textContent`)).includes("1 queued message(s) waiting for this session were discarded."), true);
@@ -742,7 +742,7 @@ const heldTypedDeleteCheck = {
 // The keeper's UI checks run against keeper-scenario.mjs: every turn reports 160000 tokens of context and writes a
 // checkpoint whose cache expires 9 s later. With the leads below the keeper pings 3 s after a turn, counts down 4 s
 // after the ping and compacts 2 s later. The compaction is Copilot's history.compact with the keeper's instructions
-// (design 4.4; ACP typed them as a /compact prompt); the scripted runtime logs the calls it gets (RUNTIME_LOG).
+// (design 4.4); the scripted runtime logs the calls it gets (RUNTIME_LOG).
 const KEEPER_SCENARIO = path.join(SCENARIOS, "keeper-scenario.mjs");
 const KEEPER_COMPACT =
   "Ignore the messages that start with [keep-alive] and their one-dot replies. Quote verbatim the last other user message and your answer to it.";
@@ -1971,8 +1971,7 @@ export const checks = [
   {
     // the open fails: the dead view settles (no running mark, no background line) with the error line last; a few
     // times, as the order of the answer and the replay's end used to vary. Copilot refuses the resume before the
-    // history is read (getEvents only after a resume, design 3.6), so nothing is replayed; ACP's session/load
-    // replayed the whole history and then failed, and the dead view showed it
+    // history is read (getEvents only after a resume, design 3.6), so nothing is replayed
     name: "failed-load-settles",
     modes: ["off"],
     scenario: path.join(SCENARIOS, "failing-load-scenario.mjs"),
@@ -3091,7 +3090,7 @@ export const checks = [
   ].map(([name, scenario]) => ({
     // a long history opened (a replay, nothing scrolls during it): the log, and in a panel mode the panel, end at
     // their bottoms and follow. When Copilot refuses the resume nothing is replayed (the history is read only after a
-    // resume, design 3.6; ACP's session/load replayed it and then failed): the dead view's error line is the last and
+    // resume, design 3.6): the dead view's error line is the last and
     // the log follows
     name,
     scenario,
@@ -4014,7 +4013,7 @@ export const checks = [
   {
     // the session's prompt reaches its Copilot through the instructions folder (the scripted runtime records the
     // options of every create, resume and options.update with the instructions they named): on creation, live after
-    // a change (options.update, no restart: design 4.5; ACP restarted the session), in a fork; a delete drops the own
+    // a change (options.update, no restart: design 4.5), in a fork; a delete drops the own
     // part, and no folder outlives the sessions. The session id is a UUID: main takes only those for setPrompt and
     // forks.
     name: "prompt-applied",
@@ -4199,7 +4198,7 @@ export const checks = [
       assert.match(note, WIN ? /The command stopped \(see above\)\. Check that the program is installed/ : /The program was not found, or cannot be run\./);
       // so the note must carry cmd's own message on the line after its exit code: that says what is missing (in the
       // display language of Windows, so only that there is one: "The system cannot find the path specified." in
-      // English). The runtime module words the exit (copilot-runtime.mjs; ACP said "copilot exited (1): …")
+      // English). The runtime module words the exit (copilot-runtime.mjs)
       if (WIN) assert.match(note, /the process ended before it printed its port \(exit code 1\)\n\S/);
       assert.match(note, /This is the command from Settings\./);
       assert.equal(await app.ev(`${D}.open`), true, "the dialog stays open");
@@ -4226,7 +4225,7 @@ export const checks = [
       await app.ev(`document.querySelector("#prompt-ok").click()`);
       await app.check(`${D}.querySelector("#prompt-note").textContent.startsWith("Could not start the session:")`, "the start error in the dialog");
       const note = await app.ev(`${D}.querySelector("#prompt-note").textContent`);
-      assert.match(note, /the process ended before it printed its port \(exit code 3\)/); // ACP: "copilot exited (3)"
+      assert.match(note, /the process ended before it printed its port \(exit code 3\)/);
       assert.match(note, /bad-flag-here/);
       assert.match(note, /The command stopped \(see above\)\. Check the program and its arguments; if they are right, check that you are signed in/);
       assert.match(note, /This is the command from Settings\./);
@@ -4574,7 +4573,7 @@ export const checks = [
       // set on the child's Copilot (session/set_config_option), as its header shows
       assert.deepEqual(await app.ev(`[${C}.agentOption?.currentValue, [...${C}.selects.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "m-a"))?.value]`), ["rev", "m-b"], "the child's agent and model");
       // the card's command (with the added arguments) started a runtime of its own; the tier goes with the child's
-      // create (inference.contextTier, design 4.5), not on the command line as ACP's --context did
+      // create (inference.contextTier, design 4.5), not on the command line
       await until(async () => lines().length === 2, "the child's runtime to start");
       const argv = JSON.parse(lines()[1]).join(" ");
       for (const part of ["--tag parent", "--foo bar"]) assert.ok(argv.includes(part), `${part} in ${argv}`);
@@ -4630,7 +4629,7 @@ export const checks = [
   },
   withRuntimeLog({
     // the child's own lists can differ from the parent's: an agent the parent offers but the child's folder does not
-    // (agents are per folder; the model list is the account's on the SDK path, so ACP's case of a model the folder
+    // (agents are per folder; the model list is the account's, so a model the folder
     // lacks cannot happen) is refused after the child's create; the discarded child is deleted (it had no turn,
     // design 4.6), the card stays open with the reason, the parent is told nothing, and another agent on the card
     // and a second Approve create the child (with the changed value). A parent closed while its card is open takes
@@ -4692,9 +4691,8 @@ export const checks = [
     },
   }),
   {
-    // the header's Prompt button: the dialog holds the stored own part, says that saving restarts Copilot, and "Save
-    // and restart" gives the open session the new text live (options.update, no restart: design 4.5; ACP reopened
-    // the session, and the dialog's words still say so); the button follows the busy state; a refusal (main's, or a
+    // the header's Setup button: the dialog holds the stored own part and the Setup note, and "Save" gives the open
+    // session the new text live (options.update, no restart: design 4.5); the button follows the busy state; a refusal (main's, or a
     // turn the view started meanwhile) keeps the dialog open with the text. A UUID: main takes only those. Every
     // prompt of the scenario waits for its permission, so a turn runs until the check answers it.
     name: "session-prompt-edit",
@@ -5618,8 +5616,7 @@ export const checks = [
       await app.check(`${v} && ${v}.dead && !${v}.resuming && ${v}.findBar.isOpen`, "the bar open over the dead view");
       await frames(app);
       assert.deepEqual(await app.ev(`__errors`), []);
-      // nothing was replayed (Copilot refused the resume before the history was read, design 3.6; ACP replayed it
-      // before its load failed): the bar finds nothing in the dead view
+      // nothing was replayed (Copilot refused the resume before the history was read, design 3.6): the bar finds nothing in the dead view
       assert.equal(await app.ev(`${v}.findBar.matches.length`), 0, "nothing replayed to search");
     },
   },

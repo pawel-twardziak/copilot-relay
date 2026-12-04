@@ -1,7 +1,7 @@
 // The header's config options on the SDK path (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md, section 6,
 // and the context tier rules of 4.5). Pure: the backend reads the RPCs (client.listModels, model.getCurrent,
 // mode.get, agent.list, agent.getCurrent, permissions.getMode, permissions.getCapabilities) and the root session
-// events, and this module builds the array ACP used to send, in ACP's shape, so main, the keeper and the window
+// events, and this module builds the config options of the update contract (session-updates.mjs), so main, the keeper and the window
 // read it as they do today. The other way round it says which SDK call a select change becomes and what its
 // answer means. Nothing here throws on a value, a model or an option it does not know.
 import { normalizeTier } from "../context-tier.mjs";
@@ -15,7 +15,7 @@ const MODES = [
   ["plan", "Plan"],
   ["autopilot", "Autopilot"],
 ];
-// ACP's values of the Permissions select and the SDK's permission modes they stand for
+// the Permissions select's values (the contract's, kept from ACP) and the SDK's permission modes they stand for
 const PERMISSIONS = [
   ["off", "Manual", "manual"],
   ["auto", "Assisted", "assisted"],
@@ -90,7 +90,7 @@ export function currentModelId(current, tracked) {
 }
 
 /**
- * The config options in ACP's order and shape: mode, model, reasoning_effort, agent, allow_all.
+ * The config options in the order and shape the window reads: mode, model, reasoning_effort, agent, allow_all.
  * @param {{ models?: object[], current?: object, tracked?: object, mode?: string | null, agents?: object[],
  *           agent?: object | null, permissionMode?: string | null, permissionCapabilities?: object | null }} s
  *   `models`: client.listModels(); `current`: model.getCurrent(); `tracked`: what `observe` learned; `mode`:
@@ -139,7 +139,7 @@ export function buildConfigOptions(s = {}) {
 
   if (isString(s.permissionMode)) {
     const value = permissionValue(s.permissionMode);
-    // Assisted only where Copilot offers it, as ACP's list did; a session already in it keeps the entry
+    // Assisted only where Copilot offers it; a session already in it keeps the entry
     const assisted = s.permissionCapabilities?.assistedApproval === true || value === "auto";
     const values = PERMISSIONS.filter(([v]) => v !== "auto" || assisted).map(([v, name]) => ({ value: v, name }));
     out.push(select("allow_all", "Permissions", "permissions", value, values));
@@ -156,7 +156,7 @@ function select(id, name, category, currentValue, options) {
 /** A model the account may use: no policy, or an enabled one. */
 const enabled = (m) => m.policy?.state == null || m.policy.state === "enabled";
 
-/** A model entry: ACP's description ("Versatile · Medium cost") from the picker categories, and the usage label
+/** A model entry: a description in the model picker's words ("Versatile · Medium cost") from its categories, and the usage label
  *  only when the list has a multiplier (this account's list has none: the renderer then shows the name alone). */
 function modelEntry(m) {
   const entry = { value: m.id, name: isString(m.name) && m.name ? m.name : m.id };

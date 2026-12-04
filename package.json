@@ -1,7 +1,7 @@
 {
   "name": "copilot-relay",
   "version": "1.0.0",
-  "description": "GUI relay letting multiple Copilot CLI (ACP) sessions talk to each other",
+  "description": "GUI relay letting multiple Copilot CLI sessions talk to each other",
   "main": "server.mjs",
   "scripts": {
     "start": "node server.mjs",

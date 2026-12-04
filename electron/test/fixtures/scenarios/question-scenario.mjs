@@ -1,5 +1,5 @@
-// A scenario for a UI check of the questions of the agent (design 5.1, task 4.4), on the SDK double only (the ACP
-// agent has no { ask } step): every prompt asks a question with two choices and a text box, and waits for its answer
+// A scenario for a UI check of the questions of the agent (design 5.1, task 4.4), on the SDK double (its
+// { ask } step): every prompt asks a question with two choices and a text box, and waits for its answer
 // before it answers. A Stop while the card is open cancels it. Not used by a check yet: the check is to be added after
 // task 3.31 (docs/superpowers/backlog/2026-12-04-sdk-user-input-deferred.md, D).
 export const QUESTION = "Which file should I change?";

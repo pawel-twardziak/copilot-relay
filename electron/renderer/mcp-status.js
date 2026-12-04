@@ -1,5 +1,5 @@
 // The session's MCP servers in the header (no DOM): the chip's text, look and tooltip, and the rows of its list, from
-// the servers of the last mcp_servers_update (session-updates.mjs; the SDK backend sends it, ACP never does).
+// the servers of the last mcp_servers_update (session-updates.mjs).
 // Loaded as a classic <script> (sets globalThis.McpStatus) and via require() in tests.
 "use strict";
 // One function scope: the window's classic scripts share their top-level names (fallback-renderer.test.mjs).

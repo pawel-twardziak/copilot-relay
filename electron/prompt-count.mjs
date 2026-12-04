@@ -1,4 +1,4 @@
-// Count of session/prompt requests pending per session. A queued message can start a second prompt while the
+// Count of prompts (the backend's prompt() calls) pending per session. A queued message can start a second prompt while the
 // first is still running, so a boolean would be reset by whichever finishes first. `entry.prompting` stays a
 // number that is truthy while any prompt is pending.
 

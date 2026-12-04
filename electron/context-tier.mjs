@@ -26,7 +26,7 @@ export function effectiveTier(override, globalDefault) {
 
 /** The Context select. `liveSwitch`: the session's handle switches the tier without a restart now (its
  *  `capabilities.liveContextTier`; always on the SDK path, task 4.2): the description says nothing of a restart, and
- *  `_meta.liveSwitch` tells the window so (its line after a change). Without it, the restart wording of the ACP path. */
+ *  `_meta.liveSwitch` tells the window so (its line after a change). Without it (no open handle), the restart wording. */
 export function contextOption(override, globalDefault, liveSwitch = false) {
   return {
     id: CONTEXT_OPTION_ID,
@@ -99,9 +99,9 @@ export function createTierStore(file) {
 }
 
 /**
- * Save a setting that only takes effect with a new Copilot process, and close the session's process: refusals come
+ * Save a setting that only takes effect when the session is opened again, and close the session: refusals come
  * back as { refused } before anything changes, so the window keeps the session as it is. Otherwise `save()` runs and
- * the session's process is closed ({ reopen: true }: the caller reopens it, which starts Copilot with the new
+ * the session is closed ({ reopen: true }: the caller reopens it, which opens it with the new
  * setting). A failed close calls `restore(prev)` and rethrows.
  * @param {{ prev: unknown, save: () => void, restore: (prev: unknown) => void,
  *           refusal: () => string | null, close: () => Promise<void> }} o

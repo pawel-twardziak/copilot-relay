@@ -62,7 +62,7 @@ function describe({ toolName, toolTitle, arguments: args, mcpServerName, shellTo
   }
   if (SEARCH.has(name)) return { title: label, kind: "search", locations: [] };
   if (shellToolInfo || SHELLS.has(name)) {
-    // ACP showed the command; Copilot's own title is a generic "Running command"
+    // the card shows the command (its first line); Copilot's own title is a generic "Running command"
     const command = str(a.command);
     return { title: (command && firstLine(command)) || label, kind: "execute", locations: [] };
   }

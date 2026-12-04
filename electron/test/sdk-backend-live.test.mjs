@@ -40,7 +40,7 @@
 //   not only the SDK session object that sent it: after two resumes of a stored session on one client and the first
 //   one's disconnect, the second one's call fails "Session not found" (so the backend's close leaves a session that
 //   another handle or open holds on the same runtime alone: sdk-backend.mjs heldElsewhere).
-// - 6: the options in ACP's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
+// - 6: the options in the window's order, ids, names and categories (mode, model, agent when there is one, allow_all); the
 //   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
 //   model is not known; no context option of Copilot's own, and main's Context select (withContextOption, fed with
 //   `liveTier`) shows "inherit"; a mode change applies and goes back.

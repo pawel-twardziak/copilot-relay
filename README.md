@@ -81,8 +81,9 @@ would then have two sets of relay tools.
 ## Desktop app (Electron)
 
 [`electron/`](electron/README.md) contains a standalone desktop app for Windows, macOS and Linux. It resumes any
-existing Copilot CLI session, or starts a new one in a chosen folder, over ACP. Copilot doesn't load extensions in
-ACP mode, so the app connects its sessions to the broker itself, with the same names and the same tools.
+existing Copilot CLI session, or starts a new one in a chosen folder. It runs your installed `copilot` headless and
+talks to it through the Copilot SDK. The app keeps the copilot-relay extension out of its sessions and connects them
+to the broker itself, with the same names and the same tools.
 
 In the app, a session can also ask for a *delegated* session for one task (`create_session`), optionally with its own
 agent, model, folder, context size, prompt part and `copilot` arguments. Every creation needs a click on **Approve**

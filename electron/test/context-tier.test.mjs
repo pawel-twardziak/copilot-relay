@@ -52,7 +52,7 @@ test("the Context select's wording speaks of a restart only while the handle can
   const view = withContextOption([{ id: "model" }], null, "default", "long_context", true);
   assert.deepEqual(view.at(-1)._meta, { liveSwitch: true });
   assert.equal(view.at(-1).currentValue, "long_context", "the live tier still shows");
-  assert.match(withContextOption([{ id: "model" }], null, "default", "long_context").at(-1).description, /restarts/, "without the flag: the ACP wording");
+  assert.match(withContextOption([{ id: "model" }], null, "default", "long_context").at(-1).description, /restarts/, "without the flag: the restart wording");
 });
 
 test("withContextOption appends the select once and keeps Copilot's options", () => {

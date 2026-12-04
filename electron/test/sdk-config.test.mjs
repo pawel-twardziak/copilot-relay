@@ -71,7 +71,7 @@ const byId = (options, id) => options.find((o) => o.id === id);
 const values = (option) => option.options.map((o) => o.value);
 
 describe("the options array", () => {
-  test("ACP's order, ids, names and categories, every one a select", () => {
+  test("the window's order, ids, names and categories, every one a select", () => {
     const options = buildConfigOptions(base());
     assert.deepEqual(
       options.map((o) => [o.id, o.name, o.category, o.type]),

@@ -80,7 +80,7 @@ function createToolTracker() {
 }
 
 /**
- * The prompts of one view that are pending at once: a mid-turn delivery is a second `session/prompt` that
+ * The prompts of one view that are pending at once: a mid-turn delivery is a second prompt that
  * interrupts the running one, and the app treats the whole chain as one turn.
  *
  * Record (one per prompt, from start()): { midTurn, steer, command, delivery, interrupted, interrupts }

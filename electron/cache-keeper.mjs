@@ -102,7 +102,7 @@ const COMPACT_REPLY = "Compacted conversation history";
 /** An agent message that is the reply to `/compact`. */
 export const isCompactReply = (text) => String(text ?? "").startsWith(COMPACT_REPLY);
 
-/** Filter for the updates `session/load` replays: keep-alive prompts, the turn content the session produced in answer to them, and
+/** Filter for the updates of a replay (an opened session's history): keep-alive prompts, the turn content the session produced in answer to them, and
  *  the `/compact` reply are not part of the chat the user sees. One filter per replay. */
 export function createReplayFilter() {
   let swallowing = false;
