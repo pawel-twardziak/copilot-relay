@@ -387,7 +387,6 @@ const server = http.createServer(async (req, res) => {
           startedAt: STARTED_AT,
           root: ROOT,
           brokerSessions: ownAgents.size,
-          acpSessions: ownAgents.size, // the old name, for an app of the previous release: remove after one release
         });
 
       // The desktop app's "Update and restart broker". The process must not exit under the answer: the request is

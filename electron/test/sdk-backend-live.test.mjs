@@ -44,7 +44,7 @@
 //   mode values; the model of a new session is "Default" ("") until its first turn (O9); no reasoning effort while the
 //   model is not known; no context option of Copilot's own, and main's Context select (withContextOption, fed with
 //   `liveTier`) shows "inherit"; a mode change applies and goes back.
-// - 7: delete() answers { leftover: null, store: {} }, Copilot removes the session's folder; a second delete, of a
+// - 7: delete() resolves to nothing, Copilot removes the session's folder; a second delete, of a
 //   session Copilot no longer has, counts as done.
 // - The runtime's process tree is gone after stopAll().
 //
@@ -245,7 +245,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   for (const name of ["compact", "model"]) assert.ok(commands.some((c) => c.name === name), `the built-in /${name} is listed`);
 
   // the handle's state (2, 4.5)
-  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, nativeHistory: true, modelConfirmation: true, commands: true, steering: true }, "the capabilities (liveContextTier also without a model: task 4.2; the model switch dialog: task 4.1; Copilot's own queue: task 4.7)");
+  assert.deepEqual(handle.capabilities, { images: true, liveContextTier: true, modelConfirmation: true }, "the capabilities (liveContextTier also without a model: task 4.2; the model switch dialog: task 4.1)");
   assert.equal(handle.liveTier, "default", "the tier passed at create is the live tier at once");
   assert.equal(handle.busy, false);
   assert.equal(handle.pendingPermissions, 0);
@@ -406,7 +406,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.equal(typeof rawId, "string");
 
   // ---- delete (7) -------------------------------------------------------------------------------------------------
-  assert.deepEqual(await timed("delete", () => backend.delete(rawId, { command: settings })), { leftover: null, store: {} });
+  assert.deepEqual(await timed("delete", () => backend.delete(rawId, { command: settings })), undefined);
   assert.deepEqual(deletes, ["ok", "ok", "ok"], "Copilot deleted it");
   assert.equal(existsSync(folderOf(rawId)), false, "Copilot removed the session's folder");
   const after = await runtime.acquire(settings.command);
@@ -432,7 +432,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   assert.deepEqual(runDirs(), [], "no prompt folder of a failed open");
   assert.ok(leases.every((l) => l.released), "every lease given back");
 
-  assert.deepEqual(await backend.delete(rawId, { command: settings }), { leftover: null, store: {} }, "a session Copilot no longer has counts as deleted");
+  assert.deepEqual(await backend.delete(rawId, { command: settings }), undefined, "a session Copilot no longer has counts as deleted");
   assert.deepEqual(deletes, ["ok", "ok", "ok", "refused"]);
   assert.ok(leases.every((l) => l.released), "every lease given back");
   assert.deepEqual([...created].sort(), [id, rawId].sort(), "the test created two sessions (one of them twice)");

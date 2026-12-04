@@ -493,10 +493,7 @@ class SdkSession extends EventEmitter {
       images: this.#vision(),
       // always: a switchTo once the model is known, the session's options before (design 4.5, task 4.2)
       liveContextTier: true,
-      nativeHistory: true, // fork, truncate and delete are calls of the runtime (design 7): no process to wait for
       modelConfirmation: true, // setConfigOption(…, { confirm: true }) and confirmModelSwitch (task 4.1)
-      commands: true, // command(): commands.invoke (design 4.3)
-      steering: true, // prompt(blocks, { steer }): Copilot's own queue for a message typed during a turn (design 4.2, task 4.7)
     };
   }
 
@@ -2368,7 +2365,7 @@ export function createSdkBackend({
 
   return {
     needsLogin,
-    /** Every handle's prompt() takes { steer } (capabilities.steering): the window offers the owner's option (task 4.7). */
+    /** Every handle's prompt() takes { steer }: Copilot's own queue for a message typed during a turn (design 4.2); the window offers the owner's option (task 4.7). */
     steering: true,
 
     /** Copilot's session list, by `rpc.sessions.list` with the lease of the Settings command (design 4.1). */
@@ -2444,7 +2441,7 @@ export function createSdkBackend({
     },
 
     /** Removes the session for good (design 7): Copilot removes its folder and its rows of session-store.db. Main has
-     *  closed an open handle first. { leftover: null, store: {} }: today's shape, with nothing left behind. A delete
+     *  closed an open handle first. Resolves to nothing: Copilot leaves nothing behind. A delete
      *  that fails for a session Copilot no longer lists counts as done, as a session without a folder did. `command`:
      *  the session's own, whose runtime deletes it (main closed it, so no handle names it; onHistoryLease). A
      *  deleted session is not created again by a later open (recreate). */
@@ -2456,7 +2453,6 @@ export function createSdkBackend({
         } catch (e) {
           if (isLostConnection(e) || (await listEntry(client, sessionId)) !== undefined) throw e;
         }
-        return { leftover: null, store: {} };
       });
     },
 

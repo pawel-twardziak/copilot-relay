@@ -676,7 +676,7 @@ test("an id this backend did not close before its first turn is resumed, and Cop
   await assert.rejects(s.backend.openSession(s.params({ sessionId: "other" })), /Session not found: other/);
   const a = await created(t, s);
   await a.handle.close();
-  assert.deepEqual(await s.backend.delete("s1"), { leftover: null, store: {} });
+  assert.deepEqual(await s.backend.delete("s1"), undefined);
   await assert.rejects(s.backend.openSession(s.params({ sessionId: "s1" })), /Session not found: s1/);
   assert.deepEqual(s.rt.log.filter((l) => /^(create|resume)Session/.test(l)), ["resumeSession other", "createSession", "resumeSession s1"]);
 });
@@ -1750,7 +1750,7 @@ test("delete: a lost connection is told and is no delete; a failure for a sessio
   s.rt.impl.deleteSession = async (id) => {
     throw new Error(`Failed to delete session ${id}: Session not found`);
   };
-  assert.deepEqual(await s.backend.delete("s"), { leftover: null, store: {} });
+  assert.deepEqual(await s.backend.delete("s"), undefined);
   assert.equal(listed, 1);
   // the list cannot be read: the delete's own error
   s.rt.impl.list = async () => {
@@ -1942,10 +1942,9 @@ test("a cancel under way refuses a truncate as a turn does", async (t) => {
 
 test("a delete during a turn, in main's order: the cancel's clear and abort go out before the disconnect and the delete", async (t) => {
   const s = setup(t, { cancelWaitMs: 100 });
-  // main's sessions:delete on a handle with nativeHistory: cancelTurn, a wait for the cancel bounded longer than the
+  // main's sessions:delete: cancelTurn, a wait for the cancel bounded longer than the
   // handle's own wait for a send under way, the close, then backend.delete
   const deleteAsMain = async (handle) => {
-    assert.equal(handle.capabilities.nativeHistory, true);
     const cancelling = handle.cancel();
     await Promise.race([cancelling, sleep(1000)]);
     await handle.close();
@@ -1957,7 +1956,7 @@ test("a delete during a turn, in main's order: the cancel's clear and abort go o
   const first = one.handle.prompt([{ type: "text", text: "one" }]);
   await until(() => s.rt.log.includes("send one"));
   const id = one.handle.sessionId;
-  assert.deepEqual(await deleteAsMain(one.handle), { leftover: null, store: {} });
+  assert.deepEqual(await deleteAsMain(one.handle), undefined);
   assert.deepEqual(s.rt.log.slice(s.rt.log.indexOf("send one")), ["send one", "clear", "abort", `disconnect ${id}`, `deleteSession ${id}`]);
   assert.equal(await first, "cancelled", "its message had not started: the clear took it");
   // a send() that never answers: the handle gives up on it after cancelWaitMs, then still clears and aborts. The
@@ -1988,7 +1987,7 @@ test("a session with its own command, closed, is counted, forked and deleted on 
   await handle.close();
   await s.backend.countFrom(id, target, { command: own });
   assert.equal((await s.backend.fork(id, target, { cwd: null, name: "x", command: own })).sessionId, "forked");
-  assert.deepEqual(await s.backend.delete(id, { command: own }), { leftover: null, store: {} });
+  assert.deepEqual(await s.backend.delete(id, { command: own }), undefined);
   // no command, or one without its text: the Settings command
   await s.backend.delete("s9");
   await s.backend.delete("s9", { command: { command: "", source: "session" } });

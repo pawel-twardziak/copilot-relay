@@ -1036,7 +1036,7 @@ test("live turns: session approvals, Stop, slash commands, the replay and the ke
   await t.test("delete: the test's session and its folder go (design 7)", async () => {
     step = "delete";
     for (const h of handles) await h.close();
-    assert.deepEqual(await backend.delete(id, { command: settings }), { leftover: null, store: {} });
+    assert.deepEqual(await backend.delete(id, { command: settings }), undefined);
     assert.deepEqual(deletes, ["ok"], "Copilot deleted it");
     assert.equal(existsSync(folderOf(id)), false, "Copilot removed its folder");
     assert.deepEqual([...created], [id], "the test created one session");

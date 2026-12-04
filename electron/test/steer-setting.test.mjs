@@ -42,7 +42,6 @@ test("the setting is off by default: a settings file without it, or a form that 
   assert.ok(set.indexOf("next.steerMidTurn =") < set.indexOf("saveSettings("), "set before the save");
   // the SDK backend has it
   assert.match(backend, /\n    steering: true,\n/);
-  assert.match(backend, /\n      steering: true, \/\/ prompt\(blocks, \{ steer \}\)/);
 });
 
 test("the dialog: an unchecked box with its hint, read from and saved to the settings; the window applies it only where the backend has it", () => {

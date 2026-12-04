@@ -244,7 +244,7 @@ broker to this version with **Update and restart broker** in the app. See
 
 | call | purpose |
 |---|---|
-| `GET /health` | `{ ok, app, peers, pid, startedAt (epoch ms), root (the broker's folder), brokerSessions, acpSessions }`; `acpSessions` is the old name of `brokerSessions` (the same number), kept for one release |
+| `GET /health` | `{ ok, app, peers, pid, startedAt (epoch ms), root (the broker's folder), brokerSessions }` |
 | `POST /api/shutdown` | stops the broker (answers `{ ok, pid }` first); local processes only, like every route |
 | `GET /api/sessions` | all peers |
 | `POST /api/sessions` `{ name, role?, cwd?, model? }` | start a GUI session (a Copilot session of the broker's own) |

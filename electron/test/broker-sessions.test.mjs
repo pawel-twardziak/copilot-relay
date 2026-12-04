@@ -110,7 +110,6 @@ test("a session made on the page runs a prompt on the runtime: chunks and turn_e
   assert.match(key, /^broker:bob:/);
   reap(t, await b.runtimePid());
   assert.equal((await b.health()).brokerSessions, 1);
-  assert.equal((await b.health()).acpSessions, 1);
   assert.deepEqual(b.runtimeEnv().at(-1), { COPILOT_RELAY_MANAGED: "1" });
 
   assert.equal((await b.call("POST", "/api/send", { to: name, text: "hello" })).status, 204);
