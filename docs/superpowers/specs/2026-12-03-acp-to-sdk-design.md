@@ -1333,19 +1333,33 @@ plan written under a prompt injection pose as the app: a `<style>` element (when
 `style` attribute restyle every card (the words of a button, an overlay with `pointer-events: none`), form controls
 look like the app's own, a `<label for>` clicks one of the app's controls by its id (the settings' checkboxes), an
 `id` shadows one the app looks up, an open `<dialog>` is positioned over the log, and a raw `<img src="https://…">`
-(the CSP allows https images) sends data to a server as it renders. `md()` therefore forbids these elements
-(`style`, `link`, `button`, `input`, `select`, `textarea`, `option`, `optgroup`, `datalist`, `form`, `fieldset`,
-`label`, `output`, `dialog`, `img`, `picture`, `source`, `video`, `audio`, `track`, `svg`, `math`, `image`, and
-`iframe`, `object`, `embed` in case a caller adds them) and these attributes (`style`, `id`, `for`, `src`, `srcset`,
-`background`, `poster`); a caller's lists add to them (the file preview forbids more). Markdown images are not
-affected: marked's renderer never makes an `<img>`, only the `.img-ref` placeholder (`ModelHtml.imageRef`), a span
-with a class and data attributes that a finished reply turns into a thumbnail. Links, code blocks, tables and
-`<details>` render as before. Checked with the real DOMPurify in a hidden Electron window (the unit tests check the
-options, DOMPurify's default lists and marked's output: no DOM library is installed).
+sends data to a server as it renders. A class borrowed from the app's style sheet does what a `style` would (the
+second review measured `fp-confirm` covering the whole window and `toast`, fixed with `pointer-events: none`, over
+"Implement on Autopilot"), and a `data-path` opens a file as a link does (`bindLinks`). `md()` therefore forbids
+these elements (`style`, `link`, `button`, `input`, `select`, `textarea`, `option`, `optgroup`, `datalist`, `form`,
+`fieldset`, `label`, `output`, `dialog`, `font`, `marquee`, `blink`, `meter`, `progress`, `img`, `picture`, `source`,
+`video`, `audio`, `track`, `svg`, `math`, `image`, and `iframe`, `object`, `embed` in case a caller adds them), these
+attributes (`style`, `id`, `for`, `tabindex`, `role`, `bgcolor`, `src`, `srcset`, `background`, `poster`) and every
+ARIA attribute; a caller's lists add to them (the file preview forbids more). Its DOMPurify hook
+(`ModelHtml.attributeHook`) keeps a `class` only where Markdown makes one (`language-…` on a `code`, `img-ref` on the
+image placeholder's `span`), `data-*` only the placeholder's `data-src` and `data-alt`, and a link's `file:` href
+(opened by main on a click). marked's renderers make the `.img-ref` placeholder of an image (`ModelHtml.imageRef`)
+and a ☐ or ☑ for a task list's checkbox (`ModelHtml.checkbox`; DOMPurify would drop marked's disabled `<input>`).
+Links, code blocks, tables and `<details>` render as before.
+
+**Web images are not loaded by the window.** A finished reply turns each placeholder into a thumbnail (`imageRefs`):
+a `data:` image of a raster type is shown as it is, a local one is read by main (`images:load`, a click for one
+outside the session folder), and an `http(s)` image is an "Open <name> in the browser" chip: the window never
+fetches it (a reply's or a plan's image URL could carry data out with no click), the user's click opens it with
+`open:link` (`UiState.imageSource`, `loadImage`). The CSP allows `img-src data:` only; every image the window shows
+is a data URL (thumbnails, pasted images, the viewer). Checked with the real `index.html` in a hidden Electron window
+(32 cases and a layout probe: no class survives, `elementFromPoint` at the card's buttons hits the buttons, no
+request leaves the window); the unit tests check the options, the hook on DOMPurify's hook events, DOMPurify's
+default lists, marked's output, the CSP and `app.js`'s use of them (no DOM library is installed).
 
 **Not built**: the card is not sent again when the window reloads (nor are question and permission cards, 5.1);
 `decisionContext` is not sent; `autoApproveEdits` (the RPC path's) is not offered; the plan box does not show
-Markdown images (the reply's thumbnails are made when a reply ends). The backlog
+Markdown images (the reply's thumbnails are made when a reply ends); a web image is not shown inline anywhere. The backlog
 `2026-12-04-sdk-plan-exit-deferred.md` lists these and what a paid run has to measure.
 
 ---
