@@ -159,3 +159,48 @@ kind outside the contract or opening on the Settings command).
 3. **The plan's 4.7 line** (migration plan, "Candidates … setup change without a reload") is not updated here:
    parallel branches edit the same line; mark it done at the merge.
 4. **Platforms:** the unit tests ran on Windows 11 ARM64 only; macOS and Linux were not run.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+Verdict: nothing to fix before the merge. Verified by the review:
+- The close comes before the open on the wire: `SdkSession.close()` awaits `disconnect()` (bounded by `closeWaitMs`,
+  2 s) before it gives the lease back, and the resume goes out several round trips later on the same ordered
+  connection. The measured hazard (one loaded session per id per connection: a detach after a second resume of the
+  same id kills that resume) cannot happen on this path. A free live run (CLI 1.0.119, no prompt) confirmed it:
+  closed and reopened on the same command and client (also with `closeWaitMs` 1 ms), and on another command's runtime
+  (`copilot --no-color`), the reopened handle answers; `checkInUse` gives no "in use" notice after the move (settles
+  A1's first question for this case). The real runtime's replay kinds on such an open (`session_info_update`,
+  `available_commands_update`, `config_option_update`) all pass `STATE_ONLY`.
+- A turnless session moved to another runtime: its folder is gone after the close, it is created again with the
+  same id, the mode and a model chosen before carry over without a notice, and its folder is gone after the second
+  close (3 sessions created and deleted, the session-state folder count the same before and after).
+- The Setup is refused during a turn three ways (the button, `onOk`, `turnRunning` in main); permission cards are
+  dismissed, reopen and link cards stay (their answers go through the new relay), delegation cards end with `_gone`;
+  the queue and `followUp` are kept; the keeper's held state is reported again; the dead view and `{ reopen: true }`
+  still work; `friendly()` gives the login hint on a failed reopen.
+- `STATE_ONLY`: main's own reads (command names, title, `contextUsed`, tool titles) run before the filter; the
+  changes tracker and the fallback's chain read live turns only. Only the replayed `plan` is lost (C3).
+- Seeded faults: 11 of 13 caught; the two missed are below (one harmless: the order of `keeperHeldSent = null` and
+  `reportKeeperHeld` in `moved()`, the report is debounced).
+
+Open from it:
+1. **A close from main during a Setup save does not stop the reopen** (`sessions:setPrompt` ~1789, `reopenInPlace`
+   ~1809, `confirmedReload` ~2295, `closeEntry` ~1045). Scenario: a delegated child mid-save with a new command; the
+   dialog is modal but the menu's Ctrl+R works; "Reload" runs `closeEntry` on the children; the save is in its close
+   phase (`historyBusy`) or in the reopen (`opening`), `open` has no entry, so `closeEntry` does nothing, and
+   `reopenInPlace` then attaches the child, which runs in main with no view (its permission cards would be lost). In
+   the old flow the window did the reopen, so a reload cancelled it. Proposal: mark the session from before the close
+   until `reopenInPlace` settles, and let a close in that time drop the reopen. **Merge note for 3.31's
+   `closedWhileOpening`** (a close during an open's resume wait drops that open): a guard keyed only on `opening`
+   misses a close that lands in the save's close phase; cover both phases. Same for C2.
+2. **A revived view's Approve and Send buttons are not guarded by a test** (`SessionView.moved` ~2758): deleting
+   `this.renderHeld()` / `this.renderForwards()` from its `if (this.dead)` branch passed every test; the old runtime
+   ending during the save would leave the held-message Approve buttons and the fallback Send buttons disabled until
+   something else redraws them. Proposal: a text test (D1), and the UI check (A2) with a view that dies during the
+   save.
+3. **The meter is not kept exactly as design 4.5 says**: `closeEntry` calls `usage.forget` and `openSession` calls
+   `usage.refresh` (~732), so the live figure is replaced by the one stored in the session's file; a session moved
+   before its first turn has no context figure at all. Proposal: carry `contextUsed` and the window size over the
+   move, or change the design's words.
+4. **Task 4.4's question cards**, when they land, must have `_dismiss` (or `_gone`) so that `moved()` ends them
+   (check at that merge).
