@@ -1933,12 +1933,21 @@ class SdkSession extends EventEmitter {
       this.#lease.release();
       return;
     }
+    let deleting = null; // the delete of a turnless session, once it went out (dropTurnless)
     const closing = (async () => {
       if (session) await atMost(this.#shared.detach(this.sessionId, this.#lease.client, session), this.#shared.closeWaitMs);
-      if (turnless && session) await this.#shared.dropTurnless(this.sessionId, this.#lease.client, this.#carry);
+      if (turnless && session) deleting = this.#shared.dropTurnless(this.sessionId, this.#lease.client);
+      if (deleting && !(await atMost(deleting, this.#shared.closeWaitMs))) {
+        console.warn(`[sdk] the delete of the session ${this.sessionId}, closed before its first turn, did not answer within ${this.#shared.closeWaitMs} ms`);
+      }
       this.#lease.release();
     })();
-    if (turnless && session) this.#shared.closing(closing); // a quit waits for it before the runtimes stop (stopAll)
+    if (turnless && session) {
+      this.#shared.closing(closing); // a quit waits for it before the runtimes stop (stopAll)
+      // remembered now, not once the disconnect answered: an open of the id meanwhile creates it again (recreate),
+      // after the disconnect and the delete (a resume would fail: Copilot stores nothing of it)
+      this.#shared.rememberTurnless(this.sessionId, this.#carry, closing.then(() => deleting ?? false));
+    }
     await closing;
   }
 
@@ -2153,11 +2162,12 @@ export function createSdkBackend({
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
       shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
     },
-    /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`),
-     *  within closeWaitMs; a failure or no answer is logged, never thrown. Remembered either way: Copilot stores
-     *  nothing of it, and a create with its id goes over a folder that stayed [run]. */
-    async dropTurnless(sessionId, client, carry) {
-      const deleting = Promise.resolve()
+    /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`).
+     *  Settles true or false, never rejects: a failure is logged. The close remembered the id already (rememberTurnless,
+     *  with this delete as its `deleting`): Copilot stores nothing of it, and a create with its id goes over a folder
+     *  that stayed [run]. */
+    dropTurnless(sessionId, client) {
+      return Promise.resolve()
         .then(() => client.deleteSession(sessionId))
         .then(
           () => true,
@@ -2166,8 +2176,6 @@ export function createSdkBackend({
             return false;
           },
         );
-      shared.rememberTurnless(sessionId, carry, deleting);
-      if (!(await atMost(deleting, closeWaitMs))) console.warn(`[sdk] the delete of the session ${sessionId}, closed before its first turn, did not answer within ${closeWaitMs} ms`);
     },
     closing(promise) {
       shared.closings.add(promise);

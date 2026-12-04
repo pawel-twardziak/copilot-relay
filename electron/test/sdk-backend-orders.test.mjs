@@ -659,6 +659,24 @@ test("the recreate waits for the close's delete: a create before it would be rem
   assert.deepEqual(s.rt.log.slice(-3), ["deleteSession s1", "readPersistedEvents s1", "createSession s1"]);
 });
 
+test("an open during a turnless close, before its disconnect answered, creates the session again after the disconnect and the delete", async (t) => {
+  const s = setup(t, { closeWaitMs: 1000 });
+  const a = await created(t, s);
+  const disconnect = deferred();
+  a.session.impl.disconnect = () => disconnect.promise;
+  const closing = a.handle.close();
+  await tick();
+  const opening = s.backend.openSession(s.params({ sessionId: "s1" }));
+  await sleep(30);
+  assert.equal(s.rt.log.includes("resumeSession s1"), false, "no resume: Copilot stores nothing of it, the resume would fail");
+  assert.equal(s.rt.log.includes("createSession s1"), false, "not before the disconnect and the delete");
+  disconnect.resolve();
+  await closing;
+  assert.equal((await opening).sessionId, "s1");
+  const at = (l) => s.rt.log.lastIndexOf(l);
+  assert.ok(at("disconnect s1") < at("deleteSession s1") && at("deleteSession s1") < at("createSession s1"));
+});
+
 test("a recreate that fails keeps the id: a later open tries again", async (t) => {
   const s = setup(t);
   const a = await created(t, s);
