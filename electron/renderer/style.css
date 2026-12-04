@@ -378,16 +378,20 @@ dialog .set-card > h3 { margin: 0 0 2px; }
 .mcp { position: relative; display: flex; flex-shrink: 0; }
 .head .mcp-chip { border-radius: 12px; color: var(--muted); background: none; }
 .head .mcp-chip.open { border-color: var(--muted); background: var(--bg); }
-.mcp-chip.ok::before, .mcp-chip.busy::before, .mcp-chip.warn::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
+.mcp-chip.ok::before, .mcp-chip.busy::before, .mcp-chip.warn::before, .mcp-chip.idle::before { content: "●"; margin-right: 5px; font-size: 9px; vertical-align: 1px; }
 .mcp-chip.ok::before { color: var(--ok); }
 .mcp-chip.busy::before { color: var(--muted); }
+.mcp-chip.idle::before { content: "○"; color: var(--muted); } /* not started yet (an opened session before its first prompt) */
 .head .mcp-chip.warn { color: var(--warn); border-color: #d2992266; background: #d299221a; }
 .mcp-chip.warn::before { color: var(--warn); }
-.mcp-chip[hidden], .mcp-pop[hidden] { display: none; }
+.mcp[hidden], .mcp-pop[hidden] { display: none; }
+/* left: placed by placeMcp() (app.js) so that the list stays inside the window */
 .mcp-pop {
   position: absolute; left: 0; top: calc(100% + 4px); z-index: 50; width: max-content; min-width: 260px; max-width: min(460px, 80vw);
   padding: 6px 8px 8px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); font-size: 12px;
 }
+.mcp-pop:focus { outline: none; }
+.mcp-note { margin: 2px 0 4px; color: var(--muted); }
 .mcp-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
 .mcp-pop-head .title { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
 .head .mcp-pop-head button { height: 22px; padding: 0 8px; font-size: 11px; }

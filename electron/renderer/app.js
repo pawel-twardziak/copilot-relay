@@ -408,21 +408,28 @@ class SessionView {
     // the session's MCP servers (mcp_servers_update, SDK only): "MCP 4/5" beside the selects, a click lists them
     this.mcpServers = [];
     this.mcpReloading = false;
-    this.mcpChip = h("button", { class: "mcp-chip", hidden: true, "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => this.toggleMcp() });
+    this.mcpChip = h("button", { class: "mcp-chip", "aria-haspopup": "dialog", "aria-expanded": "false", onclick: () => this.toggleMcp() });
     this.mcpRows = h("div", { class: "mcp-rows" });
-    this.mcpReloadBtn = h("button", { title: "Connect every MCP server of this session again", onclick: () => this.reloadMcp() }, "Reload");
+    this.mcpReloadBtn = h("button", { title: "Start or connect every MCP server of this session again", onclick: () => this.reloadMcp() }, "Reload");
+    // tabindex -1: the list takes the focus when it opens, and a click on its text keeps the focus inside it
     this.mcpPop = h(
       "div",
-      { class: "mcp-pop", role: "dialog", "aria-label": "MCP servers", hidden: true },
+      { class: "mcp-pop", role: "dialog", "aria-label": "MCP servers", tabindex: "-1", hidden: true },
       h("div", { class: "mcp-pop-head" }, h("span", { class: "title" }, "MCP servers"), this.mcpReloadBtn),
       this.mcpRows,
     );
+    // hidden with no server (always over ACP): no empty slot in the header
+    this.mcpBox = h("div", { class: "mcp", hidden: true }, this.mcpChip, this.mcpPop);
     this.mcpPop.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopPropagation(); // Esc here does not also stop the turn
       this.toggleMcp(false);
       this.mcpChip.focus();
+    });
+    // the focus leaving the list and its chip (Tab, a click elsewhere that takes focus) closes it, as the ⋯ menu's does
+    this.mcpPop.addEventListener("focusout", (e) => {
+      if (!this.mcpPop.hidden && e.relatedTarget && !this.mcpPop.contains(e.relatedTarget) && e.relatedTarget !== this.mcpChip) this.toggleMcp(false);
     });
     this.onMcpOutside = (e) => {
       if (!this.mcpPop.contains(e.target) && !this.mcpChip.contains(e.target)) this.toggleMcp(false);
@@ -563,7 +570,7 @@ class SessionView {
         this.relayChip,
         this.usageChip,
         this.keeperChip,
-        h("div", { class: "mcp" }, this.mcpChip, this.mcpPop),
+        this.mcpBox,
         this.selects,
         h(
           "div",
@@ -1352,7 +1359,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
-    this.mcpReloadBtn.disabled = off || this.mcpReloading; // a reload drops the connections a turn's tools use
+    this.mcpReloadBtn.disabled = !this.mcpCanReload(); // a reload drops the connections a turn's tools use
     // a new prompt or command takes a restart, as a new context window does; a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
@@ -2958,29 +2965,44 @@ class SessionView {
   setMcp(servers) {
     this.mcpServers = Array.isArray(servers) ? servers : [];
     const sum = McpStatus.summary(this.mcpServers);
-    this.mcpChip.hidden = !sum;
+    this.mcpBox.hidden = !sum;
     if (!sum) return this.toggleMcp(false);
     this.mcpChip.textContent = sum.label;
     this.mcpChip.title = sum.title;
-    for (const level of ["ok", "warn", "busy"]) this.mcpChip.classList.toggle(level, level === sum.level);
+    for (const level of ["ok", "warn", "busy", "idle"]) this.mcpChip.classList.toggle(level, level === sum.level);
     if (!this.mcpPop.hidden) this.renderMcp();
   }
 
-  /** Opens or closes the list; a press outside it and the chip closes it, as Esc does. */
+  /** Whether Reload can be used now (mcp-status.js canReload). */
+  mcpCanReload() {
+    return McpStatus.canReload({ busy: this.busy, dead: this.dead, deleting: this.deleting, reloading: this.mcpReloading });
+  }
+
+  /** Opens or closes the list; the focus goes into it (Esc, Tab out, or a press outside it and the chip close it). */
   toggleMcp(open = this.mcpPop.hidden) {
-    if (open && this.mcpChip.hidden) open = false;
+    if (open && this.mcpBox.hidden) open = false;
     this.mcpPop.hidden = !open;
     this.mcpChip.setAttribute("aria-expanded", String(open));
     this.mcpChip.classList.toggle("open", open);
     if (open) {
       this.renderMcp();
+      this.placeMcp();
+      (this.mcpReloadBtn.disabled ? this.mcpPop : this.mcpReloadBtn).focus();
       document.addEventListener("pointerdown", this.onMcpOutside, true);
     } else document.removeEventListener("pointerdown", this.onMcpOutside, true);
   }
 
+  /** The list below its chip, kept inside the window (the page does not scroll: a list past its edge is cut off). */
+  placeMcp() {
+    this.mcpPop.style.left = "0px";
+    this.mcpPop.style.left = `${McpStatus.shiftInto(this.mcpPop.getBoundingClientRect(), document.documentElement.clientWidth)}px`;
+  }
+
   /** One row per server: its name (the relay's marked as the app's own), status, tools, and the error of a failure. */
   renderMcp() {
+    const note = McpStatus.note(this.mcpServers);
     this.mcpRows.replaceChildren(
+      ...(note ? [h("div", { class: "mcp-note" }, note)] : []),
       ...McpStatus.rows(this.mcpServers).map((r) =>
         h(
           "div",
@@ -2997,13 +3019,15 @@ class SessionView {
         ),
       ),
     );
-    this.mcpReloadBtn.disabled = this.mcpReloading || this.busy || this.dead || this.deleting;
+    this.mcpReloadBtn.disabled = !this.mcpCanReload();
   }
 
   /** Reload: every server connects again (main refuses it during a turn); the list follows the events. */
   async reloadMcp() {
-    if (this.mcpReloading) return;
-    if (this.busy) return void (this.statusEl.textContent = "Wait until Copilot finishes this turn.");
+    if (!this.mcpCanReload()) {
+      if (this.busy && !this.mcpReloading) this.statusEl.textContent = "Wait until Copilot finishes this turn.";
+      return;
+    }
     this.mcpReloading = true;
     this.mcpReloadBtn.disabled = true;
     this.mcpReloadBtn.textContent = "Reloading…";
@@ -3508,6 +3532,7 @@ async function openSession(s, { activate: show = true } = {}) {
   }
   const v = new SessionView(s);
   views.set(s.sessionId, v);
+  closedIds.delete(s.sessionId); // its new handle's MCP list and notices are this view's
   if (existing?.queue.length) {
     v.queue.push(...existing.queue); // delivered when the resumed session is idle
     v.renderQueue();
@@ -3598,6 +3623,7 @@ function dropView(id) {
   v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
+  closedIds.add(id); // until it is opened again
   lastCommands.delete(id);
   lastMcp.delete(id);
   lastUsage.delete(id); // a re-opened session must not flash this stale snapshot
@@ -4671,9 +4697,12 @@ $("#settings").addEventListener("close", async () => {
 
 const lastCommands = new Map(); // latest availableCommands per session (updates can precede the view)
 const lastMcp = new Map(); // latest MCP servers per session (a new session's arrive before its view)
+// the sessions whose view was closed in this run, until one is opened again: a late MCP list or notice of the closed
+// handle is not kept for a later view of the id (it would show the old servers, or an old line, there)
+const closedIds = new Set();
 api.onUpdate(({ sessionId, update }) => {
   if (update?.sessionUpdate === "available_commands_update") lastCommands.set(sessionId, update.availableCommands ?? []);
-  if (update?.sessionUpdate === "mcp_servers_update") lastMcp.set(sessionId, update.servers ?? []);
+  if (update?.sessionUpdate === "mcp_servers_update" && !closedIds.has(sessionId)) lastMcp.set(sessionId, update.servers ?? []);
   views.get(sessionId)?.onUpdate(update);
 });
 api.onReplayed(({ replayId }) => replayEnds.get(replayId)?.());
@@ -4681,8 +4710,11 @@ api.onPermission((p) => views.get(p.sessionId)?.permission(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
-// a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it
-api.onNotice((n) => forView(n.sessionId, (v) => v.system(n.text)));
+// a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
+// one for a view closed in this run is dropped
+api.onNotice((n) => {
+  if (!closedIds.has(n.sessionId)) forView(n.sessionId, (v) => v.system(n.text));
+});
 
 // relay events can arrive before the view exists (right after session/new) – keep them until it does
 const early = new Map();

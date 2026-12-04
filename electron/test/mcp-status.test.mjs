@@ -42,6 +42,39 @@ test("a disabled or unconfigured server is listed, not counted", () => {
   assert.match(sum.title, /\noff: disabled\nnc: not configured\nst: stopped\n/);
 });
 
+test("not started (an opened session before its first prompt): the idle look, one line for them, the list's note; a failure still warns", () => {
+  const waiting = [
+    { name: "relay", status: "not_started", own: true },
+    { name: "github-mcp-server", status: "not_started", source: "builtin", displayName: "GitHub MCP Server" },
+  ];
+  assert.deepEqual(McpStatus.summary(waiting), {
+    label: "MCP 0/2",
+    level: "idle",
+    title: "MCP servers: 0 of 2 connected\n2 not started yet: they start at the first prompt, or with Reload.\nClick for the list.",
+  });
+  assert.equal(McpStatus.note(waiting), "2 servers are not started yet: they start at the first prompt, or with Reload.");
+  assert.equal(McpStatus.note(waiting.slice(0, 1)), "One server is not started yet: they start at the first prompt, or with Reload.");
+  assert.equal(McpStatus.note([relay, github]), null);
+  assert.equal(McpStatus.note(undefined), null);
+  assert.deepEqual(McpStatus.rows(waiting.slice(0, 1)), [{ name: "relay", status: "not_started", statusText: "not started", tools: null, error: null, own: true, warn: false }]);
+  assert.equal(McpStatus.summary([...waiting, { name: "x", status: "failed" }]).level, "warn");
+  assert.equal(McpStatus.summary([...waiting, { name: "x", status: "pending" }]).level, "busy");
+  assert.equal(McpStatus.summary([waiting[0], github]).level, "idle");
+});
+
+test("canReload: not during a turn, in a dead or deleting view, or while a reload runs", () => {
+  assert.equal(McpStatus.canReload({ busy: false, dead: false, deleting: false, reloading: false }), true);
+  assert.equal(McpStatus.canReload({}), true);
+  for (const k of ["busy", "dead", "deleting", "reloading"]) assert.equal(McpStatus.canReload({ [k]: true }), false, k);
+});
+
+test("shiftInto: the list moves left only when it runs past the right edge, never past the left one", () => {
+  assert.equal(McpStatus.shiftInto({ left: 100, right: 400 }, 1000), 0);
+  assert.equal(McpStatus.shiftInto({ left: 700, right: 1100 }, 1000), -108); // its right edge 8 px inside the window
+  assert.equal(McpStatus.shiftInto({ left: 50, right: 1100 }, 1000), -42); // wider than the room: its left edge 8 px in
+  assert.equal(McpStatus.shiftInto({ left: 0, right: 300 }, 1000), 8);
+});
+
 test("rows: the display name, the status in words, the tools of a connected server, the error, the app's own, the warning", () => {
   const rows = McpStatus.rows([
     relay,

@@ -193,9 +193,14 @@ test("the MCP servers (design 3.7): main keeps the last list for a window that r
   assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
 });
 
+/** A method of the window's SessionView, from its name to the end of its body. */
+const method = (name) => {
+  const at = appJs.indexOf(`\n  ${name}(`);
+  return appJs.slice(at, appJs.indexOf("\n  }\n", at));
+};
+
 test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
   assert.match(appJs, /case "mcp_servers_update":\n\s+this\.setMcp\(u\.servers \?\? \[\]\);\n\s+break;/);
-  assert.match(appJs, /if \(update\?\.sessionUpdate === "mcp_servers_update"\) lastMcp\.set\(sessionId, update\.servers \?\? \[\]\);/);
   assert.match(appJs, /function flushEarly\(v\) \{[^}]*\n  if \(lastMcp\.has\(v\.sessionId\)\) v\.setMcp\(lastMcp\.get\(v\.sessionId\)\);/);
   const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
   assert.match(drop, /lastMcp\.delete\(id\);/);
@@ -203,11 +208,39 @@ test("the window's MCP chip: shown from mcp_servers_update, kept for a view not 
   const dead = appJs.slice(appJs.indexOf("  markDead({"), appJs.indexOf("\n  }\n", appJs.indexOf("  markDead({")));
   assert.match(dead, /lastMcp\.delete\(this\.sessionId\);[^\n]*\n\s+this\.setMcp\(\[\]\);/);
   // the relay's line may come before a new session's view: kept for it as the relay's messages are
-  assert.match(appJs, /api\.onNotice\(\(n\) => forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\)\);/);
-  // the chip sits beside the selects; mcp-status.js is loaded before app.js
-  assert.match(appJs, /h\("div", \{ class: "mcp" \}, this\.mcpChip, this\.mcpPop\),\n\s+this\.selects,/);
+  assert.match(appJs, /api\.onNotice\(\(n\) => \{\n\s+if \(!closedIds\.has\(n\.sessionId\)\) forView\(n\.sessionId, \(v\) => v\.system\(n\.text\)\);\n\}\);/);
+  // the chip sits beside the selects, in a box hidden without servers (no empty slot over ACP); mcp-status.js is
+  // loaded before app.js
+  assert.match(appJs, /this\.mcpBox = h\("div", \{ class: "mcp", hidden: true \}, this\.mcpChip, this\.mcpPop\);/);
+  assert.match(appJs, /\n\s+this\.mcpBox,\n\s+this\.selects,/);
+  assert.match(method("setMcp"), /this\.mcpBox\.hidden = !sum;/);
   const html = readFileSync(path.join(ROOT, "renderer", "index.html"), "utf8");
   assert.ok(html.indexOf('<script src="mcp-status.js">') > 0 && html.indexOf('<script src="mcp-status.js">') < html.indexOf('<script src="app.js">'));
-  // a reload is not offered during a turn
-  assert.match(appJs, /this\.mcpReloadBtn\.disabled = off \|\| this\.mcpReloading;/);
+});
+
+test("a view closed in this run: a late MCP list or notice of its old handle is not kept for a later view of the id", () => {
+  assert.match(appJs, /if \(update\?\.sessionUpdate === "mcp_servers_update" && !closedIds\.has\(sessionId\)\) lastMcp\.set\(sessionId, update\.servers \?\? \[\]\);/);
+  const drop = appJs.slice(appJs.indexOf("function dropView("), appJs.indexOf("\n}\n", appJs.indexOf("function dropView(")));
+  assert.match(drop, /closedIds\.add\(id\);/);
+  // opened again: its new handle's list and lines are the new view's
+  const open = appJs.slice(appJs.indexOf("async function openSession("), appJs.indexOf("\n}\n", appJs.indexOf("async function openSession(")));
+  assert.match(open, /views\.set\(s\.sessionId, v\);\n\s+closedIds\.delete\(s\.sessionId\);/);
+});
+
+test("Reload of the MCP list: not during a turn, in a dead or deleting view, or while one runs (canReload, mcp-status.js), in each place", () => {
+  assert.match(method("mcpCanReload"), /McpStatus\.canReload\(\{ busy: this\.busy, dead: this\.dead, deleting: this\.deleting, reloading: this\.mcpReloading \}\)/);
+  assert.match(method("setBusy"), /this\.mcpReloadBtn\.disabled = !this\.mcpCanReload\(\);/);
+  assert.match(method("renderMcp"), /this\.mcpReloadBtn\.disabled = !this\.mcpCanReload\(\);/);
+  const reload = method("async reloadMcp");
+  const guard = reload.indexOf("if (!this.mcpCanReload()) {");
+  assert.ok(guard !== -1 && guard < reload.indexOf("api.mcpReload("), "the guard comes before the call");
+  assert.match(reload, /if \(!this\.mcpCanReload\(\)\) \{\n\s+if \(this\.busy && !this\.mcpReloading\) this\.statusEl\.textContent = "Wait until Copilot finishes this turn\.";\n\s+return;\n\s+\}/);
+});
+
+test("the MCP list and the keyboard: the focus goes into it on open, leaves it closed on Esc, Tab out or a click elsewhere; it stays inside the window", () => {
+  const toggle = method("toggleMcp");
+  assert.match(toggle, /this\.placeMcp\(\);\n\s+\(this\.mcpReloadBtn\.disabled \? this\.mcpPop : this\.mcpReloadBtn\)\.focus\(\);/);
+  assert.match(appJs, /"aria-label": "MCP servers", tabindex: "-1", hidden: true/);
+  assert.match(appJs, /this\.mcpPop\.addEventListener\("focusout", \(e\) => \{\n\s+if \(!this\.mcpPop\.hidden && e\.relatedTarget && !this\.mcpPop\.contains\(e\.relatedTarget\) && e\.relatedTarget !== this\.mcpChip\) this\.toggleMcp\(false\);/);
+  assert.match(method("placeMcp"), /McpStatus\.shiftInto\(this\.mcpPop\.getBoundingClientRect\(\), document\.documentElement\.clientWidth\)/);
 });
