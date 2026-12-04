@@ -24,8 +24,8 @@ import { RUNTIME_COMMAND, RUNTIME_PATH, launch, until } from "./driver.mjs";
 /** copilot-env-managed: the relay variables of every start of the scripted runtime ($SCRIPTED_ENV_FILE). */
 const ENV_FILE = path.join(os.tmpdir(), `ui-check-env-${process.pid}.jsonl`);
 
-// the notes of the prompt editor in a running session and of Settings (global constraints: RESTART_NOTE, SETTINGS_NOTE)
-const RESTART_NOTE = "Saving restarts this session's Copilot. The history stays.";
+// the notes of the prompt editor in a running session and of Settings (PromptEditor.SETUP_NOTE, app.js SETTINGS_NOTE)
+const SETUP_NOTE = "A new prompt applies at once. A new command restarts this session's Copilot; the conversation stays.";
 const SETUP_TITLE = "This session's prompt and Copilot command (saving restarts its Copilot)";
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
@@ -4726,11 +4726,11 @@ export const checks = [
       assert.equal(await app.ev(`${btn}.textContent`), "Setup");
       assert.equal(await app.ev(`${btn}.title`), SETUP_TITLE);
       assert.equal(await app.ev(`${btn}.disabled`), false);
-      // 1. the dialog: the stored own part, the restart note, "Save and restart"; a top-level session has no child fold
+      // 1. the dialog: the stored own part, the Setup note, "Save"; a top-level session has no child fold
       await openDialog();
       assert.equal(await own(), "O1");
-      assert.equal(await note(), RESTART_NOTE);
-      assert.equal(await app.ev(`document.querySelector("#prompt-ok").textContent`), "Save and restart");
+      assert.equal(await note(), SETUP_NOTE);
+      assert.equal(await app.ev(`document.querySelector("#prompt-ok").textContent`), "Save");
       assert.deepEqual(await app.ev(`[...${D}.querySelectorAll("details summary")].map((s) => s.textContent)`), ["Default (from Settings)"]);
       // 2. main refuses (it runs a turn the view did not start: the api is frozen, so main is made to refuse for
       // real): the dialog stays open with the text and shows why; nothing restarts, the view is idle again
@@ -4752,7 +4752,7 @@ export const checks = [
       await app.idle();
       // 3. a turn the view starts while the dialog is open: refused in the page, the text kept
       await openDialog();
-      assert.equal(await note(), RESTART_NOTE, "a new dialog shows the note again");
+      assert.equal(await note(), SETUP_NOTE, "a new dialog shows the note again");
       await setOwn("O2");
       await app.ev(`(() => { const v = ${V}; v.input.value = "Third."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
       await app.check(`${V}.busy && !!${V}.el.querySelector(".perm:not(.done)")`, "the view's turn to wait for its permission");
@@ -4774,7 +4774,7 @@ export const checks = [
       await app.check(`!${D}.open`, "the dialog to close");
       assert.equal(await app.ev(`${V}.busy`), false);
       assert.equal(starts().length, n);
-      // 6. a new text: Save and restart gives it to the open session live (one options.update), the view stays
+      // 6. a new text: Save gives it to the open session live (one options.update), the view stays
       const shown = await userMessages();
       await app.ev(`(window.__promptView = ${V}, true)`);
       await openDialog();
