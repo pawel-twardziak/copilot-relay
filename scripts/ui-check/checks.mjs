@@ -32,6 +32,7 @@ const SETTINGS_NOTE = "Changes here reach a running session the next time its Co
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); // the scripted runtime's scenarios
 const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
+const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
 
@@ -5235,26 +5236,138 @@ export const checks = [
     },
   },
   {
-    // a model switch Copilot answers without applying (ACP: the old model, no error): a line says so and why, the
-    // select shows the kept model; an applied switch says nothing
-    name: "header-model-not-changed",
-    scenario: HEADER_SCENARIO,
+    // a model switch Copilot asks to confirm (task 4.1; the scripted runtime's `overflow`): the dialog, Cancel first and
+    // focused; Esc and Cancel leave the model (the select goes back, no line); the long context window when offered
+    // (the Context select follows it, stored for the next start); Compact and switch (the view busy while Copilot
+    // compacts, then the line with the figures and the new model; the compacted conversation fits, so no question
+    // after it); Stop during a compaction ends the wait, not the compaction (a pick meanwhile is refused, and the
+    // outcome comes as a line). An applied switch says nothing. At the end, every switchTo as the runtime got it (read
+    // once, when all is quiet: the runtime writes its record by a rename, which a read at the same time makes fail)
+    name: "model-switch-dialog",
+    scenario: MODEL_SWITCH_SCENARIO,
     modes: ["off"],
+    sessionId: HISTORY_ID, // main stores the context window of a UUID session
     async run(app) {
+      const V = `views.get(${JSON.stringify(HISTORY_ID)})`;
       await app.newSession();
-      const pick = (value) => app.ev(`(() => { const s = [...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")); s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); })()`);
-      const modelValue = () => app.ev(`[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")).value`);
+      const modelSelect = `[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5"))`;
+      const contextSelect = `[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "inherit"))`;
+      const pick = (value) => app.ev(`(() => { const s = ${modelSelect}; s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); })()`);
       const lines = () => app.ev(`[...${V}.el.querySelectorAll(".msg.system, .msg.error")].map((e) => e.textContent)`);
-      await pick("small-128k");
-      await app.check(`[...${V}.el.querySelectorAll(".msg.system")].some((e) => e.textContent.startsWith("Model was not changed"))`, "the not-changed line");
-      const [line] = (await lines()).filter((t) => t.startsWith("Model was not changed"));
-      assert.equal(line, 'Model was not changed: Copilot kept "Claude Sonnet 5.5". The session\'s context is probably too large for "Small 128K": compact it (/compact), or choose a larger context window if that model has one, then try again.');
-      assert.equal(await modelValue(), "claude-sonnet-5.5", "the select shows the kept model");
+      // the lines so far in the error: a wrong line says more than a missing one
+      const line = (text, what) =>
+        app.check(`[...${V}.el.querySelectorAll(".msg.system, .msg.error")].some((e) => e.textContent === ${JSON.stringify(text)})`, what).catch(async (e) => {
+          const at = await app.ev(`({ open: document.querySelector("#model-switch").open, rv: document.querySelector("#model-switch").returnValue, busy: !!${V}.busy, status: ${V}.statusEl.textContent, model: ${modelSelect}.value })`);
+          let rec = null;
+          try {
+            rec = JSON.parse(readFileSync(path.join(app.dir, "copilot-home", "session-state", HISTORY_ID, "scripted-runtime.json"), "utf8")).switches;
+          } catch {}
+          throw new Error(`${e.message}; the lines: ${JSON.stringify(await lines())}; ${JSON.stringify(at)}; ${JSON.stringify(rec)}`);
+        });
+      const dialog = `document.querySelector("#model-switch")`;
+      const shown = async (what) => {
+        await app.check(`${dialog}.open`, `the dialog (${what})`);
+        return app.ev(`({ title: document.querySelector("#ms-title").textContent, text: document.querySelector("#ms-text").textContent, long: document.querySelector("#ms-long").hidden ? null : document.querySelector("#ms-long").textContent, focus: document.activeElement.id })`);
+      };
+      // a cancel's answer rebuilds the selects (the options as they are; nothing else does, nothing changed): waited for
+      // before the next pick, which would otherwise reach the handle first and replace the question (a race the window
+      // keeps silent: model-switch.test.mjs)
+      const mark = () => app.ev(`(window.__modelSelect = ${modelSelect}, true)`);
+      const rebuilt = (what) => app.check(`${modelSelect} !== window.__modelSelect`, what);
       const count = (await lines()).length;
+
+      // Esc: nothing changes
+      await pick("small-128k");
+      assert.deepEqual(await shown("Esc"), {
+        title: "Switch to Small 128K?",
+        text: "The conversation (150k tokens) is larger than Small 128K's context window (128k).",
+        long: null,
+        focus: "ms-cancel",
+      });
+      assert.equal(await app.ev(`${modelSelect}.value`), "claude-sonnet-5.5", "the select shows the model that runs");
+      await mark();
+      await app.pressEscape();
+      await app.check(`!${dialog}.open`, "the dialog to close");
+      await rebuilt("the cancel's answer");
+      assert.equal(await app.ev(`${modelSelect}.value`), "claude-sonnet-5.5");
+      // Cancel: the same
+      await pick("small-128k");
+      await shown("Cancel");
+      await mark();
+      await app.click("#ms-cancel");
+      await app.check(`!${dialog}.open`, "the dialog to close");
+      await rebuilt("the cancel's answer");
+      assert.equal(await app.ev(`${modelSelect}.value`), "claude-sonnet-5.5");
+      assert.deepEqual((await lines()).slice(count), [], "a cancel adds no line");
+
+      // the long context window, offered for this model
+      await pick("long-128k");
+      assert.equal((await shown("long context")).long, "Use the long context window (1M)");
+      await app.click("#ms-long");
+      await line("Model: Long 128K, with the long context window (1M).", "the long context line");
+      assert.equal(await app.ev(`${modelSelect}.value`), "long-128k");
+      assert.equal(await app.ev(`${contextSelect}.value`), "long_context", "the Context select follows it");
+      const stored = JSON.parse(readFileSync(path.join(app.dir, "config", "copilot-relay-desktop", "context-tiers.json"), "utf8"));
+      assert.equal(stored[HISTORY_ID], "long_context", "stored for the next start");
+
+      // an applied switch says nothing
+      let before = (await lines()).length;
       await pick("gpt-5.5");
-      await app.check(`[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "gpt-5.5")).value === "gpt-5.5"`, "the applied switch");
+      await app.check(`${modelSelect}.value === "gpt-5.5" && !${dialog}.open`, "the applied switch");
       await new Promise((r) => setTimeout(r, 300));
-      assert.equal((await lines()).length, count, "an applied switch adds no line");
+      assert.equal((await lines()).length, before, "an applied switch adds no line");
+
+      // compact and switch: busy while Copilot compacts, then the figures and the new model
+      await pick("small-128k");
+      await shown("compact");
+      await app.click("#ms-compact");
+      await app.check(`${V}.busy && ${V}.statusEl.textContent === "Compacting the conversation for Small 128K… (Stop ends the wait)"`, "the view busy while Copilot compacts");
+      await line("Model: Small 128K. Copilot compacted the conversation first (150k → 22k tokens).", "the compaction line");
+      assert.equal(await app.ev(`${modelSelect}.value`), "small-128k");
+      assert.equal(await app.ev(`!!${V}.busy`), false);
+
+      // the compacted conversation fits: the other 128k model applies without a question (then a turn, before the
+      // next pick: a pick's answer read after a later pick's switch carries that model, and the window's not-changed
+      // line fires; backlog 2026-12-04-sdk-model-switch-dialog-deferred.md, C)
+      before = (await lines()).length;
+      await pick("long-128k");
+      // a turn makes the conversation 150k again (the scenario's prompts)
+      await app.send("more");
+      await app.check(`!${V}.busy && [...${V}.el.querySelectorAll(".msg.agent")].some((e) => e.textContent.includes("Answer to more."))`, "the turn");
+      assert.equal(await app.ev(`${modelSelect}.value`), "long-128k");
+      assert.equal(await app.ev(`${dialog}.open`), false, "no question");
+      assert.equal((await lines()).length, before, "no line for the applied switch");
+
+      // Stop during a compaction: the wait ends at once; a pick meanwhile is refused (the select goes back); Copilot
+      // goes on, and its outcome comes as a line
+      await pick("small-128k");
+      assert.equal((await shown("Stop")).text, "The conversation (150k tokens) is larger than Small 128K's context window (128k).");
+      await app.click("#ms-compact");
+      await app.check(`${V}.busy`, "the compaction");
+      await app.ev(`${V}.stopBtn.click()`);
+      await app.check(`[...${V}.el.querySelectorAll(".msg.system")].some((e) => e.textContent.startsWith("Stopped waiting. Copilot may still finish the compaction and switch to Small 128K"))`, "the Stop line");
+      assert.equal(await app.ev(`${modelSelect}.value`), "long-128k", "not switched yet");
+      await pick("gpt-5.5");
+      await line("Could not change Model: Wait until Copilot finishes compacting the conversation.", "the refused pick");
+      assert.equal(await app.ev(`${modelSelect}.value`), "long-128k", "the select went back");
+      await line("Copilot compacted the conversation (150k to 22k tokens) and switched to Small 128K.", "the late outcome");
+      await app.check(`${modelSelect}.value === "small-128k"`, "the select follows the switch");
+      assert.deepEqual((await lines()).filter((t) => /^Could not|^Model was not changed/.test(t)), ["Could not change Model: Wait until Copilot finishes compacting the conversation."], "no other error, no not-changed line");
+
+      // every switchTo as the runtime got it: [model, decision]; the refused pick sent none
+      await app.check(`!${V}.busy`, "all quiet");
+      await new Promise((r) => setTimeout(r, 300));
+      const { switches } = JSON.parse(readFileSync(path.join(app.dir, "copilot-home", "session-state", HISTORY_ID, "scripted-runtime.json"), "utf8"));
+      assert.deepEqual(switches.map((p) => [p.modelId, p.compactionDecision ?? "-"]), [
+        ["small-128k", "-"], ["small-128k", "cancel"], // Esc
+        ["small-128k", "-"], ["small-128k", "cancel"], // Cancel
+        ["long-128k", "-"], ["long-128k", "cancel"], ["long-128k", "-"], // the long context window: cancel, then the tier
+        ["gpt-5.5", "-"],
+        ["small-128k", "-"], ["small-128k", "compact"],
+        ["long-128k", "-"], // fits after the compaction
+        ["small-128k", "-"], ["small-128k", "compact"], // Stop
+      ]);
+      assert.deepEqual([switches[4].contextTier, switches[6].contextTier], ["default", "long_context"]);
     },
   },
   {

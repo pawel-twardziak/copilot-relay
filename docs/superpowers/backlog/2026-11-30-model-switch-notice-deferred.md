@@ -58,6 +58,8 @@ None.
 2. **Manual check, during a turn:** change the model while a turn runs and check whether Copilot defers the switch
    (the "Model is still" line, then the select follows when the turn ends) or applies it at once.
 3. **The UI check covers only the idle path.** `header-model-not-changed` (`scripts/ui-check/checks.mjs`) does not
-   cover the `busy` wording, and it shows that an applied switch adds no line by waiting a fixed 300 ms.
+   cover the `busy` wording, and it shows that an applied switch adds no line by waiting a fixed 300 ms. Since the
+   UI checks run on the SDK double (task 3.31) it was replaced by `model-switch-dialog` (task 4.1, backlog
+   `2026-12-04-sdk-model-switch-dialog-deferred.md` B1); the ACP line has no UI check left until 3.33 deletes it.
 4. **`schedules-page` UI check is flaky:** it failed once in a full run ("timed out waiting for Schedules from the
    notification"), then passed twice alone, both with and without this fix.
