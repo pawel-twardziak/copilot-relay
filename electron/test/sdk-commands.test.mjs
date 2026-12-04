@@ -97,8 +97,15 @@ test("compactedText: Copilot's words for the /compact reply, with the messages r
 });
 
 test("the built-ins the app refuses: left out of the list, a command for the owner by name or alias (whatever the list says), refused with their reason", () => {
-  const list = ["add-dir", "allow-all", "permissions", "autopilot", "compact", "every", "after", "mcp", "plugin", "reset-allowed-tools", "usage"].map((name) => ({ name, description: name }));
-  assert.deepEqual(offeredCommands(list).map((c) => c.name), ["add-dir", "compact", "reset-allowed-tools", "usage"]);
+  const list = ["add-dir", "allow-all", "permissions", "autopilot", "compact", "every", "after", "mcp", "plugin", "reset-allowed-tools", "usage"].map((name) => ({ name, description: name, kind: "builtin" }));
+  assert.deepEqual(offeredCommands(list).map((c) => c.name), ["add-dir", "compact", "usage"]);
+  // only built-ins (a row without a kind counts as one): a skill or a client's command of such a name stays
+  assert.deepEqual(offeredCommands([{ name: "mcp" }, { name: "mcp", kind: "skill" }, { name: "every", kind: "client" }, { name: "goal", kind: "skill" }]).map((c) => [c.name, c.kind]), [["mcp", "skill"], ["every", "client"], ["goal", "skill"]]);
+  // typed: a skill of the list wins over a refused built-in's alias
+  const withSkill = commandNames([{ name: "goal", kind: "skill" }, { name: "loop", kind: "skill" }]);
+  assert.deepEqual(commandCall({ source: "app", text: "/goal x", names: withSkill }), { name: "goal", input: "x" });
+  assert.deepEqual(commandCall({ source: "app", text: "/loop", names: withSkill }), { name: "loop", input: "" });
+  assert.deepEqual(commandCall({ source: "app", text: "/reset-allowed-tools", names: withSkill }), { name: "reset-allowed-tools", input: "" });
   const names = commandNames(offeredCommands(list));
   for (const source of ["app", "human"]) {
     assert.deepEqual(commandCall({ source, text: "/every 5m check the build", names }), { name: "every", input: "5m check the build" }, source);

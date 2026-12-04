@@ -14,10 +14,11 @@ const OWNER_SOURCES = new Set(["app", "human"]);
 // state, user-wide plugins and MCP servers, autopilot) reaches the other sessions too, and the scheduled prompts of
 // every/after each spend a model request, unseen and with nothing in the app to stop them (whether a schedule
 // survives a Close while the runtime stays up for other sessions was not measured). Names and aliases as CLI 1.0.119
-// lists them (commands.list, recorded 2026-12-04), lower-cased, to the command's own name.
+// lists them (commands.list, recorded 2026-12-04), lower-cased, to the command's own name. Only built-ins: a skill
+// or a client's command of the same name (kind "skill", "client") is offered and runs as any other.
 const SCHEDULED = new Set(["every", "after"]);
 const REFUSED = new Map(
-  Object.entries({ every: ["loop"], after: [], autopilot: ["goal"], "allow-all": ["yolo"], permissions: [], plugin: [], mcp: [] }).flatMap(
+  Object.entries({ every: ["loop"], after: [], autopilot: ["goal"], "allow-all": ["yolo"], permissions: [], "reset-allowed-tools": [], plugin: [], mcp: [] }).flatMap(
     ([name, aliases]) => [name, ...aliases].map((k) => [k, name]),
   ),
 );
@@ -30,9 +31,13 @@ export function refusedText(name) {
   return `/${own} is not available in the app: ${why}.`;
 }
 
+/** A row of commands.list that is Copilot's own built-in: kind "builtin" (SlashCommandKind; a row without a kind
+ *  counts as one, the safe side), not a skill or a client's command. */
+export const isBuiltin = (command) => command?.kind !== "skill" && command?.kind !== "client";
+
 /** A commands.list answer without the built-ins the app does not run (REFUSED): what the slash popup offers. */
 export function offeredCommands(commands) {
-  return Array.isArray(commands) ? commands.filter((c) => !refusedText(c?.name)) : commands;
+  return Array.isArray(commands) ? commands.filter((c) => !(isBuiltin(c) && refusedText(c?.name))) : commands;
 }
 
 /**
@@ -61,13 +66,13 @@ export function commandCall({ source, text, names }) {
   if (!OWNER_SOURCES.has(source)) return null;
   const m = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(String(text ?? "").trim());
   if (!m) return null;
+  // a name of the session's list first: a skill named like a refused built-in's name or alias is that skill
+  const name = names instanceof Map ? names.get(m[1].toLowerCase()) : undefined;
+  if (name) return { name, input: m[2] ?? "" };
   // a built-in the app does not run is a command all the same, though the popup leaves it out: the backend refuses
   // it with its reason (refusedText), whoever typed it; it never goes to the model as prompt text
   const refused = REFUSED.get(m[1].toLowerCase());
-  if (refused) return { name: refused, input: m[2] ?? "" };
-  if (!(names instanceof Map) || names.size === 0) return null;
-  const name = names.get(m[1].toLowerCase());
-  return name ? { name, input: m[2] ?? "" } : null;
+  return refused ? { name: refused, input: m[2] ?? "" } : null;
 }
 
 // terminal control sequences: CSI (colours, cursor), OSC (titles, links) and the two-byte escapes

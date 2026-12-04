@@ -47,7 +47,7 @@ import {
   tierEvent,
   tokensText,
 } from "./sdk-config.mjs";
-import { compactedText, invokeOutcome, offeredCommands, refusedText } from "./sdk-commands.mjs";
+import { compactedText, invokeOutcome, isBuiltin, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
@@ -212,6 +212,7 @@ class SdkSession extends EventEmitter {
   #giveUp = null; // ends the link of the send() (or interrupt) under way unanswered (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
+  #ownCommands = new Set(); // the names of the last command list's skills and clients' commands (#showCommands)
   // what the config options are built from (buildConfigOptions): the RPC answers, what the root events said
   // (`tracked`, by observe) and the switches still queued (`pending`: { params, count }, by pendingAfter/pendingSeen)
   #cfg = {
@@ -809,6 +810,8 @@ class SdkSession extends EventEmitter {
    *  one that was sent (as the plan). Main keeps its names and aliases for sessions:prompt. */
   #showCommands(commands) {
     if (!Array.isArray(commands) || this.#gone) return;
+    // the skills' and clients' commands by name: one named like a refused built-in runs (command())
+    this.#ownCommands = new Set(commands.filter((c) => !isBuiltin(c) && typeof c?.name === "string").map((c) => c.name));
     const update = commandsUpdate(offeredCommands(commands)); // not the built-ins the app refuses (sdk-commands.mjs)
     const key = JSON.stringify(update.availableCommands);
     if (key === this.#commandsShown) return;
@@ -1741,7 +1744,7 @@ class SdkSession extends EventEmitter {
   async command(name, input = "") {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     // a built-in that acts on the whole shared runtime, or sends prompts on a schedule (sdk-commands.mjs REFUSED)
-    const refused = refusedText(name);
+    const refused = this.#ownCommands.has(name) ? null : refusedText(name);
     if (refused) throw new Error(refused);
     // commands.invoke goes out at once, outside the send chain: a /compact now would be a second model call racing the
     // one Copilot runs for a model switch (also after a Stop ended the wait for it)
