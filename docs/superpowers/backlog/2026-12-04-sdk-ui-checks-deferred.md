@@ -2,7 +2,8 @@
 
 Branch `feat/sdk-ui-checks`, on `feat/sdk-backend` (b5bbb73; `a2ee55c` merged in for the review's fix round, tasks
 4.2, 4.6 and 7.2; `c0e51e0` merged in after it, 8c2f2fd: questions of the agent 4.4, setup in place 4.7, the read
-card's session option). Task 3.31 of the ACP to SDK migration (plan `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`,
+card's session option; `55b1849` last, 2b598e4: truncate in place 4.3, the model catalog fix, the MCP status, the
+native queue option). Task 3.31 of the ACP to SDK migration (plan `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`,
 inventory rows T2 and T3, owner decision D6): the UI-check driver launches the app on the SDK double, and the whole
 suite runs there.
 
@@ -88,6 +89,7 @@ Windows 11 ARM64 (10.0.28000), Electron 45.2.1, Node 24.23.0, the same machine a
 | SDK double, after the review's fix round (2026-12-04) | 143 | 142 `ok`, 1 `FAIL` (`schedules-page`, D10), 0 `known`, exit 1 | 1027 s, the machine at about 90 % CPU from other work |
 | SDK double, after the merge of `c0e51e0` and the re-review's fixes (2026-12-04) | 143 | 141 `ok`, 2 `FAIL` (`copilot-env-managed`, `child-command-inherited`: their files removed after the launch, fixed in 1d3c133) | 535 s |
 | SDK double, the same with 1d3c133 (2026-12-04) | 143 | 142 `ok`, 1 `FAIL` (`panel-collapse [all]`: two animation frames did not come within 20 s; 3 of 3 `ok` alone right after) | 852 s, under load from other work |
+| SDK double, after the merge of `55b1849` (2b598e4) and a495e65 (2026-12-04) | 143 | 143 `ok`, 0 `FAIL`, 0 `known`, exit 0 | 523 s |
 
 Check by check the double is about as fast as ACP (within 10 %). No `electron.exe`, scripted runtime or broker of a
 run was left, nor a `ui-check-*` folder in `%TEMP%`.
@@ -117,10 +119,10 @@ Unit tests: `node --test --test-timeout=120000 electron/test/*.test.mjs`: 2144 t
 
 1. **The Setup dialog's words: settled by setup in place** (merged, task 4.7: the button "Save", the note "A new
    prompt applies at once. A new command restarts this session's Copilot; the conversation stays.";
-   `session-prompt-edit` asserts them). Left over: `electron/README.md` (~354) still says "**Save and restart**
-   restarts that session's Copilot", and the Setup button's title (`app.js`, pinned as `SETUP_TITLE` in
-   `checks.mjs`) still says "saving restarts its Copilot". Proposal: both in the wording pass of the setup-in-place
-   backlog (`2026-12-04-sdk-setup-in-place-deferred.md` B1), whose UI checks (its A2) come after this branch.
+   `session-prompt-edit` asserts them). The leftovers are fixed too (a495e65): the README's Setup line and the
+   Setup button's title ("This session's prompt and Copilot command (a new command restarts its Copilot)", pinned
+   as `SETUP_TITLE` in `checks.mjs`). The other new lines stay for the wording pass of the setup-in-place backlog
+   (`2026-12-04-sdk-setup-in-place-deferred.md` B1), whose UI checks (its A2) come after this branch.
 2. **Tool titles are the tool table's** (design 3.2): a read with a path shows "Viewing b.txt" where ACP showed
    Copilot's own title ("cat b.txt", "view a.txt"). The baselines are recorded again with them (D2).
 3. **A replay shows the plan after the last turn**, not where it was written: the stored history has no plan
@@ -299,6 +301,17 @@ Fixed after the merge of `c0e51e0`, each with a test that fails without the fix 
 Its backlog: (a) is A2 above; (b) is in D8; (c), `currentAgent` going stale, was cheap and is done (277832e):
 `agent.getCurrent()`'s answer is used as it is, a missing list too, and `agent.select`'s answer only while that
 read fails (`sdk-backend-config.test.mjs`).
+
+## The merge of `feat/sdk-backend` (`55b1849`, 2026-12-04)
+
+2b598e4. Conflicts in `sdk-backend.mjs` `setConfigOption` (the select's answer for `currentAgent` is kept after the
+switch chain's unchanged and refused checks; the recreate's `#setCarried` goes through it, so a carried agent
+sets it too), the double (its MCP section beside the to-do read wait; `plan.readSqlTodos` counts the reads beside
+the MCP methods; both header paragraphs), and three test files (both sides' tests kept). Nothing broke: the whole
+unit suite, 2313 tests, 2285 pass, 21 skipped, 7 `EPERM`; the whole UI-check suite, 143 `ok` (the baseline
+table). The MCP reads at the start and the open and the switch chain need nothing of the open and close rules
+(a handle main drops is never started). `from-update.test.mjs` passes as merged (`PLAYED` needed no new kind).
+With it, B1's leftovers (a495e65).
 
 ## The merge of `feat/sdk-backend` (`c0e51e0`, 2026-12-04)
 
