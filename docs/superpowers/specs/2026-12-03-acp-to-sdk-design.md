@@ -78,6 +78,7 @@ turn; the others are session state. The fields below are all the fields any cons
 | `config_option_update` | `configOptions[]` (section 6) | main (stores, rewrites with the Context select), renderer |
 | `available_commands_update` | `availableCommands[] { name, description, input?: { hint } }` | renderer (command popup) |
 | `usage_update` | `used`, `size` | main only (context meter, keeper) |
+| `mcp_servers_update` | `servers[] { name, status, error?, toolCount?, source?, displayName?, reconnect?, own? }`, the whole list (section 3.7) | main (keeps the last for a window that reloads), renderer (the MCP chip of the header). SDK backend only (task 4.7) |
 
 Rules that are part of the contract:
 
@@ -168,6 +169,7 @@ sketch in section 4 of the master plan.
 | `close()` | promise | prompts in flight reject, as they do today when the session's process is killed; a session before its first turn is deleted after the disconnect (section 4.6); never rejects |
 | `exited` | boolean | |
 | `hadTurn` | boolean | SDK handle only: the session had a turn as far as the handle knows (section 4.6); main deletes a delegated child it discards only when this is `false` |
+| `reloadMcp()` | promise | SDK handle only: the session's MCP servers connect again (section 3.7); main refuses it during a turn |
 
 `capabilities` is a getter, because two of its fields follow the session's state:
 
@@ -213,7 +215,8 @@ the fixture files of task 0.2.
   meanwhile would lose its signals.
 - **Signals** are `{ type, event }`, for the backend and never for the window: `turn` (the events of section
   3.5), `config`, `todos`, `commands` (section 3.4), `permission` (section 5), `session` (a root `session.start`,
-  `session.resume` or `session.shutdown`: sections 4.5, 4.6 and 6 read them) and `error` (translating this event
+  `session.resume` or `session.shutdown`: sections 4.5, 4.6 and 6 read them), `mcp` (an MCP server's status,
+  tools or removal, or the summary of all: section 3.7) and `error` (translating this event
   threw; the event's other signals are still given, so a turn cannot hang on a broken tool card).
 - Events with a type not listed are ignored; that is most of them (`model.*`, `system.message`,
   `system.notification`, `instruction.update`, `assistant.streaming_delta`, …).
@@ -520,6 +523,53 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   `session.resume` of this open. No event is flagged ephemeral. A resume delivers only `session.resume` and a few
   state events to `onEvent`; the history comes from `getEvents()` alone. So a live fixture without its ephemeral
   events is a fair replay input, and the tests of 3.6 are made that way (section 8).
+
+### 3.7 MCP servers (task 4.7)
+
+The session's MCP servers and their status, for the header of the session window. All rows are root only. Every
+MCP event is ephemeral **[run]**: a replay has none, so the list is read after it.
+
+| SDK event or call | Signal and what the backend does |
+|---|---|
+| `session.mcp_server_status_changed { serverName, status, error?, errorClassification?, configSource? }` | `mcp`: the server's status; the error is kept for `failed` and `needs-auth` only; `configSource` (not `unknown`) is its source; it ends a reconnect mark |
+| `session.mcp_server_tools_loaded { serverName, toolCount }` | `mcp`: the tool count of the server's current connection |
+| `session.mcp_servers_loaded { servers[] { name, status, source?, error? } }` | `mcp`: a snapshot of the whole set; a server it does not name is gone |
+| `session.mcp_server_removed { serverName }` | `mcp`: the server is gone |
+| `session.mcp_server_needs_reconnect { serverName }` | `mcp`: a known server gets `reconnect: true` until its next status event **[types]** |
+| `rpc.mcp.list()` → `{ servers[] { name, status, source?, displayName?, error?, … }, host }` | read once `start()` has played what it held (a new session) or after the replay (an opened one), and after a reload; a snapshot as above |
+| `rpc.mcp.reload()` → `{}` | the window's Reload (IPC `sessions:mcpReload`, main refuses it during a turn), then `mcp.list()` |
+
+The state is pure (`backend/sdk-mcp.mjs`). The backend sends `mcp_servers_update` with the whole list when it changed
+(a summary that repeats what is known sends nothing): the app's own server first, then by name. A tool count belongs
+to a connection: it goes when the server leaves `connected` or fails.
+
+Measured on CLI 1.0.119 **[run]** (free calls only, on sessions created for the look and deleted again):
+
+- The servers load lazily: at the first `send()` or the first `mcp.list()`, never at the create (before it,
+  `mcp.listConfigured()` says `not_configured` for each). The load's status events arrive during the call, before
+  its answer; a `tools_loaded` may come after the answer, or before `connected`. A resume was not looked at.
+- `mcp.list()` took 0.6 s with the relay up and 14 s when the relay's port refused (the relay `failed`,
+  `errorClassification: "os_connection_refused"`, an error text that names the URL); a second list took 2 ms.
+- `mcp.reload()`: every server `pending`, then each one's status and tools; it answered `{}` after 0.6 to 0.8 s. A
+  relay that had failed and listens again connects at the reload.
+- The list answer has no tool count, and the relay's entry no `source` (its events say `configSource: "user"`).
+  In the fixtures a prompt's `user.message` follows a `session.mcp_servers_loaded`.
+
+The list at start is the only way to know the servers before the first prompt, and the first send waits on the same
+load anyway. Its cost: an opened session that is only looked at starts its servers (backlog).
+
+**The relay's line.** With the relay on, the server named `relay` is the app's own (`own: true`). When it is `failed`
+or `needs-auth`, the conversation gets one notice: "The relay's MCP server failed: <error, at most 300 characters>.
+The relay tools and delegation do not work in this session until it connects again (MCP in the header: Reload)."
+Once per failure: not again for a summary, a list or a reload that fails again; again after it was `connected`.
+Another server's failure is shown only in the window.
+
+**The window.** A chip before the header's selects: "MCP 4/5" (connected, of the servers not `disabled` or
+`not_configured`), with a warning look when one failed, needs a sign-in or a reconnect, a muted dot while one
+connects. A click opens the list: the name (the display name when there is one), "app's own" for the relay, the
+status in words, the tool count, the error text, and Reload (off during a turn). ACP sends no `mcp_servers_update`,
+so nothing is shown there. Main keeps the last update of each open session and sends it again when a reloaded window
+opens a session that is still open, since it comes only when the list changes.
 
 ---
 
@@ -1131,7 +1181,7 @@ holds before the first turn was not looked at (backlog).
 | V11 | `deleteSession` removes folder, list entry and store rows, also when connected. Section 7. | |
 | V12 | Both calls cut before the named event; only stored events are valid; works across a compaction; the file is complete at a turn's idle. Section 7. | |
 | V13 | Blobs of 2 MB and 8 MB accepted; the models declare `vision.max_prompt_image_size` (3 MB) and `max_prompt_images` (1 to 10). | every model of the Pro account has vision: a model without it was not run |
-| V14 | Not answered: no MCP server that needs a login was configured in any run. The session works while a server is `pending` (the built-in GitHub server was, for a moment, in every run). | **[company]**, else backlog (4.x) |
+| V14 | Not answered: no MCP server that needs a login was configured in any run. The session works while a server is `pending` (the built-in GitHub server was, for a moment, in every run). Task 4.7 shows a server's `needs-auth` in the window (section 3.7); a sign-in is not built. | **[company]**, else backlog (`2026-12-04-sdk-mcp-status-deferred.md`) |
 | V15 | No event at all when the runtime dies; the lease must watch the process. Section 4.6. | |
 | V16 | `checkInUse` reports SDK holders only; nothing blocks a second resume; histories diverge. Section 4.1 warns and goes on. | the cut-over's release notes must say: close the old release first |
 | V17 | Not answered. | task 0.4 **[owner]** |
