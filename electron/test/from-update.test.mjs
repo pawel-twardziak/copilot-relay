@@ -11,7 +11,7 @@ import { completedResult, createConverter, permissionData, toolOf } from "./fixt
 const SCENARIOS = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "scenarios");
 const load = (file, query = "") => import(pathToFileURL(path.join(SCENARIOS, file)).href + query);
 // the step kinds the scripted runtime plays without a conversion
-const PLAYED = ["end", "wait", "todosRead", "relay", "checkpoint", "error", "e"];
+const PLAYED = ["end", "wait", "todosRead", "relay", "checkpoint", "error", "e", "ask"];
 
 /**
  * The scenarios whose prompts are a function: one prompt text per branch of the function, so that every branch is

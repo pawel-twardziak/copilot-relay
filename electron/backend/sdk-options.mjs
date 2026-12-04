@@ -14,10 +14,12 @@ const noResult = () => ({ kind: "no-result" });
 /**
  * The options of `client.createSession` (`create: true`) or `client.resumeSession`. `relay` is the relay's MCP
  * server ({ url, headers }) or null when the relay is off; `promptDir` the session's prompt folder or null; `tier`
- * the session's stored context tier; `name` is passed on create only. No `model` (a new session runs on the
- * account's default, as an ACP session does) and no `interaction` handler (parity scope, section 4.1).
+ * the session's stored context tier; `name` is passed on create only; `onUserInput` the handle's answer to a
+ * question of the agent (section 5.1): with it the model is offered the question-and-answer form of `ask_user`. No
+ * `model` (a new session runs on the account's default, as an ACP session does), and no other `interaction` handler
+ * (the plan-exit card and the automatic model switch are not built, section 4.1).
  */
-export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, create = false }) {
+export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, onUserInput = null, create = false }) {
   const options = {
     clientName: CLIENT_NAME,
     workingDirectory: cwd,
@@ -25,6 +27,7 @@ export function sessionOptions({ cwd, relay = null, promptDir = null, tier = nul
     events: { streaming: true, includeSubAgentStreamingEvents: true, onEvent },
     permissions: { onRequest: noResult },
   };
+  if (typeof onUserInput === "function") options.interaction = { onUserInputRequest: onUserInput };
   // the server is always named "relay": the permission rules know the app's own server by that name (section 5)
   if (relay) options.mcp = { servers: { [RELAY_SERVER]: { type: "http", url: relay.url, headers: { ...(relay.headers ?? {}) }, tools: ["*"] } } };
   if (promptDir) options.instructions = { directories: [promptDir] };

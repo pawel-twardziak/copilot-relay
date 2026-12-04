@@ -1,4 +1,5 @@
-// Tests for electron/session-setup.mjs: prompt and command saved together, one restart.
+// Tests for electron/session-setup.mjs: prompt and command saved together, one restart, which keeps the view of an
+// open session.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -85,4 +86,52 @@ test("a command change is never live: the session restarts", async () => {
   let closed = 0;
   assert.deepEqual(await setup({ own: "p2", command: "c2", close: async () => void closed++, live: async () => (calls++, { applied: true }) }), { reopen: true });
   assert.deepEqual([calls, closed, commands.get("s")], [0, 1, "c2"]);
+});
+
+// the restart of an open session keeps the window's view: main opens it again at once (design 4.5)
+test("an open session's restart opens it again after the close, on the saved setup: { moved } with its options", async () => {
+  prompts.set("s", "p");
+  commands.set("s", "c");
+  const order = [];
+  const options = [{ id: "model", currentValue: "m" }];
+  const close = async () => void order.push("close");
+  const reopen = async () => (order.push(`reopen ${prompts.get("s")} ${commands.get("s")}`), options);
+  assert.deepEqual(await setup({ own: "p2", command: "c2", close, reopen }), { moved: true, configOptions: options });
+  assert.deepEqual(order, ["close", "reopen p2 c2"], "opened once, after the close, with what was saved");
+});
+test("a reopen that fails leaves the session closed and the new setup saved: { closed } with the reason", async () => {
+  prompts.set("s", "p");
+  commands.set("s", "c");
+  let closed = 0;
+  const reopen = async () => {
+    throw new Error("Copilot could not be started: no such command");
+  };
+  assert.deepEqual(await setup({ own: "p", command: "c2", close: async () => void closed++, reopen }), { closed: "Copilot could not be started: no such command" });
+  assert.deepEqual([prompts.get("s"), commands.get("s"), closed], ["p", "c2", 1]);
+});
+test("a prompt the handle could not take live restarts the open session in place too", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  for (const live of [async () => ({ reopen: true }), async () => { throw new Error("lost"); }]) {
+    prompts.set("s", "p");
+    commands.set("s", "c");
+    const order = [];
+    const res = await setup({ own: "p2", command: "c", close: async () => void order.push("close"), live, reopen: async () => (order.push("reopen"), []) });
+    assert.deepEqual(res, { moved: true, configOptions: [] });
+    assert.deepEqual(order, ["close", "reopen"]);
+  }
+});
+test("nothing is opened again when nothing was closed: refused, unchanged, applied live, a failed save or close", async () => {
+  let opened = 0;
+  const reopen = async () => (opened++, []);
+  prompts.set("s", "p");
+  commands.set("s", "c");
+  assert.deepEqual(await setup({ own: "p2", command: "a\nb", reopen }), { refused: "The command must be one line." });
+  assert.deepEqual(await setup({ own: "p2", command: "c2", refusal: () => "Wait until Copilot finishes this turn.", reopen }), { refused: "Wait until Copilot finishes this turn." });
+  assert.deepEqual(await setup({ own: "p", command: "c", reopen }), { unchanged: true });
+  assert.deepEqual(await setup({ own: "p2", command: "c", live: async () => ({ applied: true }), reopen }), { applied: true });
+  const broken = { get: () => "", set: () => { throw new Error("disk"); } };
+  await assert.rejects(setup({ own: "p3", command: "c2", commands: broken, reopen }), /disk/);
+  await assert.rejects(setup({ own: "p3", command: "c2", close: async () => { throw new Error("stuck"); }, reopen }), /stuck/);
+  assert.equal(opened, 0);
+  assert.deepEqual([prompts.get("s"), commands.get("s")], ["p2", "c"], "the failed close put both back");
 });

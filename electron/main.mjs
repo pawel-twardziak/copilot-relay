@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createBackend, LOGIN_HINT } from "./backend/index.mjs";
-import { routePermission } from "./permission-route.mjs";
+import { routePermission, routeQuestion } from "./permission-route.mjs";
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
@@ -430,7 +430,7 @@ function keeperFacts(sessionId) {
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
   return {
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || card || historyBusy.has(sessionId),
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || e.handle.pendingPermissions > 0 || e.handle.pendingQuestions > 0 || card || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -439,7 +439,7 @@ function keeperFacts(sessionId) {
   };
 }
 
-/** A stray tool call (or permission request) in a keeper turn: the turn is stopped, the user is away. */
+/** A stray tool call (or permission request, or question) in a keeper turn: the turn is stopped, the user is away. */
 function stopKeeperTurn(sessionId, entry, turn) {
   turn.toolCalled = true;
   if (turn.stopped) return;
@@ -571,6 +571,21 @@ function attach(sessionId, handle, cwd, relay, link) {
     if (entry.parentSessionId) notifyIfUnfocused("A delegated session needs permission", "Open Copilot Sessions to answer.");
     send("session:permission", { sessionId, reqId, toolCall, options });
   });
+  // a question of the agent (design 5.1; an SDK handle only): a card in the session's view, whose answer goes back as
+  // Copilot's answer. In a keeper turn it is answered at once with fixed words, no card and no notification, and the
+  // turn is stopped, as for a permission request
+  handle.on("question", (card) => {
+    const route = routeQuestion({ keeping: Boolean(entry.keeping) });
+    if (route.action === "refuse") {
+      handle.answerQuestion(card.reqId, route.answer);
+      return stopKeeperTurn(sessionId, entry, entry.keeping);
+    }
+    keeper.activity(sessionId);
+    if (entry.parentSessionId) notifyIfUnfocused("A delegated session asks a question", "Open Copilot Sessions to answer.");
+    send("session:question", { sessionId, ...card });
+  });
+  // a question shown is no longer asked (a Stop cancelled it, Copilot ended it): its card goes
+  handle.on("questionDone", ({ reqId, reason }) => send("session:questionDone", { sessionId, reqId, reason }));
   handle.on("exit", ({ code, signal, stderr }) => {
     tracker.closed(sessionId); // every exit, also of a session the app closed
     // a session closed by the app is no longer in `open` here: only an exit while it is still open is a death
@@ -715,7 +730,9 @@ handle("sessions:open", async (sessionId, cwd, replayId, restart = false) => {
   }
 });
 
-async function resumeSession(sessionId, cwd, { retry = false } = {}) {
+/** `inPlace`: for a view the window keeps (a restart for a new setup, reopenInPlace): see openSession. `retry`:
+ *  the user's restart (sessions:open `restart`, reopenInPlace): a failed start the runtime module holds is tried again. */
+async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } = {}) {
   if (open.has(sessionId)) {
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
@@ -728,7 +745,7 @@ async function resumeSession(sessionId, cwd, { retry = false } = {}) {
   if (historyBusy.has(sessionId)) throw new Error("Wait until the delete of a message has finished.");
   opening.set(sessionId, (opening.get(sessionId) ?? 0) + 1);
   try {
-    return await openSession(sessionId, cwd, { retry });
+    return await openSession(sessionId, cwd, { inPlace, retry });
   } finally {
     const n = opening.get(sessionId) - 1;
     if (n > 0) opening.set(sessionId, n);
@@ -739,7 +756,12 @@ async function resumeSession(sessionId, cwd, { retry = false } = {}) {
   }
 }
 
-async function openSession(sessionId, cwd, { retry = false } = {}) {
+/** What of a replay reaches a view the window keeps: the session's state (title, options, commands, the meter's
+ *  figures), none of its turns, which the view shows already (the to-do rows are turn content too). */
+const STATE_ONLY = { pass: (u) => !TURN_CONTENT.has(u?.sessionUpdate) };
+
+/** `inPlace`: the window keeps the view it has (reopenInPlace), so the replay brings it only the session's state. */
+async function openSession(sessionId, cwd, { inPlace = false, retry = false } = {}) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
   const closes = closedWhileOpening.get(sessionId) ?? 0;
@@ -751,7 +773,7 @@ async function openSession(sessionId, cwd, { retry = false } = {}) {
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
-  entry.replayFilter = createReplayFilter(); // one per replay, used only while it runs
+  entry.replayFilter = inPlace ? STATE_ONLY : createReplayFilter(); // one per replay, used only while it runs
   try {
     const res = await handle.start().finally(() => (entry.replaying = false));
     if (open.get(sessionId) === entry) usage.refresh(sessionId);
@@ -1684,8 +1706,9 @@ handle("sessions:delete", async (sessionId) => {
   deleting.add(sessionId);
   try {
     const e = open.get(sessionId);
-    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`)
-    if (turnRunning(e) || e?.handle.pendingPermissions) {
+    // a running turn would delay session/close (also one the app did not start: an SDK handle's `busy`), and so would
+    // a request or question still waiting after its turn (a subagent's card is kept then)
+    if (turnRunning(e) || e?.handle.pendingPermissions || e?.handle.pendingQuestions) {
       const cancelling = cancelTurn(sessionId, e);
       // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
       // runtime has queued): the cancel goes out first (design 7), bounded
@@ -1809,13 +1832,14 @@ handle("sessions:getPrompt", async (sessionId) => {
   return { own: prompts.get(sessionId), command: commands.get(sessionId), settingsCommand: settingsCommand().command, defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), isChild: childLinkOf(sessionId) !== null };
 });
 
-// a new own part or command takes a new Copilot process, as a new context window does (the renderer reopens the
-// session); the same values change nothing
+// a new own part or command restarts the session's Copilot, as a new context window does; the same values change
+// nothing (design 4.5). A new prompt alone goes to the open session live when its handle can (the SDK one); an ACP
+// handle answers { reopen: true } and the session restarts. An open session restarts here and the window keeps its
+// view: { moved, configOptions }, or { closed } when it could not be opened again (it stays closed). One that is not
+// open (a dead view) is opened by the window: { reopen: true }.
 handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
-  // a new prompt alone goes to the open session live when its handle can (the SDK one: design 4.5); an ACP handle
-  // answers { reopen: true } and the session restarts as before
   const entry = open.get(sessionId);
   const live = entry
     ? async () => {
@@ -1824,13 +1848,35 @@ handle("sessions:setPrompt", async (sessionId, own, command = "") => {
         return res;
       }
     : null;
-  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live });
+  const reopen = entry ? () => reopenInPlace(sessionId, entry.cwd) : null;
+  return saveSetup({ ...restartGuards(sessionId), sessionId, own, command, prompts, commands, live, reopen });
 });
+
+/** The session's Copilot again, right after a restart for a new setup closed it (saveSetup calls it with nothing
+ *  awaited between the close and this; while the close ran, historyBusy refused any other open). It opens as
+ *  sessions:open opens it: on the command now stored, a resume, or the create again of a session without a turn
+ *  (design 4.6). But the window keeps its view, so none of the replay's turns reach it (openSession, `inPlace`).
+ *  Resolves the options for the view's header; a failure is worded for the window, and the session stays closed. */
+async function reopenInPlace(sessionId, cwd) {
+  try {
+    return (await resumeSession(sessionId, cwd, { inPlace: true })).configOptions;
+  } catch (e) {
+    throw new Error(friendly(e));
+  }
+}
 
 // `feedback`: the text of the card's "Reject with feedback"; the handle sends it only with a reject (sdk-permissions
 // resultFor), so a dismissal or an approval never carries one
 handle("permission:answer", async (sessionId, reqId, optionId, feedback) => {
   return getOpen(sessionId).handle.answerPermission(reqId, optionId || null, feedback); // the window's falsy answer: cancelled
+});
+
+// the window's answer to a question of the agent (design 5.1): { answer, wasFreeform }, or null to cancel it. false:
+// the question is no longer open (or the answer is none it takes); the ACP backend asks none
+handle("question:answer", async (sessionId, reqId, answer) => {
+  const { handle: session } = getOpen(sessionId);
+  if (typeof session.answerQuestion !== "function") return false;
+  return session.answerQuestion(String(reqId), answer ?? null);
 });
 
 handle("relay:rename", async (sessionId, name) => {
@@ -1891,7 +1937,7 @@ const defaultBrokerRepo = () => {
 };
 
 handle("broker:status", async () => {
-  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions).length;
+  const working = [...open.values()].filter((e) => e.prompting || e.handle.pendingPermissions || e.handle.pendingQuestions).length;
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();
