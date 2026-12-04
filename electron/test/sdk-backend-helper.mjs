@@ -123,8 +123,8 @@ export async function setup(t, { scenario, cancelWaitMs = 5000, wrap = {}, ...de
   // backend tells a session held on the same runtime by its client, sdk-backend.mjs heldElsewhere)
   const wrapped = new WeakMap();
   const runtime = {
-    async acquire(c) {
-      const l = await rt.acquire(c);
+    async acquire(c, o) {
+      const l = await rt.acquire(c, o);
       if (!wrapped.has(l.client)) wrapped.set(l.client, wrapClient(l.client, w));
       const lease = { ...l, client: wrapped.get(l.client), released: false, release: () => ((lease.released = true), l.release()) };
       leases.push(lease);

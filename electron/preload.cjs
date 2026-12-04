@@ -19,7 +19,8 @@ contextBridge.exposeInMainWorld("api", {
   // own: the session's own part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot
   // command, "" for the Settings command
   newSession: (cwd, own = "", command = "") => call("sessions:new", cwd, own, command),
-  openSession: (sessionId, cwd, replayId) => call("sessions:open", sessionId, cwd, replayId),
+  // restart: the user asked for this start (Save and restart, the reopen of a dead view), see main's sessions:open
+  openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
   // meta: { seq, first, origin } for a prompt of a reply-fallback chain (see fallbackNote), else omitted
   prompt: (sessionId, text, source = "relay", meta) => call("sessions:prompt", sessionId, text, source, meta),

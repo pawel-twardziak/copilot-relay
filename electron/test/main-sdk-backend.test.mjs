@@ -246,3 +246,18 @@ test("reply fallback (backlog A1 of the UI checks): an SDK session's agent tools
   const note = main.slice(main.indexOf('handle("fallback:note"'), main.indexOf('handle("fallback:chainEnded"'));
   assert.match(note, /const tools = handleRelayTools\(entry, agent\) \?\? \(await relayToolsAfterSet\(/);
 });
+
+test("an explicit restart (Save and restart, a dead view's reopen) asks the runtime to try a held failed start again; other opens keep the hold (backlog A2 of the UI checks)", () => {
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(preload, /\n  openSession: \(sessionId, cwd, replayId, restart\) => call\("sessions:open", sessionId, cwd, replayId, restart === true\),\n/);
+  assert.match(main, /\nhandle\("sessions:open", async \(sessionId, cwd, replayId, restart = false\) => \{\n  try \{\n    return await resumeSession\(sessionId, cwd, \{ retry: restart === true \}\);/);
+  assert.match(body("async function resumeSession("), /return await openSession\(sessionId, cwd, \{ retry \}\);/);
+  assert.match(body("async function openSession("), /await backend\.openSession\(\{ [^\n]*relay: \(\) => \(relay = relayPrepare\(\)\)\.server, retry \}\);/);
+  // the window: the restart after a setup or context change, and a click that reopens a dead view
+  assert.match(appJs, /await reopenView\(this, failure && `Could not change \$\{what\}: \$\{failure\.message\}`, \{ restart: true \}\);/);
+  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart \}\);/);
+  assert.match(appJs, /const res = await api\.openSession\(s\.sessionId, s\.cwd, replayId, restart\);/);
+  assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
+  assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);
+  assert.equal((appJs.match(/restart: true/g) ?? []).length, 1, "no other reopen counts as the user's restart");
+});

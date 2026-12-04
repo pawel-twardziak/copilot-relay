@@ -1371,10 +1371,11 @@ export function createSdkBackend({
     },
   };
 
-  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). */
-  async function lease({ command, source }) {
+  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). `retry`:
+   *  the user asked for this start, so a failed start the runtime module still holds is tried again (acquire). */
+  async function lease({ command, source }, { retry = false } = {}) {
     try {
-      return await runtime.acquire(command);
+      return await (retry ? runtime.acquire(command, { retry: true }) : runtime.acquire(command));
     } catch (e) {
       const message = String(e?.message ?? e);
       const exitCode = Number(/exit code (\d+)/.exec(message)?.[1]);
@@ -1401,8 +1402,8 @@ export function createSdkBackend({
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
    *  folder and the handle (`stored`, `carry`: see SdkSession). `lease`: one the caller took of the same command
    *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
-    const held = taken ?? (await bounded(lease(command), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, retry = false }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
+    const held = taken ?? (await bounded(lease(command, { retry }), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
     let promptDir = null;
     try {
       const server = typeof relay === "function" ? relay() : (relay ?? null);
@@ -1476,7 +1477,7 @@ export function createSdkBackend({
     let stored = false;
     try {
       await bounded(closed.deleting, deadline, START_TIMEOUT_TEXT);
-      held = await bounded(lease(command), deadline, START_TIMEOUT_TEXT, (l) => l.release());
+      held = await bounded(lease(command, { retry: params.retry === true }), deadline, START_TIMEOUT_TEXT, (l) => l.release());
       try {
         stored = await storedNow(held.client, sessionId, deadline, START_TIMEOUT_TEXT);
       } catch (e) {

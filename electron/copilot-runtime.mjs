@@ -283,13 +283,14 @@ export function createCopilotRuntime({
     }
   }
 
-  // The entry of a command for a new call: none while stopAll runs, the held failure of a recent start, else the
-  // running one or a new one. The caller counts as in flight until it calls rest().
-  function claim(command) {
+  // The entry of a command for a new call: none while stopAll runs, the held failure of a recent start (unless the
+  // user asked for this start: `retry`), else the running one or a new one. The caller counts as in flight until it
+  // calls rest().
+  function claim(command, { retry = false } = {}) {
     if (stopping > 0) throw new Error("Copilot is stopping");
     let entry = entries.get(command);
     if (entry?.failedAt != null) {
-      if (now() - entry.failedAt < failureHoldMs) throw entry.error;
+      if (!retry && now() - entry.failedAt < failureHoldMs) throw entry.error;
       entries.delete(command);
       entry = undefined;
     }
@@ -373,9 +374,11 @@ export function createCopilotRuntime({
    * say; a real problem shows at the first session call); one that does not is unusable, its process is stopped and
    * the acquire rejects. lost() is for a lost connection only: a holder whose session call fails with an answer of
    * the CLI (signed out, a refused request) must not call it, or one such answer would end every session.
+   * `retry`: the user asked for this start (Save and restart, the reopen of a dead view): a failed start the module
+   * still holds (failureHoldMs) is dropped and the command started again; every other acquire keeps the hold.
    */
-  async function acquire(command) {
-    const entry = claim(command);
+  async function acquire(command, { retry = false } = {}) {
+    const entry = claim(command, { retry });
     entry.acquiring++;
     try {
       const client = await entry.starting;

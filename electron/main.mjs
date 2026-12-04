@@ -705,15 +705,17 @@ const historyBusy = new Set(); // a truncate is closing the session and rewritin
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
 // failed load.
-handle("sessions:open", async (sessionId, cwd, replayId) => {
+// restart: the user asked for this start (Save and restart, the reopen of a dead view): a failed start of the
+// session's command that the runtime module still holds is tried again (copilot-runtime.mjs acquire, `retry`)
+handle("sessions:open", async (sessionId, cwd, replayId, restart = false) => {
   try {
-    return await resumeSession(sessionId, cwd);
+    return await resumeSession(sessionId, cwd, { retry: restart === true });
   } finally {
     send("session:replayed", { replayId });
   }
 });
 
-async function resumeSession(sessionId, cwd) {
+async function resumeSession(sessionId, cwd, { retry = false } = {}) {
   if (open.has(sessionId)) {
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
@@ -726,7 +728,7 @@ async function resumeSession(sessionId, cwd) {
   if (historyBusy.has(sessionId)) throw new Error("Wait until the delete of a message has finished.");
   opening.set(sessionId, (opening.get(sessionId) ?? 0) + 1);
   try {
-    return await openSession(sessionId, cwd);
+    return await openSession(sessionId, cwd, { retry });
   } finally {
     const n = opening.get(sessionId) - 1;
     if (n > 0) opening.set(sessionId, n);
@@ -737,11 +739,11 @@ async function resumeSession(sessionId, cwd) {
   }
 }
 
-async function openSession(sessionId, cwd) {
+async function openSession(sessionId, cwd, { retry = false } = {}) {
   requireDir(cwd);
   let relay = null; // prepared once the process has started
   const closes = closedWhileOpening.get(sessionId) ?? 0;
-  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server });
+  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server, retry });
   if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
     stopHandle(handle); // not attached: no relay client, no entry; the next open's session stays (see closedWhileOpening)
     throw new Error("The session was closed while it was opening.");
