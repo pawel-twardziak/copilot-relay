@@ -1654,3 +1654,46 @@ test("a plan exit held before start() that a Stop answered meanwhile is not show
   await handle.start();
   assert.deepEqual(told, [], "no card, and no end of a card nobody saw");
 });
+
+test("a request that came while the events were held takes the tool call and owner of its held .requested event; one shown before its event keeps none", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  handle.on("question", (c) => told.push(["question", c]));
+  const owner = { _meta: { "github.com/copilot": { agentId: "sub-1" } } };
+  // before start(): the events are held, the requests come after them
+  session.emit({ id: "h1", type: "exit_plan_mode.requested", data: { requestId: "p11", ...PLAN, toolCallId: "t11" }, agentId: "sub-1", ephemeral: true });
+  session.emit({ id: "h2", type: "user_input.requested", data: { requestId: "q11", question: "Q?", toolCallId: "t12" }, agentId: "sub-1", ephemeral: true });
+  const decision = exit({ ...PLAN, requestId: "p11" });
+  const asked = session.options.interaction.onUserInputRequest({ question: "Q?", requestId: "q11" }, { sessionId: session.sessionId });
+  // a request before its event, both held: the card goes first, without them
+  const early = exit({ ...PLAN, requestId: "p12" });
+  session.emit({ id: "h3", type: "exit_plan_mode.requested", data: { requestId: "p12", ...PLAN, toolCallId: "t13" }, ephemeral: true });
+  await tick();
+  assert.deepEqual(told, [], "nothing before start()");
+  await handle.start();
+  assert.deepEqual(told.map(([k, c]) => [k, c.reqId, c.toolCall]), [
+    ["planExit", "p11", { toolCallId: "t11", ...owner }],
+    ["question", "q11", { toolCallId: "t12", ...owner }],
+    ["planExit", "p12", { toolCallId: null }],
+  ]);
+  assert.equal(handle.answerPlanExit("p11", { approved: false }), true);
+  assert.equal(handle.answerQuestion("q11", { answer: "a", wasFreeform: true }), true);
+  assert.equal(handle.answerPlanExit("p12", { approved: false }), true);
+  await Promise.all([decision, asked, early]);
+});
+
+test("a held .requested event of the other kind does not touch a held card of the same id", async (t) => {
+  const s = setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const session = s.rt.sessions.at(-1);
+  const { told, exit } = planning(handle, session);
+  session.emit({ id: "k1", type: "user_input.requested", data: { requestId: "same", question: "Q?", toolCallId: "tq" }, ephemeral: true });
+  const decision = exit({ ...PLAN, requestId: "same" });
+  await tick();
+  await handle.start();
+  assert.deepEqual(told[0][1].toolCall, { toolCallId: null });
+  assert.equal(handle.answerPlanExit("same", null), true);
+  assert.deepEqual(await decision, KEPT);
+});

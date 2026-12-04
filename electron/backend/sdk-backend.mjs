@@ -28,7 +28,7 @@ import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { cutName, isLostConnection, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, resultFor } from "./sdk-permissions.mjs";
 import { CANCELLED as PLAN_KEPT, decisionFor, planExitCard } from "./sdk-plan-exit.mjs";
-import { answerFor, CANCELLED, questionCard } from "./sdk-questions.mjs";
+import { answerFor, askToolCall, CANCELLED, questionCard } from "./sdk-questions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
 
 export const LOGIN_HINT = "Run `copilot login` in a terminal, then try again.";
@@ -343,7 +343,8 @@ class SdkSession extends EventEmitter {
   /**
    * An event of a question (design 5.1) or of a plan-mode exit request (5.2). The `.requested` event names the tool
    * call and owner, which the request the handler gets does not: kept for a request that comes after it (a few at
-   * most). The `.completed` event ends it, also when another client of the session answered it or the runtime ended
+   * most), or given to the card of a request that came while the events were held (before start(), during an open's
+   * replay: the event plays after the request, the card goes after both). The `.completed` event ends it, also when another client of the session answered it or the runtime ended
    * it: one still open here is settled as cancelled (the runtime has its answer already) and its card goes. A plan
    * approved by anyone may have changed the session's mode: the config options are read again (the runtime's
    * `session.mode_changed` does that too, when it comes; whether it does after an approval was not run).
@@ -354,8 +355,14 @@ class SdkSession extends EventEmitter {
     const id = data.requestId;
     if (!kind || typeof id !== "string" || !id) return;
     if (event.type === ASKS[kind].requested) {
-      if (this.#asks.has(id)) return; // its request came first: the card went without them
-      this.#asked.set(id, { toolCallId: typeof data.toolCallId === "string" ? data.toolCallId : null, agentId: event.agentId ?? null });
+      const toolCallId = typeof data.toolCallId === "string" ? data.toolCallId : null;
+      const open = this.#asks.get(id);
+      if (open) {
+        // its request came first: a held card goes with them (one that went already was a copy: it keeps none)
+        if (open.kind === kind) open.card.toolCall = askToolCall(toolCallId, event.agentId ?? null);
+        return;
+      }
+      this.#asked.set(id, { toolCallId, agentId: event.agentId ?? null });
       while (this.#asked.size > ASKED_MAX) this.#asked.delete(this.#asked.keys().next().value);
       return;
     }
