@@ -1,12 +1,15 @@
-// Runs the real app against the scripted ACP agent and drives its window over the Chrome DevTools Protocol
-// (scripts/ui-check/run.mjs). Linux: under xvfb. Windows: on the user's own desktop, the window shown off the screen
-// and never activated (the app's COPILOT_RELAY_UI_CHECK). What differs between the two is in `linux` and `windows`
-// below (how the app starts and stops, how the launch's processes are found, the agent's command); the rest is shared.
+// Runs the real app on the SDK double and drives its window over the Chrome DevTools Protocol
+// (scripts/ui-check/run.mjs). The double: the fake SDK module (electron/test/fixtures/sdk/scripted-sdk.mjs, which the
+// unpackaged app loads instead of @microsoft/copilot-sdk when COPILOT_RELAY_SDK_MODULE names it) and the scripted
+// runtime (scripted-runtime.mjs, the Copilot command of the launch's settings.json), which plays the check's scenario.
+// Linux: under xvfb. Windows: on the user's own desktop, the window shown off the screen and never activated (the app's
+// COPILOT_RELAY_UI_CHECK). What differs between the two is in `linux` and `windows` below (how the app starts and
+// stops, how the launch's processes are found, the runtime's command); the rest is shared.
 // Each launch gets a fresh config dir and work folder in the system temp dir; close() stops every process it started
 // and removes them. With broker: true a relay broker of its own (this repo's server.mjs on the launch's relay port,
 // its state files in the launch's folder) runs for the app.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +18,13 @@ import { fileURLToPath } from "node:url";
 import { killTree } from "../../electron/kill-tree.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const AGENT = path.join(ROOT, "electron", "test", "fixtures", "acp", "scripted-agent.mjs");
+const SDK_FIXTURES = path.join(ROOT, "electron", "test", "fixtures", "sdk");
+/** The scripted Copilot runtime: the app starts one per Copilot command (`<command> --headless --no-auto-update
+ *  --port 0`, through the system shell, in the home folder), and all sessions of that command live in it. */
+const RUNTIME = path.join(SDK_FIXTURES, "scripted-runtime.mjs");
+/** The fake SDK module the app loads instead of the real one (main.mjs, only in an unpackaged app). */
+const SDK_MODULE = path.join(SDK_FIXTURES, "scripted-sdk.mjs");
+const RUNTIME_SCRIPT = path.basename(RUNTIME);
 const SERVER = path.join(ROOT, "server.mjs");
 const TIMEOUT_MS = 20_000;
 
@@ -81,14 +90,14 @@ function launchProcesses(namesFile, script) {
 }
 
 const linux = {
-  /** The Copilot command settings.json holds: the agent itself (a script with a #! line). */
-  agentCommand: AGENT,
+  /** The Copilot command settings.json holds: the runtime itself (a script with a #! line). */
+  runtimeCommand: RUNTIME,
 
   /** The app's own variables: X11 (see startApp), the launch's config folder. */
   appEnv: (l) => ({ XDG_SESSION_TYPE: "x11", XDG_CONFIG_HOME: path.join(l.tmp, "config") }),
 
   /** X11 only, so the window is on Xvfb's display even from a Wayland session (Electron would pick Wayland). Its own
-   *  process group: stopApp() stops xvfb, Electron and the agents it started together. */
+   *  process group: stopApp() stops xvfb and Electron together (the runtimes lead groups of their own, see runtimesOf). */
   startApp(l, env) {
     const electron = path.join(ROOT, "electron", "node_modules", ".bin", "electron");
     return spawn("xvfb-run", ["-a", electron, "electron", "--ozone-platform=x11", `--remote-debugging-port=${l.port}`], {
@@ -99,7 +108,7 @@ const linux = {
     });
   },
 
-  /** The app's process group: SIGTERM, then SIGKILL to what is left of it (Electron's helpers, the agents). */
+  /** The app's process group: SIGTERM, then SIGKILL to what is left of it (Electron's helpers). */
   async stopApp(l, exited) {
     try {
       process.kill(-l.proc.pid, "SIGTERM");
@@ -139,25 +148,10 @@ const linux = {
    *  #autostart, detached: outside the app's process group). */
   brokersOf: (l) => launchProcesses(l.namesFile, "server.mjs"),
 
-  /** The scripted agents of this launch. Each leads a process group of its own (AcpConnection starts it detached), so
-   *  the kill of the app's group does not reach one the app left running. Only the agent matches, not the shell that
-   *  started it (`sh -c '…scripted-agent.mjs' --acp --stdio`); the shell exits with it. */
-  agentsOf: (l) => launchProcesses(l.namesFile, "scripted-agent.mjs"),
-
-  /** The scripted agents running in the folder cwd (any launch's: cwd is one of this launch's folders). Only the agent
-   *  itself (`node …/scripted-agent.mjs`) counts, not the shell that started it (`sh -c '…scripted-agent.mjs' …`). */
-  agentsIn(l, cwd) {
-    return readdirSync("/proc")
-      .filter((p) => /^\d+$/.test(p))
-      .filter((p) => {
-        try {
-          return readlinkSync(`/proc/${p}/cwd`) === cwd && readFileSync(`/proc/${p}/cmdline`, "utf8").split("\0")[1]?.endsWith("scripted-agent.mjs");
-        } catch {
-          return false; // gone, or not ours
-        }
-      })
-      .map(Number);
-  },
+  /** The scripted runtimes of this launch. Each leads a process group of its own (copilot-runtime.mjs starts its shell
+   *  detached), so the kill of the app's group does not reach one the app left running. Only the runtime matches, not
+   *  the shell that started it (`sh -c "'…scripted-runtime.mjs' --headless …"`, whose last argument is the port). */
+  runtimesOf: (l) => launchProcesses(l.namesFile, RUNTIME_SCRIPT),
 
   /** The window on Xvfb as it is (the checks were written against it): no emulation. */
   emulateFocus: false,
@@ -165,12 +159,12 @@ const linux = {
 
 // ---------- Windows: electron.exe on the user's desktop, taskkill, CIM ----------
 // Windows has no process groups and no /proc, and one process cannot read another's environment or working folder.
-// So the agents record themselves ($SCRIPTED_PID_DIR, the launch's pids folder); a broker the app starts is a child
+// So the runtimes record themselves ($SCRIPTED_PID_DIR, the launch's pids folder); a broker the app starts is a child
 // of the app's main process (its ParentProcessId stays after that exits); everything else is a descendant of the
 // main process, which taskkill /T reaches. Command lines come from one CIM query (PowerShell, about 1.5 s): it runs
 // only when there is something to look at.
 // Windows soon gives a freed pid to a new process, and a process keeps the pid of a parent that exited. So a pid
-// counts only with a creation time that fits: an agent created before it wrote its pid file, a broker created after
+// counts only with a creation time that fits: a runtime created before it wrote its pid file, a broker created after
 // the launch started. Otherwise close() could taskkill a stranger: a broker the relay extension of the user's Copilot
 // started detached (relay-client.mjs #autostart) keeps the pid of that Copilot as its parent after it exits, and the
 // launch's electron.exe may get that pid.
@@ -196,15 +190,15 @@ async function winKillTree(pid) {
   while (alive(pid)) await sleep(50);
 }
 
-/** Windows: the scripted agents of the launch that still run, as they recorded themselves: [{ pid, cwd }]. A pid
- *  counts only while a node process running scripted-agent.mjs has it, created at or before its pid file was written
- *  (Windows gives a freed pid to the next process soon): not the shell that started the agent, which has the script in
- *  its command line too, and not a later process that got the pid of an agent that exited. */
-function winAgents(l) {
+/** Windows: the scripted runtimes of the launch that still run, as they recorded themselves: [{ pid, cwd }]. A pid
+ *  counts only while a node process running scripted-runtime.mjs has it, created at or before its pid file was written
+ *  (Windows gives a freed pid to the next process soon): not the shell that started the runtime, which has the script
+ *  in its command line too, and not a later process that got the pid of a runtime that exited. */
+function winRuntimes(l) {
   let files = [];
   try {
     files = readdirSync(l.pidDir);
-  } catch {} // no agent has started yet
+  } catch {} // no runtime has started yet
   const live = files
     .flatMap((f) => {
       try {
@@ -216,16 +210,16 @@ function winAgents(l) {
     })
     .filter((a) => alive(a.pid));
   if (!live.length) return [];
-  const created = new Map(winProcesses("scripted-agent.mjs").filter((p) => p.name === "node.exe" && p.created !== null).map((p) => [p.pid, p.created]));
+  const created = new Map(winProcesses(RUNTIME_SCRIPT).filter((p) => p.name === "node.exe" && p.created !== null).map((p) => [p.pid, p.created]));
   return live.filter((a) => created.has(a.pid) && created.get(a.pid) <= a.written + CLOCK_SLACK_MS).map(({ pid, cwd }) => ({ pid, cwd }));
 }
 
 const windows = {
   /** The Copilot command settings.json holds: the shell (cmd.exe) would hand a .mjs file to its file association. */
-  agentCommand: `"${process.execPath}" "${AGENT}"`,
+  runtimeCommand: `"${process.execPath}" "${RUNTIME}"`,
 
   /** The app's own variables: COPILOT_RELAY_UI_CHECK keeps its window off the screen and inactive and its
-   *  notifications in the log (electron/main.mjs); the agents it starts inherit SCRIPTED_PID_DIR. */
+   *  notifications in the log (electron/main.mjs); the runtimes it starts inherit SCRIPTED_PID_DIR. */
   appEnv: (l) => ({ COPILOT_RELAY_UI_CHECK: "1", SCRIPTED_PID_DIR: l.pidDir }),
 
   /** electron.exe itself is the app's main process. The user data folder is the launch's (XDG_CONFIG_HOME means
@@ -240,7 +234,7 @@ const windows = {
     });
   },
 
-  /** taskkill /T /F of the main process: Electron's helpers, the shells and agents it started, the brokers it started. */
+  /** taskkill /T /F of the main process: Electron's helpers, the shells and runtimes it started, the brokers it started. */
   async stopApp(l, exited) {
     killTree(l.proc, undefined, true);
     if (await Promise.race([exited.then(() => true), sleep(10_000).then(() => false)])) return;
@@ -262,10 +256,7 @@ const windows = {
       .map((p) => p.pid);
   },
 
-  agentsOf: (l) => winAgents(l).map((a) => a.pid),
-
-  /** The scripted agents running in the folder cwd. */
-  agentsIn: (l, cwd) => winAgents(l).filter((a) => path.resolve(a.cwd).toLowerCase() === path.resolve(cwd).toLowerCase()).map((a) => a.pid),
+  runtimesOf: (l) => winRuntimes(l).map((a) => a.pid),
 
   /** The window is never activated: the page is made to act as a focused one (focus events, :focus,
    *  document.hasFocus()), as the window of someone working in it. */
@@ -274,8 +265,10 @@ const windows = {
 
 const platform = process.platform === "win32" ? windows : linux;
 
-/** The Copilot command a launch's settings.json holds (the scripted agent): for checks that compare with it. */
-export const AGENT_COMMAND = platform.agentCommand;
+/** The Copilot command a launch's settings.json holds (the scripted runtime): for checks that compare with it. */
+export const RUNTIME_COMMAND = platform.runtimeCommand;
+/** The scripted runtime's path, for checks that build a command line of their own. */
+export const RUNTIME_PATH = RUNTIME;
 
 /** Starts this repo's server.mjs with env (port and state files in it) and a config file that does not exist;
  *  resolves its process once it listens. */
@@ -341,11 +334,12 @@ async function attach(port) {
 }
 
 /**
- * Starts the app. scenario: the scripted agent's scenario module (path); settings: more fields for settings.json;
- * sessionId: the id the scripted agent gives its session instead of scripted-work (a UUID: the app reads Copilot's
- * history files only for those; they go in <dir>/copilot-home/session-state/<id>/). broker: start a broker on the
- * app's relay port first (the app reaches it only with settings.relay true); without it nothing listens there.
- * env: more variables for the app's environment.
+ * Starts the app. scenario: the scripted runtime's scenario module (path); settings: more fields for settings.json;
+ * sessionId: the id the scripted runtime gives a new session instead of scripted-work (a UUID: main keeps some state
+ * only for those). Copilot's home folder is <dir>/copilot-home: the runtime stores each session in
+ * session-state/<id>/ there (events.jsonl, scripted-runtime.json). broker: start a broker on the app's relay port
+ * first (the app reaches it only with settings.relay true); without it nothing listens there. env: more variables for
+ * the app's environment.
  * @returns the driver; every method that waits throws after 20 s.
  */
 export async function launch({ scenario, settings = {}, width = 1280, height = 800, dir = null, sessionId: scriptedId = null, broker = false, env: extraEnv = {} }) {
@@ -360,7 +354,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
     mkdirSync(path.join(tmp, "copilot-home"));
     writeFileSync(
       path.join(config, "copilot-relay-desktop", "settings.json"),
-      JSON.stringify({ copilotCommand: platform.agentCommand, relay: false, ...settings }, null, 2),
+      JSON.stringify({ copilotCommand: platform.runtimeCommand, relay: false, ...settings }, null, 2),
     );
   }
   const port = await freePort();
@@ -382,10 +376,12 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       throw e;
     }
   }
-  // the launch as the platform's functions see it; pidDir: where the agents record themselves (Windows); started:
+  // the launch as the platform's functions see it; pidDir: where the runtimes record themselves (Windows); started:
   // before the app's processes, all created after it (Windows: a broker created earlier is not the launch's)
-  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "agent-pids"), port, started: Date.now(), proc: null };
-  const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), SCRIPTED_SCENARIO: path.resolve(scenario), ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
+  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "runtime-pids"), port, started: Date.now(), proc: null };
+  // the app on the double: the fake SDK module (read by main only in an unpackaged app), the runtime's scenario
+  const double = { COPILOT_RELAY_SDK_MODULE: SDK_MODULE, SCRIPTED_SCENARIO: path.resolve(scenario) };
+  const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), ...double, ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
   let output = "";
   const keep = (d) => (output = (output + d).slice(-4000));
   proc.stdout.on("data", keep);
@@ -405,7 +401,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
     }
     ws?.close();
     await platform.stopApp(l, exited);
-    for (const pid of platform.agentsOf(l)) await platform.stopPid(pid);
+    for (const pid of platform.runtimesOf(l)) await platform.stopPid(pid);
     // the driver's broker, and any the app started by itself: none outlives the launch
     if (brokerProc) await stopChild(brokerProc);
     for (const pid of platform.brokersOf(l)) await platform.stopPid(pid);
@@ -468,10 +464,9 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
       },
       /** The pid of the app's main process (Electron's, not a helper's), or null. */
       mainPid: () => platform.mainPid(l),
-      /** The scripted agents of this launch that still run. */
-      agents: () => platform.agentsOf(l),
-      /** The scripted agents that run in the folder cwd (default: the launch's work folder), e.g. a session's. */
-      agentsIn: (cwd = work) => platform.agentsIn(l, cwd),
+      /** The scripted runtimes of this launch that still run: one per Copilot command in use (all sessions of a
+       *  command live in its runtime). */
+      runtimes: () => platform.runtimesOf(l),
       /** A real Enter key press on the focused element (not a synthetic event: it takes the browser's own
        *  handling, such as a form's implicit submit). */
       async pressEnter({ ctrl = false } = {}) {
