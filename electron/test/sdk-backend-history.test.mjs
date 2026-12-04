@@ -9,14 +9,16 @@ import path from "node:path";
 import { test } from "node:test";
 import { NOT_FOUND, cutAt } from "../backend/history-cut.mjs";
 import { cutName, NAME_MAX } from "../backend/sdk-options.mjs";
-import { command, created, record, scenarioFile, setup as setupWith, spyRpc, textOf, tmp, until } from "./sdk-backend-helper.mjs";
+import { command, created, record, scenarioFile, setup as setupWith, sleep, spyRpc, textOf, tmp, until } from "./sdk-backend-helper.mjs";
 
 // "wait": a turn that runs 10 s; "busy": a short turn, then a turn nobody sent (the handle's `busy`) that runs 10 s;
-// anything else "Answer to <text>."
+// "plan <row>": the to-do list becomes that one row; anything else "Answer to <text>." The answer's message id has
+// the text in it: the double counts the prompts again after a cut, and the runtime never gives an id twice
 const PROMPTS = `(text, n) => {
-    const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
+    const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n + "-" + text, content: { type: "text", text: t } } });
     if (text === "wait") return [chunk("Working"), { wait: 10000 }, chunk(" done."), { end: "end_turn" }];
     if (text === "busy") return [chunk("Now."), { end: "end_turn" }, chunk("Later"), { wait: 10000 }, { end: "end_turn" }];
+    if (text.startsWith("plan ")) return [{ u: { sessionUpdate: "plan", entries: [{ content: text.slice(5), status: "pending", priority: "medium" }] } }, chunk("Planned."), { end: "end_turn" }];
     return [chunk("Answer to " + text + "."), { end: "end_turn" }];
   }`;
 const SCENARIO = scenarioFile(`{ early: [{ sessionUpdate: "session_info_update", title: "Early title" }], prompts: ${PROMPTS} }`);
@@ -229,9 +231,9 @@ test("a history call holds the open session's own runtime, else the Settings com
   assert.ok(s.leases.every((l) => l.released));
 });
 
-// ---- truncate (3.24) -----------------------------------------------------------------------------------------------
+// ---- truncate (3.24, 4.3) ------------------------------------------------------------------------------------------
 
-test("truncate: the open session cuts its stored history where history-cut says, closes itself without exit, and reopens cut", async (t) => {
+test("truncate: the open session cuts its stored history where history-cut says and stays open; the next prompt continues it", async (t) => {
   const s = await setup(t);
   const calls = [];
   s.w.session.rpc = spyRpc(calls);
@@ -239,22 +241,57 @@ test("truncate: the open session cuts its stored history where history-cut says,
   const before = storedEvents(s, sessionId);
   const { eventId } = cutAt(before, at(2, "second"));
 
-  assert.deepEqual(await handle.truncate(at(2, "second")), { removedUserMessages: 2, reopen: true });
+  assert.deepEqual(await handle.truncate(at(2, "second")), { removedUserMessages: 2, plan: [] });
   assert.deepEqual(calls.filter(([p]) => p === "history.truncate"), [["history.truncate", { eventId }]]);
-  assert.equal(handle.exited, true);
-  assert.deepEqual(rec.of("exit"), [], "a close the backend made: no exit");
-  assert.ok(s.leases.every((l) => l.released));
+  assert.equal(handle.exited, false, "the session stays open (task 4.3)");
+  assert.deepEqual(rec.of("exit"), []);
+  assert.deepEqual(s.leases.map((l) => l.released), [false], "the handle keeps its lease; the cut took no other");
   const after = storedEvents(s, sessionId);
   assert.deepEqual(userTexts(after), ["first"]);
   assert.deepEqual(after.slice(0, idsBefore(before, eventId).length).map((e) => e.id), idsBefore(before, eventId), "the events before the cut, as they were");
+  assert.equal(rec.updates().some((u) => u.sessionUpdate === "plan"), false, "the rows after the cut come with the answer, not as an update");
 
+  // the next prompt runs on the same session, after the messages kept
+  const from = rec.updates().length;
+  assert.equal(await say(handle, "edited"), "end_turn");
+  assert.equal(textOf(rec.updates().slice(from)), "Answer to edited.");
+  assert.deepEqual(userTexts(storedEvents(s, sessionId)), ["first", "edited"]);
+
+  await handle.close();
   const reopened = await s.backend.openSession(s.params({ cwd, sessionId }));
   const again = record(reopened);
   await reopened.start();
-  assert.deepEqual(userChunks(again.updates()), ["first"]);
-  await say(reopened, "edited");
-  assert.match(textOf(again.updates()), /Answer to edited\.$/);
-  assert.deepEqual(userTexts(storedEvents(s, sessionId)), ["first", "edited"]);
+  assert.deepEqual(userChunks(again.updates()), ["first", "edited"], "an open replays the cut history and what came after it");
+});
+
+test("truncate answers the to-do rows the runtime has after the cut; they are the last list shown, so the same list is not shown again", async (t) => {
+  const s = await setup(t);
+  // the rows a read answers after the cut (the double does not cut its rows): null, the double's own
+  let rows = null;
+  const calls = [];
+  s.w.session.rpc = spyRpc(calls, { "plan.readSqlTodos": async (p, original) => (rows ? { rows } : original(p)) });
+  const { handle, rec } = await created(t, s);
+  const plans = () => rec.updates().filter((u) => u.sessionUpdate === "plan").map((u) => u.entries);
+  const reads = () => calls.filter(([p]) => p === "plan.readSqlTodos").length;
+  /** A prompt whose plan update makes the runtime signal its rows; resolves once the handle has read them. */
+  const signal = async (text) => {
+    const n = reads();
+    await say(handle, text);
+    await until(() => reads() > n, 5000, "the read of the rows");
+    await sleep(50);
+  };
+  await signal("plan Step one");
+  await say(handle, "second");
+  assert.deepEqual(plans(), [[{ content: "Step one", status: "pending" }]]);
+
+  rows = [{ id: "todo-1", title: "Step two", status: "done" }];
+  assert.deepEqual(await handle.truncate(at(2, "second")), { removedUserMessages: 1, plan: [{ content: "Step two", status: "completed" }] });
+  assert.equal(plans().length, 1, "the rows come with the answer, not as an update");
+  await signal("plan anything"); // the runtime still has the rows the answer carried
+  assert.equal(plans().length, 1, "the same list is not shown again");
+  rows = null;
+  await signal("plan Step three");
+  assert.deepEqual(plans().at(-1), [{ content: "Step three", status: "pending" }], "a changed list is shown");
 });
 
 test("truncate is refused while a prompt runs and while Copilot runs a turn the app did not start; the session stays open", async (t) => {
@@ -285,9 +322,10 @@ test("truncate of a target that is not found throws with the session still open;
   assert.match(textOf(rec.updates()), /Answer to fourth\.$/);
 
   const before = userTexts(storedEvents(s, sessionId));
-  assert.deepEqual(await handle.truncate(at(4, "fourth", "afterReply")), { removedUserMessages: 0, reopen: true });
+  assert.deepEqual(await handle.truncate(at(4, "fourth", "afterReply")), { removedUserMessages: 0, plan: null });
   assert.equal(calls.some(([p]) => p === "history.truncate"), false, "no cut point: no call");
-  assert.equal(handle.exited, true, "closed all the same: the window reloads it");
+  assert.equal(calls.some(([p]) => p === "plan.readSqlTodos"), false, "nothing cut: the rows are not read again");
+  assert.equal(handle.exited, false, "nothing to remove: the session stays as it is");
   assert.deepEqual(userTexts(storedEvents(s, sessionId)), before);
 });
 
@@ -304,7 +342,8 @@ test("a truncate the runtime refuses closes the session and throws; a checkpoint
     "history.truncate": async (p, original) => ({ ...(await original(p)), checkpointCleanupFailed: true, checkpointCleanupError: "locked" }),
   });
   const other = await talked(t, s);
-  assert.deepEqual(await other.handle.truncate(at(3, "third")), { removedUserMessages: 1, reopen: true });
+  assert.deepEqual(await other.handle.truncate(at(3, "third")), { removedUserMessages: 1, plan: [] });
+  assert.equal(other.handle.exited, false, "the history is cut: the session stays open");
   assert.deepEqual(userTexts(storedEvents(s, other.sessionId)), ["first", "second"]);
   assert.ok(warned.mock.calls.some((c) => /checkpoint clean-up failed: locked/.test(c.arguments[0])));
 });

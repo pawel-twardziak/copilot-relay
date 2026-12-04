@@ -62,18 +62,82 @@ test("a fork, a delete and a count of a session that is not open run on its own 
   assert.ok(del.indexOf("await backend.delete(") < del.indexOf("commands.delete(sessionId)"));
 });
 
-test("a truncate of an open SDK session runs on its handle, which closes itself; main then cleans up as for a close", () => {
+test("a truncate of an open SDK session runs on its handle and leaves it open; a cut call that failed closes it, main cleans up as for a close", () => {
   const cut = body('handle("sessions:truncate"');
   // after the prompt refusal and inside historyOp, before the ACP path's countFrom and closeAndWait
   const native = cut.indexOf("if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);");
-  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return historyOp(sessionId"));
+  assert.ok(native > cut.indexOf("await refuseWhilePrompting(sessionId);") && native > cut.indexOf("return await historyOp(sessionId"));
   assert.ok(native < cut.indexOf("await backend.countFrom(sessionId, target)"));
   assert.ok(native < cut.indexOf("await closeAndWait(sessionId)"));
   assert.match(cut, /if \(!backend\.truncate\) throw new Error\("This session is not open\./, "a session that is not open is refused before anything changes");
   const open = body("async function truncateOpen(");
-  assert.match(open, /await entry\.handle\.truncate\(target\)/);
+  assert.match(open, /const \{ removedUserMessages, plan = null \} = await entry\.handle\.truncate\(target\);/);
   assert.match(open, /pendingForwards\.drop\(sessionId\)/);
-  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up also after a failed cut that closed the handle");
+  assert.doesNotMatch(open.slice(0, open.indexOf("} finally {")), /closeEntry/, "a cut that worked leaves the session open (task 4.3)");
+  assert.match(open, /finally \{\n\s+if \(open\.get\(sessionId\) === entry && entry\.handle\.exited\) await closeEntry\(sessionId\);/, "the clean-up after a failed cut that closed the handle");
+});
+
+test("a truncate that leaves the SDK session open: the window cuts its view in place, and main's state of its turns follows the cut (4.3)", () => {
+  const open = body("async function truncateOpen(");
+  // in place only while the entry is still the one cut and its handle is open; the window gets the rows after the cut
+  assert.match(open, /const inPlace = open\.get\(sessionId\) === entry && !entry\.handle\.exited;\n\s+if \(inPlace\) followCut\(sessionId, entry\);\n\s+return \{ removedUserMessages, inPlace, plan \};/);
+  const follow = body("function followCut(");
+  // as a reopen starts it: the meter reads the cut file (forget first, or the last turn's live figures stay), the
+  // keeper waits for the next turn, the reply fallback's chain is over
+  for (const call of ["entry.contextUsed = undefined;", "entry.chain.start();", "keeper.activity(sessionId);"]) assert.ok(follow.includes(call), call);
+  assert.ok(follow.indexOf("usage.forget(sessionId);") !== -1 && follow.indexOf("usage.forget(sessionId);") < follow.indexOf("usage.refresh(sessionId);"), "forget, then refresh");
+});
+
+test("a truncate an SDK session refused or failed before its cut answers { refused }: the session is open and untouched, the window keeps its view", () => {
+  const cut = body('handle("sessions:truncate"');
+  // every refusal: the prompt refusal, historyOp's, the handle's (a turn, a target not found, a history not read whole)
+  assert.ok(cut.indexOf("try {") < cut.indexOf("await refuseWhilePrompting(sessionId);"));
+  assert.match(cut, /\} catch \(err\) \{\n(\s+\/\/.*\n)*\s+const e = open\.get\(sessionId\);\n\s+if \(e\?\.handle\.capabilities\?\.nativeHistory && !e\.handle\.exited\) return \{ refused: friendly\(err\) \};\n\s+throw err;\n\s+\}/);
+});
+
+test("the window cuts its view in place after an SDK truncate, and reloads it otherwise (ACP, a view that does not match, a failed cut)", () => {
+  const method = (start) => {
+    const at = appJs.indexOf(start);
+    assert.notEqual(at, -1, `not found: ${start}`);
+    return appJs.slice(at, at + appJs.slice(at).search(/\n  \}\n/));
+  };
+  for (const [name, flow, error] of [["deleteFrom", method("  async deleteFrom("), "Could not delete"], ["sendEdit", method("  async sendEdit("), "Could not replace the message"]]) {
+    // what the cut removes is taken before the history is cut: what arrives meanwhile stays
+    assert.ok(flow.indexOf("const span = this.cutSpan(") !== -1 && flow.indexOf("const span = this.cutSpan(") < flow.indexOf("await api.truncateSession("), name);
+    // a refusal keeps the view (and an edit its text); nothing is reopened
+    assert.match(flow, new RegExp(`if \\(res\\?\\.refused\\) \\{\\n(\\s+//.*\\n)*[^]*?this\\.setBusy\\(false\\);\\n\\s+this\\.error\\(\`${error}: \\$\\{res\\.refused\\}\`\\);\\n\\s+return;\\n\\s+\\}`), name);
+    // in place: the cut view stays; a view that does not match is closed and reloaded from the history
+    const inPlace = flow.indexOf("if (res?.inPlace) {");
+    assert.ok(inPlace !== -1 && inPlace < flow.indexOf("reopenView("), name);
+    assert.match(flow, /if \(span && !this\.dead\) \{\n(\s+\/\/.*\n)*[^]*?this\.cutInPlace\(span, res\.plan\);/, name);
+    assert.match(flow, /await api\.closeSession\(sessionId\)\.catch\(\(\) => \{\}\); \/\/ the view does not match the history: it is reloaded\n\s+\}/, name);
+  }
+  // the edited text goes out in the cut view, after the edit mode and the lock are released
+  const edit = method("  async sendEdit(");
+  let at = edit.indexOf("if (span && !this.dead) {");
+  for (const step of ["this.clearEdit();", "this.cutInPlace(span, res.plan);", "this.historyOp = false;", "await this.runPrompt(text, this.userBubble(text), \"app\");"]) {
+    const next = edit.indexOf(step, at);
+    assert.ok(at !== -1 && next > at, `in order: ${step}`);
+    at = next;
+  }
+  // cutInPlace: the span leaves the log at its scroll position; what tracks it and counts turns follows the cut
+  const cut = method("  cutInPlace(");
+  for (const call of [
+    "if (groups.has(el)) this.removeGroup(el);",
+    "this.activity.forget({ groups: goneGroups, tools: goneTools });",
+    "this.runs.drop((r) => removed.has(r.el));",
+    "ViewCut.turnAfterCut(",
+    "this.followUp.drop();",
+    "this.fbSeq = null;",
+    "this.forwards = [];",
+    "this.refreshBg();",
+    "this.log.scrollTop = top;",
+    "if (ViewCut.showPlan(shown, plan)) this.plan(plan);",
+  ]) {
+    assert.ok(cut.includes(call), call);
+  }
+  assert.ok(cut.indexOf("const top = this.log.scrollTop;") < cut.indexOf("el.remove()"), "the position is read before anything leaves");
+  assert.match(method("  cutSpan("), /\.filter\(\(el\) => !this\.openCards\.has\(el\)\)/, "a card still waiting for an answer stays");
 });
 
 test("a fork is named after the title the window shows, and gets the source's folder", () => {

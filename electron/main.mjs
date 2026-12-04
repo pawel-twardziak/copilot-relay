@@ -689,7 +689,7 @@ handle("sessions:new", async (cwd, own = "", command = "") => {
 // registered the session in `open` yet
 const opening = new Map();
 const deleting = new Set();
-const historyBusy = new Set(); // a truncate is closing the session and rewriting its files
+const historyBusy = new Set(); // a truncate runs: ACP closes the session and rewrites its files, the SDK cuts it open
 
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
@@ -1591,33 +1591,59 @@ handle("sessions:fork", async (sessionId, target) => {
   return res;
 });
 
-// cut the history in place; the session is closed first and the renderer reopens it via sessions:open
+// cut the history. ACP: the session is closed first and the renderer reopens it via sessions:open. SDK: the open
+// session cuts its own history and stays open, and the renderer cuts its view in place (`inPlace`, task 4.3); a
+// refusal or a failure before the cut leaves it open and untouched ({ refused }, as sessions:delete answers), so the
+// window keeps its view
 handle("sessions:truncate", async (sessionId, target) => {
   target = cutTarget(target);
-  await refuseWhilePrompting(sessionId);
-  return historyOp(sessionId, async () => {
-    const entry = open.get(sessionId);
-    if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
-    // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
-    if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
-    await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
-    await closeAndWait(sessionId);
-    const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
-    pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
-  });
+  try {
+    await refuseWhilePrompting(sessionId);
+    return await historyOp(sessionId, async () => {
+      const entry = open.get(sessionId);
+      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target);
+      // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
+      if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
+      await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
+      await closeAndWait(sessionId);
+      const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
+      pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
+      return { removedUserMessages };
+    });
+  } catch (err) {
+    // an SDK handle that is still open did not cut (a cut call that failed closes it: truncateOpen)
+    const e = open.get(sessionId);
+    if (e?.handle.capabilities?.nativeHistory && !e.handle.exited) return { refused: friendly(err) };
+    throw err;
+  }
 });
 
-/** The SDK's truncate (design 7): the open session cuts its own history and closes itself (`reopen`: the renderer
- *  reloads it via sessions:open); main then cleans up as for any close. A handle still open threw before it cut. */
+/** The SDK's truncate (design 7, task 4.3): the open session cuts its own history and stays open; main's state of
+ *  its turns follows the cut (followCut) and the renderer cuts its view in place (`inPlace`). A cut call that failed
+ *  closed the handle (the history may be cut or not): main cleans up as for any close, and the renderer reloads the
+ *  view via sessions:open, which shows what is stored. A handle still open threw before it cut. */
 async function truncateOpen(sessionId, entry, target) {
   try {
-    const { removedUserMessages } = await entry.handle.truncate(target);
+    const { removedUserMessages, plan = null } = await entry.handle.truncate(target);
     pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-    return { removedUserMessages };
+    const inPlace = open.get(sessionId) === entry && !entry.handle.exited;
+    if (inPlace) followCut(sessionId, entry);
+    return { removedUserMessages, inPlace, plan };
   } finally {
     if (open.get(sessionId) === entry && entry.handle.exited) await closeEntry(sessionId);
   }
+}
+
+/** What main keeps of an open session's turns after a cut that left it open, as a reopen would start it: the meter
+ *  reads the cut history from the file again (forget drops the last turn's live figures), the keeper's minimum
+ *  context waits for the next turn's figures, the keeper's pause ends until the next turn (it was planned on the cache
+ *  of the history before the cut), and the reply fallback's chain is over (its reply may be gone with the cut). */
+function followCut(sessionId, entry) {
+  entry.contextUsed = undefined;
+  entry.chain.start();
+  usage.forget(sessionId);
+  usage.refresh(sessionId);
+  keeper.activity(sessionId);
 }
 
 /** How long a delete waits for the cancel of a running turn on an SDK handle before it closes the session: longer than
