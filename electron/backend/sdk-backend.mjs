@@ -1843,10 +1843,12 @@ class SdkSession extends EventEmitter {
     this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
     // no event id: the cut is the end of the history, nothing to remove
     if (!cut.eventId) return { removedUserMessages: cut.removedUserMessages, plan: null };
+    // what the translator remembers of messages before the cut must not hide a reply after it (an id seen again).
+    // Before the request, not after its answer: a reply that streams meanwhile (a relay prompt does not wait for the
+    // cut) would lose its streamed state and be shown twice
+    this.#translator.cut();
     try {
       const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
-      // what the translator remembers of messages before the cut must not hide a reply after it (an id seen again)
-      this.#translator.cut();
       // logged, not shown (design 7): the history is cut
       if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
     } catch (e) {

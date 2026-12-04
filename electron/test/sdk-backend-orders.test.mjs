@@ -1795,6 +1795,22 @@ test("after a cut a reply whose message id was seen before the cut is shown (the
   assert.deepEqual(texts, ["before the cut", "after the cut"]);
 });
 
+test("a reply that streams while the cut is under way is shown once", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session, seen } = await created(t, s);
+  const answer = deferred();
+  session.impl["history.truncate"] = () => answer.promise;
+  const cutting = handle.truncate(CUT);
+  await until(() => session.calls.some(([p]) => p === "history.truncate"));
+  session.emit({ id: `e${++ids}`, type: "assistant.message_delta", data: { messageId: "r1", deltaContent: "streamed" } });
+  answer.resolve({ eventsRemoved: 2 });
+  await cutting;
+  session.emit({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "r1", content: "streamed" } });
+  const texts = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "agent_message_chunk").map(([, u]) => u.content.text);
+  assert.deepEqual(texts, ["streamed"]);
+});
+
 test("after a cut the session goes on: the next prompt is sent on the same SDK session, nothing is closed or resumed", async (t) => {
   const s = setup(t);
   storedAll(s);
