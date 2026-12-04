@@ -121,6 +121,16 @@ All for task 7.1 (wording), left as they are because deleting code did not force
   must not get them. Both are deliberate; the first goes one release after the broker's rename.
 - **C6. `readEvents` still returns `{ events, lines }`**; only `fallback.test.mjs` ~199 names `lines`. Harmless; it
   can go with a later cleanup of `history.mjs`.
+- **C7. The `.deleted-*` folders of the last ACP release are never removed.** The ACP build deleted a session by
+  renaming its folder to `~/.copilot/session-state/.deleted-<id>-<uuid>` and removing that; a removal that failed
+  (a locked file) left the folder for `purgeDeleted` ("retried on the next start"), which main called at
+  `whenReady` (`backend.purgeDeleted?.()`). Since the SDK backend became the only one (Phase 3) that call did
+  nothing (the SDK backend has no `purgeDeleted`); this task deleted the dead call and the function. So such a
+  folder stays for good. It is not listed as a session (the ACP delete removed `workspace.yaml` and `events.jsonl`
+  first), so it costs only disk space. Proposal: a one-time cleanup at start, `history.mjs` removing the entries of
+  `sessionStateDir()` that match the old `TRASH` regex (`/^\.deleted-[0-9a-f-]{36}-[0-9a-f-]{36}$/i`, a link removed
+  as a link only), best effort and logged; or a known-limitation note in the release notes. The old code is in
+  2f22e97 `electron/history.mjs` (`TRASH` ~330, `purgeDeleted` ~382).
 
 ## D. Tests and housekeeping
 
@@ -153,4 +163,33 @@ All for task 7.1 (wording), left as they are because deleting code did not force
 
 - **D8. Runs on this branch** (Windows 11 ARM64, 2026-12-04): the whole unit suite as above; the full UI checks
   (`node scripts/ui-check/run.mjs`) 143 ok, 0 FAIL, 0 known, 0 ok? in 502 s, with no `ui-check-*` folder left in
-  %TEMP% and no process of the run left.
+  %TEMP% and no process of the run left. After the review's additions (below): 2250 tests, 2232 pass, 12 skipped,
+  the same 6 EPERM failures; no UI run.
+- **D9. The relay mark is read as `=== true`** (`permission-route.mjs` `routePermission`). A seeded "any truthy
+  `relay`" passes the tests, and is harmless: the SDK backend always sends a boolean (`sdk-permissions.mjs`
+  `isRelayRequest`). No test added.
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+The review of d2e5855..d232b1b found nothing to fix before the merge: every simplification of `main.mjs` keeps the
+SDK path's behaviour. Its findings, and what was done with them:
+
+1. **`will-quit` had no test** (should fix, done). The rewritten wait (`main.mjs` ~2572-2578) lost its only check
+   with `acp-backend.test`'s `waitForExits`. `main-sdk-backend.test.mjs`'s quitting test now pins it: `killAll` sets
+   `runtimeStopPending` first and clears it only when the last stop settles; `will-quit` returns unless a stop is
+   pending, then `e.preventDefault()` once and `runtimeStopping.then(() => app.quit())`; `before-quit` calls
+   `killAll()` once the user confirmed. Seeds caught (5 of 5): no `preventDefault`, a quit at once, no pending
+   guard, the flag never set, no `killAll` in `before-quit`.
+2. **`restartGuards` had no test** (a gap of the base, done). A new test in `main-sdk-backend.test.mjs` pins the
+   four refusals of `restartGuards` (~1870: a turn, a delete, an open, a cut), the close marked in `historyBusy`
+   (which `sessions:delete` refuses), and that `sessions:setContextTier` and `sessions:setPrompt` both ask it.
+   Seeds caught (3 of 3): the delete refusal removed, the opening refusal removed, `setPrompt` without the guards.
+3. **C7** (above): the `.deleted-*` folders of the last ACP release.
+4. **The folder-line cut lost its test** (done). `history.test`'s "cutIndex with a folder line" (the bubble's text
+   against a `[from …]\n[folder "…"]\n` message, with a wrong ordinal: the only match) went with the ACP
+   `cutIndex`, and `history-cut.test` (~217) covered the folder line only for the prefill at the right ordinal.
+   `history-cut.test.mjs` now has "the bubble's text matches a message with the relay's [from …] and folder lines,
+   also at a wrong ordinal", with the case of two matches (refused). Seeds of `history-cut.mjs` `userIndex` caught
+   (4 of 4): a whole-text match, a match at the start only, no only-match fallback, the first of several taken.
+5. **D9** (above): a truthy `relay` is harmless.
+6. Confirmed: the unreachable "retried on the next start" line (`app.js` ~4456) is A3.
