@@ -99,6 +99,121 @@ All for task 7.1 (wording), left as they are because deleting code did not force
 - **B6. Package descriptions**: root `package.json` ("Copilot CLI (ACP) sessions") and `electron/package.json`
   ("sessions over ACP"); `electron/README.md` (7 mentions), `scripts/sdk-probe/README.md` (17, probe history, 7.2).
 
+### Tasks 7.1 and 7.3 (2026-12-04, branch `chore/sdk-wording-guard` on `feat/sdk-backend` 90b7366)
+
+- **B7. What 7.1 changed** (commit c25b5f5):
+  - User-visible: A1 is done. `promptBlocks` (`electron/main.mjs` ~979) says "The model of this session does not take
+    images; image mentions were sent as text only.", its doc and the mention comment (~910, ~962) no longer speak of
+    ACP blocks, and `main-sdk-backend.test.mjs` (last test) pins the line. Both package descriptions (B6). The desktop
+    app section of the root `README.md`. `electron/README.md`: the intro (SDK, `copilot --headless --no-auto-update
+    --port 0`), the session list, rename (Copilot's `name.set`, no `/rename` prompt), delete (Copilot removes the
+    folder and the store rows), fork and delete from a message (Copilot's fork and history truncate, no
+    `events.jsonl.bak`; the edit's backup line too), one headless process per Copilot command, the extension kept
+    out by `COPILOT_RELAY_MANAGED`, the prompt folder named in the session's options (`instructions.directories`,
+    removed at close), the arguments the app adds, the process group on Linux and macOS (it ends when the app stops a
+    runtime: unused for 5 minutes, or quit), Close, and the CLI the SDK path was tested with (1.0.119).
+  - Comments that described current behaviour in ACP terms are rewritten, and comparisons with ACP that explain
+    nothing any more are deleted: B1, B2, B3 (`configNotApplied`'s doc names Copilot's confirmation now; the function
+    is untouched for 4.1), B5 (`sdk-backend.mjs`, `sdk-config.mjs`, `sdk-options.mjs`, `sdk-commands.mjs`,
+    `sdk-turns.mjs`, `sdk-tools.mjs`, `sdk-permissions.mjs`, `history-cut.mjs` 18/38/106, `child-command.mjs` both
+    copies, `copilot-command.mjs`), the renderer files of B2 (`activity.js`, `tool-calls.js`, `stream-runs.js`,
+    `mcp-status.js`), `history.mjs`, `permission-route.mjs`, `session-updates.mjs` (the two "ACP sends none"
+    remarks; the D3 header stays). Comments without the word that named an ACP method for an SDK step were changed
+    where the step is plain: `session/new`, `session/close`, `session/list`, `session/prompt` in `main.mjs` (~164,
+    ~689, ~1770), `app.js` (~265, ~2350, ~5225), `last-activity.mjs`, `prompt-count.mjs`, `cache-keeper.mjs` ~105,
+    `message-queue.js` ~83. In the files task 4.1 edits (`main.mjs`, `app.js`, `sdk-backend.mjs`, `sdk-config.mjs`,
+    `context-tier.mjs`, `checks.mjs`) only the wording lines changed.
+  - Tests: names and comments that said ACP for SDK behaviour (`activity`, `tool-calls`, `context-tier`, `mcp-status`,
+    `permission-route`, `sdk-backend-config`, `sdk-backend-history`, `sdk-backend-live`, `sdk-commands`,
+    `sdk-config`, `sdk-events`, `sdk-tools`, `steer-setting`, `main-sdk-backend`, `from-update.mjs`, the option list
+    of `scripted-runtime.mjs`, the plan-exit and question scenarios). D4 is done: `copilot-command.test`'s
+    `shellLine` samples use `--headless` / `--no-auto-update`. `links-api.test`'s non-cli key is `broker:x` (it was
+    the old `acp:` peer key). D5 is done: `checks.mjs` lost its ACP comparisons; the `.gitignore` line (~549) stays
+    as history. The comment of `session-prompt-edit` named a "Save and restart" button that is "Save" now; fixed with
+    it.
+  - A2, the window's part: `backend.steering`, the `steerAvailable` answer of `settings:get` and the window's disabled
+    branch stay (the IPC contract); the comment (`app.js` ~5044) now says "a backend without Copilot's own queue". The
+    three capability flags still go after 4.1, as A2 proposes.
+- **B8. Kept as data shapes, not renamed:** `acpSessions` in the broker's `/health` (`server.mjs` 375; read by
+  `main.mjs` 2018-2019; documented in `README.md` 247; asserted by `broker-sessions.test` 113 and
+  `broker-shutdown.test` 26), the old name for an app of the previous release (C5). The update shapes of
+  `session-updates.mjs` (D3) and the Permissions select's values `off` / `auto` / `on` (`sdk-config.mjs` 18). No IPC
+  channel, settings key or stored JSON key contains "acp" any more (`session-channels.test` guards the channels).
+- **B9. What `git grep -in acp -- electron src server.mjs scripts package.json electron/package.json README.md`
+  still shows, all history** (line numbers of c25b5f5 / 98ecb04):
+  - The migration's documents by path (`…-acp-to-sdk-design.md`, `…-acp-to-sdk-migration.md`) in headers:
+    `backend/` history-cut 1, index 1, sdk-backend 2, sdk-commands 1, sdk-config 1, sdk-events 1, sdk-mcp 1,
+    sdk-options 1, sdk-permissions 1, sdk-plan-exit 1, sdk-questions 1, sdk-tools 2, sdk-turns 1;
+    `renderer/message-queue.js` 258, `plan-exit-card.js` 1, `question-card.js` 1; `session-updates.mjs` 6; tests
+    `backend-seam` 1, `sdk-backend-live` 1 and 20, `sdk-backend-live-turns` 1, `sdk-events` 2, `sdk-fixtures` 2,
+    `sdk-tools` 2, `sdk-turns` 1, `steer-setting` 2, `fixtures/sdk/from-update.mjs` 2,
+    `fixtures/sdk/events/README.md` 5-6. By name ("design 4.x of the ACP to SDK migration"): `context-tier.mjs` 3,
+    `renderer/prompt-editor.js` 26, `renderer/view-cut.js` 2, `view-cut.test` 2.
+  - `acpSessions` (B8): `README.md` 247, `server.mjs` 375, `main.mjs` 2018-2019, `broker-sessions.test` 113,
+    `broker-shutdown.test` 26.
+  - `--acp` and `--stdio` in `APP_FLAGS` and the comment why: `electron/child-command.mjs` and `src/child-command.mjs`
+    15-16 (C5); `child-command.test` 60 tests the refusal.
+  - Why code is shaped as it is: `copilot-command.mjs` 96 (why `COPILOT_RELAY_MANAGED` exists: seen while the app ran
+    Copilot over ACP); `history-cut.mjs` 6, 9 (the cut keeps the deleted ACP cut's rules, but for sub-agents) with
+    `history-cut.test` 88, 121, 131, 138, 147, 206, 213, 236, 247, 256 (the parity rows, D3); `backend/index.mjs` 3
+    (one backend behind an index); `sdk-config.mjs` 18 (why the Permissions values are off/auto/on);
+    `session-updates.mjs` 3-4 (the contract keeps ACP's shapes, D3); `renderer/tool-calls.js` 8 (why a finished tool
+    never goes back to running: ACP's replay order); `src/sdk-agent.mjs` 3 (the agent kept the ACP agent's events
+    and methods).
+  - Guards that name deleted things on purpose: `backend-seam.test` 14-15, 17, 19, 27, 57, 62, 64-66, 70, 72, 90-99,
+    105-106, 132; `session-channels.test` 1, 30-31, 34-38, 41; `main-sdk-backend.test` 80 and 623; `no-acp.test`
+    (45 lines, B10).
+  - Fixtures: `scenarios/backend-scenario.mjs` 1 (D2), `scenarios/panel-scenario.mjs` 3 (a design document's heading)
+    and 54 (why the step exists), `sdk/scripted-runtime.mjs` 13 (where the scenario format comes from),
+    `scripts/ui-check/checks.mjs` 549 (the `.gitignore` entry, D5).
+  - `scripts/sdk-probe/` (README 17 lines, `cache-ttl.mjs`, `package.json`, `probe.mjs`, `scenarios-llm.mjs`,
+    `scenarios-migration.mjs`): the probe measured ACP against the SDK (task 7.2).
+- **B10. Task 7.3, the guard (D1)** (commit 98ecb04): `electron/test/no-acp.test.mjs` reads with fs every script of
+  `electron/` (without `test/`, `node_modules`, `dist`, `build`), `src/` and `server.mjs`, comments blanked by line
+  shape as `backend-seam.test`'s `codeOf` (line numbers kept), and fails with `file:line: what` for: `--acp` outside
+  the `APP_FLAGS` line of the two `child-command.mjs` copies; `AcpConnection`; a quoted ACP method (`session/…`, also
+  as `request:session/…`, `fs/read_text_file`, `fs/write_text_file`, `terminal/create|output|release|wait_for_exit|
+  kill`); an import, export-from, dynamic import or require of `acp.mjs`, `backend/acp-backend.mjs`,
+  `session-list.mjs`, `src/acp-agent.mjs` or `test/fixtures/acp/`. It also fails when a deleted module comes back
+  and when the allowed `APP_FLAGS` line changes in either copy (the allowance then has to follow it).
+  Known limits: a block comment whose lines do not start with `*` is read as code (a false alarm only); a " // "
+  inside a string hides the rest of its line (a leftover after it on that line is missed); a computed method name or
+  module specifier is not seen; `"initialize"` / `"authenticate"` are not checked (MCP's server has its own
+  `initialize`); the tests are not read (they name the deleted things on purpose, and a test that imports a deleted
+  module fails to load anyway); `scripts/` is not read (7.2's "no `--acp` in `scripts/`" holds by grep: only
+  comments and the probe README name it).
+  Seeds, each caught with its file and line and then removed: a new `electron/zz-seed-acp.mjs` (an `AcpConnection`
+  import of `./acp.mjs`, a spawn with `["--acp", "--stdio"]`, `"session/load"`: 4 hits on lines 2-4); a copy of
+  `main.mjs` with `await import("./session-list.mjs")` at line 1500; a copy of `src/child-command.mjs` under another
+  name (its `APP_FLAGS` line: `--acp outside APP_FLAGS` at 16); `` `terminal/create` `` in a renderer script;
+  `"session/new"` appended to `server.mjs` (line 624); `import "../test/fixtures/acp/fake-agent.mjs"` in `backend/`;
+  `"--acp"` taken out of `src/child-command.mjs`'s `APP_FLAGS` (the allowance test failed). The same strings only in
+  comments, and in a file under `electron/test/`, passed. The test's own seed tables cover the same kinds.
+- **B11. Left by 7.1** (not done: each needs a look at the SDK path's behaviour, not only a word):
+  - `electron/renderer/app.js` ~3629: the edit waits for a quiet replay because "Copilot usually replays the history
+    before answering session/load, but a replayed reply was once seen arriving after it". On the SDK path the replay
+    is the backend's `getEvents()` translation inside `start()`; whether the wait is still needed was not checked.
+  - `electron/usage.mjs` ~117: "the agent sends usage_update only after a turn, never on session/load"; what the SDK
+    backend sends on a resume was not checked.
+  - Comments naming ACP methods in the UI checks and fixtures: `checks.mjs` ~704, ~1946, ~4572, `driver.mjs` ~527,
+    `scenarios/failing-load-scenario.mjs` 1, `slow-load-scenario.mjs` 1, `held-typed-scenario.mjs` 2,
+    `backend-scenario.mjs` 3, `scripted-runtime.mjs` ~1537, `tool-calls.test` 14. They describe what the scenario
+    step means for the double; reword with D6 (the step kinds' own documentation).
+  - B4/C1: the Context select's restart text ("Changing it restarts this session's Copilot, unless Copilot can switch
+    it for the current model", `context-tier.mjs` ~38) is ACP-era wording, shown only when `viewConfig` runs without an
+    open handle; left for task 4.1's file (the comment above it says when it shows).
+  - Not verified by a run: the README's statements were checked against the code, not in a running app: that the
+    name `name.set` gives shows in the terminal CLI's list, the 5-minute idle stop of a runtime, the process group on
+    Linux and macOS (not run here), and how Copilot treats the user's own `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` next to
+    `instructions.directories`.
+- **B12. Runs** (Windows 11 ARM64, 2026-12-04): the unit suite with `no-acp.test` 2256 tests, 2243 pass, 13
+  skipped, 0 fail. UI checks of the comments changed in `checks.mjs`: `held-typed`, `failed-load-settles`,
+  `failed-replay-ends-at-bottom` (3 modes), `prompt-applied`, `new-session-start-error`, `new-session-start-stopped`,
+  `new-session-start-deadline`, `child-card-params`, `child-config-retry`, `session-prompt-edit`,
+  `header-model-not-changed`, `content-jump-failed-open`, `keeper-compact`: 15 ok, 0 FAIL in 34 s, no `ui-check-*`
+  left in %TEMP%. No check asserts a string 7.1 changed (the scripted runtime's models all declare vision, so A1's
+  line is not reached by a check). Not run: the full UI checks, the packaged app, Linux and macOS.
+
 ## C. Small behaviour
 
 - **C1. `liveContextTier` and `contextOption`'s `liveSwitch` stay.** Main reads the capability (`viewConfig` ~131,
