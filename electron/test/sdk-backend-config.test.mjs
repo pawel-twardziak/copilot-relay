@@ -368,6 +368,31 @@ test("a switch Copilot asks to confirm: the window gets the question and the opt
   assert.deepEqual(s.stored(handle.sessionId).switches.map((p) => p.compactionDecision ?? "-"), ["-", "cancel"]);
 });
 
+test("a close with a question open while another handle holds the session on the runtime: the cancel goes out all the same, before the hand-over", async (t) => {
+  const s = await setup(t, { scenario: overflowing({}) });
+  const first = await created(t, s);
+  assert.equal(await first.handle.prompt(text("x")), "end_turn"); // stored: the next opens resume it
+  const id = first.handle.sessionId;
+  await first.handle.close();
+  const asking = await s.backend.openSession(s.params({ sessionId: id }));
+  const other = await s.backend.openSession(s.params({ sessionId: id }));
+  await asking.start();
+  await other.start();
+  const { confirm } = await asking.setConfigOption("model", "small", { confirm: true });
+  assert.ok(confirm);
+  await asking.close(); // the other handle holds the session: no disconnect
+  // the calls as they went out (the runtime's record is read once at the end: a read while the double renames it
+  // makes the double's write fail on Windows)
+  await until(() => switches(s.calls).at(-1)?.compactionDecision === "cancel", 5000, "the cancel");
+  assert.deepEqual(switches(s.calls).slice(-2), [
+    { modelId: "small", contextTier: "default", requireAvailable: true },
+    { modelId: "small", compactionDecision: "cancel", requireAvailable: true },
+  ]);
+  assert.equal(cur(other.configOptions).model, "m-a");
+  await other.close();
+  assert.deepEqual(s.stored(id).switches.map((p) => p.compactionDecision ?? "-"), ["-", "cancel"], "the runtime got it");
+});
+
 test("compact: Copilot compacts, then switches; the figures come back; busy meanwhile, a cut refused and a prompt held until it ends", async (t) => {
   const s = await setup(t, { scenario: overflowing({ compactMs: 500 }) });
   const { handle, rec } = await created(t, s);

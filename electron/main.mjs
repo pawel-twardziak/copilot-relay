@@ -54,6 +54,9 @@ const UI_CHECK = !app.isPackaged && process.env.COPILOT_RELAY_UI_CHECK === "1";
 if (UI_CHECK) app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 
 let win = null;
+// the window's page loads, counted at the start of each (a reload starts a new one): an answer for the page before
+// it reaches nobody (sessions:setConfig, a model switch's question)
+let windowLoad = 0;
 let scheduler = null;
 const open = new Map(); // sessionId -> { handle, cwd, relay, configOptions (the handle's), chain, parentSessionId?, reported?, adopted?, replaying? }
 const pendingRequests = new PendingRequests(); // delegated-session requests waiting for the user's answer
@@ -1088,7 +1091,7 @@ handle("sessions:search", async (query, ids) => {
 handle("sessions:rename", async (sessionId, name) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
-  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
+  if (turnRunning(entry)) throw new Error(busyText(entry));
   name = String(name ?? "").replace(/\s+/g, " ").trim();
   if (!name) throw new Error("The name can't be empty.");
   if (name.length > 200) throw new Error("The name is too long (200 characters at most).");
@@ -1278,8 +1281,8 @@ function waitRegistered(client, ms) {
 
 /** Set a config option (a model, an agent): Copilot may reset its own context option in the answer, and the stored
  *  override follows that (the handle's `tier` event, followNativeTier). Not for the live context switch: it stores
- *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1;
- *  ACP's handle takes none). */
+ *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1);
+ *  the other callers pass none. */
 async function setConfigFollowing(sessionId, entry, configId, value, opts = undefined) {
   const updated = await entry.handle.setConfigOption(configId, value, opts);
   // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note waits for it
@@ -1641,11 +1644,15 @@ function cutTarget(target) {
 /** Copilot is writing the session's history: a prompt of the app is in flight, or the backend says Copilot works on
  *  a turn the app did not start (the handle's `busy`). What must not happen meanwhile asks this. */
 const turnRunning = (entry) => Boolean(entry?.prompting || entry?.handle?.busy);
+/** The words of a refusal while turnRunning: a compaction Copilot runs for a model switch (task 4.1, also after a Stop
+ *  ended the wait for it) is no turn, and says so as the handle's own refusals do. */
+const busyText = (entry) => (entry?.handle?.compacting ? "Wait until Copilot finishes compacting the conversation." : "Wait until Copilot finishes this turn.");
 
 /** Waits for a running ping or compaction of the cache keeper first: the window shows the session as idle. */
 async function refuseWhilePrompting(sessionId) {
   await keeper.whenIdle(sessionId);
-  if (turnRunning(open.get(sessionId))) throw new Error("Wait until Copilot finishes this turn.");
+  const entry = open.get(sessionId);
+  if (turnRunning(entry)) throw new Error(busyText(entry));
 }
 
 // how many messages a delete would remove, for the confirm dialog. `command`: the SDK backend reads a session that is
@@ -1816,7 +1823,7 @@ handle("sessions:delete", async (sessionId) => {
 handle("sessions:mcpReload", async (sessionId) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
-  if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
+  if (turnRunning(entry)) throw new Error(busyText(entry));
   await entry.handle.reloadMcp();
 });
 
@@ -1827,7 +1834,17 @@ handle("sessions:setConfig", async (sessionId, configId, value) => {
   // the window shows a model switch's question as a dialog (task 4.1): the SDK handle answers it as { configOptions,
   // confirm }, the options as they are and the question, whose answer comes as sessions:confirmModelSwitch
   const confirm = entry.handle.capabilities?.modelConfirmation === true;
+  const load = windowLoad;
   const updated = await setConfigFollowing(sessionId, entry, configId, value, confirm ? { confirm: true } : undefined);
+  if (updated?.confirm && load !== windowLoad) {
+    // the window reloaded while the switch was on its way: no dialog answers the question (the new page's open may
+    // have come before it was asked, so resumeSession found none to cancel), so it is answered "cancel" here
+    const res = await entry.handle.confirmModelSwitch(updated.confirm.id, "cancel").catch((e) => {
+      console.warn(`[sessions] the cancel of a model switch question after a reload: ${e?.message ?? e}`);
+      return null;
+    });
+    return viewSet(sessionId, res?.configOptions ?? updated.configOptions);
+  }
   return updated && viewSet(sessionId, updated);
 });
 
@@ -1922,7 +1939,8 @@ function liveTierSwitch(sessionId, value) {
  *  close (marked as a history op while it runs, so a delete or another restart is refused meanwhile). */
 function restartGuards(sessionId) {
   const refusal = () => {
-    if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";
+    const entry = open.get(sessionId);
+    if (turnRunning(entry)) return busyText(entry);
     if (deleting.has(sessionId)) return "This session is being deleted.";
     if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";
     if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";
@@ -2423,6 +2441,9 @@ function createWindow() {
   // no zoom of the whole window (pinch, Ctrl+wheel): the renderer scales only the chat text
   // set once the page has loaded (and again after a reload): before that it rejects ("Render frame was disposed")
   win.webContents.on("did-finish-load", () => win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {}));
+  win.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) windowLoad++;
+  });
   win.webContents.on("zoom-changed", () => win.webContents.setZoomFactor(1));
   if (mainLog) attachRendererLog(win.webContents, mainLog);
   win.on("focus", () => quota.get().catch(() => {}));

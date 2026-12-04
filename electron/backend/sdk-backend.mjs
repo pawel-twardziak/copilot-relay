@@ -533,6 +533,12 @@ class SdkSession extends EventEmitter {
     return this.#busy || this.#compacting !== null;
   }
 
+  /** Copilot compacts the conversation for a model switch (confirmModelSwitch), also after a Stop ended the wait for
+   *  it: part of `busy`, and main's refusals say so (busyText) instead of speaking of a turn. */
+  get compacting() {
+    return this.#compacting !== null;
+  }
+
   /** The model switch question Copilot asked and nobody answered yet (task 4.1: setConfigOption with `confirm`), a
    *  copy, else null. Main counts it as waiting for the user (the keeper stays away), and answers it "cancel" when a
    *  reloaded window has lost its dialog. */
@@ -1604,7 +1610,9 @@ class SdkSession extends EventEmitter {
     // the stored tier back: `tierKept`)
     const kept = this.#tierKept(call, result);
     if (kept) this.#emit("notice", { text: kept });
-    if (decision === "long_context" && !kept) this.#knownTier = "long_context";
+    // the tier it runs with now: the long window, or the one Copilot kept (#switchTier falls back to it when main
+    // gives no stored tier)
+    if (decision === "long_context") this.#knownTier = kept ? (normalizeTier(result?.modelState?.contextTier) ?? "default") : "long_context";
     // carried to a recreate (design 4.6), as a select the app set
     this.#carry.sets.delete("model");
     this.#carry.sets.set("model", open.modelId);

@@ -2506,6 +2506,8 @@ test("a question left open is answered cancel at the close, before the disconnec
   const q = await d.ask();
   const before = d.session.reads["model.switchTo"];
   d.lease.exit();
+  await tick();
+  assert.equal(d.handle.modelQuestion, null, "nobody can answer it: main's waitsForUser must not count it");
   await assert.rejects(d.handle.confirmModelSwitch(q.id, "cancel"), /The session was closed|Copilot stopped/);
   assert.equal(d.session.reads["model.switchTo"], before);
 });
@@ -2562,6 +2564,7 @@ test("while Copilot compacts for a switch (also after a Stop): a model, effort o
   c.decide = (p) => (p.compactionDecision === "compact" ? held.promise.then(() => null) : null);
   const answer = c.handle.confirmModelSwitch(q.id, "compact");
   await until(() => c.session.reads["model.switchTo"] === 2);
+  assert.equal(c.handle.compacting, true, "main's refusals read it (busyText)");
   const words = { message: "Wait until Copilot finishes compacting the conversation." };
   const refused = async () => {
     await assert.rejects(c.handle.setConfigOption("model", "m-c", { confirm: true }), words);
@@ -2577,6 +2580,35 @@ test("while Copilot compacts for a switch (also after a Stop): a model, effort o
   assert.equal(c.session.reads["commands.invoke"] ?? 0, 0, "no second compaction");
   held.resolve();
   await until(() => !c.handle.busy);
+  assert.equal(c.handle.compacting, false);
+  await c.handle.setConfigOption("reasoning_effort", "high");
+  assert.deepEqual(switched(c.session).at(-1), { modelId: "m-b", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
+});
+
+test("a steered message during a compaction for a switch waits for it as a queued one does (Copilot's own queue, task 4.7)", async (t) => {
+  const c = await onAsking(t);
+  const q = await c.ask();
+  const held = deferred();
+  c.decide = (p) => (p.compactionDecision === "compact" ? held.promise.then(() => null) : null);
+  const answer = c.handle.confirmModelSwitch(q.id, "compact");
+  await until(() => c.session.reads["model.switchTo"] === 2);
+  const steered = c.handle.prompt([{ type: "text", text: "steer" }], { steer: true });
+  steered.catch(() => {});
+  await sleep(30);
+  assert.equal(c.s.rt.log.includes("send steer"), false, "held while Copilot compacts");
+  held.resolve();
+  assert.equal((await answer).applied, true);
+  await until(() => c.s.rt.log.includes("send steer"));
+  assert.ok(c.s.rt.log.indexOf("switchTo m-b compact") < c.s.rt.log.indexOf("send steer"));
+});
+
+test("a long context switch Copilot applied with another tier: the handle learns the tier it kept, so a switch after it names that one (no stored tier from main)", async (t) => {
+  const c = await onAsking(t, undefined, EFFORTS_ON_B);
+  const q = await c.ask();
+  c.decide = (p) => ((c.live = { modelId: p.modelId, contextTier: "default" }), { status: "applied", deferred: false, modelId: p.modelId, modelState: { modelId: p.modelId } });
+  assert.equal((await c.handle.confirmModelSwitch(q.id, "long_context")).tierKept, true);
+  c.decide = null;
+  await new Promise((r) => setImmediate(r)); // the long window's mark (#tierAsked) is gone a macrotask later
   await c.handle.setConfigOption("reasoning_effort", "high");
   assert.deepEqual(switched(c.session).at(-1), { modelId: "m-b", reasoningEffort: "high", contextTier: "default", requireAvailable: true });
 });

@@ -223,3 +223,37 @@ Deferred:
    model-switch.test.mjs's index.html part); the UI check `model-switch-dialog` now covers the main path end to end
    on the double (question, cancel, long context, compact, Stop, the refusal while compacting), not the reload's
    cancel (R5) or the keeper (R4).
+
+## Re-review (Opus 5.5, high, 2026-12-04)
+
+The re-review of the fix round (d2f3cbe): no must-fix; the seven fixes and the merge resolutions hold. Fixed on this
+branch:
+- RR1. A question no window shows stayed open: a pick, then a window reload while the set was on its way (the
+  catalog read, the `switchTo`, the read after it); the new page's `sessions:open` found no question to cancel, and
+  the `{ confirm }` answer went to the gone page, so the question blocked the keeper, counted as working in
+  `broker:status` and refused a cut. Main now counts the window's page loads (`windowLoad`, the main frame's
+  `did-start-navigation` that is not in the same document) and `sessions:setConfig` answers a question "cancel"
+  itself when a load started since the set did (`main.mjs`, `sessions:setConfig`). Text test in
+  main-sdk-backend.test.mjs; no UI check: the driver has no window reload (its `reload()` closes and reopens a view).
+- RR2. After a Stop during a compaction, main's own refusals (the Context select and a Setup save through
+  `restartGuards`, a rename, an MCP reload, a cut through `refuseWhilePrompting`) said "Wait until Copilot finishes
+  this turn." with no turn running: `busyText` gives "Wait until Copilot finishes compacting the conversation." when
+  the handle's new `compacting` getter says so. backend-seam.test.mjs checks that every such refusal asks
+  `turnRunning`.
+- RR3. Tests for seeds the re-review let through: a steered message during a compaction waits (`#link`); a close
+  with a question open while another handle holds the session sends the cancel before the hand-over (`close()`);
+  `modelQuestion` is null after the runtime's end (`#end`); and `#decided` now records the tier Copilot kept, not the
+  long window, when a long context switch applied with another tier (only the fallback behind main's stored tier
+  reads it), with its test.
+- RR4. `setConfigFollowing`'s doc no longer speaks of an ACP handle.
+
+Deferred:
+
+1. **RR5. A delete with only a model question open** runs `cancelTurn` first (`sessions:delete`: `waitsForUser` is
+   true), so the handle's `queue.clear` and `abort` go to an idle session, bounded by `DELETE_CANCEL_WAIT_MS`.
+   Harmless: nothing is queued or running, and `close()` then answers the question "cancel". Proposal, if the extra
+   calls matter: `sessions:delete` asks `turnRunning` and the permission/question counts, not the model question.
+2. **A test of the double's record that polls it** makes the double's own write fail on Windows (EPERM on the rename
+   of `scripted-runtime.json`): the UI check and the config tests read it once, at the end, and wait on what the app
+   sees (the window, the client's call log). A note for later checks; the double could retry its rename instead
+   (it may only change additively here).

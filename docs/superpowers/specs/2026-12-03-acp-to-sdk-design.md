@@ -1034,13 +1034,16 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     open (`modelQuestion`, a copy) main counts the session as waiting for the user (`waitsForUser`: the keeper pings
     and compacts nothing, broker:status counts it working), a cut is refused ("Answer the question about the switch
     to <name> first."), and a window that opens the session again (it has no live view, so the dialog went with the
-    old one: a reload) gets it answered `"cancel"` (`resumeSession`'s `alreadyOpen`).
+    old one: a reload) gets it answered `"cancel"` (`resumeSession`'s `alreadyOpen`); so does a question whose set
+    comes back after the window started a new page load (`sessions:setConfig` compares main's count of the page
+    loads, `windowLoad`): the new page's open may have come before the question was asked.
   - **The compaction takes a while and is a model call.** While its switch is unanswered (`#compacting`) the handle
     is `busy`, a cut, a model, effort or tier switch and a command are refused ("Wait until Copilot finishes
     compacting the conversation.": a switch would wait in the handle's switches for as long as the compaction takes,
-    and a `/compact` goes out at once, outside the send chain, as a second model call), and a prompt sent meanwhile
-    waits in the send chain until Copilot answered the switch: what the runtime does with a message sent during a
-    compaction for a switch was not run. Main counts the call as a prompt (`beginPrompt`, as the keeper's own
+    and a `/compact` goes out at once, outside the send chain, as a second model call; main's own refusals of a
+    restart, a rename, an MCP reload or a cut say the same, from the handle's `compacting`: `busyText`), and a
+    prompt sent meanwhile (a steered one too) waits in the send chain until Copilot answered the switch: what the
+    runtime does with a message sent during a compaction for a switch was not run. Main counts the call as a prompt (`beginPrompt`, as the keeper's own
     compaction), so the window and main's refusals see the session working. **Stop** ends the wait at once
     (`{ stopped }`), not the compaction: an `abort()` does not stop `history.compact` **[run, live turns run 2]**, and
     nothing says it stops a compaction for a switch either, so the handle does not pretend it does. It stays `busy`,
