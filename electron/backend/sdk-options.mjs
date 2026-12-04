@@ -1,5 +1,5 @@
 // The shapes of the SDK backend's calls (docs/superpowers/specs/2026-12-03-acp-to-sdk-design.md, sections 4.1 and
-// 4.2): the options of a session's create and resume, a prompt's send() options from today's ACP content blocks, and
+// 4.2): the options of a session's create and resume, a prompt's send() options from main's prompt blocks, and
 // the session list's entries. Pure: no SDK, no I/O.
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,7 @@ const noResult = () => ({ kind: "no-result" });
  * question of the agent (section 5.1): with it the model is offered the question-and-answer form of `ask_user`;
  * `onExitPlanMode` the handle's answer to a plan-mode exit request (section 5.2): with it the model is offered
  * `exit_plan_mode` (without it the model never called the tool [run]). No `model` (a new session runs on the
- * account's default, as an ACP session does), and no other `interaction` handler (the automatic model switch is not
+ * account's default), and no other `interaction` handler (the automatic model switch is not
  * built, section 4.1).
  */
 export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, onUserInput = null, onExitPlanMode = null, create = false }) {
@@ -66,7 +66,7 @@ function displayNameOf(uri) {
 }
 
 /**
- * `session.send` options from today's ACP content blocks (main's promptBlocks): the text blocks joined into
+ * `session.send` options from main's prompt blocks (promptBlocks: text and image blocks): the text blocks joined into
  * `prompt`, each image block a blob attachment. A block of another type throws: nothing of a prompt is dropped
  * without a word.
  */

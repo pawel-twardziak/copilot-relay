@@ -20,7 +20,7 @@ test("a card is approved by its relay mark only, never by its tool's title", () 
   assert.deepEqual(routePermission({ relayOn: true, card: card(false) }), { action: "show" });
   assert.deepEqual(routePermission({ relayOn: false, card: card(true) }), { action: "show" });
   assert.deepEqual(routePermission({ relayOn: true, card: { ...card(true), options: [OPTIONS[1]] } }), { action: "show" }, "no allow_once offered");
-  // a card without the mark (the ACP backend's had none; its title rule went in task 3.33) is shown
+  // a card without the mark is shown
   assert.deepEqual(routePermission({ relayOn: true, card: { options: OPTIONS, toolCall: { title: "relay-send_message" } } }), { action: "show" });
 });
 

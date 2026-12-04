@@ -1,4 +1,4 @@
-// Tests for merging ACP tool call updates (electron/renderer/tool-calls.js).
+// Tests for merging tool call updates (electron/renderer/tool-calls.js).
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -58,7 +58,7 @@ test("reject with feedback: the card's reject option carries the text, trimmed; 
   for (const blank of ["", "  	 ", undefined, null, 7]) {
     assert.deepEqual(TC.rejectWithFeedback(options, blank), { optionId: "reject_once", feedback: null, label: "Deny", name: "Deny" }, String(blank));
   }
-  // the option's own id, whatever it is (an ACP card names its options itself)
+  // the option's own id, whatever it is (a card names its options itself)
   assert.equal(TC.rejectWithFeedback([{ optionId: "no", name: "No", kind: "reject_once" }], "x").optionId, "no");
 });
 

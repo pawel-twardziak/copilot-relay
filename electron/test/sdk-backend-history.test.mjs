@@ -188,7 +188,7 @@ test("fork without main's title or folder: the title of Copilot's list and the f
   assert.equal(s.stored(fork.sessionId).name, fork.name);
 });
 
-test("fork of a session Copilot has no title for is named as the ACP path named it", async (t) => {
+test("fork of a session Copilot has no title for is named \"Fork of session\"", async (t) => {
   const s = await setup(t, { scenario: UNTITLED });
   const { sessionId } = await talked(t, s);
   assert.equal((await s.backend.fork(sessionId, at(1, "first", "afterReply"))).name, "Fork of session");

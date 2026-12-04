@@ -1,10 +1,11 @@
 # Copilot Sessions (desktop app)
 
-A small Electron app for GitHub Copilot CLI sessions, built on the CLI's ACP server (`copilot --acp --stdio`).
+A small Electron app for GitHub Copilot CLI sessions, built on the Copilot SDK (`@microsoft/copilot-sdk`): it runs
+your installed Copilot CLI headless (`copilot --headless --no-auto-update --port 0`) and talks to it through the SDK.
 It runs on Windows, macOS and Linux.
 
 - **Resume** any existing Copilot CLI session, including sessions started in a terminal. The list comes from
-  ACP `session/list` and is grouped by folder. Opening a session replays its history.
+  Copilot's own session list and is grouped by folder. Opening a session replays its history.
 - **Start** a new session in any folder: use **+ New session**, `Ctrl/Cmd+N`, or the `+` next to a folder in the list;
   the dialog's folder row has **Change…**.
 - **Collapse** a folder in the list by clicking its name (▸ / ▾, the number is its session count). **Pin** a session
@@ -57,12 +58,12 @@ It runs on Windows, macOS and Linux.
   (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered.
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
   new file content. **Copy thread** copies the whole conversation as Markdown. Right-click shows Copy / Select All.
-- **Rename** a session: click its title in the header, type a name, press Enter (Esc cancels). The app uses Copilot's
-  own `/rename` command, so the name is the same in the terminal CLI and in the list; it runs no model turn and is
+- **Rename** a session: click its title in the header, type a name, press Enter (Esc cancels). The app sets the name in
+  Copilot itself, so the name is the same in the terminal CLI and in the list; it runs no model turn and is
   not added to the conversation.
 - **Delete a whole session**: the **Delete** button in the session header, or 🗑 next to a session in the list (on
-  hover). After a confirmation the app closes it and removes `~/.copilot/session-state/<id>/` and the session's rows
-  in `~/.copilot/session-store.db`. This cannot be undone; files the agent changed are not reverted.
+  hover). After a confirmation the app closes it and Copilot removes `~/.copilot/session-state/<id>/` and the session's
+  rows in `~/.copilot/session-store.db`. This cannot be undone; files the agent changed are not reverted.
 - **Message times**: each of your messages, relay messages and answers shows the time it was sent (`HH:MM`, the full
   date in its tooltip), and a date line separates the days. For a reopened session the times come from Copilot's
   `events.jsonl`; a message that can't be matched there shows none.
@@ -72,27 +73,28 @@ It runs on Windows, macOS and Linux.
 - **Fork** or **Delete** from any message (hover a prompt, relay message or the start of an answer).
   Fork on a prompt starts a new session with the history before it and puts the prompt in the message box to edit;
   Fork on an answer starts a new session that ends with that answer. Delete removes the message (or answer) and
-  everything after it. Copilot's ACP has no API for this, so the app edits Copilot's session files
-  (`~/.copilot/session-state/<id>/events.jsonl`): a fork is a copy named `Fork of …`, a delete keeps the previous
-  history as `events.jsonl.bak`. Files the agent changed are not reverted, and a session that is also open in a
-  terminal Copilot CLI should not be edited. A future Copilot CLI may change the file format; the app then shows an
-  error instead of changing anything.
+  everything after it. Copilot does both (its fork and history truncate calls); the app writes no session file
+  itself. A fork is a new session named `Fork of …`; a delete cuts the session's history in place and keeps no
+  backup. Files the agent changed are not reverted, and a session that is also open in a terminal Copilot CLI
+  should not be edited. When the app cannot find the message in Copilot's stored history, it shows an error
+  instead of changing anything.
 - **Edit** one of your messages (hover it): its text goes into the message box, and the message and everything
   after it are dimmed. Nothing changes until you send: then the history is cut before that message, in the same
-  session, and the edited text is sent in its place (the previous history is kept as `events.jsonl.bak`, files the
+  session, and the edited text is sent in its place (no backup of the history is kept, and files the
   agent changed are not reverted). **Esc** or **Cancel** brings back what you were typing and changes nothing.
   Commands (`/…`) can't replace a message, and relay messages wait until the edited prompt has started. As with
   Delete, don't edit a session that is also open in a terminal Copilot CLI.
 - Switch mode (Agent / Plan / Autopilot), model, reasoning effort and approval settings per session.
   The choices come from the CLI.
 - The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session; hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
-- Several sessions can be open at once. Each runs in its own `copilot --acp` process with the session's folder as
-  working directory, so the repo's `.github` agents, skills and MCP config apply as in the terminal.
+- Several sessions can be open at once. Sessions with the same Copilot command share one headless `copilot`
+  process; each session has its own folder as working directory, so the repo's `.github` agents, skills and MCP
+  config apply as in the terminal.
 
 ## copilot-relay
 
-Copilot CLI doesn't load extensions in ACP mode, so the copilot-relay extension never runs in sessions opened
-here. The app does the extension's job itself. Every open session joins the relay broker under the same
+The app starts Copilot with `COPILOT_RELAY_MANAGED` set, so the copilot-relay extension stays inactive in sessions
+opened here. The app does the extension's job itself. Every open session joins the relay broker under the same
 identity it has in a terminal (`cli:<sessionId>`), so it keeps its relay name. It also gets the relay tools
 (`relay-list_sessions`, `relay-send_message`, and `relay-create_session` / `relay-report_result` /
 `relay-adopt_session` / `relay-release_session`, see [Delegated sessions](#delegated-sessions)) as an MCP server, and
@@ -358,9 +360,9 @@ linked, so editing or deleting a template later changes no session.
 Changes in **Settings** (default part, child part, templates) reach a session at its next start; running sessions
 are not restarted. A child's part is also taken at the start after it is adopted (and dropped after it is released).
 
-The prompt reaches Copilot as an instructions folder under the app's data folder, named by
-`COPILOT_CUSTOM_INSTRUCTIONS_DIRS` for that one process and removed when the process ends; nothing is written to
-`~/.copilot`. Your own `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` entries are kept.
+The prompt reaches Copilot as an instructions folder under the app's data folder, which the app names in the
+session's options (the SDK's `instructions.directories`) and removes when the session closes; nothing is written
+to `~/.copilot`. Your own `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` is passed on to Copilot as it is.
 
 **Every child reports.** A delegated child and an adopted child both owe their parent a `report_result`; one that
 ends without it gets its parent the "ended without reporting" notice, and the quit question counts it.
@@ -536,8 +538,9 @@ To build locally, run `npm run dist:win` on Windows or `npm run dist:linux` on L
 The app runs `copilot` from `PATH`. On macOS and Linux it reads `PATH` from your login shell, so Homebrew, npm
 global and `~/.local/bin` installs are found even when the app is started from the Dock or a desktop launcher.
 If Copilot still isn't found, open **⚙ Settings** and enter its command. The command is a line that may carry
-arguments; the system shell runs it, and the app adds `--acp --stdio` at its end, so it must be one command that
-takes them. A path with spaces is quoted (`"C:\Program Files\...\copilot.exe"`) or given alone (an absolute path
+arguments; the system shell runs it, and the app adds `--headless --no-auto-update --port 0` at its end (Copilot
+then serves the app's sessions on a port it prints), so it must be one command that takes them. A path with spaces
+is quoted (`"C:\Program Files\...\copilot.exe"`) or given alone (an absolute path
 to an existing file works unquoted). A wrapper script must pass its arguments on (`exec copilot "$@"`). On Windows
 the shell is `cmd`, where only double quotes group an argument: write `--allow-tool "shell(dotnet:*)"`, not
 `'shell(dotnet:*)'` (Copilot would get the quotes and refuse the rule). Typical paths:
@@ -557,8 +560,9 @@ approve becomes the child's command (cleared: the Settings command). If a sessio
 from **Setup** on the dead view. A start that does not answer within 60 seconds fails; a command that stops by
 itself shows its own message, and that is where to look first.
 
-On Linux and macOS, closing or restarting a session ends Copilot's whole process group, so a process one of its tools
-left running in that group (a dev server put in the background) stops with the session.
+On Linux and macOS, when the app stops a Copilot process (once nothing has used it for 5 minutes, or when the app
+quits) it ends Copilot's whole process group, so a process one of its tools left running in that group (a
+dev server put in the background) stops then, not when its own session closes.
 
 Settings are stored in Electron's `userData` folder:
 `%APPDATA%\copilot-relay-desktop` on Windows, `~/Library/Application Support/copilot-relay-desktop` on macOS,
@@ -568,7 +572,9 @@ and `~/.config/copilot-relay-desktop` on Linux.
 
 - **Don't use the same session in the app and in a terminal at the same time.** Both processes would write to
   the same session state. Close it in one place before resuming it in the other.
-- **Close** stops the app's `copilot` process for that session. The session itself stays and can be resumed later,
-  from the app or with `copilot --resume <id>`.
+- **Close** takes the session off the app's `copilot` process, which stops once nothing has used it for 5 minutes.
+  The session itself stays and can be resumed later, from the app or with `copilot --resume <id>`.
 - Every prompt uses premium requests, the same as in the terminal.
-- ACP support in Copilot CLI is a preview feature. Tested with Copilot CLI 1.0.106.
+- The app talks to Copilot through `@microsoft/copilot-sdk` 2.0.1, which needs a Copilot CLI that speaks its
+  protocol version: a start with one that does not says whether to update the CLI or the app. Tested with Copilot
+  CLI 1.0.119.

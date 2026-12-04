@@ -86,7 +86,7 @@ test("invokeOutcome: a kind the window cannot show needs Copilot's terminal", ()
   assert.deepEqual(invokeOutcome("x", null), { notice: "/x needs Copilot's own terminal interface." });
 });
 
-test("compactedText: ACP's words for the /compact reply, with the messages removed when there were any", () => {
+test("compactedText: Copilot's words for the /compact reply, with the messages removed when there were any", () => {
   assert.equal(compactedText({ success: true, tokensRemoved: 900, messagesRemoved: 4 }), "Compacted conversation history and removed 4 messages.");
   // removed nothing, or does not say: a success all the same
   for (const r of [{ success: true, tokensRemoved: 0, messagesRemoved: 0 }, { success: true }, { messagesRemoved: 1.5 }, null]) {

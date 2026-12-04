@@ -40,7 +40,7 @@ test("the setting is off by default: a settings file without it, or a form that 
   const set = body(main, 'handle("settings:set"');
   assert.match(set, /\n  next\.steerMidTurn = s\.steerMidTurn === true;/);
   assert.ok(set.indexOf("next.steerMidTurn =") < set.indexOf("saveSettings("), "set before the save");
-  // the SDK backend has it (the ACP backend, which had not, went in task 3.33)
+  // the SDK backend has it
   assert.match(backend, /\n    steering: true,\n/);
   assert.match(backend, /\n      steering: true, \/\/ prompt\(blocks, \{ steer \}\)/);
 });

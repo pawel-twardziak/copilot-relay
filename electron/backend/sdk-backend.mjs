@@ -300,7 +300,7 @@ class SdkSession extends EventEmitter {
     if (carry) this.#carry = { name: carry.name ?? null, sets: new Map(carry.sets ?? []) };
     this.cwd = cwd;
     this.sessionId = null;
-    this.configOptions = []; // Copilot's own options, in ACP's shape (sdk-config.mjs); main adds the Context select
+    this.configOptions = []; // Copilot's own options, as the window reads them (sdk-config.mjs); main adds the Context select
     this.#turns = createTurns({
       onNotice: (text) => this.#emit("notice", { text }),
       onBusy: (busy) => {
@@ -630,7 +630,7 @@ class SdkSession extends EventEmitter {
       this.#showCommands(commands);
       return { configOptions: this.configOptions };
     }
-    // not bounded, as ACP's session/load was not: a long history takes its time, and Close ends the wait. The
+    // not bounded: a long history takes its time, and Close ends the wait. The
     // options and the state shown after the replay are read meanwhile (their reads are bounded and never fail)
     let stored;
     let state;
@@ -1243,7 +1243,7 @@ class SdkSession extends EventEmitter {
   }
 
   /**
-   * A select of the header (design 6): the options as they are after it, as ACP's answer gave them. A switch during a
+   * A select of the header (design 6): the options as they are after it. A switch during a
    * turn is deferred and shown at once (O5); a model switch that is not applied comes back with the old model, so the
    * window's own "not changed" line fires (configNotApplied); another option that is not applied gives a `notice`.
    * A change that cannot be made (the model is not known yet, an unknown value, a model Copilot does not have for this
@@ -1868,7 +1868,7 @@ export function createSdkBackend({
     },
   };
 
-  /** A lease of the command's runtime; a start that fails is worded as ACP's start was (startFailureText). `retry`:
+  /** A lease of the command's runtime; a start that fails is worded by startFailureText. `retry`:
    *  the user asked for this start, so a failed start the runtime module still holds is tried again (acquire). */
   async function lease({ command, source }, { retry = false } = {}) {
     try {
@@ -2006,7 +2006,7 @@ export function createSdkBackend({
     const prepared = await prepare(params, { replay: true, lease: taken });
     const { handle, lease: held } = prepared;
     try {
-      // bounded: ACP had no such call, and all it can add is a notice
+      // bounded: all it can add is a notice
       const ask = Promise.resolve().then(() => held.client.rpc.sessions.checkInUse({ sessionIds: [params.sessionId] }));
       const { inUse } = await bounded(ask, Date.now() + checkInUseMs, `no answer within ${checkInUseMs} ms`);
       if (Array.isArray(inUse) && inUse.includes(params.sessionId)) handle._notice(IN_USE_TEXT);
@@ -2015,7 +2015,7 @@ export function createSdkBackend({
     }
     const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, ...handleCalls(handle) });
     // bounded like a create: main has no handle until the resume answers, so nothing could close a resume that
-    // hangs (ACP's unbounded session/load ran inside start(), after attach). The history is read by start()
+    // hangs. The history is read by start()
     // (getEvents()), which Close ends. A resume that answers after the bound is disconnected. The bound covers the
     // wait for a disconnect of the id still on its way (open).
     const deadline = Date.now() + startTimeoutMs;
@@ -2100,7 +2100,7 @@ export function createSdkBackend({
     /** A copy of the history before the cut at `target`, as a new session named "Fork of <title>" (design 7): { sessionId,
      *  cwd, name, prefill }. The runtime copies the files; the source stays as it is. `cwd` and `name` are what main
      *  knows of the source (its folder, the title it shows); without them the folder of the stored session.start and
-     *  the title of Copilot's list are taken, and "session" when there is none (as the ACP path named such a fork).
+     *  the title of Copilot's list are taken, and "session" when there is none.
      *  `command`: the session's own, whose runtime makes the fork when the session is not open (onHistoryLease). */
     fork(sessionId, target, { cwd = null, name = null, command = null } = {}) {
       return onHistoryLease(sessionId, command, async (client) => {

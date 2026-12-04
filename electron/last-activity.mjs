@@ -1,5 +1,5 @@
 // When a session was last used: the time of its last message or tool call, for the sidebar's "x min ago" and order.
-// Copilot's own updatedAt (session/list) is the modification time of events.jsonl, which also moves when a session
+// Copilot's own updatedAt (its session list) is the modification time of events.jsonl, which also moves when a session
 // is only opened (session.resume) or its process ends (session.shutdown). Pure Node built-ins, no Electron.
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -89,7 +89,7 @@ export async function activityStamp(sessionId, { copilotHome } = {}) {
 }
 
 /**
- * Returns `add(sessions)`: the sessions of session/list, each with `lastActivityAt` (ISO or null). A session is read
+ * Returns `add(sessions)`: the sessions of Copilot's list, each with `lastActivityAt` (ISO or null). A session is read
  * again only when its events.jsonl changed (`stamp`), at most `limit` sessions at a time. An unknown time (null) and
  * a session without a stamp are not remembered: they are read again with the next list.
  */

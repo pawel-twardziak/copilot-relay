@@ -26,7 +26,7 @@ export function effectiveTier(override, globalDefault) {
 
 /** The Context select. `liveSwitch`: the session's handle switches the tier without a restart now (its
  *  `capabilities.liveContextTier`; always on the SDK path, task 4.2): the description says nothing of a restart, and
- *  `_meta.liveSwitch` tells the window so (its line after a change). Without it, the restart wording of the ACP path. */
+ *  `_meta.liveSwitch` tells the window so (its line after a change). Without it (no open handle), the restart wording. */
 export function contextOption(override, globalDefault, liveSwitch = false) {
   return {
     id: CONTEXT_OPTION_ID,
