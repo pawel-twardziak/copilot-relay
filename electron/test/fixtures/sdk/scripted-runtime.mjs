@@ -27,6 +27,8 @@
 //                        lists each name (kind "builtin"), and commands.invoke answers the result as given (any kind
 //                        of rpc.d.ts SlashCommandInvocationResult); a function gets the input and may throw (the call
 //                        fails with its message). They win over the double's own answers (compact, usage, the skills)
+//   messagesRemoved: n   what history.compact reports removed (default 0; the measured runs removed 3 and 7: fixture
+//                        compact)
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -761,7 +763,7 @@ function agentInfo(option, value) {
 
 function compact(s) {
   emit(s, { type: "session.compaction_start", data: { trigger: "manual", currentTokens: s.usage?.used ?? 0, tokenLimit: s.usage?.size ?? 0 } });
-  const done = { success: true, tokensRemoved: 0, messagesRemoved: 0, summaryContent: "Scripted summary." };
+  const done = { success: true, tokensRemoved: 0, messagesRemoved: scenario.messagesRemoved ?? 0, summaryContent: "Scripted summary." };
   emit(s, { type: "session.compaction_complete", data: { ...done, trigger: "manual", preCompactionTokens: s.usage?.used ?? 0, postCompactionTokens: s.usage?.used ?? 0 } });
   return done;
 }

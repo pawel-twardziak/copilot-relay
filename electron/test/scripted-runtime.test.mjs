@@ -1063,7 +1063,8 @@ test("the account and the session's other calls: quota, auth, name, commands, co
   assert.deepEqual(await rpc.commands.invoke({ name: "probe-greet", input: "you" }), { kind: "agent-prompt", prompt: "/probe-greet you", displayPrompt: "/probe-greet you" });
   assert.equal((await rpc.commands.invoke({ name: "compact" })).kind, "text");
   await assert.rejects(rpc.commands.invoke({ name: "nope" }), /Unknown slash command/);
-  assert.equal((await rpc.history.compact({})).success, true);
+  const compacted = await rpc.history.compact({});
+  assert.deepEqual([compacted.success, compacted.messagesRemoved], [true, 0]);
   assert.ok(rec.events.some(isType("session.compaction_complete")));
 
   assert.deepEqual(await rpc.name.get(), { name: null });
@@ -1095,6 +1096,15 @@ test("commandResults: the scenario's own commands are listed as built-ins, and i
   assert.deepEqual(await rpc.commands.invoke({ name: "echo", input: "hi" }), { kind: "text", text: "echo hi" });
   await assert.rejects(rpc.commands.invoke({ name: "echo", input: "bad" }), /failed with message: no echo of bad/);
   assert.equal((await rpc.commands.invoke({ name: "usage" })).kind, "text", "the double's own answers stay for the rest");
+});
+
+test("messagesRemoved: history.compact and its compaction_complete report that many removed messages", async (t) => {
+  const rt = await startRuntime(t, { scenario: scenarioFile({ messagesRemoved: 4 }) });
+  const client = await rt.connect();
+  const { session, rec } = await newSession(client, freshDir());
+  const done = await session.rpc.history.compact({ customInstructions: "Keep it short." });
+  assert.deepEqual([done.success, done.messagesRemoved], [true, 4]);
+  assert.equal(rec.events.find(isType("session.compaction_complete")).data.messagesRemoved, 4);
 });
 
 test("prompts as a function play what it returns for each prompt's text and index; a relay step without a relay server says so", async (t) => {
