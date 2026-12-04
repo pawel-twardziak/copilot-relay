@@ -136,6 +136,7 @@ const RECENT = 256;
  *   sub-agent ends. A task whose sub-agent still runs stays. Their ids join the recent ones, so late events for them
  *   are still dropped;
  * - the last RECENT ended ids.
+ * A cut in place (`cut()`) drops the message and reasoning state and the ended ids.
  */
 export function createTranslator() {
   let replay = false;
@@ -354,6 +355,14 @@ export function createTranslator() {
       const data = { toolCallId, toolName: tool.toolName, mcpServerName: tool.mcpServerName, mcpConfigSource: tool.mcpConfigSource, mcpToolName: tool.mcpToolName };
       for (const k of Object.keys(data)) if (data[k] == null) delete data[k];
       return { ...(tool.owner ? { agentId: tool.owner } : {}), data };
+    },
+    /** The history was cut in place (the backend's truncate, design 7): the per-message state goes (the streamed
+     *  messages and thoughts, the ended ids), so a reply after the cut whose id the cut-off part used is shown. The
+     *  tools stay: a cut is refused while a turn runs, and a task whose sub-agent runs on still names its owner. */
+    cut() {
+      streamedMessages.clear();
+      streamedReasoning.clear();
+      recent.clear();
     },
     /** The sizes of the state, for tests. */
     stats: () => ({ messages: streamedMessages.size, reasoning: streamedReasoning.size, tools: tools.size, recent: recent.size }),

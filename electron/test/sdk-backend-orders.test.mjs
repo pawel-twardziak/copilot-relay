@@ -1749,6 +1749,19 @@ const CUT = { ordinal: 1, text: "x", where: "beforeUser" };
 /** Every session answers the stored list STORED (one created here has no journal until its first turn). */
 const storedAll = (s) => (s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" }));
 
+test("after a cut a reply whose message id was seen before the cut is shown (the translator's message state goes at the cut)", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session, seen } = await created(t, s);
+  const reply = (text) => ({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "a1", content: text } });
+  session.emit(reply("before the cut"));
+  session.emit(sessionIdle());
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  session.emit(reply("after the cut"));
+  const texts = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "agent_message_chunk").map(([, u]) => u.content.text);
+  assert.deepEqual(texts, ["before the cut", "after the cut"]);
+});
+
 test("after a cut the session goes on: the next prompt is sent on the same SDK session, nothing is closed or resumed", async (t) => {
   const s = setup(t);
   storedAll(s);

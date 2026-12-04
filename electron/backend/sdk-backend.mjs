@@ -1845,6 +1845,8 @@ class SdkSession extends EventEmitter {
     if (!cut.eventId) return { removedUserMessages: cut.removedUserMessages, plan: null };
     try {
       const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
+      // what the translator remembers of messages before the cut must not hide a reply after it (an id seen again)
+      this.#translator.cut();
       // logged, not shown (design 7): the history is cut
       if (done?.checkpointCleanupFailed) console.warn(`[sdk] truncate: the checkpoint clean-up failed: ${done.checkpointCleanupError ?? "no detail"}`);
     } catch (e) {

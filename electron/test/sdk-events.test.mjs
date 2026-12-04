@@ -1305,3 +1305,16 @@ test("a streamed id is dropped at its final event, before any idle", () => {
   t.push({ type: "assistant.reasoning", data: { reasoningId: "r1", content: "a" } });
   assert.deepEqual([t.stats().messages, t.stats().reasoning], [0, 0], "a long run without a session.idle keeps nothing");
 });
+
+test("cut(): the message and reasoning state and the ended ids go; the tools stay", () => {
+  const t = createTranslator();
+  t.push({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "a" } });
+  t.push({ type: "assistant.message", data: { messageId: "m2", content: "b" } });
+  t.push({ type: "assistant.reasoning", data: { reasoningId: "r1", content: "c" } });
+  t.push({ type: "tool.execution_start", data: { toolCallId: "t1", toolName: "bash", arguments: { command: "ls" } } });
+  t.cut();
+  assert.deepEqual(t.stats(), { messages: 0, reasoning: 0, tools: 1, recent: 0 });
+  // a message id seen before the cut is shown again whole
+  const { updates } = t.push({ type: "assistant.message", data: { messageId: "m2", content: "again" } });
+  assert.deepEqual(updates.map((u) => u.content.text), ["again"]);
+});
