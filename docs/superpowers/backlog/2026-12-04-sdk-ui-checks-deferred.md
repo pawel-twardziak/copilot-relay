@@ -1,8 +1,9 @@
 # The UI checks on the SDK double: deferred findings
 
-Branch `feat/sdk-ui-checks`, on `feat/sdk-backend` (b5bbb73). Task 3.31 of the ACP to SDK migration (plan
-`docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`, inventory rows T2 and T3, owner decision D6): the UI-check
-driver launches the app on the SDK double, and the whole suite runs there.
+Branch `feat/sdk-ui-checks`, on `feat/sdk-backend` (b5bbb73; `a2ee55c` merged in for the review's fix round, tasks
+4.2, 4.6 and 7.2). Task 3.31 of the ACP to SDK migration (plan `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md`,
+inventory rows T2 and T3, owner decision D6): the UI-check driver launches the app on the SDK double, and the whole
+suite runs there.
 
 How the app runs on the double (`scripts/ui-check/driver.mjs`): the launch's environment names the fake SDK module
 (`COPILOT_RELAY_SDK_MODULE` = `electron/test/fixtures/sdk/scripted-sdk.mjs`, which main honours only while
@@ -15,18 +16,46 @@ runtime plays the ACP scenario format as SDK events (`from-update.mjs`). `COPILO
 `app.agents()` and `app.agentsIn()`; no check reads the ACP agent or its files any more (the agent itself stays
 until task 3.33).
 
-`run.mjs` knows known failures now: a check with `knownFailure: "<backlog item>"` prints `known` when it fails and
-does not fail the run; when it passes it prints `ok?` and fails the run, so that the item is looked at again. The run
-ends with a line of counts and the time.
+`run.mjs` knows known failures: a check with `knownFailure: { item, match }` (the backlog item, and a RegExp of the
+failure it explains) prints `known` when it fails with a message `match` finds and does not fail the run; any other
+failure prints `FAIL`, and a pass prints `ok?`; both fail the run, so that the item is looked at again. The run ends
+with a line of counts and the time. No check is listed as a known failure now.
 
 Fixed on this branch:
-- **A close while the open of the same session waits for Copilot's resume** (`fix(sdk)`, `electron/main.mjs`
-  `closedWhileOpening` ~695, `openSession`, `sessions:close` ~1069). The SDK open has no handle until the resume
-  answers, so the close found no entry; the late open then attached, replayed into the next open's view (every
-  message twice) and was overwritten in `open` without a close (lease and session held). Found by
-  `reopen-while-resuming`. Test: `electron/test/main-sdk-backend.test.mjs` (main's text, as the other main tests).
-- The scripted runtime: the pid file (above), and a scenario option `messagesRemoved` for `history.compact`
-  (`electron/test/scripted-runtime.test.mjs`).
+- **A close while the open of the same session waits for Copilot's resume** (`electron/main.mjs`
+  `closedWhileOpening`, `openSession`, `sessions:close`). The SDK open has no handle until the resume answers, so the
+  close found no entry; the late open then attached, replayed into the next open's view (every message twice) and
+  was overwritten in `open` without a close (lease and session held). Found by `reopen-while-resuming`. Now main
+  counts that close and drops the late open's handle. Test: `electron/test/main-sdk-backend.test.mjs`.
+- **The dropped open's close ended the next open's session** (review finding, `sdk-backend.mjs` `close`,
+  `heldElsewhere`, `detach`/`detached`, `open`, `lateFor`). A disconnect detaches the session id on the connection,
+  not the SDK session object: after two resumes on one client and the first one's disconnect the second one's calls
+  fail "Session not found for sessionId: <id>", and a disconnect while the second resume is under way cancels it
+  (-32800 "session.resume was cancelled") [run, CLI 1.0.119; the first now pinned by the live smoke test]. The close
+  of a handle whose session another handle or an open under way holds on the same client only gives the lease back
+  (no disconnect, no delete, nothing remembered); an open of a known id waits for a disconnect of that id on its
+  runtime still under way (within `closeWaitMs`); a late create or resume is disconnected under the same rule. The
+  scripted runtime does the same (a detach ends the id for its connection; a resume of it under way is cancelled),
+  and `reopen-while-resuming` sends a prompt after the reopen: it fails without the fix (seed-checked). Tests:
+  `sdk-backend.test.mjs` (the dropped handle's lease goes back without a disconnect; an open under way holds the
+  session; an open waits for a disconnect under way), `scripted-runtime.test.mjs`, `sdk-backend-live.test.mjs`.
+  Design 4.6.
+- **A1: a delegated child's first prompt got no reply-fallback note** (`sdk-backend.mjs` `currentAgent`,
+  `main.mjs` `handleRelayTools`, `relay-tools.mjs` `listRelayTools`). Copilot writes `events.jsonl` from the first
+  turn on (the free probe of this round: the file does not exist before it), so main found no `subagent.selected`.
+  The handle keeps `agent.select`'s answer and reads `agent.getCurrent()`; both carry the agent file's `tools`
+  ([run], CLI 1.0.119: `["view", "relay/send_message"]` as written, `[]` for none, no list for no `tools:` key and
+  for `["*"]`). Main's `relayToolsOf` and `fallback:note` take them and read the history only for an ACP handle.
+  The five `fallback-*` checks pass (seed-checked: they fail without it). Design 6 (the reply fallback paragraph).
+- **A2: "Save and restart" could not repair a dead view for 60 s** (`copilot-runtime.mjs` `claim`/`acquire`
+  `{ retry }`, `sdk-backend.mjs` `lease`/`prepare`/`recreate`, `main.mjs` `sessions:open` `restart`, `preload.cjs`,
+  `app.js` `openSession`/`reopenView`/`restarted`, the sidebar and relation-bar clicks on a dead view). A start the
+  user asked for drops the held failure of its command; every other start keeps the hold.
+  `session-command-repair-unchanged` passes (seed-checked). Design 4.1.
+- The scripted runtime: the pid file (above); a scenario option `messagesRemoved` for `history.compact`; a step
+  `{ todosRead: ms }` that holds until the app read the to-dos of the last plan step, which `panel-scenario.mjs`
+  takes instead of a 100 ms pause (`scripted-runtime.test.mjs`, `from-update.test.mjs` knows the step).
+- `writeStoredSession` builds the record's `configOptions` from the launch's scenario, as `newRecord` does.
 
 ## Baseline: SDK double next to ACP
 
@@ -37,48 +66,25 @@ Windows 11 ARM64 (10.0.28000), Electron 45.2.1, Node 24.23.0, the same machine a
 | ACP, `main` (ui-check-windows run 4) | 143 | 143 `ok` | 534 s |
 | ACP, `main` (ui-check-windows run 3) | 143 | 143 `ok` | 542 s |
 | SDK double, first run (the driver ported, the checks not yet) | 143 | 90 `ok`, 53 `FAIL` | 732 s |
-| SDK double, the branch as committed (2026-12-04) | 143 | 137 `ok`, 0 `FAIL`, 6 `known`, exit 0 | 574 s |
+| SDK double, the branch as first committed (2026-12-04) | 143 | 137 `ok`, 0 `FAIL`, 6 `known`, exit 0 | 574 s |
+| SDK double, after the review's fix round (2026-12-04) | 143 | 142 `ok`, 1 `FAIL` (`schedules-page`, D10), 0 `known`, exit 1 | 1027 s, the machine at about 90 % CPU from other work |
 
-The six `known` are A1 (five) and A2 (one). Check by check the double is about as fast as ACP (within 10 %); the
-run is 40 s longer. After that run only two assertion messages changed: `dead-view` and `fallback-dead-dont`
-passed again on their own. No `electron.exe`, scripted runtime or broker of a run was left, nor a `ui-check-*`
-folder in `%TEMP%`.
+Check by check the double is about as fast as ACP (within 10 %). No `electron.exe`, scripted runtime or broker of a
+run was left, nor a `ui-check-*` folder in `%TEMP%`.
 
-Unit tests: `node --test --test-timeout=120000 electron/test/*.test.mjs`: 2115 tests, 2088 pass, 20 skipped, 7 fail,
-all `EPERM` from `symlinkSync` (the machine's 7 known failures).
+Unit tests: `node --test --test-timeout=120000 electron/test/*.test.mjs`: 2144 tests, 2117 pass, 20 skipped, 7 fail, all 7 failures `EPERM` from
+`symlinkSync` (the machine's known failures).
 
 ## A. Worth doing first
 
-1. **A delegated child's first prompt gets no reply-fallback note** (known failure of `fallback-card`,
-   `fallback-off`, `fallback-midturn`, `fallback-replay`, `fallback-settings`).
-   - What happens: main reads the relay tools of the session's agent from `events.jsonl` (`relayToolsOf` ~1412,
-     `fallback:note` ~1449, `relay-tools.mjs` `agentRelayTools`). On the SDK path Copilot writes that file from
-     the first turn on, or at the disconnect of a session named at its create (design 4.6; the double does so,
-     `markStored` / `storeAtDetach`). `createChild` (~1239) sets the child's agent before its task prompt, so the
-     `subagent.selected` with the agent's tools is not in a file yet when the window asks for the note:
-     `relayToolsAfterSet` (`fallback.mjs` ~48) waits up to 2 s (`AGENT_EVENT_WAIT_MS`), then answers "both tools",
-     and the first prompt goes without the note. The child's view also gets no "Forwarded replies" switch during
-     that turn (`fbCannot`, `app.js` ~3104, is set by the note).
-   - What still works: after the first turn the file exists, and the turn-end forward finds the agent's tools. Run
-     once with the note assertion taken out (not kept): `fallback-card`, `fallback-midturn`, `fallback-replay` and
-     `fallback-settings` passed; `fallback-off` still timed out on the switch during the child's turn.
-   - Foreseen by `2026-12-04-sdk-turnless-deferred.md` D5 and `2026-12-03-sdk-history-deferred.md` B4; this is the
-     first run that shows it in the window.
-   - Proposal: on the SDK path read the current agent's tools from Copilot, not from the file: `agent.getCurrent()`
-     answers an `AgentInfo` with `tools` (rpc.d.ts). A handle method (`agentTools()`) for `fallback:note` and
-     `relayToolsOf`, the file read kept for ACP until task 3.33. Needs a live run first: the names a real agent file
-     gives in `tools` (`relay-report_result`, `relay/report_result`, a `relay/*` pattern) and whether a session
-     without a turn has an `events.jsonl` at all (turnless D3).
-
-2. **"Save and restart" with unchanged values cannot repair a dead view for 60 s** (known failure of
-   `session-command-repair-unchanged`).
-   - What happens: a failed start of a command is held for 60 s (`copilot-runtime.mjs` `failureHoldMs` ~59, `claim`
-     ~292), also when its cause is gone (`2026-12-03-broker-sdk-design-deferred.md` C1). The check makes the
-     command fail (its flag file missing), creates the flag, and presses Save and restart in Setup with nothing
-     changed: the open gets the held error and the view stays dead. ACP started a new process on every open.
-   - Proposal: an explicit restart by the user (Setup's Save and restart; the reopen of a dead view) drops the held
-     failure of its command first (`runtime.forgetFailure(command)`, through the backend), while automatic starts
-     (delegated children, the session list, the quota) keep the hold. Then remove `knownFailure` from the check.
+1. **Two opens of the same session at once, with no close between them**, still attach both: the second replaces
+   the first's entry in `open` without closing it (`main.mjs` `openSession`; the fix above covers a close between
+   them). Since this round the backend would at least not detach the second one's session when the first handle is
+   closed (`heldElsewhere`), but main never closes the first handle: its lease stays held until quit. The window does
+   not open a session twice; turnless D6 lists the same race.
+   - Proposal: in `openSession`, after the resume answers, a session already in `open` gets this open's handle
+     stopped (`stopHandle`: no disconnect, since the other holds it) and the answer `alreadyOpen`. A main text test
+     and a backend test with two handles, as the ones of this round.
 
 ## B. Window and wording
 
@@ -113,17 +119,21 @@ all `EPERM` from `symlinkSync` (the machine's 7 known failures).
    child's folder does not offer, cannot happen on the SDK path (`models.list` is account-wide); the check now asks
    for an agent the child's folder lacks. The refused child is created, then deleted (it had no turn, design 4.6):
    the check sees the create in `other-b` and the delete in the runtime's request log.
-2. **Two opens of the same session at once, with no close between them**, still attach both: the second replaces
-   the first's entry in `open` without closing it (the fix above covers a close between them). The window does not
-   open a session twice; turnless D6 lists the same race. Proposal: after the resume, a session already in `open`
-   gets this open's handle stopped and the answer `alreadyOpen`.
-3. **A runtime holds every session of its command**: killing it in `dead-view` and `fallback-dead-dont` ends the
-   parent's session as well as the child's (design D4); the checks look at the child only. The Settings command's
-   runtime also runs beside a session's own command (the session list, the quota), so `child-command-inherited` no
-   longer asserts one runtime.
-4. **The keeper's compaction is `history.compact`** with its instructions (design 4.4), not a `/compact` prompt:
+2. **A runtime holds every session of its command** (design D4): killing it in `dead-view` ends the parent's session
+   as well as the child's; the check looks at the child only. `fallback-dead-dont` now gives the child a command of
+   its own on the card and kills only that runtime (the parent stays alive, and nothing reaches it).
+   `child-command-inherited` reads the runtime log: the child's `session.create` came from the process that took the
+   parent's, and the Settings command's runtime (the session list, the quota) is another one.
+3. **The keeper's compaction is `history.compact`** with its instructions (design 4.4), not a `/compact` prompt:
    the keeper checks read the runtime's request log; the count in the notice comes from the scenario's
    `messagesRemoved: 4` (the measured runs removed 3 and 7).
+4. **The user's restart covers the open path only** (A2's fix). A start from the new-session dialog after a failure
+   of the same command within 60 s, a delegated child's card (`child-card-retry` types another command), and a click
+   in the sidebar on a session that has no dead view keep the held failure. Proposal, if it shows: the same `retry`
+   for `sessions:new` when the dialog's command is the one that failed.
+5. **The dropped open's SDK session object is never disconnected** (`sdk-backend.mjs` `close` with `heldElsewhere`):
+   it holds its handlers until the client stops, while the client hands the id's events to the newer object. No
+   event reaches the dropped handle (it is ended). Harmless, but not measured on the real SDK for long sessions.
 
 ## D. Tests and housekeeping
 
@@ -137,12 +147,13 @@ all `EPERM` from `symlinkSync` (the machine's 7 known failures).
 2. **The baselines were recorded again** (`run.mjs --record baseline-live baseline-replay`). Every difference from
    ACP's: in `live.json` the two tool titles (B2); in `replay.json` the tool titles, the plan moved after the last
    turn and the work groups before it merged (B3). Nothing else changed.
-3. **`panel-scenario.mjs` changed** (it feeds most checks): a pause of 100 ms after each plan step, so that the
-   async to-do read lands before the next tool, as it does against Copilot, whose next model call takes far longer
-   (without it the plan landed after the turn, and `stop-marks` and the baselines saw one work group); and the task
-   `t5` comes complete in one `tool_call`, where ACP's replay order sent its update first (SDK events are in order;
-   from-update turned the early update into a stray tool "tool"). The ACP case of an update before its call is no
-   longer in a UI check.
+3. **`panel-scenario.mjs` changed** (it feeds most checks): after each plan step a `{ todosRead: 2000 }` step, which
+   holds until the app read the to-dos (the read follows the runtime's `session.todos_changed`), so the plan lands
+   before the next tool, as it does against Copilot, whose next model call takes far longer (without it the plan
+   landed after the turn, and `stop-marks` and the baselines saw one work group); and the task `t5` comes complete in
+   one `tool_call`, where ACP's replay order sent its update first (SDK events are in order; from-update turned the
+   early update into a stray tool "tool"). The ACP case of an update before its call is no longer in a UI check. The
+   scripted ACP agent ignores `todosRead`.
 4. **Every check changed, and why** (besides `agents()` to `runtimes()` and the command constants):
    - the runtime's records instead of the agent's `.scripted-agent.json`: `child-prompt`,
      `child-prompt-no-child-part`, `child-prompt-built-in-default`, `default-part-*` (4), `new-session-prompt`,
@@ -153,6 +164,7 @@ all `EPERM` from `symlinkSync` (the machine's 7 known failures).
    - the tier as the create option `inference.contextTier`, not `--context`: `child-card-params`;
    - a prompt change applied live (B1): `prompt-applied`, `session-prompt-edit` (step 6: one `options.update`,
      the same view, the status line);
+   - the live Context change's line (task 4.2, merged): `header-one-context` ("Context window changed.");
    - native fork and truncate on the runtime's stored history, no hand-written `events.jsonl`:
      `prompt-applied`, `session-command-fork-delete` (a turn first: Copilot forks only a stored session),
      `fallback-truncate`;
@@ -161,10 +173,12 @@ all `EPERM` from `symlinkSync` (the machine's 7 known failures).
    - no replay on a refused resume (B4): `failed-load-settles`, `failed-replay-ends-at-bottom`,
      `content-jump-failed-open`; the error words (B5, B6): `held-typed`, `held-typed-queue`,
      `new-session-start-error`, `new-session-start-stopped`;
-   - the keeper (C4): `keeper-ping-not-now`, `keeper-compact`, `keeper-prompt-waits`, `keeper-switch-off`;
+   - the keeper (C3): `keeper-ping-not-now`, `keeper-compact`, `keeper-prompt-waits`, `keeper-switch-off`;
    - the account's model list (C1): `child-config-retry`;
-   - processes found by argument (D1): `new-session-start-deadline`, `signal-kills-copilots`;
-   - known failures: A1 (five `fallback-*`), A2 (`session-command-repair-unchanged`).
+   - one runtime per command (C2): `child-command-inherited` (pids in the runtime log), `fallback-dead-dont` (the
+     child's own command);
+   - a prompt after the reopen: `reopen-while-resuming`;
+   - processes found by argument (D1): `new-session-start-deadline`, `signal-kills-copilots`.
 5. **The content checks still write `events.jsonl` by hand** over the runtime's own file (`seedHistory`,
    `content-search-*`, `content-jump-*`). It works (the runtime reads its store at a resume), but the file lacks
    the runtime's ids and bookkeeping. Proposal: `writeStoredSession` there too.
@@ -173,3 +187,54 @@ all `EPERM` from `symlinkSync` (the machine's 7 known failures).
    name `scripted-agent.mjs`.
 7. **`run.mjs` still prints `ok` for a check that returns early on the platform** (ui-check-windows A2): the three
    POSIX-only checks pass on Windows without checking anything, on the double as before.
+8. **What the double does not model of a detach** (the fix of the dropped open's close, above): a resume is cancelled only while it waits in the
+   scenario's `load.delay` (the double's only wait in a resume); whether the real runtime's -32800 words carry the
+   JSON-RPC layer's prefix was not recorded; a second disconnect of the id on the same connection fails "Session not
+   found for sessionId" in the double, which was not measured (the backend's close tolerates either). The backend
+   waits for a disconnect under way before a resume, so it does not depend on what the real runtime does when a
+   resume arrives during a detach.
+9. **`heldElsewhere` tells a runtime by its client**: the leases of one runtime share its client in
+   `copilot-runtime.mjs`, and the test helper (`sdk-backend-helper.mjs`) now wraps one client per runtime client for
+   that. The fake runtime of `sdk-backend-orders.test.mjs` gives each lease a client of its own, so two handles there
+   never count as one runtime's.
+
+10. **`schedules-page` is flaky** (`checks.mjs` ~2128, the step "a notification click while the image viewer is
+    open"): in the full run after the fix round it timed out waiting for "Schedules from the notification", and alone
+    it failed 1 of 3 runs (2 passed, 0.8 s each); it passed in the branch's first full run. Nothing of this branch
+    touches the window's Schedules page, the image viewer or `openJobRun` (renderer only, no backend call before the
+    assertion). Not investigated. Proposal: run it in a loop on `main` (ACP) to see whether it is flaky there too;
+    a guess is that something closes the modal page right after `showModal()` (Chromium groups close watchers of
+    dialogs opened without a user activation).
+
+## Review (Opus 5.5, high, 2026-12-04)
+
+What the review verified on the branch as first committed: the driver on the double, the known failures A1 and A2,
+the close-while-opening fix, the double's changes, and the checks changed for the SDK path. Measured by the reviewer
+on CLI 1.0.119 (free, a session it created and deleted): two `resumeSession(id)` on one client, then the first one's
+`disconnect()`: the second one's `name.set` and `model.getCurrent` fail "Session not found for sessionId: <id>"; a
+`session.detach` sent while the second resume is under way cancels it (-32800 "session.resume was cancelled").
+
+What this fix round did (in commit order after the merge of `a2ee55c`, 3dc0650):
+- `header-one-context` takes task 4.2's line "Context window changed."; the merge kept both tests of
+  `main-sdk-backend.test.mjs`. The checks of the merged areas pass (22 `ok`).
+- MUST FIX, the dropped open's close (951eed5): above, "The dropped open's close ended the next open's session".
+  The live smoke test ran once (`COPILOT_LIVE_TEST=1`, 1 pass; the second resume's call: "Request
+  session.model.getCurrent failed with message: Session not found for sessionId: <id>"); `~/.copilot/session-state`
+  had 14 folders before and after.
+- A1 (8adfd82): the agent's tools from Copilot's answers; the five `fallback-*` known failures dropped. A free probe
+  (a session in a temp folder with four scratch agents, deleted again; 14 folders before and after) measured the
+  `tools` of `agent.select` and `agent.getCurrent()` (above).
+- A2 (dc7a561): the user's restart starts a held failed command again; `session-command-repair-unchanged` no longer
+  listed.
+- `knownFailure: { item, match }` (787726a), checked by hand both ways with a seeded failure (`known` for a matching
+  message, `FAIL` naming the item for another one); `child-command-inherited` asserts the child's create by the
+  runtime's pid; `fallback-dead-dont` kills only the child's own runtime.
+- The deterministic plan step and `writeStoredSession`'s options (a1ba23b, 00838a0).
+- Docs: design 4.1 (the held failure and the user's restart), 4.6 (a disconnect ends the id on the client), 6 (the
+  reply fallback's tools); `electron/README.md` (`knownFailure: { item, match }`).
+- Runs: the touched unit tests, then the whole unit suite once (2144 tests, 2117 pass, 20 skipped, 7 `EPERM`); the
+  whole UI-check suite once (142 `ok`, 1 `FAIL` `schedules-page`, D10; 1027 s under load). Every fix was
+  seed-checked: its UI check or unit test fails with the fix taken out.
+
+Not verified by anyone: Linux; the packaged app; the real runtime's behaviour when a resume arrives while a detach
+of the id is being handled (the backend avoids it, D8).

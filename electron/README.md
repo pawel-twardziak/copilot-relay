@@ -490,8 +490,9 @@ Checks, from the repo root: `npm test` runs the unit tests. `node scripts/ui-che
 SDK module (`electron/test/fixtures/sdk/scripted-sdk.mjs`, through `COPILOT_RELAY_SDK_MODULE`, which a packaged app
 ignores) and starts the scripted runtime (`electron/test/fixtures/sdk/scripted-runtime.mjs`) as its Copilot command,
 which plays the scenarios of `electron/test/fixtures/scenarios/`. It drives the window in each activity panel mode a
-check lists and exits with 1 if one fails. A check listed as a known failure (`knownFailure`, naming its backlog item)
-prints `known` when it fails and does not fail the run; when it passes it prints `ok?` and fails the run, so that the
+check lists and exits with 1 if one fails. A check listed as a known failure (`knownFailure: { item, match }`: its
+backlog item and a RegExp of the failure it explains) prints `known` when it fails with a message `match` finds and
+does not fail the run; any other failure prints `FAIL`, and a pass prints `ok?`: both fail the run, so that the
 item is looked at again. The last line counts the results and gives the time. It copies the relay client into `electron/` first, as `npm start` does. On Linux the app runs under Xvfb
 (`xvfb-run`); all checks take about 4 minutes. On Windows it runs on your desktop while you work, out of your way: its
 window is off the screen, is never activated and has no taskbar button, and its notifications only go to its log (the

@@ -536,6 +536,12 @@ synchronous loop between `replaying(true)` and `replaying(false)`, and emits the
   session that is not open (a delete always: main closes the handle first), the lease of the session's own command,
   which main passes as `{ command }` (the command an open of the session would start), else of the default command.
   The ACP backend ignores `command`.
+- A start of a command that failed is held for 60 s (`copilot-runtime.mjs` `failureHoldMs`): a lease of that
+  command meanwhile gets the same failure without a new process. A start the user asked for (Setup's "Save and
+  restart", the context window's restart, a click that reopens a dead view) is not held back: the window's
+  `sessions:open` carries `restart`, main passes `retry` to `openSession`, and the lease (`acquire(command, { retry
+  })`) drops the held failure and starts the command again (task 3.31). Every other start keeps the hold (delegated
+  children, the session list, the quota, an open from the sidebar of a session without a dead view).
 - **Options of every session:**
 
   ```
@@ -1041,8 +1047,15 @@ holds the values only), so only the model entries and the "Copilot" agent entry 
     **[types]**, V24; the model was not available at the drain), the backend sends the switch once more: the
     session is idle, so it applies at once or fails. Then the options are rebuilt from `getCurrent()`, and a
     failure gives the "not changed" notice.
-- After an agent change main records `agentSetAt` as today; the reply fallback keeps reading the agent's tools
-  from `events.jsonl` (task 3.27).
+- The reply fallback takes the agent's tools from the handle (`currentAgent`: `{ name, tools }`), not from
+  `events.jsonl`: Copilot writes that file from the first turn on (4.6), so a delegated child's first prompt found no
+  `subagent.selected` there and went without the note (task 3.31). `agent.select` answers the agent with its
+  `tools`, and so does `agent.getCurrent()`, as the agent file lists them: `["view", "relay/send_message"]`; `[]`
+  for none; no list for a file without `tools:` and for `tools: ["*"]` (all tools) **[run]** (CLI 1.0.119; the live
+  `subagent.selected` says `["*"]` for both). The handle keeps the select's answer and reads `getCurrent()` at start
+  and after every set (a resumed session); main reads the relay tools from that list with the names
+  `agentRelayTools` knows (`relay/*`, `relay/<tool>`, `relay-<tool>`, `*`) and reads the history only for an ACP
+  handle. `agentSetAt` and its wait stay for ACP.
 - ACP has a sixth option for some models: `contextTier` ("Context Size", values `default (272K)` and
   `long_context (872K)`), present for GPT-6 Luna and absent for Claude Sonnet 5.5 on this account **[run]**,
   although the SDK accepts `contextTier: "long_context"` for a Claude model and reports a larger window
