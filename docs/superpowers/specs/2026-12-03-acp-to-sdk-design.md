@@ -160,7 +160,7 @@ sketch in section 4 of the master plan.
 | `cancel()` | a promise that never rejects (ACP's: nothing) | open permission requests are settled by it; a delete waits for it on a handle with `nativeHistory` (section 7) |
 | `answerPermission(reqId, optionId)` | boolean | `optionId: null` means "dismissed" |
 | `setConfigOption(id, value)` | `configOptions` or `null` | |
-| `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | |
+| `setContextTier(tier)` | `{ configOptions }`, `{ reopen: true }` or `{ refused }` | the SDK handle never answers `reopen` (section 4.5, task 4.2) |
 | `setPrompt(promptText)` | `{ applied: true }` or `{ reopen: true }` | section 4.5 |
 | `rename(name)` | the name as set | |
 | `compact(instructions)` | `{ success, text? }` | for the keeper |
@@ -172,7 +172,10 @@ sketch in section 4 of the master plan.
 `capabilities` is a getter, because two of its fields follow the session's state:
 
 - `images`: the current model takes images. It changes with the model, so main reads it per prompt.
-- `liveContextTier`: `setContextTier` can change the tier without a reopen right now.
+- `liveContextTier`: `setContextTier` can change the tier without a reopen right now. Always true on the SDK handle
+  (task 4.2: before the first turn through the session's options, section 4.5); the ACP handle's is true only while
+  Copilot's own context option is there. Main passes it to the Context select, whose wording speaks of a restart
+  only without it.
 - `nativeHistory`: fork, truncate and delete are calls of the backend that need no closed session and no wait
   for a process (main skips `closeAndWait` and the `lingering` refusals).
 - `modelConfirmation`: a model switch can answer "confirmation required" (the dialog of task 4.1).
@@ -693,11 +696,26 @@ A prompt whose text is `/compact` goes to the model as plain text **[run]**, so 
     it. Without the option a resume keeps the session's own tier **[run]** (V5).
   - **`setContextTier(tier)`** on a live session: `session.rpc.model.switchTo({ modelId: <current>, contextTier:
     tier, requireAvailable: true })`; `{ configOptions }` when applied, `{ refused }` with the message otherwise.
-    A tier-only change works both ways and keeps the reasoning effort **[run]**. `switchTo` needs a `modelId`
-    **[run]**: while the session's model is not known yet (a new session before its first turn, section 6) the
-    answer is `{ reopen: true }`, and the reopen applies the tier through the create option: such a session has
-    nothing stored, so the reopen creates it again with the same id and the new tier (section 4.6). `capabilities
-    .liveContextTier` is false for that time. A live change of the tier through `options.update` is task 4.2.
+    A tier-only change works both ways and keeps the reasoning effort **[run]**.
+  - **Before the model is known** (a new session before its first turn, section 6) `switchTo` cannot be used: it
+    needs a `modelId` **[run]**. The session's options take the tier instead (task 4.2):
+    `session.rpc.options.update({ inference: { contextTier: tier } })`. On a session without a turn it answers
+    `{ success: true }`, and `model.getCurrent()` then reports the tier; no event comes **[run]** (CLI 1.0.119, both
+    ways, also through the backend in the live smoke test). So the handle:
+    - takes `success: true` as the tier set (`liveTier`), then reads the options again, whose `getCurrent()` says
+      what runs: another tier there is `{ refused }`, worded as for a switch that kept another tier; a read that
+      fails keeps the tier of the answer;
+    - answers `{ refused: "Copilot kept the setting." }` for `success: false`, and `{ refused }` with the message
+      when the call throws (a lost connection is told to the lease);
+    - names no effort (none is known before the model) and calls no `switchTo`.
+
+    So `capabilities.liveContextTier` is always true on the SDK handle and `setContextTier` never answers
+    `{ reopen: true }`: main's `liveTierSwitch` always switches an open SDK session live, and the window's line after
+    it names no restart (the Context select carries `_meta.liveSwitch`). The stored tier and its rules stay: main
+    stores it before the call and puts the old one back on a refusal; a recreate (section 4.6) passes it as the
+    create option. Not measured, because it needs a turn: that the first turn then runs on that tier, its `startup`
+    model change carrying it as it carries the tier of the create (backlog
+    `2026-12-04-sdk-context-live-deferred.md`, A1). The double does so.
   - **Every `switchTo` of the backend names everything the app wants**: the model, the tier, and for an effort
     or a tier change the effort.
     - A switch that names only the model drops the tier to the default, with `contextTier: null` in its event
@@ -1185,7 +1203,8 @@ To be applied to `docs/superpowers/plans/2026-12-02-acp-to-sdk-migration.md` whe
 | 3.16 | `close()` rejects the prompts in flight; a `session.shutdown` of type `error` becomes `exit`; a lost connection is reported with the lease's `lost()` |
 | 3.14 | a child's final name is set by `rename()` after registration; names are cut to 100 characters |
 | 3.18, 3.21 | a prompt folder per handle through `instructions.directories`; a prompt change is a new folder and `options.update`, no reopen |
-| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown; a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered; the tier a switch passes is the effective tier; a snapshot without `contextTier` means `default` |
+| 3.20 | the stored tier is passed as `inference.contextTier` at create and resume; a live change is a `switchTo`, or a reopen while the model is unknown (replaced by 4.2); a tier that cannot be applied gives a notice; the `tier` event only for a real change Copilot made (section 4.5); V5 is answered; the tier a switch passes is the effective tier; a snapshot without `contextTier` means `default` |
+| 4.2 | while the model is unknown the tier goes to `options.update({ inference: { contextTier } })`, and `getCurrent()` after it gives `liveTier`; `capabilities.liveContextTier` is always true, no reopen; the Context select's wording follows the capability (section 4.5) |
 | 3.22 | `history-cut.mjs` works on the stored events, read with `sessions.readPersistedEvents`, and skips sub-agent events and injected messages (a fix of today's rule); a cut before a skill's message is made before its `skill.invoked`; an incomplete snapshot is refused |
 | 3.24 | the handle closes after a truncate so that the renderer's reload replays (until 4.3); the confirm text no longer promises a backup file |
 | 3.30 | a mid-turn send is `send({ mode: "enqueue" })` and `interruptMainTurn({ flushQueued: true })`, only while the first prompt is still running; the marker is the cancellation line |
