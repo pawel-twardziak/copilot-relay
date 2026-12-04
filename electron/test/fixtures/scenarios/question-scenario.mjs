@@ -1,9 +1,9 @@
 // A scenario for a UI check of the questions of the agent (design 5.1, task 4.4), on the SDK double (its
 // { ask } step): every prompt asks a question with two choices and a text box, and waits for its answer
-// before it answers. A Stop while the card is open cancels it. Not used by a check yet: the check is to be added after
-// task 3.31 (docs/superpowers/backlog/2026-12-04-sdk-user-input-deferred.md, D).
-export const QUESTION = "Which file should I change?";
-export const CHOICES = ["src/a.ts", "src/b.ts"];
+// before it answers. A Stop while the card is open cancels it. The question and a choice carry markup the card must
+// show as plain text (model-written). Used by the UI check question-card (scripts/ui-check/checks.mjs).
+export const QUESTION = "Which file should I change: <b>a.ts</b>, **b.ts** or <img src=x>?";
+export const CHOICES = ["src/a.ts", "<i>src/b.ts</i>"];
 export const DONE = (i) => `Changed it (${i}).`;
 
 const turn = (i) => [

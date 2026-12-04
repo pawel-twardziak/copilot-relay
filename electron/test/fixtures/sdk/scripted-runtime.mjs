@@ -227,10 +227,21 @@ const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` 
 if (process.env.SCRIPTED_ARGV_FILE) appendFileSync(process.env.SCRIPTED_ARGV_FILE, JSON.stringify(argv) + "\n");
 if (process.env.SCRIPTED_ENV_FILE) appendFileSync(process.env.SCRIPTED_ENV_FILE, JSON.stringify({ COPILOT_RELAY_MANAGED: process.env.COPILOT_RELAY_MANAGED ?? null }) + "\n");
 // and the same pid file: the UI-check driver on Windows finds the runtimes of its launch by it (it cannot read another
-// process's environment)
+// process's environment). Never the launch's folder itself: one a runtime that was still starting finds gone, the
+// driver's close() has removed (its app is stopped), and this runtime ends instead of making it again in the temp folder
 if (process.env.SCRIPTED_PID_DIR) {
-  mkdirSync(process.env.SCRIPTED_PID_DIR, { recursive: true });
-  writeFileSync(path.join(process.env.SCRIPTED_PID_DIR, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+  const dir = process.env.SCRIPTED_PID_DIR;
+  try {
+    try {
+      mkdirSync(dir); // not recursive: only inside the launch's folder as it still is
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+    }
+    writeFileSync(path.join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, cwd: process.cwd() }));
+  } catch (e) {
+    if (e?.code !== "ENOENT") throw e;
+    process.exit(0);
+  }
 }
 const logRead = (message) => {
   if (process.env.SCRIPTED_LOG_FILE) appendFileSync(process.env.SCRIPTED_LOG_FILE, JSON.stringify({ pid: process.pid, message }) + "\n");

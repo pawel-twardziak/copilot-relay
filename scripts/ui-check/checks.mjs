@@ -12,6 +12,8 @@ import { PARTS } from "../../electron/test/fixtures/scenarios/panel-scroll-scena
 import { RUNNING_TITLE } from "../../electron/test/fixtures/scenarios/tool-split-scenario.mjs";
 import { SLOW } from "../../electron/test/fixtures/scenarios/comms-scenario.mjs";
 import { ANSWER_MARKDOWN } from "../../electron/test/fixtures/scenarios/markdown-scenario.mjs";
+import { CHOICES as QUESTION_CHOICES, DONE as QUESTION_DONE, QUESTION as QUESTION_TEXT } from "../../electron/test/fixtures/scenarios/question-scenario.mjs";
+import { DONE as PLAN_DONE, SUMMARY as PLAN_SUMMARY } from "../../electron/test/fixtures/scenarios/plan-exit-scenario.mjs";
 import { CHILD_PART, DEFAULT_PART } from "../../electron/session-prompts.mjs";
 import { REMINDER } from "../../electron/delegation.mjs";
 import { KEEPALIVE_MARKER } from "../../electron/cache-keeper.mjs";
@@ -34,6 +36,9 @@ const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); 
 const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
 const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
+const QUESTION_SCENARIO = path.join(SCENARIOS, "question-scenario.mjs");
+const PLAN_EXIT_SCENARIO = path.join(SCENARIOS, "plan-exit-scenario.mjs");
+const MD_SANITIZE_SCENARIO = path.join(SCENARIOS, "md-sanitize-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
 
 // --- command lines a user types for a session (the app hands them to the system shell as written)
@@ -5656,6 +5661,165 @@ export const checks = [
         assert.deepEqual(r, { note: true, text: [word], around: true }, word);
         await app.ev(`${v}.findBar.close()`);
       }
+    },
+  },
+  {
+    // a question of the agent (design 5.1, task 4.4; question-scenario.mjs): the question and its choices are plain
+    // text (the model's markup stays as written); a choice answers it and the turn goes on; the text box answers in
+    // the user's own words; Stop while the card is open ends the turn and the card, and nothing more of the turn plays
+    name: "question-card",
+    scenario: QUESTION_SCENARIO,
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const card = `${V}.el.querySelector(".perm.question:not(.done)")`;
+      const replies = () => app.ev(`[...${V}.log.querySelectorAll(".msg.agent")].map((e) => e.textContent.trim())`);
+      const lastDone = () => app.ev(`[...${V}.el.querySelectorAll(".perm.question.done")].at(-1)?.querySelector(".opts").textContent`);
+
+      // a choice
+      await app.send("Change a file.");
+      await app.check(`!!${card}`, "the question card");
+      assert.deepEqual(
+        await app.ev(`(() => {
+          const c = ${card};
+          return { question: c.querySelector(".question-text").textContent, inside: c.querySelector(".question-text").children.length, choices: [...c.querySelectorAll(".opts > button")].map((b) => [b.textContent, b.children.length]), box: !!c.querySelector("input.question-answer"), status: ${V}.statusEl.textContent };
+        })()`),
+        { question: QUESTION_TEXT, inside: 0, choices: QUESTION_CHOICES.map((c) => [c, 0]), box: true, status: "Copilot asks you a question…" },
+        "the card: plain text",
+      );
+      await app.ev(`[...${card}.querySelectorAll(".opts > button")][1].click()`);
+      await app.check(`!${card}`, "the card answered");
+      await app.idle();
+      assert.equal(await lastDone(), `→ ${QUESTION_CHOICES[1]}`);
+      assert.ok((await replies()).some((t) => t.includes(QUESTION_DONE(1))), "the turn went on after the answer");
+
+      // the user's own words
+      await app.send("Another one.");
+      await app.check(`!!${card}`, "the second question card");
+      await app.ev(`(() => { const i = ${card}.querySelector("input.question-answer"); i.value = "  src/c.ts  "; i.dispatchEvent(new Event("input")); })()`);
+      await app.ev(`${card}.querySelector(".question-free button").click()`);
+      await app.check(`!${card}`, "the second card answered");
+      await app.idle();
+      assert.equal(await lastDone(), "→ src/c.ts");
+      assert.ok((await replies()).some((t) => t.includes(QUESTION_DONE(2))), "the turn went on after the typed answer");
+
+      // Stop while the card is open: the turn ends, the card goes, the rest of the turn never plays
+      await app.send("A third one.");
+      await app.check(`!!${card}`, "the third question card");
+      await app.ev(`${V}.stopBtn.click()`);
+      await app.check(`!${card}`, "the card to go with the Stop");
+      await app.idle();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal((await replies()).some((t) => t.includes(QUESTION_DONE(3))), false, "nothing of the stopped turn played");
+      assert.equal(await app.ev(`!!${V}.busy`), false);
+
+      // what reached Copilot: the choice and the trimmed words; the stopped question got the cancel's empty answer
+      // (backlog 2026-12-04-sdk-user-input-deferred.md A2: a cancel answers "" rather than nothing)
+      const rec = JSON.parse(readFileSync(path.join(app.dir, "copilot-home", "session-state", "scripted-work", "scripted-runtime.json"), "utf8"));
+      const answered = (rec.answers ?? []).filter((a) => a.result).map((a) => a.result.answer);
+      assert.deepEqual(answered, [QUESTION_CHOICES[1], "src/c.ts", ""], JSON.stringify(rec.answers));
+    },
+  },
+  {
+    // a plan-mode exit request (design 5.2, task 4.5; plan-exit-scenario.mjs): the summary is plain text, the plan is
+    // rendered; an approval goes on with the turn and the Mode select follows the action; "Keep planning with
+    // feedback…" sends the words and leaves the mode; Stop while the card is open ends the turn and the card
+    name: "plan-exit-card",
+    scenario: PLAN_EXIT_SCENARIO,
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const card = `${V}.el.querySelector(".perm.plan-exit:not(.done)")`;
+      const modeSelect = `[...${V}.selects.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.value === "plan"))`;
+      const setMode = async (value) => {
+        await app.ev(`(() => { const s = ${modeSelect}; s.value = ${JSON.stringify(value)}; s.dispatchEvent(new Event("change")); })()`);
+        await app.check(`${modeSelect}.value === ${JSON.stringify(value)} && !${V}.busy`, `the Mode select on ${value}`);
+      };
+      const replies = () => app.ev(`[...${V}.log.querySelectorAll(".msg.agent")].map((e) => e.textContent.trim())`);
+      const lastDone = () => app.ev(`[...${V}.el.querySelectorAll(".perm.plan-exit.done")].at(-1)?.querySelector(".opts").textContent`);
+      const button = (label) => `[...${card}.querySelectorAll(".opts > button")].find((b) => b.textContent === ${JSON.stringify(label)})`;
+
+      // approve: Agent mode
+      await setMode("plan");
+      await app.send("Plan it.");
+      await app.check(`!!${card}`, "the plan-exit card");
+      assert.deepEqual(
+        await app.ev(`(() => {
+          const c = ${card};
+          const s = c.querySelector(".plan-summary");
+          return { summary: s.textContent, inside: s.children.length, heading: c.querySelector(".plan-md h1")?.textContent ?? null, code: c.querySelectorAll(".plan-md code").length > 0, buttons: [...c.querySelectorAll(".opts > button")].map((b) => b.textContent), status: ${V}.statusEl.textContent };
+        })()`),
+        {
+          summary: PLAN_SUMMARY,
+          inside: 0,
+          heading: "Plan: hello.txt",
+          code: true,
+          buttons: ["Implement on Autopilot", "Implement in Agent mode", "Leave plan mode only", "Keep planning with feedback…"],
+          status: "Copilot asks to leave plan mode…",
+        },
+        "the card: the summary as plain text, the plan rendered",
+      );
+      await app.ev(`${button("Implement in Agent mode")}.click()`);
+      await app.check(`!${card}`, "the card decided");
+      await app.idle();
+      assert.equal(await lastDone(), "→ Implement in Agent mode");
+      assert.ok((await replies()).some((t) => t.includes(PLAN_DONE(1))), "the turn went on after the approval");
+      await app.check(`${modeSelect}.value === "interactive"`, "the Mode select to follow the approval");
+
+      // keep planning with feedback
+      await setMode("plan");
+      await app.send("Plan again.");
+      await app.check(`!!${card}`, "the second plan-exit card");
+      await app.ev(`${button("Keep planning with feedback…")}.click()`);
+      await app.check(`!!${card}.querySelector("input.perm-feedback")`, "the feedback line");
+      await app.ev(`(() => { const i = ${card}.querySelector("input.perm-feedback"); i.value = "Name it hi.txt"; })()`);
+      await app.ev(`${button("Keep planning")}.click()`);
+      await app.check(`!${card}`, "the second card decided");
+      await app.idle();
+      assert.equal(await lastDone(), "→ Keep planning with feedback: Name it hi.txt");
+      assert.ok((await replies()).some((t) => t.includes(PLAN_DONE(2))), "the turn went on after the feedback");
+      assert.equal(await app.ev(`${modeSelect}.value`), "plan", "the plan is kept: still in Plan mode");
+
+      // Stop while the card is open
+      await app.send("Plan a third time.");
+      await app.check(`!!${card}`, "the third plan-exit card");
+      await app.ev(`${V}.stopBtn.click()`);
+      await app.check(`!${card}`, "the card to go with the Stop");
+      await app.idle();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal((await replies()).some((t) => t.includes(PLAN_DONE(3))), false, "nothing of the stopped turn played");
+      assert.equal(await app.ev(`${modeSelect}.value`), "plan", "a Stop approves nothing");
+    },
+  },
+  {
+    // app.js md() on a hostile reply (md-sanitize-scenario.mjs): no element or attribute that fetches, restyles or
+    // poses as the app survives; the Markdown web image is a chip that opens the browser, never an <img>
+    name: "md-sanitize",
+    scenario: MD_SANITIZE_SCENARIO,
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      await app.send("Go.");
+      await app.idle();
+      const reply = `[...${V}.log.querySelectorAll(".msg.agent")].at(-1)`;
+      await app.check(`!!${reply}?.querySelector(".img-chip")`, "the web image's chip");
+      assert.deepEqual(
+        await app.ev(`(() => {
+          const r = ${reply};
+          return {
+            text: r.textContent.includes("styled"),
+            img: r.querySelectorAll("img").length,
+            style: r.querySelectorAll("style, [style]").length,
+            ids: r.querySelectorAll("[id]").length,
+            borrowed: r.querySelectorAll(".toast, [data-path], [onerror]").length,
+            chips: [...r.querySelectorAll(".img-chip")].map((c) => c.textContent),
+            dialogs: document.querySelectorAll("#prompt-dialog").length,
+            pwned: window.__pwned ?? null,
+            shown: getComputedStyle(document.body).display !== "none",
+          };
+        })()`),
+        { text: true, img: 0, style: 0, ids: 0, borrowed: 0, chips: ["🖼 Open pic.png in the browser"], dialogs: 1, pwned: null, shown: true },
+      );
     },
   },
   ...commsChecks,
