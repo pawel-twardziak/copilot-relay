@@ -26,8 +26,6 @@ const ENV_FILE = path.join(os.tmpdir(), `ui-check-env-${process.pid}.jsonl`);
 
 // the notes of the prompt editor in a running session and of Settings (global constraints: RESTART_NOTE, SETTINGS_NOTE)
 const RESTART_NOTE = "Saving restarts this session's Copilot. The history stays.";
-/** Known failure on the SDK path (see session-command-repair-unchanged). */
-const KNOWN_START_HOLD = "docs/superpowers/backlog/2026-12-04-sdk-ui-checks-deferred.md A2";
 const SETUP_TITLE = "This session's prompt and Copilot command (saving restarts its Copilot)";
 const SETTINGS_NOTE = "Changes here reach a running session the next time its Copilot starts.";
 
@@ -96,12 +94,14 @@ function storedEvents(app, id) {
 const promptsOf = (app, id) => storedEvents(app, id).filter((e) => e.type === "user.message" && !e.agentId).map((e) => e.data.content);
 /** A check that sets SCRIPTED_LOG_FILE to RUNTIME_LOG (withRuntimeLog) gets every request the runtimes took there. */
 const RUNTIME_LOG = path.join(os.tmpdir(), `ui-check-runtime-log-${process.pid}.jsonl`);
-/** The params of every request of `method` (its wire name, "session.create", "session.history.compact", …) the
- *  launch's runtimes took, in order. */
-const runtimeCalls = (method) =>
-  (existsSync(RUNTIME_LOG) ? readFileSync(RUNTIME_LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).message) : [])
-    .filter((m) => m?.method === method)
-    .map((m) => m.params ?? {});
+/** Every request of `method` (its wire name, "session.create", "session.history.compact", …) the launch's runtimes
+ *  took, in order: { pid, params }, `pid` the runtime's process that took it. */
+const runtimeRequests = (method) =>
+  (existsSync(RUNTIME_LOG) ? readFileSync(RUNTIME_LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [])
+    .filter(({ message }) => message?.method === method)
+    .map(({ pid, message }) => ({ pid, params: message.params ?? {} }));
+/** The params of every request of `method` the launch's runtimes took, in order. */
+const runtimeCalls = (method) => runtimeRequests(method).map((r) => r.params);
 /** The check `check` with the runtimes logging their requests to RUNTIME_LOG (a fresh one, removed after it). */
 const withRuntimeLog = (check) => ({
   ...check,
@@ -885,12 +885,14 @@ async function commsSend(app, id, text, { idle = true } = {}) {
 }
 /** The parent asks for a child (create_session in a new UUID folder) and its card is approved: the child's view is
  *  open, connected, under the parent in the tree; its id. extra: more fields of the request (e.g. its agent). */
-async function commsChild(app, parent, name, task, extra = {}) {
+async function commsChild(app, parent, name, task, extra = {}, { command = null } = {}) {
   const id = randomUUID();
   mkdirSync(path.join(app.dir, id));
   await commsSend(app, parent, `create_session_json ${J({ name, task, folder: path.join(app.dir, id), ...extra })}`, { idle: false });
   const card = `[...${VC(parent)}.el.querySelectorAll(".perm.delegation")].at(-1)`;
   await app.check(`!!${card} && !${card}.classList.contains("done") && !${card}.querySelector(".opts button.primary").disabled`, `the card for ${name}`);
+  // `command`: the child's own Copilot command, typed on the card (its own runtime: one per command, design D4)
+  if (command != null) await app.ev(`(() => { const t = ${card}.querySelector(".pe-command"); t.value = ${J(command)}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
   await app.ev(`${card}.querySelector(".opts button.primary").click()`);
   await app.check(`!!${VC(id)} && ${relayConnected(id)}`, `the view of ${name}`);
   await app.check(`!${VC(parent)}.busy && tree.parentOf.get(${J(id)}) === ${J(parent)}`, `${name} under its parent`);
@@ -1364,9 +1366,9 @@ const bubbleTexts = (app, id) => app.ev(`[...${VC(id)}.log.querySelectorAll(":sc
 const sentLine = (to) => `Sent this reply to "${to}" as its report (no relay tools).`;
 const askedCard = (to) => `This session has no relay tools. Send this reply to "${to}" as its report?`;
 /** A parent asks for a child running agent (omitted: the default agent) on task; the child's turn starts at once. */
-async function fallbackChild(app, { task = FB.TASK, agent = "limited" } = {}) {
+async function fallbackChild(app, { task = FB.TASK, agent = "limited", command = null } = {}) {
   const parent = await commsSession(app);
-  const child = await commsChild(app, parent, "kid", task, agent ? { agent } : {});
+  const child = await commsChild(app, parent, "kid", task, agent ? { agent } : {}, { command });
   return { parent, child, parentName: await app.ev(`${VC(parent)}.relayName`), childDir: path.join(app.dir, child) };
 }
 /** The child's prompts: the first one ends with the note naming the parent (a report), and its bubble does not show it. */
@@ -1482,21 +1484,26 @@ const fallbackChecks = [
       assert.deepEqual(await app.ev(`api.fallbackList(${J(child)})`), [], "nothing pending in main");
     },
   },
-  {
-    // Don't send in a dead view (the child's process exited): the card goes, main keeps nothing, nothing is sent
+  withRuntimeLog({
+    // Don't send in a dead view (the child's process exited): the card goes, main keeps nothing, nothing is sent. The
+    // child has a command of its own (typed on the card), so it runs in a runtime of its own (one per command, design
+    // D4) and only that one is ended: the parent stays, and nothing reaches it
     name: "fallback-dead-dont",
     modes: ["off"],
     scenario: FALLBACK_SCENARIO,
     settings: { relay: true },
     broker: true,
     async run(app) {
-      const { child, childDir, parent, parentName } = await fallbackChild(app);
+      const { child, childDir, parent, parentName } = await fallbackChild(app, { command: agentLine("--tag child") });
       await app.check(`!${VC(child)}.busy && ${VC(child)}.el.querySelectorAll(".fallback-card").length === 1`, "the card in the child");
-      // the child shares the parent's runtime (one per command, design D4): its end ends the parent's session too
-      const pids = app.runtimes();
-      assert.equal(pids.length, 1, "one runtime for parent and child");
-      process.kill(pids[0], "SIGKILL");
+      const creates = runtimeRequests("session.create");
+      const childPid = creates.find((r) => r.params.workingDirectory === childDir)?.pid;
+      const parentPid = creates.find((r) => r.params.workingDirectory !== childDir)?.pid;
+      assert.ok(childPid && parentPid && childPid !== parentPid, `the child in a runtime of its own: ${JSON.stringify(creates.map((r) => r.pid))}`);
+      assert.ok(app.runtimes().includes(childPid), "the child's runtime is one of the launch's");
+      process.kill(childPid, "SIGKILL");
       await app.check(`${VC(child)}.dead`, "the child's view to be dead");
+      assert.equal(await app.ev(`${VC(parent)}.dead`), false, "the parent's runtime runs on");
       assert.equal(await app.ev(`${VC(child)}.el.querySelectorAll(".fallback-card").length`), 1, "the card stays in the dead view");
       await app.ev(`${VC(child)}.el.querySelector(".fallback-card .fallback-drop").click()`);
       await app.check(`${VC(child)}.el.querySelectorAll(".fallback-card").length === 0`, "the card to go");
@@ -1504,9 +1511,10 @@ const fallbackChecks = [
       assert.ok(!(await systemLines(app, child)).some((t) => t.startsWith("Not sent")), "no Not sent line");
       assert.deepEqual(await app.ev(`api.fallbackList(${J(child)})`), [], "nothing pending in main");
       await settle();
+      assert.equal(await app.ev(`${VC(parent)}.dead`), false);
       assert.ok(!(await childReplies(app, parent)).some((t) => t.includes(FB.RESULT)), "the reply did not reach the parent");
     },
-  },
+  }),
   {
     // Stop while the note is asked: the prompt never goes out, and the pending notes it took (a notice for the model)
     // go with the next prompt, as they would without the fallback
@@ -4342,11 +4350,11 @@ export const checks = [
       }
     },
   },
-  {
+  withRuntimeLog({
     // a delegated child starts with its parent's stored command (not Settings') and keeps it as its own: the approval
     // card's command field starts with the parent's command, and the card is approved as it is. The parent is given
     // its command in the new-session dialog; the scripted runtime records the arguments of every start in
-    // $SCRIPTED_ARGV_FILE.
+    // $SCRIPTED_ARGV_FILE, and every request with its process id in the runtime log (withRuntimeLog).
     name: "child-command-inherited",
     modes: ["off"],
     scenario: CHILD_PROMPT_SCENARIO,
@@ -4376,16 +4384,21 @@ export const checks = [
       assert.equal(await app.ev(`${card}.querySelector(".pe-command").disabled`), true, "an answered card's command cannot be edited");
       await app.check(`!!views.get("scripted-work-2")`, "the child's view");
       // the child has the parent's command, so it lives in the parent's runtime (one runtime per command): no second
-      // start, the child's create went to the runtime the parent's command started
+      // start, the child's create went to the process that took the parent's create
       await until(async () => startsOf(app, "scripted-work-2").length > 0, "the child's create");
       assert.equal(startsOf(app, "scripted-work-2")[0].kind, "create");
-      // (the Settings command's runtime runs beside it: the session list and the quota go there)
+      const creates = runtimeRequests("session.create");
+      assert.equal(creates.length, 2, "the parent's create and the child's");
+      assert.equal(creates[1].pid, creates[0].pid, "the child's create went to the parent's runtime");
+      // (the Settings command's runtime runs beside it: the session list and the quota go there, never a create)
+      const lists = runtimeRequests("sessions.list");
+      assert.ok(lists.length > 0 && lists.every((r) => r.pid !== creates[0].pid), "the Settings command's runtime is another one");
       assert.deepEqual(lines().map((l) => JSON.parse(l)), [["--tag", "parent", ...RUNTIME_ARGS]], "no other start");
       assert.equal(stored()["scripted-work-2"], command, "the child's own command is the parent's");
       assert.equal(stored()["scripted-work"], command);
       await app.check(`!${V}.busy`, "the parent to be idle");
     },
-  },
+  }),
   {
     // the approval card's command field decides the child's command: another command typed on the card starts the
     // child with it and is kept as the child's own, and the parent keeps its own (childFromCard)
@@ -4896,10 +4909,9 @@ export const checks = [
   },
   {
     // a dead view whose cause was fixed elsewhere (the command works now, nothing in the dialog changes): "Save and
-    // restart" with unchanged values reopens the view. Known failure on the SDK path: the runtime module holds a
-    // failed start of a command for 60 s (failureHoldMs), so the reopen gets the held failure
+    // restart" with unchanged values reopens the view. The runtime module holds a failed start of a command for 60 s
+    // (failureHoldMs); the user's restart starts it again all the same (sessions:open `restart`, acquire `retry`)
     name: "session-command-repair-unchanged",
-    knownFailure: KNOWN_START_HOLD,
     modes: ["off"],
     sessionId: HISTORY_ID,
     async run(app) {
