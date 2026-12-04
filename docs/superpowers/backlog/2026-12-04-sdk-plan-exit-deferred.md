@@ -280,3 +280,27 @@ Open from it:
   loads `renderer/index.html` with a stub `api` preload, renders the cases through `AppUi.md`, runs the layout probe
   and fails on a forbidden element, a surviving class, a request that leaves the window or a button covered at its
   centre. It needs a display (not headless CI) and about 5 s.
+
+## Second re-review of the `md()` change (Opus 5.5, high, 2026-12-04)
+
+The reviewer reran the hidden-window harness on 27163a4 (its 32 cases, the layout probe and new groups): the three
+findings are fixed, nothing new to fix. Checked: class borrowing closed (mixed classes keep only `language-*` on
+`CODE` and `img-ref` on `SPAN`; `elementFromPoint` hits the real buttons); `data-path`/`data-act`, `aria-*`, `role`,
+`tabindex` removed; no request reached `webRequest`, an app-built `<img src=https://...>` is blocked by `img-src data:`;
+`UiState.imageSource` gives `inline` only to raster data URLs (an SVG data URL is `file`, which main refuses as "not a
+local file"); main's `resolveTarget` refuses UNC and every disguised network path (`\\host`, `//host`,
+`file://host`, `\\?\UNC`, `%5C%5C`, ...) before touching it; `open:link` passes only `https?:` and `mailto:`; nothing
+else relied on `img-src https:` (pasted images are data URLs, the viewer reuses thumbnail sources, no CSS `url(`).
+
+- **Fixed by the coordinator:** a web image's chip passed the untrimmed `src` to `openLink` (`app.js` `thumb`, the
+  `r.web` branch): a hand-written `data-src=" https://x"` showed an error instead of opening the browser. Now
+  `src.trim()`.
+- **R5. Very large images (backlog).** A 332 KB data-URL PNG of 16000x16000 pixels decodes at full size in a
+  thumbnail (the renderer grew from 118 MB to 455 MB and lived); an 8 MB data URL in Markdown makes marked throw
+  "Maximum call stack size exceeded" in the renderer, which breaks that `renderRun` pass. A model can hardly write
+  that much base64; a local image file up to 20 MB (`images:load`, `MAX_PREVIEW_BYTES`) is the likelier way in.
+  Proposal: limit an image's pixel count before showing it (`createImageBitmap` or a size check), and catch errors
+  around `md()` so a reply that cannot be rendered shows as text.
+- **R6. Mapped network drives after a click (backlog, older behaviour).** `images:load` with `clicked` reads a
+  drive letter mapped to a share (`Z:\x.png`) over SMB with the user's own mapping (only the automatic path checks
+  the roots). It leaks no credentials to an attacker's host; noted for completeness.

@@ -702,7 +702,7 @@ class SessionView {
       } else if (r.web) {
         // the user's click opens it in the browser, which shows the address first; the window itself never loads it
         const chip = h("button", { class: "img-chip", title: `${src}\nAn image on the web: the app does not load it. Click to open it in your browser.` }, `🖼 Open ${r.name} in the browser`);
-        chip.onclick = () => this.openLink(src);
+        chip.onclick = () => this.openLink(src.trim()); // imageSource read it trimmed; main's link test does not trim
         slot.replaceChildren(chip);
       } else slot.replaceChildren(h("span", { class: "img-chip off", title: r.problem ?? "" }, `🖼 ${r.name} unavailable`));
     };
