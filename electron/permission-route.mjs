@@ -1,7 +1,6 @@
 // What main does with a session's permission request (design section 5, rules 2 and 3), and with a question of the
 // agent (section 5.1) or a plan-mode exit request (5.2), before the window sees it. Pure, so the order is tested
 // without Electron.
-import { isRelayTool } from "./delegation.mjs";
 
 /** The answer a question of the agent gets in a keeper turn (design 5.1): nobody is there to answer it. Words, so the
  *  model reads them whatever the question offered. */
@@ -35,18 +34,17 @@ export function routePlanExit({ keeping = false } = {}) {
 
 /**
  * `keeping`: a keeper turn runs (the user is away). `relayOn`: the session is connected to the relay. `card`: the
- * handle's `permission` event. `title`: the tool's title as main knows it (the tool_call update's, else the card's).
- * Returns { action: "refuse" } (the keeper turn: answered as dismissed and stopped), { action: "approve", optionId }
- * (the relay's own tool, run without asking, as with the terminal extension) or { action: "show" }.
+ * handle's `permission` event. Returns { action: "refuse" } (the keeper turn: answered as dismissed and stopped),
+ * { action: "approve", optionId } (the relay's own tool, run without asking, as with the terminal extension) or
+ * { action: "show" }.
  *
- * An SDK card says itself whether it is the relay's (`relay`, checked by server, tool and config source): its title
- * approves nothing, since a repository's own server named "relay" gets the same title. An ACP card has no `relay`
- * field and keeps today's title rule (it goes with the ACP backend, task 3.33).
+ * The card says itself whether it is the relay's (`relay: true`, checked by the backend by server, tool and config
+ * source): a tool's title approves nothing, since a repository's own server named "relay" gets the same title. (The
+ * title rule of the ACP backend's cards, which had no `relay` field, went with that backend in task 3.33.)
  */
-export function routePermission({ keeping = false, relayOn = false, card, title }) {
+export function routePermission({ keeping = false, relayOn = false, card }) {
   if (keeping) return { action: "refuse" };
-  const relayTool = typeof card?.relay === "boolean" ? card.relay : isRelayTool(title);
-  if (relayOn && relayTool) {
+  if (relayOn && card?.relay === true) {
     const opt = card?.options?.find((o) => o.kind === "allow_once");
     if (opt) return { action: "approve", optionId: opt.optionId };
   }

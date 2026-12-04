@@ -2382,7 +2382,7 @@ export function createSdkBackend({
     /** A copy of the history before the cut at `target`, as a new session named "Fork of <title>" (design 7): { sessionId,
      *  cwd, name, prefill }. The runtime copies the files; the source stays as it is. `cwd` and `name` are what main
      *  knows of the source (its folder, the title it shows); without them the folder of the stored session.start and
-     *  the title of Copilot's list are taken, and "session" when there is none (as history.mjs names such a fork).
+     *  the title of Copilot's list are taken, and "session" when there is none (as the ACP path named such a fork).
      *  `command`: the session's own, whose runtime makes the fork when the session is not open (onHistoryLease). */
     fork(sessionId, target, { cwd = null, name = null, command = null } = {}) {
       return onHistoryLease(sessionId, command, async (client) => {

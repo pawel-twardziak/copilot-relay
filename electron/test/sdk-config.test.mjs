@@ -32,7 +32,7 @@ import {
   tokensText,
   withCurrentValue,
 } from "../backend/sdk-config.mjs";
-import { CONTEXT_OPTION_ID, nativeContextOption, withContextOption } from "../context-tier.mjs";
+import { CONTEXT_OPTION_ID, withContextOption } from "../context-tier.mjs";
 import { findModelOption, resolveConfig } from "../delegation.mjs";
 import { readCacheExpiry } from "../usage.mjs";
 
@@ -226,7 +226,7 @@ describe("what main, the keeper and the window read of the options", () => {
   const options = buildConfigOptions(base());
 
   test("context-tier: no option of Copilot's is taken for a context option; the Context select is added", () => {
-    assert.equal(nativeContextOption(options), null);
+    assert.ok(!options.some((o) => o.options?.some((v) => v?.value === "long_context")), "no option of Copilot's offers a tier");
     const view = withContextOption(options, "long_context", "default");
     assert.deepEqual(view.slice(0, -1), options);
     assert.equal(view.at(-1).id, CONTEXT_OPTION_ID);

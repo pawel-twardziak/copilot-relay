@@ -1,4 +1,4 @@
-// Tests for electron/session-prompts.mjs: the prompt parts, their store and the per-process instructions folder.
+// Tests for electron/session-prompts.mjs: the prompt parts, their store and the per-session instructions folder.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,7 +13,6 @@ import {
   createPromptStore,
   effectiveChildPart,
   effectiveDefaultPart,
-  instructionsEnv,
   migratePromptDefault,
   normalizeTemplates,
   writePromptDir,
@@ -159,18 +158,6 @@ test("clearPromptDirs removes everything under run/", (t) => {
   assert.ok(!fs.existsSync(a.dir));
   assert.deepEqual(fs.readdirSync(path.join(root, "run")), []);
   assert.doesNotThrow(() => clearPromptDirs(path.join(root, "missing")));
-});
-
-test("instructionsEnv appends to the user's directories", () => {
-  const input = { COPILOT_CUSTOM_INSTRUCTIONS_DIRS: "/u", A: "1" };
-  assert.equal(instructionsEnv(input, "/d").COPILOT_CUSTOM_INSTRUCTIONS_DIRS, "/u,/d");
-  assert.equal(input.COPILOT_CUSTOM_INSTRUCTIONS_DIRS, "/u");
-  assert.equal(instructionsEnv({ A: "1" }, "/d").COPILOT_CUSTOM_INSTRUCTIONS_DIRS, "/d");
-  assert.deepEqual(instructionsEnv(input, null), input);
-});
-
-test("instructionsEnv refuses a directory with a comma", () => {
-  assert.throws(() => instructionsEnv({}, "/a,b"), /contains a comma/);
 });
 
 test("a stored value that is not text reads as empty", (t) => {

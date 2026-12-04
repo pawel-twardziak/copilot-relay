@@ -1,6 +1,6 @@
-// The scenario of electron/test/acp-backend.test.mjs (the ACP backend against the scripted agent). Config options with
-// Copilot's own context option (as header-scenario.mjs), an early update before session/new answers, and prompts by
-// their text:
+// The scenario of the ACP backend's test (deleted with that backend in task 3.33); from-update.test.mjs still converts
+// its prompts. Config options with Copilot's own context option (as header-scenario.mjs), an early update before
+// session/new answers, and prompts by their text:
 //   "/rename <name>"  Copilot's reply line, then the new title
 //   "/compact nothing"  Copilot's reply to a compaction it did not do
 //   "/compact …"      Copilot's reply to a compaction it did

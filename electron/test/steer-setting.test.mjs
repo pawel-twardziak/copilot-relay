@@ -40,10 +40,9 @@ test("the setting is off by default: a settings file without it, or a form that 
   const set = body(main, 'handle("settings:set"');
   assert.match(set, /\n  next\.steerMidTurn = s\.steerMidTurn === true;/);
   assert.ok(set.indexOf("next.steerMidTurn =") < set.indexOf("saveSettings("), "set before the save");
-  // the SDK backend has it; the ACP one does not (no `steering` there: the window ignores the option)
+  // the SDK backend has it (the ACP backend, which had not, went in task 3.33)
   assert.match(backend, /\n    steering: true,\n/);
   assert.match(backend, /\n      steering: true, \/\/ prompt\(blocks, \{ steer \}\)/);
-  assert.doesNotMatch(read("backend", "acp-backend.mjs"), /steering/);
 });
 
 test("the dialog: an unchecked box with its hint, read from and saved to the settings; the window applies it only where the backend has it", () => {
@@ -91,10 +90,10 @@ test("runPrompt: only a steering prompt asks main to steer; it keeps the turn's 
   assert.match(preload, /prompt: \(sessionId, text, source = "relay", meta, options\) => call\("sessions:prompt", sessionId, text, source, meta, options\),/);
 });
 
-test("main hands { steer } to the handle only for text the owner typed, never for a command, and only on a handle that has Copilot's queue", () => {
+test("main hands { steer } to the handle only for text the owner typed, never for a command", () => {
   const prompt = body(main, 'handle("sessions:prompt"');
   assert.match(prompt, /^handle\("sessions:prompt", async \(sessionId, text, source = "relay", meta = null, options = null\) => \{/);
-  assert.match(prompt, /const steer = options\?\.steer === true && source === "app" && !cmd && session\.capabilities\.steering === true;/);
+  assert.match(prompt, /const steer = options\?\.steer === true && source === "app" && !cmd;/);
   // the rest of a prompt is shared: the keeper waits first, the turn counts as one of the app's
   assert.ok(prompt.indexOf("await keeper.whenIdle(sessionId)") < prompt.indexOf("const steer ="));
   assert.ok(prompt.indexOf("const steer =") < prompt.indexOf("if (beginPrompt(entry))"));

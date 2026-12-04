@@ -1794,7 +1794,7 @@ test("a cancel under way refuses a truncate as a turn does", async (t) => {
 test("a delete during a turn, in main's order: the cancel's clear and abort go out before the disconnect and the delete", async (t) => {
   const s = setup(t, { cancelWaitMs: 100 });
   // main's sessions:delete on a handle with nativeHistory: cancelTurn, a wait for the cancel bounded longer than the
-  // handle's own wait for a send under way, closeAndWait (a plain close), then backend.delete
+  // handle's own wait for a send under way, the close, then backend.delete
   const deleteAsMain = async (handle) => {
     assert.equal(handle.capabilities.nativeHistory, true);
     const cancelling = handle.cancel();

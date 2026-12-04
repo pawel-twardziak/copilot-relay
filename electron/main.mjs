@@ -124,9 +124,8 @@ const heldCache = createHeldCache();
 const HELD_NOTICE = { child: "A sub-session replied", parent: "Your parent session sent a message", other: "Another session sent a message" };
 const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSettings().contextTier);
 /** The config options as the window gets them: Copilot's own plus the Context select. */
-// the Context select shows the tier Copilot runs with when it differs: the SDK handle reports it as liveTier (an ACP
-// handle's options carry Copilot's own context option, which withContextOption reads first). Its wording speaks of a
-// restart only while the handle cannot switch the tier live (an ACP one without that option; an SDK one always can)
+// the Context select shows the tier Copilot runs with when it differs (the handle's liveTier). Its wording speaks of a
+// restart only while the handle cannot switch the tier live (capabilities.liveContextTier: an SDK handle always can)
 const viewConfig = (sessionId, configOptions) => {
   const handle = open.get(sessionId)?.handle;
   return withContextOption(configOptions, tiers.get(sessionId), loadSettings().contextTier, handle?.liveTier, handle?.capabilities?.liveContextTier === true);
@@ -402,9 +401,8 @@ const runtime = createCopilotRuntime(testSdk ? { loadSdk: () => loadCopilotSdk()
 // the session handles it gives out.
 const backend = createBackend({ runtime, settingsCommand, promptRoot, startTimeoutMs: START_TIMEOUT_MS, setupTimeoutText: SETUP_TIMEOUT_TEXT });
 
-/** Stop a handle at once (a failed start, quitting): ACP's kill(), else the SDK handle's close(), which does not
- *  wait for a process. */
-const stopHandle = (h) => (h.kill ? h.kill() : h.close().catch(() => {}));
+/** Stop a handle (a failed start, quitting): its close(), not awaited. */
+const stopHandle = (h) => h.close().catch(() => {});
 
 // context/credits/quota figures for the window, debounced per session
 // The live quota comes from a Copilot CLI the runtime starts on demand (one at a time, stopped on quit)
@@ -488,7 +486,7 @@ async function keeperRun(sessionId, text, kind) {
       if (open.get(sessionId) === entry) usage.refresh(sessionId);
     }
   }
-  // what Copilot said: over ACP the /compact reply as it streamed; when no reply streams (the SDK's history.compact),
+  // what Copilot said: its reply as it streamed; when no reply streams (the SDK's history.compact),
   // the backend's own line, which the keeper's notice reads the removed messages from
   const said = turn.text || (kind === "compact" && typeof compacted?.text === "string" ? compacted.text : "");
   // Copilot did not confirm the compaction: its reply says why (e.g. too little to compact)
@@ -519,7 +517,6 @@ function attach(sessionId, handle, cwd, relay, link) {
     handle,
     cwd,
     relay: relayStart(sessionId, cwd, relay, link),
-    toolTitles: new Map(),
     chain: createChainState(),
     get configOptions() {
       return handle.configOptions; // Copilot's own, without the Context select
@@ -528,7 +525,6 @@ function attach(sessionId, handle, cwd, relay, link) {
   open.set(sessionId, entry);
   // one path for live and replayed updates (see sessions:new)
   entry.update = (u) => {
-    if (u?.sessionUpdate === "tool_call" && u.title) entry.toolTitles.set(u.toolCallId, u.title);
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
     if (u?.sessionUpdate === "available_commands_update") entry.commandNames = commandNames(u.availableCommands);
     if (u?.sessionUpdate === "session_info_update" && u.title) entry.title = u.title; // the window's title: a fork is named after it
@@ -557,7 +553,7 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
-  // a turn the app did not start (the SDK handle's `busy`; an ACP handle never emits it): as for a prompt of the
+  // a turn the app did not start (the handle's `busy`): as for a prompt of the
   // window, the keeper's pause ends and the turn's end starts a new one with the checkpoint it wrote, and the meter
   // reads the session's figures again
   handle.on("busy", ({ busy }) => {
@@ -570,15 +566,13 @@ function attach(sessionId, handle, cwd, relay, link) {
       keeper.turnEnded(sessionId);
     }
   });
-  // a line for the session's log from the backend (the ACP backend sends none)
+  // a line for the session's log from the backend
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
   handle.on("permission", (card) => {
     const { reqId, toolCall, options } = card;
     // the relay's own tools run without asking, as with the terminal extension (adopt_session and release_session
-    // too: the app's link card is their approval). Over ACP the tool_call update carries the server-prefixed name
-    // ("relay-send_message"), the permission request only the bare tool name; an SDK card says it itself (`relay`).
-    const title = entry.toolTitles.get(toolCall?.toolCallId) ?? toolCall?.title;
-    const route = routePermission({ keeping: Boolean(entry.keeping), relayOn: Boolean(entry.relay), card, title });
+    // too: the app's link card is their approval); the card says itself whether it is the relay's (`relay`)
+    const route = routePermission({ keeping: Boolean(entry.keeping), relayOn: Boolean(entry.relay), card });
     // in a keeper turn: refused at once, no card and no notification, and the turn is stopped
     if (route.action === "refuse") {
       handle.answerPermission(reqId, null);
@@ -711,9 +705,9 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
   }
 }
 
-/** A start that failed: the session leaves `open` again and the handle is stopped. Over ACP the handle's kill()
- *  also gave an `exit`, whose handler (attach) did this; an SDK handle's close() gives none. Before attach() there is
- *  no relay client yet (attach starts it); an entry that already left `open` (closed during its replay, or its
+/** A start that failed: the session leaves `open` again and the handle is stopped. The handle's close() gives no
+ *  `exit`, so this does what the exit handler (attach) does for an end the app did not ask for. Before attach() there
+ *  is no relay client yet (attach starts it); an entry that already left `open` (closed during its replay, or its
  *  runtime ended) was cleaned by closeEntry or the exit handler. */
 function dropFailedStart(sessionId, handle) {
   const entry = open.get(sessionId);
@@ -748,7 +742,7 @@ const opening = new Map();
 // close only gives the lease back, as a disconnect would end the next open's session too (sdk-backend.mjs, close)
 const closedWhileOpening = new Map();
 const deleting = new Set();
-const historyBusy = new Set(); // a truncate runs: ACP closes the session and rewrites its files, the SDK cuts it open
+const historyBusy = new Set(); // a truncate runs: the open session cuts its own history
 
 // replayId: the window's id for this open. Every open ends with session:replayed for it, sent the way the updates are, so
 // it cannot overtake a replayed update (the invoke answer can): the window ends the replay on both, also after a
@@ -1036,8 +1030,8 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   if (source === "app" || source === "human") relay?.human();
   // `/<name> [input]` with a name of the session's command list, typed by the owner: Copilot's command, not prompt
   // text (design 4.3). A relay message or the keeper never runs one (O3). A command takes no images (commands.invoke
-  // has no attachments). Over ACP (capabilities.commands false) every text is a prompt, as before.
-  const cmd = session.capabilities.commands ? commandCall({ source, text, names: entry.commandNames }) : null;
+  // has no attachments).
+  const cmd = commandCall({ source, text, names: entry.commandNames });
   const { blocks, notes } = cmd
     ? { blocks: [], notes: [] }
     : await promptBlocks(text, cwd, {
@@ -1045,9 +1039,8 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
         imagesSupported: session.capabilities.images,
       });
   for (const note of notes) send("session:notice", { sessionId, text: note });
-  // Copilot's own queue (steering): only for text the owner typed here, never a command, and only on a handle that has
-  // it (the ACP path ignores the option)
-  const steer = options?.steer === true && source === "app" && !cmd && session.capabilities.steering === true;
+  // Copilot's own queue (steering): only for text the owner typed here, never a command
+  const steer = options?.steer === true && source === "app" && !cmd;
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
@@ -1108,8 +1101,7 @@ async function slashRename(sessionId, entry, name) {
   await keeper.whenIdle(sessionId);
   if (beginPrompt(entry)) entry.relay?.state(true);
   try {
-    // ACP: the reply line of Copilot's /rename stays out of the window. The name as set comes back (the SDK handle
-    // cuts a long one)
+    // the name as set comes back (the SDK handle cuts a long one)
     const set = await entry.handle.rename(name);
     return typeof set === "string" && set ? set : name;
   } finally {
@@ -1121,7 +1113,7 @@ async function slashRename(sessionId, entry, name) {
 }
 
 /** Stop the session's turn: pending permission questions are answered as cancelled, then the turn is cancelled. The
- *  SDK handle's cancel() is a promise that never rejects (its queue.clear and abort); ACP's returns nothing. */
+ *  SDK handle's cancel() is a promise that never rejects (its queue.clear and abort). */
 function cancelTurn(sessionId, e) {
   return e.handle.cancel();
 }
@@ -1130,9 +1122,8 @@ handle("sessions:cancel", async (sessionId) => {
   cancelTurn(sessionId, getOpen(sessionId)); // answered at once, as before: the window does not wait for the cancel
 });
 
-/** Close an open session and stop its agent; returns its handle (undefined if it wasn't open). With `wait`, until its
- *  process is gone (see closeAndWait). */
-async function closeEntry(sessionId, { wait = false } = {}) {
+/** Close an open session; returns its handle (undefined if it wasn't open). */
+async function closeEntry(sessionId) {
   const e = open.get(sessionId);
   if (!e) return;
   // removed from `open` first, so the handle's exit handler stays silent (no session:exit)
@@ -1145,7 +1136,7 @@ async function closeEntry(sessionId, { wait = false } = {}) {
   heldCache.drop(sessionId);
   e.relay?.stop();
   tracker.closed(sessionId); // an SDK handle sends no exit for a close the app asked for
-  await e.handle.close({ wait });
+  await e.handle.close();
   return e.handle;
 }
 
@@ -1299,7 +1290,7 @@ async function setConfigFollowing(sessionId, entry, configId, value, opts = unde
 const DISCARD_DELETE_WAIT_MS = 10_000;
 
 /** The delete of a delegated child that createChild discards before its task prompt (design 4.6), on the child's own
- *  command's runtime as sessions:delete does (ACP's backend ignores the command). Bounded: a delete that fails or
+ *  command's runtime as sessions:delete does. Bounded: a delete that fails or
  *  does not answer is logged, never thrown. Main's own rows of the child stay, as at any close. */
 async function deleteDiscarded(sessionId) {
   const deleting = Promise.resolve()
@@ -1345,8 +1336,7 @@ async function createChild(req, own = "", command = undefined, fields) {
     );
     // a child without a turn (it never got its task) is deleted, folder included (owner's decision of 2026-12-04,
     // design 4.6): named at its create, Copilot would keep it as an empty session it lists. One the user typed into
-    // meanwhile keeps that work. Only the SDK handle says (hadTurn, read after the close: a send it cut off counts);
-    // an ACP child, whose handle has no such field, is kept as before
+    // meanwhile keeps that work (hadTurn, read after the close: a send it cut off counts)
     if (own && closed && handle.hadTurn === false) await deleteDiscarded(child.sessionId);
     if (announced) send("delegation:closed", { sessionId: child.sessionId });
     // its link was made on registration: a child that never came to be must not stay in the tree (best effort)
@@ -1509,11 +1499,11 @@ function relayToolsOf(sessionId, entry) {
 }
 
 /** The relay tools of `agent` as the SDK handle knows them (its currentAgent: agent.select's answer, agent.getCurrent()),
- *  null when it cannot say (an ACP handle, or another agent than the one shown) and the history is read instead.
+ *  null when it cannot say (another agent than the one shown) and the history is read instead.
  *  Copilot stores nothing of a session before its first turn (design 4.6), so a delegated child's history has no
  *  subagent.selected when its first prompt asks for the note. */
 function handleRelayTools(entry, agent) {
-  if (!agent || !("currentAgent" in entry.handle)) return null;
+  if (!agent) return null;
   const current = entry.handle.currentAgent;
   return current?.name === agent ? listRelayTools(current.tools) : null;
 }
@@ -1659,30 +1649,20 @@ async function refuseWhilePrompting(sessionId) {
 }
 
 // how many messages a delete would remove, for the confirm dialog. `command`: the SDK backend reads a session that is
-// not open on its own command's runtime, the one an open would start (ACP's ignores it)
+// not open on its own command's runtime, the one an open would start
 handle("sessions:countFrom", async (sessionId, target) => backend.countFrom(sessionId, cutTarget(target), { command: commandFor(sessionId) }));
-
-/** Close a session's process and wait until it is gone: until then the agent may still write to its files, and
- *  could recreate a deleted session dir. One that does not exit is "lingering" (backend.lingering) and this throws. */
-async function closeAndWait(sessionId) {
-  await closeEntry(sessionId, { wait: true });
-}
-
-const LINGERING = "Copilot is still running for this session (it did not exit). Try again in a moment.";
 
 function refuseWhileDeleting(sessionId) {
   if (deleting.has(sessionId)) throw new Error("This session is being deleted.");
-  if (backend.lingering?.(sessionId)) throw new Error(LINGERING); // ACP only: an SDK session has no process of its own
 }
 
 /** Run a truncate of `sessionId` marked in historyBusy, so a delete of the same session is refused meanwhile
- *  (an ACP fork is synchronous: nothing can run in between; an SDK fork is a call of the runtime, which refuses a
- *  cut point a truncate or delete removed meanwhile). The keeper counts the session as busy meanwhile (keeperFacts):
- *  when it is still open afterwards (a cut that was refused), the keeper plans again, as a timer that fired meanwhile
- *  found it busy. */
+ *  (a fork is a call of the runtime, which refuses a cut point a truncate or delete removed meanwhile). The keeper
+ *  counts the session as busy meanwhile (keeperFacts): when it is still open afterwards (a cut that was refused), the
+ *  keeper plans again, as a timer that fired meanwhile found it busy. */
 async function historyOp(sessionId, fn) {
   refuseWhileDeleting(sessionId);
-  // a resume in flight isn't in `open` yet: closeAndWait would miss it and the history be rewritten under it
+  // a resume in flight isn't in `open` yet: the session's history waits until it has loaded
   if (opening.has(sessionId)) throw new Error("This session is still opening. Try again when it has loaded.");
   historyBusy.add(sessionId);
   try {
@@ -1698,7 +1678,7 @@ handle("sessions:fork", async (sessionId, target) => {
   await refuseWhilePrompting(sessionId);
   refuseWhileDeleting(sessionId);
   // the SDK backend's is a promise; it names the fork after the title the window shows, takes the source's folder,
-  // and forks a session that is not open on its own command's runtime (ACP's ignores the options)
+  // and forks a session that is not open on its own command's runtime
   const source = open.get(sessionId);
   const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null, command: commandFor(sessionId) });
   holds.copy(sessionId, res.sessionId);
@@ -1710,11 +1690,10 @@ handle("sessions:fork", async (sessionId, target) => {
   return res;
 });
 
-// cut the history. ACP: the session is closed first and the renderer reopens it via sessions:open. SDK: the open
-// session cuts its own history and stays open, and the renderer cuts its view in place (`inPlace`, task 4.3); a
-// refusal or a failure before the cut leaves it open and untouched ({ refused }, as sessions:delete answers), so the
-// window keeps its view. `requests`: the delegation requests whose cards are in the part of the view the cut removes;
-// a cut in place drops them (ACP's close drops every request of the session)
+// cut the history: the open session cuts its own history and stays open, and the renderer cuts its view in place
+// (`inPlace`, task 4.3); a refusal or a failure before the cut leaves it open and untouched ({ refused }, as
+// sessions:delete answers), so the window keeps its view. `requests`: the delegation requests whose cards are in the
+// part of the view the cut removes; a cut in place drops them
 handle("sessions:truncate", async (sessionId, target, opts) => {
   target = cutTarget(target);
   const requests = Array.isArray(opts?.requests) ? opts.requests.filter((id) => typeof id === "string").slice(0, 100) : [];
@@ -1722,19 +1701,14 @@ handle("sessions:truncate", async (sessionId, target, opts) => {
     await refuseWhilePrompting(sessionId);
     return await historyOp(sessionId, async () => {
       const entry = open.get(sessionId);
-      if (entry?.handle.capabilities?.nativeHistory) return truncateOpen(sessionId, entry, target, requests);
       // the SDK cuts only an open session (design 7): one that is not open is refused before anything changes
-      if (!backend.truncate) throw new Error("This session is not open. Open it again, then try once more.");
-      await backend.countFrom(sessionId, target); // throws for a target that doesn't match, before anything is closed
-      await closeAndWait(sessionId);
-      const { removedUserMessages } = await backend.truncate(sessionId, target); // the renderer reopens it (sessions:open)
-      pendingForwards.drop(sessionId); // a waiting forward may hold a reply the cut removed: it must not be sent
-      return { removedUserMessages };
+      if (!entry) throw new Error("This session is not open. Open it again, then try once more.");
+      return truncateOpen(sessionId, entry, target, requests);
     });
   } catch (err) {
-    // an SDK handle that is still open did not cut (a cut call that failed closes it: truncateOpen)
+    // a handle that is still open did not cut (a cut call that failed closes it: truncateOpen)
     const e = open.get(sessionId);
-    if (e?.handle.capabilities?.nativeHistory && !e.handle.exited) return { refused: friendly(err) };
+    if (e && !e.handle.exited) return { refused: friendly(err) };
     throw err;
   }
 });
@@ -1792,14 +1766,13 @@ function settledOrAfter(promise, ms) {
   return Promise.race([Promise.resolve(promise).catch(() => {}), after]).finally(() => clearTimeout(timer));
 }
 
-// the whole session, for good: its process is closed first (the agent may write to its files until it is gone)
+// the whole session, for good: an open one is closed first
 handle("sessions:delete", async (sessionId) => {
   // refusals leave the session untouched (still open if it was): the window must not reopen it
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   if (opening.has(sessionId)) return { refused: "This session is still opening. Try again when it has loaded." };
   if (historyBusy.has(sessionId)) return { refused: "Wait until the delete of a message has finished." };
   if (deleting.has(sessionId)) return { refused: "This session is already being deleted." };
-  if (backend.lingering?.(sessionId)) return { refused: LINGERING };
   // an entry that isn't a plain session dir (a file, a link) can't be deleted here: say so before closing anything
   try {
     sessionDir(sessionId);
@@ -1815,16 +1788,11 @@ handle("sessions:delete", async (sessionId) => {
       const cancelling = cancelTurn(sessionId, e);
       // a closed handle sends no queue.clear or abort (a disconnect ends the turn, design 4.6, but leaves what the
       // runtime has queued): the cancel goes out first (design 7), bounded
-      if (e.handle.capabilities?.nativeHistory) await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
+      await settledOrAfter(cancelling, DELETE_CANCEL_WAIT_MS);
     }
-    try {
-      // an SDK handle has no process to wait for (nativeHistory): its close is a plain close, and never stuck
-      await closeAndWait(sessionId);
-    } catch (err) {
-      return { stuck: err.message }; // the window must not reopen it while the old process lives
-    }
+    await closeEntry(sessionId);
     // a session that never wrote its dir (or is already gone) just has its store rows removed. The SDK backend deletes
-    // on the session's own command's runtime: the handle that named it is closed (ACP's ignores the option)
+    // on the session's own command's runtime: the handle that named it is closed
     const res = await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
@@ -1848,7 +1816,6 @@ handle("sessions:delete", async (sessionId) => {
 handle("sessions:mcpReload", async (sessionId) => {
   await keeper.whenIdle(sessionId);
   const entry = getOpen(sessionId);
-  if (typeof entry.handle.reloadMcp !== "function") throw new Error("This session cannot reload its MCP servers.");
   if (turnRunning(entry)) throw new Error("Wait until Copilot finishes this turn.");
   await entry.handle.reloadMcp();
 });
@@ -1901,11 +1868,10 @@ handle("sessions:confirmModelSwitch", async (sessionId, confirmId, decision) => 
 });
 
 // a new context window: live when the open session's handle can switch it ({ configOptions }: no restart). An SDK
-// handle always can (design 4.5: a model switch, or the session's options before its first turn); an ACP one through
-// Copilot's own context option, when it has one that takes the tier. Otherwise (an ACP handle without it, a session
-// that is not open) the session is closed here and the renderer reopens it (sessions:open starts Copilot with the new
-// tier and replays the history). Refusals come back as { refused } with the session untouched: the window must not
-// close and reopen it (a delegated child may still be set up).
+// handle always can (design 4.5: a model switch, or the session's options before its first turn). Otherwise (a
+// session that is not open) the new tier is stored and the renderer opens the session (sessions:open starts Copilot
+// with the new tier and replays the history). Refusals come back as { refused } with the session untouched: the
+// window must not close and reopen it (a delegated child may still be set up).
 handle("sessions:setContextTier", async (sessionId, value) => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
@@ -1932,12 +1898,11 @@ function followNativeTier(sessionId, now) {
 const LIVE_TIER_LOST = "Copilot cannot switch the context window of this session right now. Try again.";
 
 /** How the open session switches to the tier `value` stands for without a restart, or null: when its handle can
- *  (an SDK handle always; over ACP through Copilot's own context option, when it has one with a value for that tier). */
+ *  (capabilities.liveContextTier: an SDK handle always can, task 4.2). */
 function liveTierSwitch(sessionId, value) {
   const entry = open.get(sessionId);
   const tier = effectiveTier(value, loadSettings().contextTier);
-  // the SDK handle has no canSetContextTier: its capabilities say whether a live switch exists (always, task 4.2)
-  const live = entry && (entry.handle.canSetContextTier ? entry.handle.canSetContextTier(tier) : entry.handle.capabilities.liveContextTier);
+  const live = entry && entry.handle.capabilities.liveContextTier;
   if (!live) return null;
   return async () => {
     keeper.activity(sessionId); // another context window has no fresh cache entry: the keeper waits for a turn
@@ -1945,9 +1910,8 @@ function liveTierSwitch(sessionId, value) {
     try {
       const res = await entry.handle.setContextTier(tier);
       if (res.refused) throw new Error(res.refused);
-      // the handle could not switch live after all (an ACP one whose option lost the tier's value meanwhile: a later
-      // try takes the reopen; an SDK one never answers a reopen): nothing changed, and the stored tier goes back
-      if (res.reopen || !Array.isArray(res.configOptions)) throw new Error(LIVE_TIER_LOST);
+      // an answer without the options: nothing changed, and the stored tier goes back
+      if (!Array.isArray(res.configOptions)) throw new Error(LIVE_TIER_LOST);
       return viewConfig(sessionId, res.configOptions);
     } finally {
       historyBusy.delete(sessionId);
@@ -1961,7 +1925,6 @@ function restartGuards(sessionId) {
   const refusal = () => {
     if (turnRunning(open.get(sessionId))) return "Wait until Copilot finishes this turn.";
     if (deleting.has(sessionId)) return "This session is being deleted.";
-    if (backend.lingering?.(sessionId)) return LINGERING;
     if (opening.has(sessionId)) return "This session is still opening. Try again when it has loaded.";
     if (historyBusy.has(sessionId)) return "Wait until the delete of a message has finished.";
     return null;
@@ -1970,7 +1933,7 @@ function restartGuards(sessionId) {
     keeper.activity(sessionId); // a new context window or prompt (the close below also ends the keeper's state)
     historyBusy.add(sessionId);
     try {
-      await closeAndWait(sessionId);
+      await closeEntry(sessionId);
     } finally {
       historyBusy.delete(sessionId);
     }
@@ -1986,10 +1949,10 @@ handle("sessions:getPrompt", async (sessionId) => {
 });
 
 // a new own part or command restarts the session's Copilot, as a new context window does; the same values change
-// nothing (design 4.5). A new prompt alone goes to the open session live when its handle can (the SDK one); an ACP
-// handle answers { reopen: true } and the session restarts. An open session restarts here and the window keeps its
-// view: { moved, configOptions }, or { closed } when it could not be opened again (it stays closed). One that is not
-// open (a dead view) is opened by the window: { reopen: true }.
+// nothing (design 4.5). A new prompt alone goes to the open session live (the handle's setPrompt); when that fails,
+// the session restarts. An open session restarts here and the window keeps its view: { moved, configOptions }, or
+// { closed } when it could not be opened again (it stays closed). One that is not open (a dead view) is opened by the
+// window: { reopen: true }.
 handle("sessions:setPrompt", async (sessionId, own, command = "") => {
   if (!isSessionId(sessionId)) return { refused: `Invalid session id: ${sessionId}` };
   await keeper.whenIdle(sessionId);
@@ -2027,10 +1990,9 @@ handle("permission:answer", async (sessionId, reqId, optionId, feedback) => {
 });
 
 // the window's answer to a question of the agent (design 5.1): { answer, wasFreeform }, or null to cancel it. false:
-// the question is no longer open (or the answer is none it takes); the ACP backend asks none
+// the question is no longer open (or the answer is none it takes)
 handle("question:answer", async (sessionId, reqId, answer) => {
   const { handle: session } = getOpen(sessionId);
-  if (typeof session.answerQuestion !== "function") return false;
   return session.answerQuestion(String(reqId), answer ?? null);
 });
 
@@ -2038,7 +2000,6 @@ handle("question:answer", async (sessionId, reqId, answer) => {
 // false, feedback? }, or null to cancel it. false: the request is no longer open (or the decision is none it takes)
 handle("planExit:answer", async (sessionId, reqId, decision) => {
   const { handle: session } = getOpen(sessionId);
-  if (typeof session.answerPlanExit !== "function") return false;
   return session.answerPlanExit(String(reqId), decision ?? null);
 });
 
@@ -2063,7 +2024,7 @@ handle("settings:get", async () => ({
   contextTier: normalizeTier(loadSettings().contextTier) ?? "default",
   queueMidTurn: loadSettings().queueMidTurn === true,
   // Copilot's own queue for messages typed during a turn (design 4.2, task 4.7): off unless saved on, also in a file
-  // from before the option; steerAvailable: the backend has it (the ACP one has not: the window then ignores it)
+  // from before the option; steerAvailable: the backend has it
   steerMidTurn: loadSettings().steerMidTurn === true,
   steerAvailable: backend.steering === true,
   approveFallback: loadSettings().approveFallback !== false,
@@ -2089,7 +2050,6 @@ handle("settings:set", async (s) => {
   // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text
   saveSettings(applyPromptSettings(next, s));
   keeper.replan();
-  backend.settingsChanged?.(); // ACP: the next list starts Copilot with the new command (the SDK backend asks Settings at each list)
   return true;
 });
 
@@ -2645,7 +2605,6 @@ if (!app.requestSingleInstanceLock()) {
         { role: "windowMenu" },
       ]),
     );
-    backend.purgeDeleted?.(); // ACP: what an earlier delete could not remove (the first list waits for it briefly)
     createWindow();
     refreshLinks(); // a broker that is not up yet: the first registration fetches them again
     try {
@@ -2663,16 +2622,13 @@ if (!app.requestSingleInstanceLock()) {
     }
     else leavingConfirmed = false; // the app keeps running and everything was stopped: the next quit asks afresh
   });
-  // the killed processes take their prompt folders with them as they exit: quitting waits a moment for that, so
-  // none is left behind (one that does not exit in time leaves its folder to the next start)
-  let promptsAwaited = false;
+  // quitting waits for the stop of the runtimes that killAll started (the backend removes its prompt folders itself)
+  let runtimesAwaited = false;
   app.on("will-quit", (e) => {
-    if (promptsAwaited) return;
-    const exits = backend.waitForExits?.(3500) ?? null; // null: no process with a prompt folder is left (the SDK backend removes its folders itself)
-    if (!exits && !runtimeStopPending) return;
-    promptsAwaited = true;
+    if (runtimesAwaited || !runtimeStopPending) return;
+    runtimesAwaited = true;
     e.preventDefault();
-    Promise.all([runtimeStopping, exits]).then(() => app.quit());
+    runtimeStopping.then(() => app.quit());
   });
   app.on("quit", () => void contentSearch.close());
   app.on("before-quit", (e) => {

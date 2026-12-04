@@ -65,7 +65,7 @@ import { createBackend } from "../backend/index.mjs";
 import { sessionOptions } from "../backend/sdk-options.mjs";
 import { resolveCommand } from "../copilot-command.mjs";
 import { createCopilotRuntime } from "../copilot-runtime.mjs";
-import { CONTEXT_OPTION_ID, INHERIT, nativeContextOption, withContextOption } from "../context-tier.mjs";
+import { CONTEXT_OPTION_ID, INHERIT, withContextOption } from "../context-tier.mjs";
 
 const LIVE = process.env.COPILOT_LIVE_TEST === "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -289,7 +289,7 @@ test("live: the SDK backend on the real Copilot CLI, without a model request: li
   const permValues = perms.options.map((v) => v.value);
   assert.ok(["off", "on"].every((v) => permValues.includes(v)) && permValues.every((v) => ["off", "auto", "on"].includes(v)), `the Permissions values: ${permValues}`);
   // the Context select is main's own: Copilot's options have none, and main's view shows the live tier as "inherit"
-  assert.equal(nativeContextOption(options), null, "no context option of Copilot's own");
+  assert.ok(!options.some((o) => o.options?.some((v) => v?.value === "long_context")), "no context option of Copilot's own");
   const view = withContextOption(options, null, "default", handle.liveTier);
   assert.deepEqual(view.slice(0, -1), options);
   assert.equal(view.at(-1).id, CONTEXT_OPTION_ID);

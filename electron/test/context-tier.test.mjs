@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { contextOption, createTierStore, effectiveTier, followedTier, isContextChoice, longContextSwitch, nativeContextOption, nativeTierOf, nativeValueFor, saveAndReopen, switchTier, tierArgs, withContextOption } from "../context-tier.mjs";
+import { contextOption, createTierStore, effectiveTier, isContextChoice, longContextSwitch, saveAndReopen, switchTier, withContextOption } from "../context-tier.mjs";
 
 let dir;
 let file;
@@ -21,11 +21,6 @@ test("effectiveTier: override wins, then the Settings default, then 200k", () =>
   assert.equal(effectiveTier("inherit", "long_context"), "long_context");
   assert.equal(effectiveTier(undefined, "bogus"), "default");
   assert.equal(effectiveTier("bogus", undefined), "default");
-});
-
-test("tierArgs gives the Copilot flag only for the long tier", () => {
-  assert.deepEqual(tierArgs("long_context"), ["--context", "long_context"]);
-  assert.deepEqual(tierArgs("default"), []);
 });
 
 test("contextOption labels the Default entry with the Settings value", () => {
@@ -75,84 +70,19 @@ test("withContextOption appends the select once and keeps Copilot's options", ()
   );
 });
 
-const sel = (id, extra = {}, options = [["default", "200K"], ["long_context", "1M"]]) => ({
-  id,
-  name: extra.name ?? id,
-  category: extra.category,
-  type: "select",
-  currentValue: options[0][0],
-  options: options.map(([value, name]) => ({ value, name })),
-});
-
-test("nativeContextOption finds Copilot's own context option by id, category, name or a long_context value", () => {
-  const model = sel("model", {}, [["a"], ["b"]]);
-  assert.equal(nativeContextOption([model]), null);
-  assert.equal(nativeContextOption(null), null);
-  for (const native of [
-    sel("context_size"),
-    sel("x", { category: "context" }, [["s", "200K"], ["l", "1M"]]),
-    sel("x", { name: "Context window" }, [["s", "Default"], ["l", "Long"]]),
-    sel("x", {}, [["small", "200K"], ["long_context", "1M"]]),
-  ]) {
-    assert.equal(nativeContextOption([model, native]), native);
-  }
-  // a "context" option whose values are not the two tiers is left alone, also ahead of the real one
-  const decoy = sel("context_management", { name: "Context management" }, [["default", "Default"], ["aggressive", "Aggressive"], ["off", "Off"]]);
-  assert.equal(nativeContextOption([decoy]), null);
-  const real = sel("context_size");
-  assert.equal(nativeContextOption([decoy, real]), real);
-  assert.equal(nativeContextOption([sel("context", {}, [["a", "A"], ["b", "B"]])]), null);
-  // ours never counts, nor a select without options
-  assert.equal(nativeContextOption([sel("context_tier")]), null);
-  assert.equal(nativeContextOption([{ id: "context", type: "select" }]), null);
-  assert.equal(nativeContextOption([{ id: "context", type: "boolean", options: [] }]), null);
-});
-
-test("nativeValueFor maps a tier to the option's value: exact value, then value or name", () => {
-  const exact = sel("context");
-  assert.equal(nativeValueFor(exact, "default"), "default");
-  assert.equal(nativeValueFor(exact, "long_context"), "long_context");
-  const named = sel("context", {}, [["s", "Default (200K)"], ["l", "Long (1M)"]]);
-  assert.equal(nativeValueFor(named, "default"), "s");
-  assert.equal(nativeValueFor(named, "long_context"), "l");
-  const byValue = sel("context", {}, [["200k", "Standard"], ["1m", "Extended"]]);
-  assert.equal(nativeValueFor(byValue, "default"), "200k");
-  assert.equal(nativeValueFor(byValue, "long_context"), "1m");
-  const unknown = sel("context", {}, [["a", "A"], ["b", "B"]]);
-  assert.equal(nativeValueFor(unknown, "default"), null);
-  assert.equal(nativeValueFor(unknown, "long_context"), null);
-  assert.equal(nativeValueFor(null, "default"), null);
-  assert.equal(nativeValueFor(exact, "bogus"), null);
-});
-
-test("withContextOption hides Copilot's own context option: one select", () => {
-  const model = sel("model", {}, [["a"], ["b"]]);
-  const out = withContextOption([model, sel("context_size")], null, "default");
+test("withContextOption leaves every option of Copilot's alone, one that looks like a context option too (the SDK has none)", () => {
+  const model = { id: "model", type: "select", options: [{ value: "a" }, { value: "b" }] };
+  const lookalike = { id: "context_size", type: "select", currentValue: "long_context", options: [{ value: "default" }, { value: "long_context" }] };
+  const out = withContextOption([model, lookalike], null, "default");
   assert.deepEqual(
     out.map((o) => o.id),
-    ["model", "context_tier"],
+    ["model", "context_size", "context_tier"],
   );
-  const decoy = sel("context_management", {}, [["default"], ["off"]]);
-  assert.deepEqual(
-    withContextOption([decoy], null, "default").map((o) => o.id),
-    ["context_management", "context_tier"],
-    "an unrelated option stays",
-  );
+  assert.equal(out[1], lookalike);
+  assert.equal(out.at(-1).currentValue, "inherit", "its value is not taken for the tier Copilot runs with");
 });
 
-test("withContextOption shows Copilot's live tier when it differs from the stored one", () => {
-  const at = (cur) => ({ ...sel("context_size"), currentValue: cur });
-  assert.equal(nativeTierOf(at("long_context")), "long_context");
-  assert.equal(nativeTierOf(at("other")), null);
-  const ctx = (options) => options.find((o) => o.id === "context_tier").currentValue;
-  assert.equal(ctx(withContextOption([at("default")], null, "default")), "inherit", "the same: Default stays");
-  assert.equal(ctx(withContextOption([at("long_context")], null, "default")), "long_context", "Copilot runs 1M");
-  assert.equal(ctx(withContextOption([at("default")], "long_context", "default")), "default", "reset by Copilot");
-  assert.equal(ctx(withContextOption([at("long_context")], "long_context", "default")), "long_context");
-  assert.equal(ctx(withContextOption([at("other")], "long_context", "default")), "long_context", "an unknown value: the stored one");
-});
-
-test("withContextOption takes the handle's live tier when Copilot's options carry no context option (the SDK path)", () => {
+test("withContextOption takes the handle's live tier", () => {
   const model = { id: "model", currentValue: "m" };
   const ctx = (options) => options.find((o) => o.id === "context_tier").currentValue;
   assert.equal(ctx(withContextOption([model], null, "default", "long_context")), "long_context", "Copilot runs the long one");
@@ -160,9 +90,6 @@ test("withContextOption takes the handle's live tier when Copilot's options carr
   assert.equal(ctx(withContextOption([model], "long_context", "default", "default")), "default", "reset by Copilot");
   assert.equal(ctx(withContextOption([model], "long_context", "default", null)), "long_context", "nothing reported: the stored one");
   assert.equal(ctx(withContextOption([model], "long_context", "default", "huge")), "long_context", "not a tier: the stored one");
-  // Copilot's own option wins over the handle's tier (ACP)
-  const native = { id: "context_size", type: "select", currentValue: "default", options: [{ value: "default" }, { value: "long_context" }] };
-  assert.equal(ctx(withContextOption([native], null, "default", "long_context")), "inherit");
 });
 
 test("store: set, get, inherit removes, copy, delete, and a new instance sees the same", () => {
@@ -256,17 +183,6 @@ test("switchTier live: a failed set restores the override and is refused, nothin
   const g = fakeSwitch({ live: async () => { throw new Error("nope"); }, storeFile: path.join(dir, "g.json") });
   await g.run("inherit");
   assert.equal(g.store.get("s1"), null, "no override before: none after");
-});
-
-test("followedTier: Copilot's own change of a tier it had is followed; a first showing or our own value is not", () => {
-  const at = (cur) => [{ ...sel("context_size"), currentValue: cur }];
-  assert.equal(followedTier(at("long_context"), at("default"), "long_context"), "default", "reset by Copilot");
-  assert.equal(followedTier(at("default"), at("long_context"), "default"), "long_context", "a late answer");
-  assert.equal(followedTier(at("default"), at("long_context"), "long_context"), null, "already ours");
-  assert.equal(followedTier(at("default"), at("default"), "long_context"), null, "unchanged");
-  assert.equal(followedTier([], at("default"), "long_context"), null, "first shows up");
-  assert.equal(followedTier(at("default"), [], "long_context"), null, "gone");
-  assert.equal(followedTier(at("default"), at("other"), "long_context"), null, "an unknown value");
 });
 
 test("switchTier live: an override that can't be saved is refused before Copilot is asked", async () => {

@@ -1346,7 +1346,7 @@ class SessionView {
     let failure = null;
     let res = null;
     try {
-      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes the session first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });
     } catch (e) {
       failure = e;
       // it may have failed before or after main closed the session: close it for sure, the reopen replays it
@@ -3644,7 +3644,7 @@ class SessionView {
     let failure = null;
     let res = null;
     try {
-      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) }); // ACP: main closes it first
+      res = await api.truncateSession(sessionId, target, { requests: this.cutRequests(span) });
     } catch (e) {
       failure = e;
       await api.closeSession(sessionId).catch(() => {}); // closed for sure: the reopen replays it unchanged
@@ -4501,12 +4501,6 @@ async function deleteOne(s) {
       // nothing was touched: the session is still open (or still opening) as it was
       setDeleting(false);
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
-    }
-    if (res.stuck) {
-      // closed, but its Copilot process would not exit: main refuses to open it again until that process is gone
-      const lost = v && views.get(s.sessionId) === v ? v.unsentCount() : 0;
-      dropView(s.sessionId);
-      return { deleted: false, text: `Could not delete the session: ${res.stuck}${lost ? ` (${lost} queued message(s) were discarded)` : ""}`, isError: true };
     }
     deletedIds.add(s.sessionId);
     if (ui.pinned.delete(s.sessionId)) saveUi();

@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const main = readFileSync(path.join(ROOT, "main.mjs"), "utf8");
 
+// the writers of Copilot's files and the ACP tier helpers that history.mjs and context-tier.mjs had until task 3.33
+// deleted them with the ACP backend: the guard keeps their names out of main.mjs, should one come back
 const HISTORY_WRITERS = ["forkSession", "truncateSession", "deleteSession", "purgeDeleted", "forgetInStore"];
 const TIER_ACP_ONLY = ["tierArgs", "nativeContextOption", "nativeValueFor", "nativeTierOf", "followedTier"];
 

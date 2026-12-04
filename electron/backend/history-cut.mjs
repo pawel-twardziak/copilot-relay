@@ -3,11 +3,11 @@
 // events.jsonl, in the file's order, with the file's ids) and this module turns the app's target
 // { ordinal, text, where } into the id of the event the SDK cuts before.
 //
-// cutIndex and countFrom mirror the functions of the same names in ../history.mjs, which the ACP backend still
-// uses until task 3.33. The rules are the same except for what a user message is: here only a root message of
-// the user counts (no agentId, not a keep-alive, not injected by the runtime), so the ordinals match the bubbles
-// the replay shows (section 3.1). history.mjs counts the prompt of a sub-agent's task too. One more difference: a
-// cut before a message also removes the `skill.invoked` a slash command stored right before it (section 4.3).
+// cutIndex and countFrom keep the rules of the functions of the same names that ../history.mjs had for the ACP
+// backend (deleted in task 3.33), except for what a user message is: here only a root message of the user counts
+// (no agentId, not a keep-alive, not injected by the runtime), so the ordinals match the bubbles the replay shows
+// (section 3.1); the ACP rule counted the prompt of a sub-agent's task too. One more difference: a cut before a
+// message also removes the `skill.invoked` a slash command stored right before it (section 4.3).
 //
 // The list must be the whole stored history: completeSnapshot joins the pages of readPersistedEvents and refuses
 // a snapshot that is not complete. A cut on a short list could name no event ("nothing to remove") and a fork
@@ -15,7 +15,7 @@
 import { isKeepAlive } from "../cache-keeper.mjs";
 
 export const NOT_FOUND = "Could not find this message in the session history";
-// history.mjs's errors for a list it cannot cut
+// the errors the ACP path gave for a list it could not cut
 const FORMAT_ERROR = "Unrecognized session history format";
 const START_ERROR = "Refusing to remove the start of the session";
 const WHERE = ["beforeUser", "beforeReply", "afterReply"];
@@ -31,11 +31,11 @@ const isRootMessage = (e) => e?.type === "user.message" && !e.agentId;
  *  agentId); the types call it a free string. */
 const isInjected = (e) => Boolean(e?.data?.source) || Boolean(e?.data?.isAutopilotContinuation);
 
-/** A message the user wrote (mirrors history.mjs's isUser): root, not the keeper's ping, not injected. */
+/** A message the user wrote (as history.mjs's isUser): root, not the keeper's ping, not injected. */
 export const isUserMessage = (e) => isRootMessage(e) && !isInjected(e) && !isKeepAlive(content(e));
 
-/** Ends the reply to a user message: the next root message that is not injected, a keep-alive ping too (as in
- *  history.mjs: a cut "after the reply" removes the pings that follow it). An injected message belongs to the
+/** Ends the reply to a user message: the next root message that is not injected, a keep-alive ping too (as on the
+ *  ACP path: a cut "after the reply" removes the pings that follow it). An injected message belongs to the
  *  turn it continues, and a sub-agent's prompt to the task that sent it. */
 const endsReply = (e) => isRootMessage(e) && !isInjected(e);
 
@@ -57,8 +57,7 @@ function notFound() {
   return Object.assign(new Error(NOT_FOUND), { code: "ECUTNOTFOUND" });
 }
 
-/** Index of the user message the bubble refers to: the ordinal-th if its text matches, else the only match.
- *  Mirrors history.mjs's userIndex. */
+/** Index of the user message the bubble refers to: the ordinal-th if its text matches, else the only match. */
 function userIndex(events, ordinal, text) {
   const users = events.flatMap((e, i) => (isUserMessage(e) ? [i] : []));
   const want = normalize(text);
@@ -82,12 +81,12 @@ function locate(events, { ordinal, text, where } = {}) {
 }
 
 /** Index in `events` where the history is cut (the SDK cuts before the event at it); events.length is the end.
- *  Throws NOT_FOUND when the bubble can't be matched. Mirrors history.mjs's cutIndex. */
+ *  Throws NOT_FOUND when the bubble can't be matched. */
 export function cutIndex(events, target) {
   return locate(events, target).idx;
 }
 
-/** Number of user messages at or after `idx` (the ones a cut there removes). Mirrors history.mjs's countFrom. */
+/** Number of user messages at or after `idx` (the ones a cut there removes). */
 export function countFrom(events, idx) {
   return (Array.isArray(events) ? events : []).slice(idx).filter(isUserMessage).length;
 }
@@ -104,7 +103,7 @@ const withoutFolderLine = (s) => s.replace(/^(\[from [^\]\n]*\]\n)\[folder "(?:[
  */
 export function cutAt(events, target) {
   const list = Array.isArray(events) ? events : [];
-  // history.mjs's guards: readEvents refuses a file without session.start, truncateSession a cut at its start
+  // the ACP path's guards: a history without session.start (history.mjs's readEvents), a cut at the session's start
   if (list.length && list[0]?.type !== "session.start") throw new Error(`${FORMAT_ERROR} (no session.start)`);
   const { idx, u } = locate(list, target);
   if (idx <= 0) throw new Error(START_ERROR);
