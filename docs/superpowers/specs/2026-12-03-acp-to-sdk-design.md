@@ -1110,7 +1110,8 @@ holds before the first turn was not looked at (backlog).
 
 - **Backend tests** use the fake SDK module of Phase 2; the live smoke test (3.32, no model request) covers what a
   double cannot: create, list, options, disconnect, delete. The three session approvals of section 5 need a turn:
-  an opt-in live turns test on the cheapest model covers them.
+  an opt-in live turns test on the cheapest model covers them (`electron/test/sdk-backend-live-turns.test.mjs`,
+  `COPILOT_LIVE_TURNS=1`, five model requests on `claude-haiku-5.5`).
 
 ---
 
