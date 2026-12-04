@@ -11,7 +11,8 @@ const tick = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((
 // auth: what client.getAuthStatus() answers (a function; it may throw or never resolve); startError: the message
 // client.start() throws
 // ping: what client.ping() does (the check of a leased process after an account call's deadline)
-function harness({ platform = "linux", killExits = true, startFails = false, auth = () => ({ isAuthenticated: true }), startError = null, ping = async () => ({}), startWait = null } = {}) {
+// lateTimers: clearTimeout does not stop a timer (one that was due already when it was cleared)
+function harness({ platform = "linux", killExits = true, startFails = false, auth = () => ({ isAuthenticated: true }), startError = null, ping = async () => ({}), startWait = null, lateTimers = false } = {}) {
   let clock = 0;
   let timerId = 0;
   const timers = new Map();
@@ -22,7 +23,7 @@ function harness({ platform = "linux", killExits = true, startFails = false, aut
     timers.set(id, { at: clock + ms, fn });
     return { id, unref() {} };
   };
-  const clearTimeout_ = (t) => { if (t) timers.delete(t.id); };
+  const clearTimeout_ = (t) => { if (t && !lateTimers) timers.delete(t.id); };
   h.advance = async (ms) => {
     const target = clock + ms;
     for (;;) {
@@ -577,6 +578,36 @@ test("an account call past its deadline does not stop a process that sessions ho
   lease.release();
   await h.advance(300_000);
   assert.equal(h.rt.size(), 0);
+});
+
+test("an acquire clears the idle timer a call armed: none is pending while the lease is held", async () => {
+  const h = harness();
+  const call = h.rt.withClient({ command: "copilot" }, async () => {});
+  await tick();
+  await h.port(h.children[0]);
+  await call;
+  assert.equal(h.pendingTimers(), 1, "the call's end armed the idle timer");
+  const lease = await h.rt.acquire("copilot");
+  assert.equal(h.pendingTimers(), 0, "the acquire cleared it");
+  await h.advance(900_000);
+  assert.equal(h.kills.length, 0);
+  lease.release();
+});
+
+test("the idle timer that fires while a lease is held (it was due when the acquire cleared it) stops nothing", async () => {
+  const h = harness({ lateTimers: true });
+  const call = h.rt.withClient({ command: "copilot" }, async () => {});
+  await tick();
+  await h.port(h.children[0]);
+  await call;
+  const lease = await h.rt.acquire("copilot");
+  let end = null;
+  lease.onExit((e) => { end = e; });
+  await h.advance(900_000);
+  assert.equal(end, null);
+  assert.equal(h.kills.length, 0);
+  assert.equal(h.clients[0].stopped, 0);
+  assert.equal(h.rt.size(), 1);
 });
 
 test("a call and a lease share the process; the call's end does not start the idle timer", async () => {

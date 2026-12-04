@@ -445,6 +445,39 @@ test("close during a getEvents() that never answers: start() rejects closed, it 
   assert.deepEqual(seen, []);
 });
 
+test("nothing reaches the window after close: the runtime's events for the session are dropped", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  await handle.close();
+  const before = seen.length;
+  session.emit(userMessage("other", "late"));
+  session.emit({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "late-1", content: "late reply" } });
+  session.emit(toolStart("late-tool"));
+  session.emit({ id: `e${++ids}`, type: "permission.requested", data: { requestId: "late-req", permissionRequest: { kind: "shell", toolCallId: "late-tool", fullCommandText: "ls", commands: [{ identifier: "ls" }] }, promptRequest: { kind: "commands" } } });
+  session.emit(sessionIdle());
+  await tick();
+  assert.deepEqual(seen.slice(before), []);
+});
+
+test("a user message both in the stored history and held during the replay is shown once", async (t) => {
+  const s = setup(t);
+  const events = deferred();
+  let opened;
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = () => events.promise), (opened = session));
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  const message = { id: "both-1", type: "user.message", data: { content: "stored and held", messageId: "u-both" } };
+  opened.emit(message); // held: start() has not replayed yet
+  events.resolve([message]); // and stored by the time getEvents() answered
+  await starting;
+  await tick();
+  await tick();
+  const shown = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "user_message_chunk" && u.content?.text === "stored and held");
+  assert.equal(shown.length, 1);
+});
+
 test("start() after close rejects closed", async (t) => {
   const s = setup(t);
   const handle = await s.backend.createSession(s.params());
