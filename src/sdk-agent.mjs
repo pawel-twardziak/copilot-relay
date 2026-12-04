@@ -84,6 +84,7 @@ export class SdkAgent extends EventEmitter {
   #cancelling = false;
   #closed = false; // stop() or the exit: nothing is sent, no turn_end, error or status for a prompt
   #lost = false; // a call found the connection gone: the runtime is being stopped, the exit follows
+  #lostOutcome = null; // the outcome of the prompt that settled while #lost: reported if the runtime is not stopped
   #starting = null;
   #startEnd = null; // the runtime ended while the session was being created
   #held = []; // events that came before createSession answered
@@ -349,7 +350,7 @@ export class SdkAgent extends EventEmitter {
         (messageId) => this.#turns.sent(token, messageId),
         (e) => {
           // only a failed call says the connection is gone; a session.error of the turn (whatever its text) does not
-          if (isLostConnection(e)) this.#connectionLost();
+          if (isLostConnection(e)) this.#connectionLost(e);
           this.#turns.sendFailed(token, e);
         },
       );
@@ -363,7 +364,12 @@ export class SdkAgent extends EventEmitter {
   #settled(token, outcome) {
     if (this.#closed || token !== this.#active) return;
     this.#active = null;
-    if (this.#lost) return; // a send() found the connection gone: the runtime is being stopped, the exit reports it
+    if (this.#lost) {
+      // a send() found the connection gone: the runtime is being stopped, the exit reports it (kept for the case
+      // where the runtime's check finds the client still answering: #connectionLost reports it then)
+      this.#lostOutcome = outcome;
+      return;
+    }
     if (outcome.error) this.#emit("error", outcome.error);
     else this.#emit("turn_end", outcome.result);
     this.#show();
@@ -412,17 +418,34 @@ export class SdkAgent extends EventEmitter {
 
   /** A call failed: an answer of the runtime is shown, a lost connection stops the runtime (and so ends the session). */
   #fail(e) {
-    if (isLostConnection(e)) this.#connectionLost();
+    if (isLostConnection(e)) this.#connectionLost(e);
     else if (!this.#closed) this.#emit("error", asError(e));
   }
 
-  #connectionLost() {
+  /** lost() resolves whether the runtime is stopped: false when its ping still answered (copilot-runtime.mjs), and no
+   *  exit comes. The agent then goes on: the failed call's error (or the settled prompt's outcome) is reported, the
+   *  turn ends, and the queue goes on. */
+  #connectionLost(error) {
     if (this.#closed || this.#lost) return;
     this.#lost = true;
     this.#log("the connection to Copilot is lost: Copilot is stopped");
     Promise.resolve()
       .then(() => this.#lease?.lost())
-      .catch(() => {});
+      .then(
+        (stopped) => {
+          if (stopped !== false || this.#closed || !this.#lost) return;
+          this.#lost = false;
+          this.#log("Copilot still answers: it is not stopped");
+          const outcome = this.#lostOutcome;
+          this.#lostOutcome = null;
+          if (!outcome) this.#emit("error", asError(error));
+          else if (outcome.error) this.#emit("error", outcome.error);
+          else this.#emit("turn_end", outcome.result);
+          this.#show();
+          queueMicrotask(() => this.#pump());
+        },
+        () => {},
+      );
   }
 
   // ---- emitting ----

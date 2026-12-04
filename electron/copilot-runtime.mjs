@@ -7,7 +7,7 @@
 // - withClient: one account-level call (`client.rpc.account.getQuota({})`); the process may stop when idle.
 // - acquire: a lease, for sessions. A leased process is not stopped when idle; when it ends, every lease is told with
 //   the exit code, the signal and the end of its stderr. A lease holder that finds the client unusable says so with
-//   lost(), which stops the process (and so tells every lease).
+//   lost(), which stops the process (and so tells every lease) once a ping confirms that the client does not answer.
 import { spawn as nodeSpawn } from "node:child_process";
 import { randomUUID as nodeRandomUUID } from "node:crypto";
 import os from "node:os";
@@ -366,7 +366,9 @@ export function createCopilotRuntime({
    * until the last lease is released (then the idle rule applies again). onExit(fn): fn({ code, signal, stderr })
    * once when the process ends for any reason, also when the app stops it; not after release(). It returns its own
    * remover. lost(): the holder found the client unusable (its calls fail with a lost connection while the process
-   * lives); the process is stopped, every lease hears the end, and the next acquire starts a new one.
+   * lives); a ping confirms it (a client that answers is left alone), then the process is stopped, every lease hears
+   * the end, and the next acquire starts a new one. It resolves true when the process is stopped (or had ended),
+   * false when the client answered and nothing was stopped (no end comes).
    * Rejects like withClient when the start fails (`protocolMismatch` on the error when the CLI speaks another
    * protocol version), and with `needsLogin` on the error when the CLI is not signed in. That check is made on every
    * acquire and is not held as a failed start: after `copilot login` the next try works. When the question itself
@@ -423,7 +425,20 @@ export function createCopilotRuntime({
         },
         lost() {
           // not from a lease that was given back: its session is closed, and others may still work
-          return lease.released || entry.end ? Promise.resolve() : stop(entry).catch(() => {});
+          // resolves whether the process is stopped (or ended): false when the client still answers, and no end comes
+          if (lease.released || entry.end) return Promise.resolve(Boolean(entry.end));
+          // confirmed first (design 4.6: lost "after the lease confirms the client is unusable"): a client that still
+          // answers a ping is not stopped, so one session's failed call cannot end every session of the command.
+          // One check at a time per entry: a second caller joins it
+          entry.confirming ??= answers(entry)
+            .then((ok) => {
+              if (entry.end) return true;
+              if (ok) return false;
+              return stop(entry).then(() => true);
+            })
+            .catch(() => true)
+            .finally(() => (entry.confirming = null));
+          return entry.confirming;
         },
       };
     } finally {

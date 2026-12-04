@@ -47,7 +47,7 @@ import {
   tierEvent,
   tokensText,
 } from "./sdk-config.mjs";
-import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
+import { compactedText, invokeOutcome, isBuiltin, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
@@ -212,6 +212,7 @@ class SdkSession extends EventEmitter {
   #giveUp = null; // ends the link of the send() (or interrupt) under way unanswered (Stop's bounded wait passed, or close)
   #gate = null; // a cancel under way: the chain waits for it before each send
   #gone = false;
+  #ownCommands = new Set(); // the names of the last command list's skills and clients' commands (#showCommands)
   // what the config options are built from (buildConfigOptions): the RPC answers, what the root events said
   // (`tracked`, by observe) and the switches still queued (`pending`: { params, count }, by pendingAfter/pendingSeen)
   #cfg = {
@@ -684,7 +685,8 @@ class SdkSession extends EventEmitter {
     let state;
     let commands;
     try {
-      [stored, , state, commands] = await Promise.all([this.#session.getEvents(), this.#refresh(), this.#readState(), this.#listCommands()]);
+      // through #untilEnd: a close (or the runtime's end) rejects a getEvents() that never answers
+      [stored, , state, commands] = await Promise.all([this.#untilEnd(() => this.#session.getEvents()), this.#refresh(), this.#readState(), this.#listCommands()]);
     } catch (e) {
       this.#lostIf(e);
       throw e;
@@ -808,7 +810,9 @@ class SdkSession extends EventEmitter {
    *  one that was sent (as the plan). Main keeps its names and aliases for sessions:prompt. */
   #showCommands(commands) {
     if (!Array.isArray(commands) || this.#gone) return;
-    const update = commandsUpdate(commands);
+    // the skills' and clients' commands by name: one named like a refused built-in runs (command())
+    this.#ownCommands = new Set(commands.filter((c) => !isBuiltin(c) && typeof c?.name === "string").map((c) => c.name));
+    const update = commandsUpdate(offeredCommands(commands)); // not the built-ins the app refuses (sdk-commands.mjs)
     const key = JSON.stringify(update.availableCommands);
     if (key === this.#commandsShown) return;
     this.#commandsShown = key;
@@ -965,24 +969,40 @@ class SdkSession extends EventEmitter {
           giveUp?.(); // too late for a send() that answered meanwhile: its link has taken the answer already
         }
         if (this.#gone) return;
-        try {
-          await this.#session.rpc.queue.clear();
-          this.#turns.queueCleared();
-        } catch (e) {
-          console.warn(`[sdk] queue.clear: ${e?.message ?? e}`);
-          this.#lostIf(e);
+        // the clear and the abort are each bounded by cancelWaitMs: a clear that does not answer still lets the abort
+        // go, and neither keeps the gate shut. A clear that answers after its bound settles nothing: by then the gate
+        // may be open and a prompt sent after the Stop waits in the queue
+        let clearInTime = true;
+        const clearing = Promise.resolve()
+          .then(() => this.#session.rpc.queue.clear())
+          .then(
+            () => {
+              if (clearInTime) this.#turns.queueCleared();
+            },
+            (e) => {
+              console.warn(`[sdk] queue.clear: ${e?.message ?? e}`);
+              this.#lostIf(e);
+            },
+          );
+        if (!(await atMost(clearing, this.#shared.cancelWaitMs))) {
+          clearInTime = false;
+          console.warn(`[sdk] queue.clear did not answer in ${this.#shared.cancelWaitMs} ms; the abort is sent all the same`);
         }
         if (this.#gone) return;
+        let aborting;
         try {
           // the answers with the abort, not before it. The SDK writes the abort's request when abort() is called and
           // a handler's reply microtasks later, so the order of these two lines does not change the wire's
-          const aborting = this.#session.abort();
-          this.#answerStopped();
-          await aborting;
+          aborting = Promise.resolve(this.#session.abort()).catch((e) => {
+            console.warn(`[sdk] abort: ${e?.message ?? e}`);
+            this.#lostIf(e);
+          });
         } catch (e) {
           console.warn(`[sdk] abort: ${e?.message ?? e}`);
           this.#lostIf(e);
         }
+        this.#answerStopped();
+        if (aborting && !(await atMost(aborting, this.#shared.cancelWaitMs))) console.warn(`[sdk] abort did not answer in ${this.#shared.cancelWaitMs} ms`);
       } finally {
         this.#answerStopped();
       }
@@ -1723,6 +1743,9 @@ class SdkSession extends EventEmitter {
    */
   async command(name, input = "") {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    // a built-in that acts on the whole shared runtime, or sends prompts on a schedule (sdk-commands.mjs REFUSED)
+    const refused = this.#ownCommands.has(name) ? null : refusedText(name);
+    if (refused) throw new Error(refused);
     // commands.invoke goes out at once, outside the send chain: a /compact now would be a second model call racing the
     // one Copilot runs for a model switch (also after a Stop ended the wait for it)
     if (this.#compacting) throw new Error(COMPACTING_TEXT);
@@ -1823,6 +1846,10 @@ class SdkSession extends EventEmitter {
     this.#refuseCut(); // the read took a round trip (and maybe the retry's wait): the session stays open
     // no event id: the cut is the end of the history, nothing to remove
     if (!cut.eventId) return { removedUserMessages: cut.removedUserMessages, plan: null };
+    // what the translator remembers of messages before the cut must not hide a reply after it (an id seen again).
+    // Before the request, not after its answer: a reply that streams meanwhile (a relay prompt does not wait for the
+    // cut) would lose its streamed state and be shown twice
+    this.#translator.cut();
     try {
       const done = await bounded(Promise.resolve().then(() => this.#session.rpc.history.truncate({ eventId: cut.eventId })), deadline, timeoutText);
       // logged, not shown (design 7): the history is cut
@@ -1916,12 +1943,21 @@ class SdkSession extends EventEmitter {
       this.#lease.release();
       return;
     }
+    let deleting = null; // the delete of a turnless session, once it went out (dropTurnless)
     const closing = (async () => {
       if (session) await atMost(this.#shared.detach(this.sessionId, this.#lease.client, session), this.#shared.closeWaitMs);
-      if (turnless && session) await this.#shared.dropTurnless(this.sessionId, this.#lease.client, this.#carry);
+      if (turnless && session) deleting = this.#shared.dropTurnless(this.sessionId, this.#lease.client);
+      if (deleting && !(await atMost(deleting, this.#shared.closeWaitMs))) {
+        console.warn(`[sdk] the delete of the session ${this.sessionId}, closed before its first turn, did not answer within ${this.#shared.closeWaitMs} ms`);
+      }
       this.#lease.release();
     })();
-    if (turnless && session) this.#shared.closing(closing); // a quit waits for it before the runtimes stop (stopAll)
+    if (turnless && session) {
+      this.#shared.closing(closing); // a quit waits for it before the runtimes stop (stopAll)
+      // remembered now, not once the disconnect answered: an open of the id meanwhile creates it again (recreate),
+      // after the disconnect and the delete (a resume would fail: Copilot stores nothing of it)
+      this.#shared.rememberTurnless(this.sessionId, this.#carry, closing.then(() => deleting ?? false));
+    }
     await closing;
   }
 
@@ -2059,7 +2095,7 @@ const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput
  * @param {string} deps.promptRoot        the folder of the per-session prompt folders (see session-prompts.mjs)
  * @param {number} [deps.startTimeoutMs]  how long a runtime's start and a create may take
  * @param {string} [deps.setupTimeoutText] the error of a caller's deadline (a delegated child's setup)
- * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s)
+ * @param {number} [deps.cancelWaitMs]    how long Stop waits for the send() under way (design 4.2: 5 s), and then for queue.clear() and abort() each
  * @param {number} [deps.closeWaitMs]     how long close() waits for the disconnect
  * @param {number} [deps.checkInUseMs]    how long an open waits for checkInUse before it goes on without the notice
  * @param {number} [deps.configReadMs]    how long a read of the config options waits for its calls (start(), a set)
@@ -2136,11 +2172,12 @@ export function createSdkBackend({
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
       shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
     },
-    /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`),
-     *  within closeWaitMs; a failure or no answer is logged, never thrown. Remembered either way: Copilot stores
-     *  nothing of it, and a create with its id goes over a folder that stayed [run]. */
-    async dropTurnless(sessionId, client, carry) {
-      const deleting = Promise.resolve()
+    /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`).
+     *  Settles true or false, never rejects: a failure is logged. The close remembered the id already (rememberTurnless,
+     *  with this delete as its `deleting`): Copilot stores nothing of it, and a create with its id goes over a folder
+     *  that stayed [run]. */
+    dropTurnless(sessionId, client) {
+      return Promise.resolve()
         .then(() => client.deleteSession(sessionId))
         .then(
           () => true,
@@ -2149,8 +2186,6 @@ export function createSdkBackend({
             return false;
           },
         );
-      shared.rememberTurnless(sessionId, carry, deleting);
-      if (!(await atMost(deleting, closeWaitMs))) console.warn(`[sdk] the delete of the session ${sessionId}, closed before its first turn, did not answer within ${closeWaitMs} ms`);
     },
     closing(promise) {
       shared.closings.add(promise);

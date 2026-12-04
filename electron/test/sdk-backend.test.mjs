@@ -310,6 +310,10 @@ test("a getEvents() that fails with a lost connection tells the lease: every han
   s.w.session.getEvents = () => async () => {
     throw new Error("Connection is disposed.");
   };
+  // the connection is gone: the runtime's confirming ping fails too (the property lands on the shared raw client)
+  s.leases[0].client.ping = async () => {
+    throw new Error("Connection is disposed.");
+  };
   const handle = await s.backend.openSession(s.params({ cwd, sessionId }));
   await assert.rejects(handle.start(), /disposed/);
   await other.rec.wait((k) => k === "exit", 5000, "the other handle's exit");
@@ -578,6 +582,10 @@ test("a call that fails with a lost connection tells the lease, and every handle
   const a = await created(t, s);
   const b = await created(t, s);
   const { pid } = await s.leases[0].client.getStatus();
+  // the connection is gone: the runtime's confirming ping fails too (the property lands on the shared raw client)
+  s.leases[0].client.ping = async () => {
+    throw new Error("Connection is disposed.");
+  };
   await assert.rejects(a.handle.prompt([{ type: "text", text: "x" }]), /disposed/);
   await b.rec.wait((k) => k === "exit", 5000, "b's exit");
   await until(() => !alive(pid), 5000, "the runtime to stop");

@@ -266,6 +266,63 @@ test("Stop after close does nothing", async (t) => {
   assert.equal(s.rt.log.includes("abort"), false);
 });
 
+test("a queue.clear() that never answers: Stop still sends the abort, and the gate opens", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  session.impl.clear = () => new Promise(() => {});
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  assert.equal(await Promise.race([stopping.then(() => "opened"), sleep(1500).then(() => "shut")]), "opened");
+  assert.ok(s.rt.log.includes("abort"), "the abort went out");
+  await until(() => s.rt.log.includes("send after"));
+  assert.equal(await state(p), "pending");
+});
+
+test("a queue.clear() that answers after its bound settles nothing: a prompt sent after the Stop keeps waiting", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  const clear = deferred();
+  session.impl.clear = () => clear.promise;
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  await stopping;
+  await until(() => s.rt.log.includes("send after"));
+  await tick();
+  clear.resolve(); // late: the gate is open, "after" waits in Copilot's queue
+  await tick();
+  await tick();
+  assert.equal(await state(p), "pending");
+});
+
+test("an abort() that never answers does not keep the gate shut", async (t) => {
+  const s = setup(t, { cancelWaitMs: 100 });
+  const { handle, session } = await created(t, s);
+  session.impl.abort = () => new Promise(() => {});
+  const stopping = handle.cancel();
+  const p = handle.prompt([{ type: "text", text: "after" }]);
+  assert.equal(await Promise.race([stopping.then(() => "opened"), sleep(1500).then(() => "shut")]), "opened");
+  await until(() => s.rt.log.includes("send after"));
+  assert.equal(await state(p), "pending");
+});
+
+test("an RPC answer with a lost connection's words (a proxy's socket hang up) does not report the client lost", async (t) => {
+  const s = setup(t);
+  const answer = (words) => () => {
+    throw Object.assign(new Error(`Request session.commands.invoke failed with message: ${words}`), { code: -32603 });
+  };
+  s.rt.impl.create = (session) => ((session.impl["commands.list"] = answer("socket hang up")), session);
+  const { handle, session, lease } = await created(t, s);
+  for (const words of ["socket hang up", "Connection closed", "read ECONNRESET"]) {
+    session.impl["commands.invoke"] = answer(words);
+    await assert.rejects(handle.command("context"), new RegExp(words));
+  }
+  assert.equal(lease.lostCalls, 0, "an answer came over the connection: it works");
+  // the connection itself gone: told
+  session.impl["commands.invoke"] = () => { throw new Error("Connection is disposed."); };
+  await assert.rejects(handle.command("context"), /disposed/);
+  assert.equal(lease.lostCalls, 1);
+});
+
 test("a prompt sent while the cancel gate is shut waits for the whole gate (clear and abort), then goes out", async (t) => {
   const s = setup(t);
   const { handle, session } = await created(t, s);
@@ -390,6 +447,51 @@ test("close during getEvents(): start() rejects closed, nothing is replayed", as
   events.resolve([userMessage("x", "stored")]);
   await assert.rejects(starting, /The session was closed/);
   assert.deepEqual(seen, []);
+});
+
+test("close during a getEvents() that never answers: start() rejects closed, it does not wait for ever", async (t) => {
+  const s = setup(t);
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = () => new Promise(() => {})), session);
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  await handle.close();
+  assert.match(String((await Promise.race([starting.then(() => "resolved", (e) => e.message), sleep(1000).then(() => "pending")]))), /The session was closed/);
+  assert.deepEqual(seen, []);
+});
+
+test("nothing reaches the window after close: the runtime's events for the session are dropped", async (t) => {
+  const s = setup(t);
+  const { handle, session, seen } = await created(t, s);
+  await handle.close();
+  const before = seen.length;
+  session.emit(userMessage("other", "late"));
+  session.emit({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "late-1", content: "late reply" } });
+  session.emit(toolStart("late-tool"));
+  session.emit({ id: `e${++ids}`, type: "permission.requested", data: { requestId: "late-req", permissionRequest: { kind: "shell", toolCallId: "late-tool", fullCommandText: "ls", commands: [{ identifier: "ls" }] }, promptRequest: { kind: "commands" } } });
+  session.emit(sessionIdle());
+  await tick();
+  assert.deepEqual(seen.slice(before), []);
+});
+
+test("a user message both in the stored history and held during the replay is shown once", async (t) => {
+  const s = setup(t);
+  const events = deferred();
+  let opened;
+  s.rt.impl.resume = (session) => ((session.impl.getEvents = () => events.promise), (opened = session));
+  const handle = await s.backend.openSession(s.params({ sessionId: "old" }));
+  const seen = record(handle);
+  const starting = handle.start();
+  await tick();
+  const message = { id: "both-1", type: "user.message", data: { content: "stored and held", messageId: "u-both" } };
+  opened.emit(message); // held: start() has not replayed yet
+  events.resolve([message]); // and stored by the time getEvents() answered
+  await starting;
+  await tick();
+  await tick();
+  const shown = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "user_message_chunk" && u.content?.text === "stored and held");
+  assert.equal(shown.length, 1);
 });
 
 test("start() after close rejects closed", async (t) => {
@@ -604,6 +706,24 @@ test("the recreate waits for the close's delete: a create before it would be rem
   assert.equal((await opening).sessionId, "s1");
   // then the check that Copilot stores nothing of it, then the create
   assert.deepEqual(s.rt.log.slice(-3), ["deleteSession s1", "readPersistedEvents s1", "createSession s1"]);
+});
+
+test("an open during a turnless close, before its disconnect answered, creates the session again after the disconnect and the delete", async (t) => {
+  const s = setup(t, { closeWaitMs: 1000 });
+  const a = await created(t, s);
+  const disconnect = deferred();
+  a.session.impl.disconnect = () => disconnect.promise;
+  const closing = a.handle.close();
+  await tick();
+  const opening = s.backend.openSession(s.params({ sessionId: "s1" }));
+  await sleep(30);
+  assert.equal(s.rt.log.includes("resumeSession s1"), false, "no resume: Copilot stores nothing of it, the resume would fail");
+  assert.equal(s.rt.log.includes("createSession s1"), false, "not before the disconnect and the delete");
+  disconnect.resolve();
+  await closing;
+  assert.equal((await opening).sessionId, "s1");
+  const at = (l) => s.rt.log.lastIndexOf(l);
+  assert.ok(at("disconnect s1") < at("deleteSession s1") && at("deleteSession s1") < at("createSession s1"));
 });
 
 test("a recreate that fails keeps the id: a later open tries again", async (t) => {
@@ -1677,6 +1797,35 @@ test("truncate: a close while the history is read makes no cut; a lost read tell
 const CUT = { ordinal: 1, text: "x", where: "beforeUser" };
 /** Every session answers the stored list STORED (one created here has no journal until its first turn). */
 const storedAll = (s) => (s.rt.impl.readPersistedEvents = async () => ({ events: STORED, hasMore: false, cursorStatus: "ok" }));
+
+test("after a cut a reply whose message id was seen before the cut is shown (the translator's message state goes at the cut)", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session, seen } = await created(t, s);
+  const reply = (text) => ({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "a1", content: text } });
+  session.emit(reply("before the cut"));
+  session.emit(sessionIdle());
+  assert.deepEqual(await handle.truncate(CUT), { removedUserMessages: 1, plan: [] });
+  session.emit(reply("after the cut"));
+  const texts = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "agent_message_chunk").map(([, u]) => u.content.text);
+  assert.deepEqual(texts, ["before the cut", "after the cut"]);
+});
+
+test("a reply that streams while the cut is under way is shown once", async (t) => {
+  const s = setup(t);
+  storedAll(s);
+  const { handle, session, seen } = await created(t, s);
+  const answer = deferred();
+  session.impl["history.truncate"] = () => answer.promise;
+  const cutting = handle.truncate(CUT);
+  await until(() => session.calls.some(([p]) => p === "history.truncate"));
+  session.emit({ id: `e${++ids}`, type: "assistant.message_delta", data: { messageId: "r1", deltaContent: "streamed" } });
+  answer.resolve({ eventsRemoved: 2 });
+  await cutting;
+  session.emit({ id: `e${++ids}`, type: "assistant.message", data: { messageId: "r1", content: "streamed" } });
+  const texts = seen.filter(([k, u]) => k === "update" && u.sessionUpdate === "agent_message_chunk").map(([, u]) => u.content.text);
+  assert.deepEqual(texts, ["streamed"]);
+});
 
 test("after a cut the session goes on: the next prompt is sent on the same SDK session, nothing is closed or resumed", async (t) => {
   const s = setup(t);

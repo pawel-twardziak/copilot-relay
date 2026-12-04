@@ -2,7 +2,7 @@
 // command's result (design section 4.3).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { commandCall, commandNames, compactedText, invokeOutcome, stripAnsi } from "../backend/sdk-commands.mjs";
+import { commandCall, commandNames, compactedText, invokeOutcome, offeredCommands, refusedText, stripAnsi } from "../backend/sdk-commands.mjs";
 
 const LIST = [
   { name: "compact", description: "Summarize" },
@@ -94,4 +94,30 @@ test("compactedText: Copilot's words for the /compact reply, with the messages r
   }
   // the keeper's notice reads the count with the runner's pattern
   assert.equal(/removed (\d+) messages/.exec(compactedText({ messagesRemoved: 12 }))?.[1], "12");
+});
+
+test("the built-ins the app refuses: left out of the list, a command for the owner by name or alias (whatever the list says), refused with their reason", () => {
+  const list = ["add-dir", "allow-all", "permissions", "autopilot", "compact", "every", "after", "mcp", "plugin", "reset-allowed-tools", "usage"].map((name) => ({ name, description: name, kind: "builtin" }));
+  assert.deepEqual(offeredCommands(list).map((c) => c.name), ["add-dir", "compact", "usage"]);
+  // only built-ins (a row without a kind counts as one): a skill or a client's command of such a name stays
+  assert.deepEqual(offeredCommands([{ name: "mcp" }, { name: "mcp", kind: "skill" }, { name: "every", kind: "client" }, { name: "goal", kind: "skill" }]).map((c) => [c.name, c.kind]), [["mcp", "skill"], ["every", "client"], ["goal", "skill"]]);
+  // typed: a skill of the list wins over a refused built-in's alias
+  const withSkill = commandNames([{ name: "goal", kind: "skill" }, { name: "loop", kind: "skill" }]);
+  assert.deepEqual(commandCall({ source: "app", text: "/goal x", names: withSkill }), { name: "goal", input: "x" });
+  assert.deepEqual(commandCall({ source: "app", text: "/loop", names: withSkill }), { name: "loop", input: "" });
+  assert.deepEqual(commandCall({ source: "app", text: "/reset-allowed-tools", names: withSkill }), { name: "reset-allowed-tools", input: "" });
+  const names = commandNames(offeredCommands(list));
+  for (const source of ["app", "human"]) {
+    assert.deepEqual(commandCall({ source, text: "/every 5m check the build", names }), { name: "every", input: "5m check the build" }, source);
+    assert.deepEqual(commandCall({ source, text: "/YOLO", names }), { name: "allow-all", input: "" }, "an alias, any case");
+    assert.deepEqual(commandCall({ source, text: "/loop 1h x", names: new Map() }), { name: "every", input: "1h x" }, "also before the list came");
+    assert.deepEqual(commandCall({ source, text: "/goal", names }), { name: "autopilot", input: "" });
+  }
+  // never a command from a relay message or the keeper (O3)
+  for (const source of ["relay", "keeper"]) assert.equal(commandCall({ source, text: "/every 5m x", names }), null);
+  assert.equal(refusedText("mcp"), "/mcp is not available in the app: it changes the whole Copilot process, which other sessions share.");
+  assert.equal(refusedText("/after"), "/after is not available in the app: it sends prompts on a schedule, which the app cannot show or stop.");
+  assert.equal(refusedText("loop"), "/every is not available in the app: it sends prompts on a schedule, which the app cannot show or stop.");
+  assert.equal(refusedText("compact"), null);
+  assert.equal(refusedText(undefined), null);
 });

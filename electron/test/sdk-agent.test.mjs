@@ -224,7 +224,7 @@ test("a permission is shown with the card's options and answered each way", asyn
     const p = rec.of("permission")[i];
     assert.match(p.reqId, /^bob-1a2b3c:/);
     assert.equal(p.toolCall.title, "rm x");
-    assert.deepEqual(p.options.map((o) => [o.optionId, o.name]), [["allow_once", "Allow once"], ["allow_session", "Allow for this session"], ["reject_once", "Deny"]]);
+    assert.deepEqual(p.options.map((o) => [o.optionId, o.name]), [["allow_once", "Allow once"], ["allow_session", "Allow rm this session"], ["reject_once", "Deny"]]);
     assert.equal(p.relay, false);
     assert.equal("tool" in p, false);
     assert.equal(agent.answerPermission(p.reqId, optionId), true);

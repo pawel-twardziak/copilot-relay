@@ -220,3 +220,34 @@ test("compact: a failed call rejects with the runtime's words; a close ends the 
   await p;
   await assert.rejects(handle.compact("i"), /closed/);
 });
+
+// ---- built-ins the app does not run (final review 2026-12-04) ----------------------------------------------------
+
+test("the built-ins that act on the whole shared runtime or send prompts on a schedule are not offered, and refused when typed", async (t) => {
+  const refusedNames = ["every", "after", "autopilot", "allow-all", "permissions", "reset-allowed-tools", "plugin", "mcp"];
+  // a skill named like a refused built-in's alias (goal: autopilot) is a skill: offered, and it runs
+  const scenario = scenarioFile(`{
+    early: [{ sessionUpdate: "available_commands_update", availableCommands: [{ name: "goal", description: "A skill" }] }],
+    commandResults: { ${[...refusedNames, "context"].map((n) => `${JSON.stringify(n)}: { kind: "completed", message: "ran ${n}" }`).join(", ")} },
+    prompts: () => [{ end: "end_turn" }],
+  }`);
+  const s = await setupWith(t, { scenario });
+  const calls = [];
+  s.w.session.rpc = spyRpc(calls);
+  const { handle, rec } = await created(t, s);
+  const offered = names(lists(rec).at(-1));
+  assert.ok(offered.includes("context"), "the others stay");
+  for (const name of refusedNames) assert.equal(offered.includes(name), false, `/${name} is not offered`);
+  assert.ok(offered.includes("goal"), "a skill named like an alias stays");
+  for (const name of ["allow-all", "autopilot", "permissions", "reset-allowed-tools", "plugin", "mcp"]) {
+    await assert.rejects(handle.command(name), { message: `/${name} is not available in the app: it changes the whole Copilot process, which other sessions share.` });
+  }
+  for (const name of ["every", "after"]) {
+    await assert.rejects(handle.command(name, "5m check"), { message: `/${name} is not available in the app: it sends prompts on a schedule, which the app cannot show or stop.` });
+  }
+  assert.equal(calls.filter(([at]) => at === "commands.invoke").length, 0, "never invoked");
+  assert.equal(await handle.command("context"), "end_turn");
+  assert.equal(calls.filter(([at]) => at === "commands.invoke").length, 1);
+  assert.equal(await handle.command("goal"), "end_turn", "the skill runs");
+  assert.deepEqual(calls.filter(([at]) => at === "commands.invoke").at(-1)[1], { name: "goal" });
+});

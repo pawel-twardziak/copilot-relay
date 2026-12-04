@@ -429,6 +429,13 @@ describe("a switch queued during a turn (deferred)", () => {
     assert.equal(pending, null);
   });
 
+  test("a queued switch keeps only the model, effort and tier: the switch sent again at the idle carries no compaction decision", () => {
+    const decided = { method: "model.switchTo", params: { modelId: "gpt-5-mini", contextTier: "default", reasoningEffort: "low", requireAvailable: true, compactionDecision: "compact" } };
+    const pending = pendingAfter(null, decided, { status: "applied", deferred: true });
+    assert.deepEqual(pending, { params: { modelId: "gpt-5-mini", contextTier: "default", reasoningEffort: "low" }, count: 1 });
+    assert.equal("compactionDecision" in pending.params, false, "a decision answers one question of Copilot's; a resend asks none");
+  });
+
   test("review sequence: effort high, then model B: the queued effort goes with B when B lists it", () => {
     let pending = pendingAfter(null, setCall("reasoning_effort", "high", live), { deferred: true });
     const haiku = MODELS[2].supportedReasoningEfforts; // none, low, medium, high

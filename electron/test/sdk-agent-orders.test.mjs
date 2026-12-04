@@ -419,6 +419,23 @@ test("a send() that finds the connection lost stops the runtime; the exit, not t
   assert.deepEqual(rec.of("turn_end"), []);
 });
 
+test("a send() that fails like a lost connection while Copilot still answers (lost() stops nothing): the error is shown, the queue goes on", async () => {
+  const { agent, rec, s, lease } = await started();
+  lease.lost = () => (lease.lostCalls++, Promise.resolve(false)); // the runtime's ping answered: no exit comes
+  let n = 0;
+  s.impl.send = (o) => {
+    if (++n === 1) throw Object.assign(new Error("Request session.send failed: could not encode the message"), { code: -32099 });
+    return `m-${o.prompt}`;
+  };
+  agent.enqueue("p");
+  agent.enqueue("q");
+  await until(() => lease.lostCalls === 1, "lost()");
+  await until(() => s.sent.length === 2, "the next prompt");
+  assert.deepEqual(rec.of("error").map((e) => e.message), ["Request session.send failed: could not encode the message"]);
+  assert.equal(s.sent[1].prompt, "q");
+  assert.equal(agent.enqueue("r"), true, "the agent takes messages again");
+});
+
 test("a session.error whose text reads like a lost connection is the turn's error: the runtime is not stopped", async () => {
   const { agent, rec, s, lease } = await started();
   agent.enqueue("p");

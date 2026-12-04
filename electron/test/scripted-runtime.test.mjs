@@ -1920,6 +1920,8 @@ test("lost() replaces the process: every lease hears the end, the next acquire s
   const other = await rt.acquire(command());
   const pid = (await first.client.getStatus()).pid;
   const heard = Promise.all([new Promise((r) => first.onExit(r)), new Promise((r) => other.onExit(r))]);
+  // lost() confirms with a ping first (a client that answers is left alone): this one's connection is gone
+  first.client.ping = async () => { throw new Error("Connection is disposed."); };
   await first.lost();
   await heard;
   assert.ok(await gone(pid), "the old runtime is gone");

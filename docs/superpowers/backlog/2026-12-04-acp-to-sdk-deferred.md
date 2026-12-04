@@ -549,6 +549,81 @@ sources' estimates.
     in a browser: the manual check of task 6.5), D2, D4 to D6, D8, D9. `broker-design` D2, D3. `broker-dep` D1.
 14. **Runtime and double tests.** `leases` D1 to D3. `double` D1 (the POSIX tests are skipped on Windows).
 
+## Final review (Fable 5.2, medium, 2026-12-04): backend
+
+Branch `fix/final-review-backend` (from `feat/sdk-backend` `25c0567`) fixed items 1 to 8 of the review's backend
+part: an RPC answer is never a lost connection and `lost()` confirms with a ping; Stop bounds `queue.clear()` and
+`abort()`; Close ends `start()` of an opened session; a turnless close remembers its id at once; the slash popup leaves
+out `every`, `after`, `autopilot`, `allow-all`, `permissions`, `plugin`, `mcp` and `command()` refuses them; the shell
+card's session option names its commands; a cut resets the translator's message state; four seeded rules are pinned.
+The re-review round (Opus) added: `lost()` resolves whether it stopped the runtime and the broker agent goes on when
+it did not (`src/sdk-agent.mjs`); the cut's reset before the truncate request; `reset-allowed-tools`, and only
+built-ins refused; no control, bidi or zero-width characters in the shell option's name; two more pinning tests.
+What it left:
+
+### A. Worth doing first
+
+1. **The handle main keeps can go deaf when two resumes of one id answer out of order.**
+   - Where: `sdk-backend.mjs` `close()`, the `heldElsewhere` branch (~1936: only the lease is given back, the SDK
+     session object is left as it is); the SDK's session map, `client.js` (~2266), points an id at the object of the
+     last `resumeSession` that answered.
+   - Analysis: when the resume main keeps answers before the one it drops, the client hands the id's events to the
+     dropped one. Confirmed on the double: the kept handle's prompt stays pending, no error, no event. Related to
+     `ui-checks` A1/A2 (an open the window closed while it waited for its resume).
+   - Proposal: serialize the opens of one id per client (a second resume waits for the first and its drop), or after
+     a dropped open resume the kept one again so that it is the client's last; a test on the double with the resume
+     delays of `delayCalls` reversed.
+2. **A late `queue.clear()` settles nothing.** `cancel()` now stops waiting for the clear after `cancelWaitMs` and
+   sends the abort; a clear that answers later does not call `turns.queueCleared()` (a prompt sent after the Stop may
+   wait in the queue by then). The prompts that waited in Copilot's queue at the Stop then settle only by their own
+   events (or the close). Proposal: remember which prompts were waiting at the Stop and settle only those on a late
+   answer; measure how long a real `queue.clear()` takes on a busy runtime (not run).
+   - A late `abort()` has the same shape: the gate opens after `cancelWaitMs` even when the abort has not answered
+     (`cancel()`, `sdk-backend.mjs` ~1005). If the Stop's turn is still running then, the next prompt goes out as
+     `enqueue` and `#interrupt` sends `interruptMainTurn` on the turn being aborted; when the abort lands late it may
+     hit the turn of that prompt instead of the stopped one. Unmeasured; measure it with the late clear (a runtime
+     that holds the clear and the abort answers past 5 s), then decide whether the gate should stay shut until the
+     abort's turn ended (`abort` event / `session.idle`) rather than for a fixed bound.
+
+### B. Window and wording
+
+1. **The refusal of a built-in names its own name, not the alias typed.** `/yolo` is refused as "/allow-all is not
+   available in the app: ..." (`sdk-commands.mjs` `refusedText`, `commandCall` maps the alias to the name main passes
+   to `command()`). Proposal, if it confuses: pass the typed word along.
+2. **The shell option's name with long identifiers.** Over 60 characters or five identifiers it reads "Allow these
+   commands this session" and the card does not say which (`sdk-permissions.mjs` `commandsName`). The window shows
+   `name` as given (`electron/renderer/app.js` `permission`, ~2531); no change was needed there. Proposal: a title
+   (tooltip) with the whole list, in the window.
+
+### C. Small behaviour
+
+1. **Two disconnects not tracked through `shared.detach`.** `#ended` with `disconnect: true` (~1994) and the
+   disconnect in `open()` when the runtime ended while the create or resume was under way (~2256) call `session.disconnect()`
+   directly (the late one of `lateFor` goes through `shared.detach`), so a following open of the same id
+   on that runtime does not wait for them (`shared.detached`) and can lose its session to the detach [run, design
+   4.6]. Found by reading; no test plays it. Proposal: route both through `shared.detach`.
+2. **The refused built-ins are CLI 1.0.119's names.** Since the re-review only rows of kind `builtin` are hidden and
+   refused (`sdk-commands.mjs` `isBuiltin`; a skill named `goal` or `mcp` runs), and `reset-allowed-tools` was added.
+   A later CLI may add runtime-wide built-ins or rename these: the live turns test prints the list on each run, look
+   at it after a CLI update (`commands` A3).
+3. **Whether the refused built-ins really act runtime-wide was not measured** (`acp-to-sdk` A6). They are left out
+   until it is; A6's measurement can bring some back.
+4. **`lost()` now pings first.** A client that answers a ping is not stopped even when a session call failed with a
+   lost connection's words; if a real runtime ever loses one session's channel while the client still answers, that
+   session would stay broken until Close (not seen in any run; the SDK has one connection per client).
+
+### D. Tests and housekeeping
+
+1. **Flaky under load:** `sdk-backend.test.mjs` ~752, "a session before its first turn whose recreate main drops
+   while another open of it resumes ..." (delays of 300 and 1000 ms with `delayCalls`): it failed in a full-suite run
+   under load in the review, passed here in every run (three full runs). Proposal: hold the resume on a promise the
+   test releases instead of a delay.
+2. **Not run:** the real runtime for any of the eight fixes (only the double and the free live smoke test, which
+   passed, with the count of `~/.copilot/session-state` the same before and after); the late `queue.clear()` on a
+   real runtime; the window's look of the new option names (the UI checks pass, none reads the name).
+3. **No UI check for the slash popup.** None of `scripts/ui-check/checks.mjs` opens it; the refused built-ins are
+   tested in `sdk-commands.test.mjs` and `sdk-backend-commands.test.mjs` only.
+
 ## Final review (Fable 5.2, medium, 2026-12-04): app, broker, CI
 
 The final whole-branch review's findings on main, the window, the broker, CI and the docs, after the fix branch
