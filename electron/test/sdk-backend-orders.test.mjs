@@ -828,6 +828,8 @@ test("the resume bound: a resume that never answers fails after startTimeoutMs, 
 const modelChange = (data, extra = {}) => ({ id: `e${++ids}`, type: "session.model_change", data, ...extra });
 const idle = () => ({ id: `e${++ids}`, type: "assistant.idle", data: {}, ephemeral: true });
 const MODELS = [{ id: "m-a", name: "M-A", supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }, { id: "m-b", name: "M-B" }];
+// m-b with the efforts of m-a (in MODELS it names none, so every effort on it is refused)
+const EFFORTS_ON_B = [MODELS[0], { ...MODELS[1], supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }];
 
 test("close while start() reads the options: start() rejects closed, nothing is told", async (t) => {
   const s = setup(t);
@@ -897,7 +899,7 @@ test("a sub-agent's assistant.idle does not send a queued switch again; the root
 
 test("a switchTo that throws ends what was queued: the error goes to the caller, the header reads again", async (t) => {
   const s = setup(t);
-  s.rt.impl.listModels = async () => MODELS;
+  s.rt.impl.listModels = async () => EFFORTS_ON_B;
   const { handle, session } = await created(t, s);
   session.impl["model.getCurrent"] = () => ({ modelId: "m-a" });
   await handle.setConfigOption("model", "m-a"); // reads the model: m-a
@@ -958,7 +960,7 @@ function followSwitches(session, modelId = null) {
 
 test("the model, effort and tier switches wait for the session's model catalog: one startupAdmission and one model.list, shared while it runs, kept after; each is made from what the one before it left", async (t) => {
   const s = setup(t);
-  s.rt.impl.listModels = async () => MODELS;
+  s.rt.impl.listModels = async () => EFFORTS_ON_B;
   const { handle, session } = await created(t, s);
   followSwitches(session, "m-a");
   await handle.setConfigOption("mode", "plan"); // reads the model: m-a (a mode change needs no catalog)
@@ -982,6 +984,7 @@ test("the model, effort and tier switches wait for the session's model catalog: 
   ]);
   assert.deepEqual(await session.rpc.model.getCurrent(), { modelId: "m-b", reasoningEffort: "high", contextTier: "long_context" }, "no change undid the one before it");
   assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, "m-b");
+  assert.equal(handle.configOptions.find((o) => o.id === "reasoning_effort").currentValue, "high");
   // resolved: later switches go at once
   await handle.setConfigOption("model", "m-a");
   assert.deepEqual(catalogCalls(session).slice(5), ["model.switchTo"]);
@@ -1074,9 +1077,9 @@ test("a startupAdmission that fails leads to the list; a runtime without model.l
 
 /** A session on m-a (effort low, the long context window) with its catalog, whose switches answer as the runtime
  *  does ([run]): a model it does not have (m-x) `cancelled` with the running model only, any other applied. */
-async function onLongContext(t) {
+async function onLongContext(t, models = MODELS) {
   const s = setup(t);
-  s.rt.impl.listModels = async () => MODELS;
+  s.rt.impl.listModels = async () => models;
   const c = await created(t, s);
   c.session.catalog = true;
   c.live = { modelId: "m-a", reasoningEffort: "low", contextTier: "long_context" };
@@ -1120,7 +1123,7 @@ test("a switch Copilot cancels changes nothing known: the next one keeps the tie
   assert.equal(handle.configOptions.find((o) => o.id === "reasoning_effort").currentValue, "high");
 });
 
-test("an effort asked for while a model change waits is checked against that model, in its turn", async (t) => {
+test("an effort asked for while a model change waits is checked against that model, in its turn: one it lacks, and any on a model that names none", async (t) => {
   const s = setup(t);
   s.rt.impl.listModels = async () => [...MODELS, { id: "m-c", name: "M-C", supportedReasoningEfforts: ["low"], defaultReasoningEffort: "low" }];
   const { handle, session } = await created(t, s);
@@ -1136,6 +1139,21 @@ test("an effort asked for while a model change waits is checked against that mod
   await assert.rejects(effort, /^Error: Reasoning effort was not changed: this model has no "high" effort\.$/);
   assert.deepEqual(switched(session), [{ modelId: "m-c", contextTier: "default", requireAvailable: true }], "nothing sent for the effort");
   assert.equal(handle.configOptions.find((o) => o.id === "reasoning_effort").currentValue, "low");
+  // m-b names no effort (the Effort select offers none for it): an effort asked for on m-a is refused on m-b
+  await handle.setConfigOption("model", "m-a");
+  const answer = deferred();
+  const follow = session.impl["model.switchTo"];
+  session.impl["model.switchTo"] = (p, original) => answer.promise.then(() => follow(p, original));
+  const toB = handle.setConfigOption("model", "m-b");
+  const onB = handle.setConfigOption("reasoning_effort", "high");
+  await until(() => session.reads["model.switchTo"] === 3);
+  answer.resolve();
+  await toB;
+  await assert.rejects(onB, /^Error: Reasoning effort was not changed: this model has no reasoning effort levels\.$/);
+  assert.equal(session.reads["model.switchTo"], 3, "nothing sent for the effort");
+  assert.equal(handle.configOptions.find((o) => o.id === "reasoning_effort"), undefined, "no Effort select on m-b");
+  // and at the ask, once m-b runs
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "low"), /this model has no reasoning effort levels/);
 });
 
 test("a switch Copilot cancels reads the options again: the window is told what runs", async (t) => {
@@ -1165,6 +1183,91 @@ test("a queued switch sent again at the idle and cancelled: a notice with the re
   session.emit(idle());
   await sleep(50);
   assert.equal(session.reads["model.switchTo"], 2, "the queue ended: nothing is sent again");
+});
+
+test("the resend at the idle waits for a switch in flight, and sends nothing when that one ended the queue", async (t) => {
+  const c = await onLongContext(t, EFFORTS_ON_B);
+  const { handle, session, seen } = c;
+  const answer = session.impl["model.switchTo"];
+  session.impl["model.switchTo"] = () => ({ status: "applied", deferred: true, modelState: { ...c.live } });
+  await handle.setConfigOption("model", "m-b"); // queued: the turn is still running
+  const held = deferred();
+  session.impl["model.switchTo"] = (p, original) => held.promise.then(() => answer(p, original));
+  const effort = handle.setConfigOption("reasoning_effort", "high"); // the turn ends meanwhile: it applies, the queue with it
+  await until(() => session.reads["model.switchTo"] === 2);
+  session.emit(idle());
+  await sleep(20);
+  assert.equal(session.reads["model.switchTo"], 2, "the resend waits for the switch before it");
+  held.resolve();
+  await effort;
+  await sleep(50);
+  assert.deepEqual(switched(session), [
+    { modelId: "m-b", contextTier: "long_context", requireAvailable: true },
+    { modelId: "m-b", reasoningEffort: "high", contextTier: "long_context", requireAvailable: true },
+  ], "nothing sent again: the effort's answer ended the queue");
+  assert.deepEqual(seen.filter(([k]) => k === "notice"), []);
+  assert.deepEqual(c.live, { modelId: "m-b", reasoningEffort: "high", contextTier: "long_context" });
+});
+
+test("a switch never answered, then the end: it and the switches behind it reject with the end's words (closed, or Copilot stopped)", async (t) => {
+  for (const [end, words] of [
+    [(c) => c.handle.close(), /^Error: The session was closed\.$/],
+    [(c) => c.lease.exit({ code: 3, signal: null, stderr: "" }), /^Error: Copilot stopped \(exit code 3\)\.$/],
+  ]) {
+    const c = await onLongContext(t);
+    c.session.impl["model.switchTo"] = () => new Promise(() => {}); // never answers
+    const model = c.handle.setConfigOption("model", "m-b");
+    const effort = c.handle.setConfigOption("reasoning_effort", "high");
+    const tier = c.handle.setContextTier("default");
+    await until(() => c.session.reads["model.switchTo"] === 1);
+    await end(c);
+    await assert.rejects(model, words);
+    await assert.rejects(effort, words);
+    await assert.rejects(tier, words);
+    assert.equal(c.session.reads["model.switchTo"], 1);
+  }
+});
+
+test("a live tier switch refused: a switch queued behind it names the tier the session runs with, not the one main still stores", async (t) => {
+  const s = setup(t);
+  s.rt.impl.listModels = async () => MODELS;
+  let stored = "default"; // main's store (switchTier: the new tier before the live switch, the old one back after a refusal)
+  const { handle, session, seen } = await created(t, s, { tierOf: () => stored });
+  let live = { modelId: "m-a", contextTier: "default" };
+  session.impl["model.getCurrent"] = () => ({ ...live });
+  session.impl["model.switchTo"] = (p, original) => {
+    const r = original();
+    if (r.status !== "applied") return r;
+    // m-a has no long context window: a switch to it applies with the default one
+    live = { modelId: p.modelId, contextTier: p.modelId === "m-b" && p.contextTier === "long_context" ? "long_context" : "default" };
+    return { status: "applied", deferred: false, modelState: { ...live } };
+  };
+  await handle.setConfigOption("mode", "plan"); // reads m-a on the default window
+  const listed = deferred();
+  session.impl["model.list"] = (p, original) => listed.promise.then(original);
+  // Context 1M, then quickly Model m-b, as main runs them
+  stored = "long_context";
+  const tier = handle.setContextTier("long_context").then((r) => {
+    if (!r.configOptions) stored = "default";
+    return r;
+  });
+  const model = handle.setConfigOption("model", "m-b");
+  await until(() => session.reads["model.list"] === 1);
+  listed.resolve();
+  assert.deepEqual(await tier, { refused: "Copilot did not set the long context window for m-a: the session runs with the default context window." });
+  await model;
+  assert.deepEqual(switched(session), [
+    { modelId: "m-a", contextTier: "long_context", requireAvailable: true },
+    { modelId: "m-b", contextTier: "default", requireAvailable: true },
+  ]);
+  assert.deepEqual(live, { modelId: "m-b", contextTier: "default" }, "the session runs with the tier main's store says");
+  assert.equal(stored, "default");
+  assert.deepEqual(seen.filter(([k]) => k === "tier"), []);
+  // main has put its tier back: from then on the store counts, whatever it says
+  await tick();
+  stored = "long_context";
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(switched(session)[2], { modelId: "m-b", contextTier: "long_context", requireAvailable: true });
 });
 
 // ---- the state after a replay (3.6) -----------------------------------------------------------------------------

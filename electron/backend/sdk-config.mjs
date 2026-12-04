@@ -209,7 +209,8 @@ function switchBase(state) {
  * - `liveTier`: what observe/observeCurrent learned.
  * - `pending`: the switches still queued, { params, count }, kept with pendingAfter and pendingSeen; null when none.
  * - `targetEfforts`: for a model change, the target model's supportedReasoningEfforts, when the caller has them.
- * - `efforts`: the base model's supportedReasoningEfforts, when the caller has them (an effort not in it is refused).
+ * - `efforts`: the base model's supportedReasoningEfforts, when the caller has them (an effort not in it is refused;
+ *   an empty list, a listed model that names none, refuses every effort: the Effort select offers none for it).
  * Every switchTo names the tier, or the switch drops it (section 4.5), and requireAvailable, or an unknown id is
  * accepted and the next prompt fails. With it an unknown id answers `cancelled` (outcomeOf), and so does every id
  * until the session's model catalog is resolved, which the backend sees to before it sends a switch ([run]).
@@ -232,7 +233,8 @@ export function setCall(id, value, state = {}) {
       const { modelId, tier } = switchBase(state);
       if (modelId === DEFAULT_MODEL) return { refused: "The model of this session is not known yet: send a prompt first." };
       if (!v) return { refused: "Reasoning effort was not changed: no value was chosen." };
-      if (Array.isArray(state?.efforts) && !state.efforts.includes(v)) return { refused: `Reasoning effort was not changed: this model has no "${v}" effort.` };
+      if (Array.isArray(state?.efforts) && !state.efforts.includes(v))
+        return { refused: `Reasoning effort was not changed: ${state.efforts.length ? `this model has no "${v}" effort` : "this model has no reasoning effort levels"}.` };
       // with the tier, always: a switch that leaves it out puts back the tier of the moment of the call (spec6b.log)
       return { method: "model.switchTo", params: { modelId, reasoningEffort: v, ...(tier ? { contextTier: tier } : {}), requireAvailable: true } };
     }

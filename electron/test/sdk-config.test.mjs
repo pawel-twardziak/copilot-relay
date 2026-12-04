@@ -326,12 +326,14 @@ describe("a set becomes an SDK call", () => {
     assert.ok(setCall("reasoning_effort", "high", { modelId: DEFAULT_MODEL }).refused);
   });
 
-  test("reasoning effort: an empty value, or one the model does not list, is refused", () => {
+  test("reasoning effort: an empty value, or one the model does not list, is refused; any, on a model that lists none", () => {
     assert.match(setCall("reasoning_effort", "", { modelId: "claude-haiku-5.5", tier: "default" }).refused, /no value/);
     assert.match(setCall("reasoning_effort", undefined, { modelId: "claude-haiku-5.5" }).refused, /no value/);
     const efforts = MODELS[2].supportedReasoningEfforts;
     assert.match(setCall("reasoning_effort", "xhigh", { modelId: "claude-haiku-5.5", efforts }).refused, /no "xhigh" effort/);
     assert.equal(setCall("reasoning_effort", "high", { modelId: "claude-haiku-5.5", efforts }).method, "model.switchTo");
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "m-x", efforts: [] }).refused, "Reasoning effort was not changed: this model has no reasoning effort levels.");
+    assert.equal(setCall("reasoning_effort", "high", { modelId: "m-x" }).method, "model.switchTo", "a model without a list is not checked");
   });
 
   test("mode, agent, permissions", () => {

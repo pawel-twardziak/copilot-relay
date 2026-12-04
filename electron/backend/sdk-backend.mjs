@@ -161,6 +161,7 @@ class SdkSession extends EventEmitter {
   #resending = false; // the switch still pending at an idle is being sent again
   #catalog = null; // the resolve of the session's model catalog (#catalogReady): shared while it runs, kept once done
   #switches = Promise.resolve(); // the last model switch asked for (#switch): the next one goes out after it
+  #tierAsked = null; // { tier } of a live tier switch (setContextTier) until main's store is right again (#switchTier)
   #tierOf; // (sessionId) => the session's effective tier as main stores it, when main gave one
   #knownTier; // the effective tier as this handle last learned it: the create or resume option, a set, a `tier` event
   #refresh = coalesced(async () => {
@@ -745,20 +746,37 @@ class SdkSession extends EventEmitter {
   }
 
   /** The `state` of setCall / tierCall (sdk-config.mjs): the live model and effort, the session's tier, what is
-   *  queued, and the effort lists of the base model and of a model being switched to. */
+   *  queued, and the effort lists of the base model and of a model being switched to (empty for a listed model that
+   *  names none: the Effort select offers none for it; none for a model the list does not have). */
   #switchState(targetModel = null) {
     const c = this.#cfg;
-    const effortsOf = (id) => (c.models ?? []).find((m) => m?.id === id)?.supportedReasoningEfforts;
+    const effortsOf = (id) => {
+      const model = (c.models ?? []).find((m) => m?.id === id);
+      if (!model) return undefined;
+      return Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
+    };
     const modelId = currentModelId(c.current, c.tracked);
     return {
       modelId,
       effort: typeof c.current?.reasoningEffort === "string" ? c.current.reasoningEffort : null,
-      tier: this.#effectiveTier(),
+      tier: this.#switchTier(),
       liveTier: c.tracked.liveTier,
       pending: c.pending,
       efforts: effortsOf(c.pending?.params?.modelId || modelId),
       ...(targetModel != null ? { targetEfforts: effortsOf(targetModel) } : {}),
     };
+  }
+
+  /** The tier a switch names (`state.tier`): the session's effective tier, except the tier of a live tier switch
+   *  (setContextTier) while it runs and until main has put its old tier back. Main stores the new tier before it asks
+   *  for the switch and puts its old one back only after a refusal returned (switchTier, context-tier.mjs), while a
+   *  switch queued behind the tier switch is made as soon as that answer came: it would name a tier the session
+   *  does not run with (a model switch after 1M refused on a model without it went out with 1M, and the session
+   *  ran 1M while main's store said 200k). Then none: the switch names the tier the session runs with (liveTier,
+   *  sdk-config.mjs switchBase), which is the asked one once the tier switch applied. */
+  #switchTier() {
+    const tier = this.#effectiveTier();
+    return this.#tierAsked && tier === this.#tierAsked.tier ? null : tier;
   }
 
   /** The session's effective tier as the app sees it: main's store when main gave a reader, else what this handle
@@ -859,7 +877,7 @@ class SdkSession extends EventEmitter {
       const c = this.#cfg;
       let result;
       try {
-        result = await this.#rpcCall(call);
+        result = await this.#untilEnd(() => this.#rpcCall(call)); // a switch never answered rejects at the end
       } catch (e) {
         c.pending = null;
         this.#lostIf(e);
@@ -925,10 +943,24 @@ class SdkSession extends EventEmitter {
    * The context tier, live (design 4.5): a switchTo on the base model with the tier and the known effort.
    * { configOptions } when applied (or queued behind a turn), { refused } with the reason when not, { reopen: true }
    * while the session has no model yet (the reopen passes the tier as the resume option). Rejects when the handle
-   * ends meanwhile.
+   * ends meanwhile, with the end (closed, or Copilot's exit). Main has stored the tier before (switchTier): the
+   * switches made while it runs, and until main has put its old tier back after a refusal, do not read it
+   * (#switchTier). Main does that synchronously once the answer returned: the store counts again a macrotask later.
    */
   async setContextTier(tier) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    const asked = (this.#tierAsked = { tier: normalizeTier(tier) });
+    try {
+      return await this.#liveTier(tier);
+    } finally {
+      setImmediate(() => {
+        if (this.#tierAsked === asked) this.#tierAsked = null;
+      });
+    }
+  }
+
+  /** setContextTier's switch and what its answer means. */
+  async #liveTier(tier) {
     const build = () => tierCall(tier, this.#switchState());
     let call = build();
     if (call.reopen) return { reopen: true };
@@ -937,7 +969,7 @@ class SdkSession extends EventEmitter {
     try {
       ({ call, result } = await this.#switch(build)); // made again in its turn (#switch)
     } catch (e) {
-      if (this.#gone) throw new Error(CLOSED_TEXT);
+      if (this.#gone) throw e; // the end's own words, as setConfigOption: closed, or Copilot stopped
       await this.#refresh();
       return { refused: e?.message ?? String(e) };
     }
