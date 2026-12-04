@@ -423,7 +423,12 @@
 
   /** Called by app.js once window.api is ready. */
   function init() {
-    root().addEventListener("close", hide); // Escape closes the dialog itself
+    // Escape closes the dialog itself. Its close event comes late (Chromium: after other tasks; a UI-check probe saw
+    // several script evaluations before it): a page opened again meanwhile (a notification click right after the
+    // Escape) is open, and that event must not close it
+    root().addEventListener("close", () => {
+      if (!root().open) hide();
+    });
     api().onJobsChanged(onChanged);
     api().onJobRunFinished(onChanged);
   }
