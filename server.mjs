@@ -1,6 +1,6 @@
 // copilot-relay broker: registry + router for Copilot sessions, GUI, MCP endpoint and extension API.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -102,6 +102,21 @@ const loadSdk = () => {
   const file = process.env.COPILOT_RELAY_SDK_MODULE;
   return file ? import(pathToFileURL(file).href) : import("@microsoft/copilot-sdk");
 };
+// The SDK, resolved once at the start: a checkout updated by `git pull` without `npm ci` has none, and a session
+// would then fail as a failed start of the Copilot command (spawned, killed, and its failure held). Without the SDK
+// every session is refused with this text instead, and no command is started.
+const SDK_MISSING = (() => {
+  const file = process.env.COPILOT_RELAY_SDK_MODULE;
+  try {
+    if (file) {
+      if (!existsSync(file)) throw new Error(`${file} does not exist`);
+    } else import.meta.resolve("@microsoft/copilot-sdk");
+    return null;
+  } catch {
+    return `The Copilot SDK is not installed: run \`npm ci --omit=optional --ignore-scripts\` in ${ROOT}.`;
+  }
+})();
+if (SDK_MISSING) console.warn(`[broker] ${SDK_MISSING} The broker's own sessions are refused until then.`);
 const runtime = createCopilotRuntime({ loadSdk });
 
 const registry = new Registry({
@@ -207,6 +222,7 @@ function introPrompt(meta) {
 /** `stableKey`: the key comes from the name alone (startupSessions), so the session keeps its name across broker restarts. */
 async function createOwnSession({ name, role = "", cwd, model }, { stableKey = false } = {}) {
   if (shuttingDown) throw new HttpError(503, "The broker is stopping.");
+  if (SDK_MISSING) throw new HttpError(503, SDK_MISSING);
   if (!name) throw new HttpError(400, "A name is required.");
   const wanted = sanitizeName(name);
   if (isReservedName(wanted)) throw new HttpError(409, `Name "${wanted}" is reserved.`);

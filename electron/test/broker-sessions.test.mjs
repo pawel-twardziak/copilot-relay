@@ -202,6 +202,32 @@ test("a runtime that cannot start: the page gets 502 with the reason, and no ses
   assert.deepEqual(b.events.of("peer_removed").map((e) => e.reason), ["user"]);
 });
 
+test("a broker without the Copilot SDK refuses sessions with the install command, starts no runtime, and holds no command failure", async (t) => {
+  // the test double's path stands for the package: a checkout pulled without `npm ci` has neither
+  const b = await broker(t, { env: { COPILOT_RELAY_SDK_MODULE: file("no-sdk.mjs") } });
+  for (const name of ["gus", "gus"]) {
+    const made = await b.call("POST", "/api/sessions", { name });
+    assert.equal(made.status, 503);
+    assert.match(made.body.error, /^The Copilot SDK is not installed: run `npm ci --omit=optional --ignore-scripts` in .+\.$/);
+    assert.doesNotMatch(made.body.error, /Could not start|Failed to start|runtime/);
+  }
+  assert.equal((await b.health()).brokerSessions, 0);
+  assert.deepEqual(b.events.of("peer_removed"), [], "no session was made");
+  assert.throws(() => b.runtimeEnv(), /ENOENT/, "the Copilot command was never started");
+  // the package itself is resolved once at the start, not imported per session
+  const server = readFileSync(path.join(HERE, "..", "..", "server.mjs"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(server, /\} else import\.meta\.resolve\("@microsoft\/copilot-sdk"\);/);
+});
+
+test("the broker approves by itself only a card of its own relay server (relay: true), never by the tool's name alone", () => {
+  // a repository's own MCP server called "relay" gives the same tool names: its card must wait for the page
+  const server = readFileSync(path.join(HERE, "..", "..", "server.mjs"), "utf8").replace(/\r\n/g, "\n");
+  const wire = server.slice(server.indexOf("function wireAgent("), server.indexOf("\n}\n", server.indexOf("function wireAgent(")));
+  const approvals = [...wire.matchAll(/answerPermission\(/g)];
+  assert.equal(approvals.length, 1, "one approval path");
+  assert.match(wire, /\n    if \(p\.relay && AUTO_APPROVE\.names\.has\(p\.tool\)\) \{\n\s+const opt = p\.options\?\.find\(\(o\) => o\.kind === "allow_once"\);\n\s+if \(opt && agent\.answerPermission\(p\.reqId, opt\.optionId\)\) return;/);
+});
+
 // W6: a runtime that does not watch its stdin (as the real CLI is assumed to) is started through the shell; on
 // Windows only the shell dies with the broker, so the broker must kill the runtime before it exits.
 for (const [label, env] of [
