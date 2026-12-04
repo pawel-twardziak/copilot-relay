@@ -47,7 +47,7 @@ import {
   tierEvent,
   tokensText,
 } from "./sdk-config.mjs";
-import { compactedText, invokeOutcome } from "./sdk-commands.mjs";
+import { compactedText, invokeOutcome, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
@@ -809,7 +809,7 @@ class SdkSession extends EventEmitter {
    *  one that was sent (as the plan). Main keeps its names and aliases for sessions:prompt. */
   #showCommands(commands) {
     if (!Array.isArray(commands) || this.#gone) return;
-    const update = commandsUpdate(commands);
+    const update = commandsUpdate(offeredCommands(commands)); // not the built-ins the app refuses (sdk-commands.mjs)
     const key = JSON.stringify(update.availableCommands);
     if (key === this.#commandsShown) return;
     this.#commandsShown = key;
@@ -1740,6 +1740,9 @@ class SdkSession extends EventEmitter {
    */
   async command(name, input = "") {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    // a built-in that acts on the whole shared runtime, or sends prompts on a schedule (sdk-commands.mjs REFUSED)
+    const refused = refusedText(name);
+    if (refused) throw new Error(refused);
     // commands.invoke goes out at once, outside the send chain: a /compact now would be a second model call racing the
     // one Copilot runs for a model switch (also after a Stop ended the wait for it)
     if (this.#compacting) throw new Error(COMPACTING_TEXT);

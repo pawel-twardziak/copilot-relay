@@ -220,3 +220,29 @@ test("compact: a failed call rejects with the runtime's words; a close ends the 
   await p;
   await assert.rejects(handle.compact("i"), /closed/);
 });
+
+// ---- built-ins the app does not run (final review 2026-12-04) ----------------------------------------------------
+
+test("the built-ins that act on the whole shared runtime or send prompts on a schedule are not offered, and refused when typed", async (t) => {
+  const refusedNames = ["every", "after", "autopilot", "allow-all", "permissions", "plugin", "mcp"];
+  const scenario = scenarioFile(`{
+    commandResults: { ${[...refusedNames, "context"].map((n) => `${JSON.stringify(n)}: { kind: "completed", message: "ran ${n}" }`).join(", ")} },
+    prompts: () => [{ end: "end_turn" }],
+  }`);
+  const s = await setupWith(t, { scenario });
+  const calls = [];
+  s.w.session.rpc = spyRpc(calls);
+  const { handle, rec } = await created(t, s);
+  const offered = names(lists(rec).at(-1));
+  assert.ok(offered.includes("context"), "the others stay");
+  for (const name of refusedNames) assert.equal(offered.includes(name), false, `/${name} is not offered`);
+  for (const name of ["allow-all", "autopilot", "permissions", "plugin", "mcp"]) {
+    await assert.rejects(handle.command(name), { message: `/${name} is not available in the app: it changes the whole Copilot process, which other sessions share.` });
+  }
+  for (const name of ["every", "after"]) {
+    await assert.rejects(handle.command(name, "5m check"), { message: `/${name} is not available in the app: it sends prompts on a schedule, which the app cannot show or stop.` });
+  }
+  assert.equal(calls.filter(([at]) => at === "commands.invoke").length, 0, "never invoked");
+  assert.equal(await handle.command("context"), "end_turn");
+  assert.equal(calls.filter(([at]) => at === "commands.invoke").length, 1);
+});
