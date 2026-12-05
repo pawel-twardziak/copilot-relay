@@ -105,6 +105,7 @@ describe("discoverLocalModels", () => {
     const warnings = [];
     assert.deepEqual(await discoverLocalModels(rpc, { warn: (...a) => warnings.push(a) }), { found: false, models: [] });
     assert.equal(warnings.length, 1);
+    assert.ok(String(warnings[0][0]).startsWith("[sdk] local models:"));
   });
 
   test("timeout", async () => {
@@ -115,6 +116,7 @@ describe("discoverLocalModels", () => {
     assert.ok(Date.now() - t0 < 200);
     assert.deepEqual(result, { found: true, models: [] });
     assert.equal(warnings.length, 1);
+    assert.ok(String(warnings[0][0]).startsWith("[sdk] local models:"));
     assert.equal(calls.filter(([n]) => n === "add").length, 0);
   });
 

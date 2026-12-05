@@ -81,7 +81,7 @@ export async function discoverLocalModels(rpc, { timeoutMs = LOCAL_CHAIN_MS, war
     const models = await Promise.race([chain, deadline]);
     return { found, models };
   } catch (err) {
-    warn(`Local models: discovery ended (${err instanceof Error ? err.message : String(err)}); the session goes on with Copilot models only`);
+    warn(`[sdk] local models: discovery ended (${err instanceof Error ? err.message : String(err)}); the session goes on with Copilot models only`);
     return { found, models: [] };
   } finally {
     clearTimeout(timer);
