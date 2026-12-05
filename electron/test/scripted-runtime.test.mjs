@@ -1955,3 +1955,100 @@ test("a runtime that leaves a child behind has its process group swept", { ...po
   assert.ok(await gone(pid));
   assert.ok(await gone(childPid), "the child that ignores SIGTERM went with the group");
 });
+
+// ---- Ollama (scenario option `ollama`, design 2026-12-05-ollama-local-models section 3) ------------------------------
+
+const OLLAMA = { models: [{ name: "gemma4:12b", toolCalls: true, contextWindow: 128000 }, { name: "plain:1b", toolCalls: false, contextWindow: 4096 }] };
+const LOCAL_ID = "ollama-http-127.0.0.1-11434/gemma4:12b";
+
+/** The discovery chain the backend runs (sdk-local.mjs), call by call. */
+async function ollamaChain(rpc, model = OLLAMA.models[0]) {
+  const catalog = await rpc.providers.getCatalog();
+  const discovered = await rpc.providers.discover({ adapterId: catalog.providers[0].adapterId });
+  const instance = discovered.instances[0];
+  const listed = await rpc.providers.models.list({ instance: instance.reference });
+  const listedModel = listed.models.find((m) => m.id === model.name);
+  const plan = await rpc.providers.models.prepareConfiguration({ instance, model: listedModel });
+  return { catalog, discovered, listed, plan };
+}
+
+test("ollama: the chain discover, list, prepare, add; the model is in model.list and switchTo applies", async (t) => {
+  const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+  const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], ollama: OLLAMA, prompts: [turn] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir());
+  const rpc = session.rpc;
+  const { catalog, discovered, listed, plan } = await ollamaChain(rpc);
+  assert.deepEqual(catalog.providers, [{ adapterId: "ollama", providerKind: "ollama", automaticDiscovery: { mode: "automatic", networkScope: "loopbackOnly" } }]);
+  assert.equal(discovered.outcome.code, "success");
+  assert.equal(discovered.instances.length, 1);
+  assert.equal(discovered.instances[0].reference.id, "ollama:http://127.0.0.1:11434");
+  assert.deepEqual(listed.models.map((m) => [m.id, m.capabilities.supports.toolCalls, m.capabilities.limits.max_context_window_tokens]), [["gemma4:12b", true, 128000], ["plain:1b", false, 4096]]);
+  assert.equal(plan.selectionId, LOCAL_ID);
+  assert.deepEqual(plan.provider, { name: "ollama-http-127.0.0.1-11434", type: "openai", wireApi: "completions", transport: "http", baseUrl: "http://127.0.0.1:11434/v1", modelProvider: "ollama" });
+  assert.deepEqual([plan.providerDisposition, plan.modelDisposition], ["create", "create"]);
+  // nothing from Ollama is in the catalog before provider.add
+  assert.ok(!(await rpc.model.list({})).list.some((m) => m.id === LOCAL_ID));
+  const added = await rpc.provider.add({ providers: [plan.provider], models: [plan.model] });
+  assert.equal(added.models.length, 1);
+  assert.deepEqual([added.models[0].id, added.models[0].billing], [LOCAL_ID, { multiplier: 0 }]);
+  assert.deepEqual((await rpc.model.list({})).list.map((m) => m.id), ["m-a", "m-b", "small", LOCAL_ID]);
+  // a second prepare knows what the session has
+  const again = await rpc.providers.models.prepareConfiguration({ instance: discovered.instances[0], model: listed.models[0] });
+  assert.deepEqual([again.providerDisposition, again.modelDisposition], ["alreadyConfigured", "alreadyConfigured"]);
+  const switched = await rpc.model.switchTo({ modelId: LOCAL_ID, requireAvailable: true });
+  assert.deepEqual([switched.status, switched.modelState], ["applied", { modelId: LOCAL_ID }]);
+  assert.deepEqual(await rpc.model.getCurrent(), { modelId: LOCAL_ID });
+  // a local model's turn plays the scenario's steps
+  const from = rec.events.length;
+  await session.send({ prompt: "go" });
+  await rec.waitFor(isType("session.idle"), from);
+  assert.ok(rec.events.slice(from).some((e) => e.type === "assistant.message" && e.data.content === "hi"));
+});
+
+test("ollama: a model that was not added is refused by switchTo with requireAvailable; down: no instance; no option: no adapter", async (t) => {
+  const down = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], ollama: { ...OLLAMA, down: true } }) });
+  const a = (await newSession(await down.connect(), freshDir())).session.rpc;
+  assert.equal((await a.providers.getCatalog()).providers[0].providerKind, "ollama");
+  const discovered = await a.providers.discover({ adapterId: "ollama" });
+  assert.deepEqual(discovered.instances, []);
+  assert.notEqual(discovered.outcome.code, "success");
+  await a.model.list({});
+  assert.equal((await a.model.switchTo({ modelId: LOCAL_ID, requireAvailable: true })).status, "cancelled");
+  const none = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS] }) });
+  const b = (await newSession(await none.connect(), freshDir())).session.rpc;
+  assert.deepEqual(await b.providers.getCatalog(), { providers: [] });
+});
+
+test("ollama: resumeDeselects: a resume of a session on a local model leaves it on no model, with a root session.model_deselected; without it the model stays", async (t) => {
+  for (const resumeDeselects of [true, false]) {
+    const turn = [{ u: text("a1", "hi") }, { end: "end_turn" }];
+    const rt = await startRuntime(t, { scenario: scenarioFile({ configOptions: [MODELS], ollama: { ...OLLAMA, resumeDeselects }, prompts: [turn] }) });
+    const client = await rt.connect();
+    const cwd = freshDir();
+    const first = await newSession(client, cwd);
+    const { plan } = await ollamaChain(first.session.rpc);
+    await first.session.rpc.provider.add({ providers: [plan.provider], models: [plan.model] });
+    await first.session.rpc.model.switchTo({ modelId: LOCAL_ID });
+    await first.session.send({ prompt: "go" });
+    await first.rec.waitFor(isType("session.idle"));
+    await first.session.disconnect();
+    const rec = recorder();
+    const resumed = await client.resumeSession(first.session.sessionId, { workingDirectory: cwd, permissions: { onRequest: noResult }, events: { onEvent: rec.onEvent } });
+    const history = (await resumed.getEvents()).map((e) => e.type);
+    assert.equal(history.includes("session.model_deselected"), resumeDeselects);
+    assert.deepEqual(await resumed.rpc.model.getCurrent(), resumeDeselects ? {} : { modelId: LOCAL_ID });
+    // the resumed session has none of the added models until the chain runs again
+    assert.ok(!(await resumed.rpc.model.list({})).list.some((m) => m.id === LOCAL_ID));
+  }
+});
+
+test("ollama: spyRpc records nested groups with the full path, and impl answers them", async () => {
+  const { spyRpc } = await import("./sdk-backend-helper.mjs");
+  const calls = [];
+  const target = { rpc: { interruptMainTurn: async () => "own", model: { list: async () => "real" }, providers: { models: { list: async (p) => ["real", p] } } } };
+  const rpc = spyRpc(calls, { "providers.models.list": async () => "fake" })(target);
+  assert.equal(await rpc.interruptMainTurn(), "own");
+  assert.equal(await rpc.model.list({ a: 1 }), "real");
+  assert.equal(await rpc.providers.models.list({ b: 2 }), "fake");
+  assert.deepEqual(calls, [["interruptMainTurn", undefined], ["model.list", { a: 1 }], ["providers.models.list", { b: 2 }]]);
+});

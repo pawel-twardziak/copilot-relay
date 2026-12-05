@@ -80,31 +80,24 @@ export function wrapClient(client, w) {
 }
 
 /** A session hook (wrap.session.rpc) that records every session RPC as [path, params] in `calls`; `impl[path]`
- *  (params, original) answers one in its place. A call of the rpc's own (interruptMainTurn) has its name as path. */
+ *  (params, original) answers one in its place. A call of the rpc's own (interruptMainTurn) has its name as path, a
+ *  call in a nested group the full path ("providers.models.list"). */
 export function spyRpc(calls, impl = {}) {
-  const spied = (owner, f, at) => (...args) => {
-    calls.push([at, args[0]]);
-    return impl[at] ? impl[at](args[0], (...a) => f.apply(owner, a)) : f.apply(owner, args);
-  };
-  return (target) =>
-    new Proxy(target.rpc, {
-      get(rpc, group) {
-        const api = rpc[group];
-        if (typeof api === "function") return spied(rpc, api, String(group));
-        if (!api || typeof api !== "object") return api;
-        return new Proxy(api, {
-          get(g, name) {
-            const f = g[name];
-            if (typeof f !== "function") return f;
-            const at = `${String(group)}.${String(name)}`;
-            return (...args) => {
-              calls.push([at, args[0]]);
-              return impl[at] ? impl[at](args[0], (...a) => f.apply(g, a)) : f.apply(g, args);
-            };
-          },
-        });
+  const spy = (owner, at) =>
+    new Proxy(owner, {
+      get(target, name) {
+        const member = target[name];
+        const path = at ? `${at}.${String(name)}` : String(name);
+        if (typeof member === "function") {
+          return (...args) => {
+            calls.push([path, args[0]]);
+            return impl[path] ? impl[path](args[0], (...a) => member.apply(target, a)) : member.apply(target, args);
+          };
+        }
+        return member && typeof member === "object" ? spy(member, path) : member;
       },
     });
+  return (target) => spy(target.rpc, "");
 }
 
 /**

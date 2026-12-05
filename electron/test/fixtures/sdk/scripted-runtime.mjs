@@ -75,6 +75,20 @@
 //                        server's status (toolsLoaded, error). Without the option the runtime has no MCP servers:
 //                        mcp.list and mcp.listConfigured answer none, mcp.reload {}, and no MCP event is sent (a
 //                        { relay } step still calls the options' relay)
+//   ollama: { models: [{ name, toolCalls, contextWindow }], down?, resumeDeselects? }  the runtime's built-in Ollama
+//                        adapter (design 2026-12-05-ollama-local-models, section 3, [run] CLI 1.0.120; the keys of the
+//                        answers as measured, values made up). session.providers.getCatalog lists the adapter "ollama",
+//                        .discover one instance at http://127.0.0.1:11434 (none, outcome "unreachable" (a guess), when
+//                        `down`), .models.list the models (capabilities.supports.toolCalls, limits.max_context_window_tokens),
+//                        .models.prepareConfiguration the plan { provider, model, selectionId, providerDisposition,
+//                        modelDisposition, warnings }, selectionId ollama-http-127.0.0.1-11434/<name>, a disposition
+//                        "alreadyConfigured" for what the session holds. session.provider.add stores the models on the
+//                        session and answers { models: [entry] }, billing { multiplier: 0 }: only then are they in its
+//                        model.list and accepted by model.switchTo (requireAvailable too). They live with the session
+//                        object of this process: a resume starts without them. With `resumeDeselects` a resume of a
+//                        session whose model is a local id leaves it on no model, with a root session.model_deselected
+//                        { previousModel, reason } (the reason is a guess). A local model's turn plays the scenario's steps
+//                        as any model's. Without the option getCatalog answers { providers: [] }, the other calls fail
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -220,7 +234,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {} } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {}, ollama = null } = scenario;
 const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` in the header)
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
@@ -428,6 +442,7 @@ function hold(record, events, conn, options) {
     converter: createConverter(), lastEventId: lastInChain(events), usage: null, origin: null,
     steering: [], // messages sent "immediate" during a turn, until the turn takes them (see the header)
     catalog: Boolean(catalogReady), // the session's model catalog is resolved (see the header)
+    local: [], // the models `provider.add` gave the session (see `ollama` in the header)
     mcp: null, // the MCP servers once loaded (loadMcp): name -> Server of the `mcp` option
   };
   live.set(s.id, s);
@@ -1200,6 +1215,24 @@ function sessionEntry(record, events) {
   };
 }
 
+// ---- Ollama (see `ollama` in the header) ------------------------------------------------------------------------
+
+const OLLAMA_PROVIDER = { name: "ollama-http-127.0.0.1-11434", type: "openai", wireApi: "completions", transport: "http", baseUrl: "http://127.0.0.1:11434/v1", modelProvider: "ollama" };
+const OLLAMA_REFERENCE = { id: "ollama:http://127.0.0.1:11434" };
+const localId = (name) => `${OLLAMA_PROVIDER.name}/${name}`;
+const isLocalId = (id) => typeof id === "string" && id.startsWith(`${OLLAMA_PROVIDER.name}/`);
+const needOllama = () => {
+  if (!ollama) throw fail("Ollama adapter is not available");
+};
+const ollamaModel = (name) => (ollama.models ?? []).find((m) => m.name === name);
+
+/** The entries of a session's model.list that provider.add gave it (shape of the probe: billing.multiplier 0). */
+const localEntries = (s) => s.local.map((m) => ({
+  id: localId(m.name), name: m.name,
+  capabilities: { supports: { toolCalls: m.toolCalls, vision: false }, limits: { max_prompt_tokens: m.contextWindow, max_context_window_tokens: m.contextWindow } },
+  policy: { state: "enabled", terms: "" }, billing: { multiplier: 0 }, provider: { kind: "ollama", id: OLLAMA_PROVIDER.name },
+}));
+
 /** The model list: the scenario's `models`, else one entry per value of the model option, its fields read from the
  *  option entry as the window gets it (description "Versatile · Medium cost", _meta copilotUsage, copilotPriceCategory,
  *  copilotEnablement) and the efforts of the reasoning_effort option. Shapes of rpc.d.ts `Model`. */
@@ -1317,7 +1350,7 @@ const sessionCalls = {
   // resolves the session's catalog (see the header); the keys of the real answer ([run]), their values made up
   "model.list": (s) => {
     s.catalog = true;
-    const list = modelList();
+    const list = [...modelList(), ...localEntries(s)];
     return {
       list,
       modelPriceCategories: list.filter((m) => m.modelPickerPriceCategory).map((m) => ({ id: m.id, priceCategory: m.modelPickerPriceCategory })),
@@ -1333,7 +1366,7 @@ const sessionCalls = {
     save(s);
     if (typeof p.modelId !== "string") throw fail("missing string parameter 'modelId'"); // [run] spec2.log E
     const option = optionOf(s, "model");
-    const values = option?.options?.map((o) => o.value) ?? [];
+    const values = [...(option?.options?.map((o) => o.value) ?? []), ...s.local.map((m) => localId(m.name))];
     if (p.requireAvailable && (!s.catalog || !values.includes(p.modelId))) {
       // [run] CLI 1.0.119: no catalog yet, or a model it does not have: cancelled, no message, the state as it is
       const now = modelState(s);
@@ -1373,6 +1406,48 @@ const sessionCalls = {
       },
     });
     return { status: "applied", deferred: false, modelId: p.modelId, message, deprecationWarnings: [], modelState: modelState(s) };
+  },
+  // the runtime's Ollama adapter (see `ollama` in the header)
+  "providers.getCatalog": () => ({ providers: ollama ? [{ adapterId: "ollama", providerKind: "ollama", automaticDiscovery: { mode: "automatic", networkScope: "loopbackOnly" } }] : [] }),
+  "providers.discover"(s, p) {
+    needOllama();
+    if (p?.adapterId !== "ollama") throw fail(`Unknown provider adapter: ${p?.adapterId}`);
+    if (ollama.down) return { outcome: { code: "unreachable" }, instances: [] };
+    return { outcome: { code: "success" }, instances: [{ reference: OLLAMA_REFERENCE, inferenceEndpoint: "http://127.0.0.1:11434/v1", inferenceType: "openai" }] };
+  },
+  "providers.models.list"(s, p) {
+    needOllama();
+    if (ollama.down || p?.instance?.id !== OLLAMA_REFERENCE.id) throw fail("Ollama is not reachable");
+    return {
+      models: (ollama.models ?? []).map((m) => ({
+        id: m.name, name: m.name,
+        capabilities: { supports: { toolCalls: m.toolCalls, thinking: false, vision: false }, limits: { max_context_window_tokens: m.contextWindow } },
+      })),
+    };
+  },
+  "providers.models.prepareConfiguration"(s, p) {
+    needOllama();
+    const m = ollamaModel(p?.model?.id ?? p?.model?.name);
+    if (!m) throw fail(`Unknown model: ${p?.model?.id}`);
+    return {
+      provider: { ...OLLAMA_PROVIDER },
+      model: { name: m.name, provider: OLLAMA_PROVIDER.name, maxContextWindowTokens: m.contextWindow, capabilities: { supports: { toolCalls: m.toolCalls } } },
+      selectionId: localId(m.name),
+      providerDisposition: s.local.length ? "alreadyConfigured" : "create",
+      modelDisposition: s.local.some((x) => x.name === m.name) ? "alreadyConfigured" : "create",
+      warnings: [{ code: "thinkingNotConfigurable" }],
+    };
+  },
+  "provider.add"(s, p) {
+    needOllama();
+    const added = [];
+    for (const model of p?.models ?? []) {
+      const m = ollamaModel(model.name);
+      if (!m) throw fail(`Unknown model: ${model.name}`);
+      if (!s.local.some((x) => x.name === m.name)) s.local.push(m);
+      added.push(localEntries(s).find((e) => e.id === localId(m.name)));
+    }
+    return { models: added };
   },
   "mode.get": (s) => currentMode(s),
   async "mode.set"(s, p) {
@@ -1646,7 +1721,17 @@ const serverCalls = {
     else if (stored.record.model.contextTier === "default") stored.record.model.contextTier = null;
     const s = hold(stored.record, stored.events, conn, options);
     recordStart(s, "resume", options);
-    const model = modelState(s);
+    let model = modelState(s);
+    if (ollama?.resumeDeselects && isLocalId(model.modelId)) {
+      // the runtime has no such model after a resume: the session is left on none (design section 3, Resume)
+      const previousModel = model.modelId;
+      const option = optionOf(s, "model");
+      if (option) option.currentValue = "";
+      delete s.record.model.modelId;
+      save(s);
+      model = modelState(s);
+      emit(s, { type: "session.model_deselected", data: { previousModel, reason: "model_unavailable" } });
+    }
     emit(s, {
       type: "session.resume",
       data: { eventCount: s.events.length, resumeTime: now(), ...(model.modelId ? { selectedModel: model.modelId } : {}), ...(s.record.model.contextTier ? { contextTier: s.record.model.contextTier } : {}), ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}), alreadyInUse: false, sessionWasActive: false, context: { cwd: s.record.cwd } },
