@@ -493,3 +493,34 @@ test("after the runtime moved a session off its local model, the next turn switc
   assert.equal(current(handle), GEMMA);
   await handle.close();
 });
+
+test("the owner's choice queued before a switch back to the pin wins", async (t) => {
+  // the switch back is asked for (a prompt finds gemma again) while the owner's switch to m-b is still under way:
+  // it must not go out after it and undo the owner's choice
+  const ollama = ollamaSwitch();
+  const impl = {
+    ...ollama.impl,
+    "model.switchTo": async (p, call) => {
+      if (p?.modelId === "m-b") await sleep(300);
+      return call(p);
+    },
+  };
+  const s = await setup(t, { sc: scenario("resumeDeselects: true"), impl });
+  const stored = await storedOnGemma(s);
+  ollama.down = true;
+  const { handle, local } = await resumePinned(s, stored);
+  await until(() => handle.localHold, 5000, "the hold");
+  const choice = handle.setConfigOption("model", "m-b");
+  await until(() => switchesTo(s.calls, "m-b").length === 1, 5000, "the owner's switch under way");
+  const from = s.calls.length;
+  ollama.down = false;
+  const turn = handle.prompt(text("y")); // looks for gemma again: found, its switch back queues behind the owner's
+  await choice;
+  assert.equal(await turn, "end_turn");
+  await sleep(100);
+  assert.deepEqual(switchesTo(s.calls, GEMMA, from), [], "no switch back after the owner's choice");
+  assert.equal(current(handle), "m-b");
+  assert.deepEqual(local.at(-1), { modelId: null });
+  assert.equal(handle.localHold, null);
+  await handle.close();
+});

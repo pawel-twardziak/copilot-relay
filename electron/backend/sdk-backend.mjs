@@ -1246,7 +1246,9 @@ class SdkSession extends EventEmitter {
    *  true when applied or deferred; a question (the conversation is larger than its window) is answered "cancel":
    *  nobody asked for this switch, the session is held. */
   async #switchToPin(pin) {
-    const { call, result } = await this.#switch(() => setCall("model", pin, this.#switchState(pin)));
+    // built when its turn in the switches comes: a choice of the owner's applied before it ended the pin, and nothing
+    // goes out (#switch answers no call)
+    const { call, result } = await this.#switch(() => (this.#localModel === pin ? setCall("model", pin, this.#switchState(pin)) : null));
     if (call?.method !== "model.switchTo") return Boolean(call?.unchanged);
     if (confirmationOf(result)) {
       await this.#switch(() => decisionCall("cancel", pin)).catch((e) => console.warn(`[sdk] the cancel of a switch back to ${pin}: ${e?.message ?? e}`));
@@ -1981,6 +1983,7 @@ class SdkSession extends EventEmitter {
       await this.#pinned(() => this.#stops === stops);
       if (this.#gone) throw this.#endError();
       if (this.#stops !== stops) return "cancelled";
+      if (this.#compacting) throw new Error(COMPACTING_TEXT); // a compaction for a model switch began meanwhile
     }
     let result;
     try {
