@@ -1986,6 +1986,7 @@ test("ollama: the chain discover, list, prepare, add; the model is in model.list
   assert.equal(plan.selectionId, LOCAL_ID);
   assert.deepEqual(plan.provider, { name: "ollama-http-127.0.0.1-11434", type: "openai", wireApi: "completions", transport: "http", baseUrl: "http://127.0.0.1:11434/v1", modelProvider: "ollama" });
   assert.deepEqual([plan.providerDisposition, plan.modelDisposition], ["create", "create"]);
+  assert.deepEqual([plan.model.id, plan.model.wireModel, plan.model.name, plan.model.provider], ["gemma4:12b", "gemma4:12b", "gemma4:12b", "ollama-http-127.0.0.1-11434"]);
   // nothing from Ollama is in the catalog before provider.add
   assert.ok(!(await rpc.model.list({})).list.some((m) => m.id === LOCAL_ID));
   const added = await rpc.provider.add({ providers: [plan.provider], models: [plan.model] });
@@ -2036,6 +2037,7 @@ test("ollama: resumeDeselects: a resume of a session on a local model leaves it 
     const resumed = await client.resumeSession(first.session.sessionId, { workingDirectory: cwd, permissions: { onRequest: noResult }, events: { onEvent: rec.onEvent } });
     const history = (await resumed.getEvents()).map((e) => e.type);
     assert.equal(history.includes("session.model_deselected"), resumeDeselects);
+    if (resumeDeselects) assert.equal((await resumed.getEvents()).find(isType("session.model_deselected")).data.reason, "provider_withdrawn");
     assert.deepEqual(await resumed.rpc.model.getCurrent(), resumeDeselects ? {} : { modelId: LOCAL_ID });
     // the resumed session has none of the added models until the chain runs again
     assert.ok(!(await resumed.rpc.model.list({})).list.some((m) => m.id === LOCAL_ID));

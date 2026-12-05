@@ -87,7 +87,7 @@
 //                        model.list and accepted by model.switchTo (requireAvailable too). They live with the session
 //                        object of this process: a resume starts without them. With `resumeDeselects` a resume of a
 //                        session whose model is a local id leaves it on no model, with a root session.model_deselected
-//                        { previousModel, reason } (the reason is a guess). A local model's turn plays the scenario's steps
+//                        { previousModel, reason: "provider_withdrawn" }. A local model's turn plays the scenario's steps
 //                        as any model's. Without the option getCatalog answers { providers: [] }, the other calls fail
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
@@ -1428,10 +1428,10 @@ const sessionCalls = {
   "providers.models.prepareConfiguration"(s, p) {
     needOllama();
     const m = ollamaModel(p?.model?.id ?? p?.model?.name);
-    if (!m) throw fail(`Unknown model: ${p?.model?.id}`);
+    if (!m) throw fail(`Unknown model: ${p?.model?.id ?? p?.model?.name}`);
     return {
       provider: { ...OLLAMA_PROVIDER },
-      model: { name: m.name, provider: OLLAMA_PROVIDER.name, maxContextWindowTokens: m.contextWindow, capabilities: { supports: { toolCalls: m.toolCalls } } },
+      model: { id: m.name, provider: OLLAMA_PROVIDER.name, wireModel: m.name, name: m.name, maxContextWindowTokens: m.contextWindow, capabilities: { supports: { toolCalls: m.toolCalls } } },
       selectionId: localId(m.name),
       providerDisposition: s.local.length ? "alreadyConfigured" : "create",
       modelDisposition: s.local.some((x) => x.name === m.name) ? "alreadyConfigured" : "create",
@@ -1442,8 +1442,8 @@ const sessionCalls = {
     needOllama();
     const added = [];
     for (const model of p?.models ?? []) {
-      const m = ollamaModel(model.name);
-      if (!m) throw fail(`Unknown model: ${model.name}`);
+      const m = ollamaModel(model.id);
+      if (!m) throw fail(`Unknown model: ${model.id}`);
       if (!s.local.some((x) => x.name === m.name)) s.local.push(m);
       added.push(localEntries(s).find((e) => e.id === localId(m.name)));
     }
@@ -1730,7 +1730,7 @@ const serverCalls = {
       delete s.record.model.modelId;
       save(s);
       model = modelState(s);
-      emit(s, { type: "session.model_deselected", data: { previousModel, reason: "model_unavailable" } });
+      emit(s, { type: "session.model_deselected", data: { previousModel, reason: "provider_withdrawn" } });
     }
     emit(s, {
       type: "session.resume",
