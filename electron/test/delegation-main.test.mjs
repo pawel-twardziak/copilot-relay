@@ -272,6 +272,23 @@ test("cardStart without proposals keeps today's card", () => {
   assert.equal(cardStart(req(), parentOf({ configOptions: [] }), missing).currentModel, null);
 });
 
+test("cardStart refuses a local model the parent does not offer; an unknown Copilot model keeps the note", () => {
+  const local = "ollama-http-127.0.0.1-11434/gemma4:12b";
+  const gone = cardStart(req({ model: local }), parentOf(), missing);
+  assert.equal(
+    gone.refused,
+    `The local model "${local}" is not available: Ollama is not running or the model is not installed. Do the work yourself or ask for another model.`,
+  );
+  const ghost = cardStart(req({ model: "ghost" }), parentOf(), missing);
+  assert.equal(ghost.refused, null);
+  assert.equal(ghost.notes.model, 'Asked for the model "ghost", which is not offered here. Valid models: gpt-a, gpt-b.');
+  const offered = cardStart(req({ model: local }), parentOf({ configOptions: [opt("model", "gpt-a", ["gpt-a", local])] }), missing);
+  assert.equal(offered.model, local);
+  assert.equal(offered.refused, null);
+  assert.deepEqual(offered.notes, {});
+  assert.equal(cardStart(req(), parentOf(), missing).refused, null);
+});
+
 test("cardStart deduplicates the lists", () => {
   const s = cardStart(req(), parentOf(), missing);
   assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a" }, { value: "gpt-b", name: "gpt-b" }]);

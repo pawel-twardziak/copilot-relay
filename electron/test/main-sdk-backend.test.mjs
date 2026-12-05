@@ -724,3 +724,38 @@ test("pinned rules: the window's page is sandboxed and never navigates away", ()
   assert.match(make, /win\.webContents\.on\("will-navigate", \(e, url\) => \{\n\s+if \(url !== win\.webContents\.getURL\(\)\) \{\n\s+e\.preventDefault\(\);\n\s+openWeb\(url\);/);
   assert.match(make, /win\.webContents\.setWindowOpenHandler\(\(\{ url \}\) => \{\n\s+openWeb\(url\);\n\s+return \{ action: "deny" \};/);
 });
+
+test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting, the discovery, the pins and the hold reach main's places", () => {
+  // the stores in userData
+  assert.match(main, /const pins = createPinStore\(path\.join\(app\.getPath\("userData"\), "local-pins\.json"\)\);/);
+  assert.match(main, /const discovery = createDiscoveryState\(path\.join\(app\.getPath\("userData"\), "local-discovery\.json"\)\);/);
+  // the backend asks the setting each time, and its latest discovery is stored
+  const made = main.slice(main.indexOf("const backend = createBackend({"), main.indexOf("/** Stop a handle"));
+  assert.match(made, /localModels: \(\) => normalizeLocalModels\(loadSettings\(\)\.localModels\),/);
+  assert.match(made, /onLocalDiscovery: \(r\) => discovery\.set\(r\),/);
+  // the helper line from Settings alone
+  assert.match(body("function promptFor("), /helperPart: helperPart\(normalizeLocalModels\(s\.localModels\)\)/);
+  // no keeper turns for a pinned session
+  assert.match(main, /const keeperOn = \(sessionId\) => [^\n]*&& !pins\.get\(sessionId\);/);
+  // the handle's events: its pin as it says, its hold to the window
+  const wire = body("function attach(");
+  assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => pins\.set\(sessionId, modelId\)\);/);
+  assert.match(wire, /handle\.on\("hold", \(h\) => send\("session:hold", \{ sessionId, \.\.\.h \}\)\);/);
+  // a create has no pin; a resume carries the stored one; a delete drops it
+  assert.match(body("async function createSession("), /\n    localPin: null,/);
+  assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);
+  assert.match(body('handle("sessions:delete"'), /\n    pins\.delete\(sessionId\);\n/);
+  // Settings: the setting (normalized) and the last discovery; saved only when sent
+  const get = main.slice(main.indexOf('handle("settings:get"'), main.indexOf('handle("settings:set"'));
+  assert.match(get, /localModels: normalizeLocalModels\(loadSettings\(\)\.localModels\),/);
+  assert.match(get, /localDiscovery: discovery\.get\(\),/);
+  assert.match(body('handle("settings:set"'), /if \(s\.localModels !== undefined\) next\.localModels = normalizeLocalModels\(s\.localModels\);/);
+});
+
+test("a create_session for a local model that is not available is refused to the parent, with no card", () => {
+  const req = body("async function sessionRequested(");
+  const refusal = req.indexOf("if (start.refused) {");
+  assert.ok(refusal > req.indexOf("const start = cardStart("), "after the start values");
+  assert.ok(refusal < req.indexOf('send("delegation:request"'), "before the card");
+  assert.match(req, /if \(start\.refused\) \{\n    pendingRequests\.take\(req\.requestId\);\n    tellParent\(req, "rejected", start\.refused\);\n    return /);
+});

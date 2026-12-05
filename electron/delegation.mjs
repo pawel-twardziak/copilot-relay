@@ -3,6 +3,7 @@ import path from "node:path";
 import { childCommandArgs } from "./child-command.mjs";
 import { normalizeTier } from "./context-tier.mjs";
 import { isRemote } from "./file-access.mjs";
+import { isLocalModelId } from "./backend/sdk-local.mjs";
 
 const isChild = (e) => Boolean(e?.parentSessionId);
 
@@ -80,7 +81,8 @@ export async function folderState(folder, { allow, isDir }) {
 /** The approval card's start values from the parent's request. `parent`: { cwd, tier, storedCommand, command,
  *  configOptions, name }; `folderState` is main's verdict on the asked folder (see folderState): cardStart itself never
  *  touches the disk. A value the parent asked for that cannot be taken gets a note and the default; `from` says which
- *  values are the parent's, `addedArgs` the arguments it appended to the parent's command line. */
+ *  values are the parent's, `addedArgs` the arguments it appended to the parent's command line. `refused` is set (the
+ *  parent's answer, no card) when the asked model is a local one the parent does not offer. */
 export function cardStart(request, parent, { folderState = "missing" } = {}) {
   const notes = {};
   const from = { cwd: false, tier: false, agent: false, model: false, own: false, command: false };
@@ -148,11 +150,15 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
   }
 
   let model = "";
+  let refused = null;
   const askedModel = str(request.model);
   if (askedModel) {
     if (models.some((m) => m.value === askedModel)) {
       model = askedModel;
       from.model = true;
+    } else if (isLocalModelId(askedModel)) {
+      // a local helper that is not there now: the parent does the work or asks again, nobody is asked to approve
+      refused = `The local model "${echo(askedModel)}" is not available: Ollama is not running or the model is not installed. Do the work yourself or ask for another model.`;
     } else {
       notes.model = `Asked for the model "${echo(askedModel)}", which is not offered here. Valid models: ${list(valuesOf(modelOption))}.`;
     }
@@ -172,6 +178,7 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
     parentName: parent.name || "the session",
     from,
     notes,
+    refused,
   };
 }
 

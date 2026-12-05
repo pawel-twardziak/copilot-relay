@@ -176,6 +176,8 @@ contextBridge.exposeInMainWorld("api", {
   onQuota: on("quota:update"),
   quotaGet: (opts) => call("quota:get", opts),
   onNotice: on("session:notice"),
+  // a session's turns wait for its local model, or run again { sessionId, held, modelId, name }
+  onHold: on("session:hold"),
   onRelayMessage: on("relay:message"),
   onRelayStatus: on("relay:status"),
   // a forward waiting for approval { sessionId, id, toName, kind, text, old?, error? }; one sent { sessionId, toName, kind, result }

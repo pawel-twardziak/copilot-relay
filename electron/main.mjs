@@ -42,6 +42,7 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -145,6 +146,10 @@ const viewSet = (sessionId, res) => {
 const prompts = createPromptStore(path.join(app.getPath("userData"), "session-prompts.json"));
 // The session's own Copilot command, kept the same way (see copilot-command.mjs)
 const commands = createPromptStore(path.join(app.getPath("userData"), "session-commands.json"), "session-commands");
+// The local Ollama model a session is pinned to, and the last look for local models (see local-models.mjs; design
+// 2026-12-05-ollama-local-models, 5.1-5.4)
+const pins = createPinStore(path.join(app.getPath("userData"), "local-pins.json"));
+const discovery = createDiscoveryState(path.join(app.getPath("userData"), "local-discovery.json"));
 // Sessions whose prompt cache the keeper leaves alone (see cache-keeper-runner.mjs)
 const keeperOptOut = createKeeperOptOut(path.join(app.getPath("userData"), "cache-keeper.json"));
 /** The command a start of this session's Copilot uses: its own, else Settings (then $COPILOT_PATH, then `copilot`). */
@@ -370,7 +375,8 @@ const defaultPartOf = (s) => effectiveDefaultPart(s.promptDefault, { relay: rela
 /** The prompt the session is opened with: own defaults to the stored part, isChild to its link. */
 function promptFor(sessionId, { own = prompts.get(sessionId), isChild = childLinkOf(sessionId) !== null } = {}) {
   const s = loadSettings();
-  return composePrompt({ defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), own, isChild });
+  // the helper line follows Settings alone, also when the last look for local models did not find the helper
+  return composePrompt({ defaultPart: defaultPartOf(s), childPart: effectiveChildPart(s.promptChild), helperPart: helperPart(normalizeLocalModels(s.localModels)), own, isChild });
 }
 
 // the cached snapshot at once; the fresh one follows as links:update
@@ -402,7 +408,16 @@ const runtime = createCopilotRuntime(testSdk ? { loadSdk: () => loadCopilotSdk()
 
 // Copilot itself: its sessions and its session list (see backend/). Main reaches Copilot only through this object and
 // the session handles it gives out.
-const backend = createBackend({ runtime, settingsCommand, promptRoot, startTimeoutMs: START_TIMEOUT_MS, setupTimeoutText: SETUP_TIMEOUT_TEXT });
+// localModels: whether a session looks for local Ollama models; onLocalDiscovery: the latest result, for Settings
+const backend = createBackend({
+  runtime,
+  settingsCommand,
+  promptRoot,
+  startTimeoutMs: START_TIMEOUT_MS,
+  setupTimeoutText: SETUP_TIMEOUT_TEXT,
+  localModels: () => normalizeLocalModels(loadSettings().localModels),
+  onLocalDiscovery: (r) => discovery.set(r),
+});
 
 /** Stop a handle (a failed start, quitting): its close(), not awaited. */
 const stopHandle = (h) => h.close().catch(() => {});
@@ -501,8 +516,9 @@ async function keeperRun(sessionId, text, kind) {
   return { text: said, toolCalled: turn.toolCalled, error };
 }
 
-/** The keeper is on in Settings and this session is not opted out. */
-const keeperOn = (sessionId) => normalizeKeeperSettings(loadSettings().cacheKeeper).enabled && !keeperOptOut.get(sessionId);
+/** The keeper is on in Settings, this session is not opted out and not pinned to a local model (no premium cache to
+ *  keep; a held session's pings would wait in the backend). */
+const keeperOn = (sessionId) => normalizeKeeperSettings(loadSettings().cacheKeeper).enabled && !keeperOptOut.get(sessionId) && !pins.get(sessionId);
 
 const keeper = createKeeperRunner({
   settings: () => normalizeKeeperSettings(loadSettings().cacheKeeper),
@@ -577,6 +593,10 @@ function attach(sessionId, handle, cwd, relay, link) {
   });
   // a line for the session's log from the backend
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
+  // the session moved to a local model ({ modelId }), or the owner chose a Copilot one ({ modelId: null }): its pin
+  handle.on("local", ({ modelId }) => pins.set(sessionId, modelId));
+  // its turns wait for its local model (held) or run again; the backend's notice says it once, the window keeps the state
+  handle.on("hold", (h) => send("session:hold", { sessionId, ...h }));
   handle.on("permission", (card) => {
     const { reqId, toolCall, options } = card;
     // the relay's own tools run without asking, as with the terminal extension (adopt_session and release_session
@@ -699,6 +719,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     promptText: prompt,
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
+    localPin: null, // a new session has no pin yet
   });
   try {
     prompts.set(handle.sessionId, own); // throws when it can't be saved: the next start would lose it
@@ -810,7 +831,7 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
   requireDir(cwd);
   let relay = null; // prepared once the process has started
   const closes = closedWhileOpening.get(sessionId) ?? 0;
-  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), relay: () => (relay = relayPrepare()).server, retry });
+  const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), localPin: pins.get(sessionId), relay: () => (relay = relayPrepare()).server, retry });
   if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
     stopHandle(handle); // not attached: no relay client, no entry; the next open's session stays (see closedWhileOpening)
     throw new Error("The session was closed while it was opening.");
@@ -1204,6 +1225,12 @@ async function sessionRequested(parentSessionId, request) {
     { cwd: parent.cwd, tier: sessionTier(parentSessionId), storedCommand, command: shellLine(commandFor(parentSessionId).command, []), configOptions: parent.configOptions, name: parent.relay?.name },
     { folderState: folder },
   );
+  // a local helper that is not available now: the parent hears why and does the work itself, no card
+  if (start.refused) {
+    pendingRequests.take(req.requestId);
+    tellParent(req, "rejected", start.refused);
+    return console.info(`[delegation] session_request ${id} refused: its local model is not available`);
+  }
   // the card reads only `start` for the child's values: the request's own fields (model-written) are not sent raw
   if (send("delegation:request", { requestId: req.requestId, parentSessionId, name: req.name, task: req.task, start }))
     console.info(`[delegation] session_request ${id}: card sent to the window`);
@@ -1815,6 +1842,7 @@ handle("sessions:delete", async (sessionId) => {
     tiers.delete(sessionId);
     prompts.delete(sessionId);
     commands.delete(sessionId);
+    pins.delete(sessionId);
     records.forget(sessionId);
     return {};
   } finally {
@@ -2060,6 +2088,9 @@ handle("settings:get", async () => ({
   defaultPart: defaultPartOf(loadSettings()), // the one a session starts with now (for the prompt editors)
   childPartDefault: CHILD_PART,
   cacheKeeper: normalizeKeeperSettings(loadSettings().cacheKeeper),
+  // local Ollama models: the setting, and the last look for them (null: none yet)
+  localModels: normalizeLocalModels(loadSettings().localModels),
+  localDiscovery: discovery.get(),
 }));
 handle("settings:set", async (s) => {
   // a refused command keeps the stored one; the rest of the form is still saved
@@ -2069,6 +2100,7 @@ handle("settings:set", async (s) => {
   next.steerMidTurn = s.steerMidTurn === true; // Copilot's own queue (task 4.7): on only when the form says so
   // the keeper's settings only when sent, as the prompt parts
   if (s.cacheKeeper !== undefined) next.cacheKeeper = normalizeKeeperSettings(s.cacheKeeper);
+  if (s.localModels !== undefined) next.localModels = normalizeLocalModels(s.localModels);
   // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text
   saveSettings(applyPromptSettings(next, s));
   keeper.replan();
