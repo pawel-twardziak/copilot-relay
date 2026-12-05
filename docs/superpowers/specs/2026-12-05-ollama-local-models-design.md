@@ -82,7 +82,8 @@ The owner chose 1, and chose to build it without a probe on the corporate PC.
   other settings do).
 - **Helper model** select: the tool-capable models of the last discovery, plus "None". Its hint says it is used for
   small delegated subtasks and that only one local model at a time fits in memory. A stored helper that is no longer
-  installed shows as missing and the helper line is left out.
+  installed shows as missing in the select. The helper line is decided from Settings alone (5.3), so it stays in the
+  prompt; a `create_session` that asks for the unavailable local model is refused (5.3).
 - The dialog lists what discovery found so the owner can see why the select is empty. Discovery runs only inside a
   session (the SDK has no server-level discover), so main keeps the **last result** of any session's discovery, with
   its time, in a small state file next to `settings.json` (designer's call). The dialog shows it ("found at <time>:
@@ -158,7 +159,8 @@ it is available; no turn runs in between.
 - **No silent fallback to a paid model** (designer's call, from the anti-goal): today an asked model that is not
   offered becomes "" and the child inherits the parent's model. For an asked model that is local (a provider-qualified
   id of an Ollama provider, or the helper's id) and not offered, `create_session` is refused with the reason ("the
-  local model … is not available: Ollama is not running or the model is not installed"), so the agent can do the
+  local model … is not available here: Ollama is not running, the model is not installed, or this session was opened
+  before Ollama started (reopen it)"), so the agent can do the
   work itself or ask with another model. Other unknown models keep today's behaviour.
 
 ### 5.4 Other parts of the app
@@ -174,7 +176,7 @@ it is available; no turn runs in between.
 - Unit (pure): the chain's decisions as a pure function from the RPC answers to `{ providers, models, local }`
   (filtering on `toolCalls`, dispositions, error and timeout cases, the feature off); `buildConfigOptions` with local
   models merged; the helper prompt part present/absent; settings normalization.
-- The SDK double (`scripts/sdk-probe/selftest.mjs` and the backend's test double) gets `providers.*` and
+- The SDK double (the scripted runtime, `electron/test/fixtures/sdk/scripted-runtime.mjs`) gets `providers.*` and
   `provider.add` answers shaped as in section 3.
 - UI check (`scripts/ui-check`): a local model in the select, a switch to it, the Settings toggle and helper select.
 - A free live check on the dev machine (Ollama is installed): one session, discovery, a switch and one tool call, as

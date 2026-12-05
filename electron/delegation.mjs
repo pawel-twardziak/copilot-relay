@@ -158,7 +158,7 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
       from.model = true;
     } else if (isLocalModelId(askedModel)) {
       // a local helper that is not there now: the parent does the work or asks again, nobody is asked to approve
-      refused = `The local model "${echo(askedModel)}" is not available: Ollama is not running or the model is not installed. Do the work yourself or ask for another model.`;
+      refused = `The local model "${echo(askedModel)}" is not available here: Ollama is not running, the model is not installed, or this session was opened before Ollama started (reopen it). Do the work yourself or ask for another model.`;
     } else {
       notes.model = `Asked for the model "${echo(askedModel)}", which is not offered here. Valid models: ${list(valuesOf(modelOption))}.`;
     }

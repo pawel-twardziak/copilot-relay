@@ -277,7 +277,7 @@ test("cardStart refuses a local model the parent does not offer; an unknown Copi
   const gone = cardStart(req({ model: local }), parentOf(), missing);
   assert.equal(
     gone.refused,
-    `The local model "${local}" is not available: Ollama is not running or the model is not installed. Do the work yourself or ask for another model.`,
+    `The local model "${local}" is not available here: Ollama is not running, the model is not installed, or this session was opened before Ollama started (reopen it). Do the work yourself or ask for another model.`,
   );
   const ghost = cardStart(req({ model: "ghost" }), parentOf(), missing);
   assert.equal(ghost.refused, null);
