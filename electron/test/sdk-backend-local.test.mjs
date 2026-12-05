@@ -1,0 +1,140 @@
+// Tests for the local Ollama models of backend/sdk-backend.mjs on the double (sdk-backend-helper.mjs; design
+// 2026-12-05-ollama-local-models, 5.2): the discovery chain (sdk-local.mjs) runs with the first read of a session's
+// options, after a create and after a resume, and its models follow the Copilot ones in the Model select. The
+// scripted runtime plays the Ollama adapter (its `ollama` option); where it cannot answer as a test needs, a session
+// RPC is answered in its place (spyRpc's impl, named in the test).
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { created, record, scenarioFile, setup as setupWith, spyRpc } from "./sdk-backend-helper.mjs";
+
+const GEMMA = "ollama-http-127.0.0.1-11434/gemma4:12b";
+const BASAL = "ollama-http-127.0.0.1-11434/basal";
+const select = (id, currentValue, values) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, name: v.toUpperCase() })) });
+
+/** A scenario with two Copilot models (m-a runs) and the runtime's Ollama adapter: gemma4:12b calls tools, basal
+ *  does not. `ollama` is more of that option ("down: true"). */
+function scenario(ollama = "") {
+  return scenarioFile(`{
+    configOptions: ${JSON.stringify([select("mode", "interactive", ["interactive", "plan", "autopilot"]), select("model", "m-a", ["m-a", "m-b"])])},
+    ollama: { models: [{ name: "gemma4:12b", toolCalls: true, contextWindow: 128000 }, { name: "basal", toolCalls: false, contextWindow: 8192 }], ${ollama} },
+    prompts: (text, n) => [{ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: "Answer." } } }, { end: "end_turn" }],
+  }`);
+}
+
+/** A backend with the feature on unless `localModels` says otherwise; its discoveries in `found`, its session RPCs
+ *  in `calls` (spyRpc). */
+async function setup(t, { sc = scenario(), impl = {}, ...deps } = {}) {
+  const calls = [];
+  const found = [];
+  const s = await setupWith(t, {
+    scenario: sc,
+    wrap: { session: { rpc: spyRpc(calls, impl) } },
+    localModels: () => ({ enabled: true }),
+    onLocalDiscovery: (d) => found.push(d),
+    ...deps,
+  });
+  return { ...s, calls, found };
+}
+
+const modelValues = (options) => options.find((o) => o.id === "model").options.map((o) => o.value);
+const providerCalls = (calls) => calls.filter(([p]) => p.startsWith("providers.") || p.startsWith("provider."));
+
+test("a new session lists the tool-capable Ollama models", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  const values = modelValues(handle.configOptions);
+  assert.deepEqual(values, ["m-a", "m-b", GEMMA], "after the Copilot models; basal calls no tools");
+  assert.ok(!values.includes(BASAL));
+  assert.equal(handle.configOptions.find((o) => o.id === "model").options.at(-1).name, "gemma4:12b (local, free)");
+  assert.deepEqual(handle.localModels, [{ id: GEMMA, name: "gemma4:12b", contextWindow: 128000 }]);
+  assert.equal(s.found.length, 1);
+  assert.equal(s.found[0].found, true);
+  assert.equal(typeof s.found[0].at, "number");
+  assert.deepEqual(s.found[0].models, [{ id: GEMMA, name: "gemma4:12b", contextWindow: 128000 }]);
+  await handle.close();
+});
+
+test("feature off makes no providers call", async (t) => {
+  const s = await setup(t, { localModels: () => ({ enabled: false }) });
+  const { handle } = await created(t, s);
+  assert.deepEqual(providerCalls(s.calls), []);
+  assert.deepEqual(modelValues(handle.configOptions), ["m-a", "m-b"]);
+  assert.deepEqual(handle.localModels, []);
+  assert.deepEqual(s.found, [], "no chain ran");
+  await handle.close();
+});
+
+test("the default is off: a backend without the dep makes no providers call", async (t) => {
+  const calls = [];
+  const s = await setupWith(t, { scenario: scenario(), wrap: { session: { rpc: spyRpc(calls) } } });
+  const { handle } = await created(t, s);
+  assert.deepEqual(providerCalls(calls), []);
+  await handle.close();
+});
+
+test("Ollama down: only Copilot models, found false, start() resolves", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const s = await setup(t, { sc: scenario("down: true") });
+  const { handle } = await created(t, s);
+  assert.deepEqual(modelValues(handle.configOptions), ["m-a", "m-b"]);
+  assert.equal(s.found.length, 1);
+  assert.equal(s.found[0].found, false);
+  assert.deepEqual(s.found[0].models, []);
+  assert.equal(warn.mock.calls.filter((c) => String(c.arguments[0]).startsWith("[sdk] local models")).length, 0, "no instance is no error");
+  await handle.close();
+});
+
+test("a resumed session gets the chain again; provider.add is not called again for what the session holds", async (t) => {
+  // the scripted runtime's resume starts without the local models; here it says the session holds both (the real
+  // runtime may keep them across a resume: unmeasured, design 5.2)
+  let resumed = false;
+  const impl = {
+    "providers.models.prepareConfiguration": async (p, call) => {
+      const plan = await call(p);
+      return resumed ? { ...plan, providerDisposition: "alreadyConfigured", modelDisposition: "alreadyConfigured" } : plan;
+    },
+  };
+  const s = await setup(t, { impl });
+  const { handle } = await created(t, s);
+  await handle.prompt([{ type: "text", text: "x" }]); // stored: its next open is a resume
+  await handle.close();
+  resumed = true;
+  const again = await s.backend.openSession(s.params({ cwd: handle.cwd, sessionId: handle.sessionId }));
+  await again.start();
+  assert.ok(modelValues(again.configOptions).includes(GEMMA));
+  assert.deepEqual(again.localModels, [{ id: GEMMA, name: "gemma4:12b", contextWindow: 128000 }]);
+  assert.equal(s.calls.filter(([p]) => p === "provider.add").length, 1, "only the create's");
+  assert.equal(s.calls.filter(([p]) => p === "providers.getCatalog").length, 2, "one chain per open");
+  assert.equal(s.found.length, 2);
+  await again.close();
+});
+
+test("two sessions keep their own lists", async (t) => {
+  // the first chain to ask finds the feature on, the other one off: whichever it is, only that session lists gemma
+  let asked = 0;
+  const s = await setup(t, { localModels: () => ({ enabled: ++asked === 1 }) });
+  const [a, b] = await Promise.all([created(t, s), created(t, s)]);
+  const [on, off] = modelValues(a.handle.configOptions).includes(GEMMA) ? [a, b] : [b, a];
+  assert.ok(!modelValues(off.handle.configOptions).includes(GEMMA));
+  assert.deepEqual(on.handle.localModels.map((m) => m.id), [GEMMA]);
+  assert.deepEqual(off.handle.localModels, []);
+  assert.equal(asked, 2);
+  assert.equal(s.found.length, 1);
+  await Promise.all([a.handle.close(), b.handle.close()]);
+});
+
+test('a switch to the local model emits "local"; back to a Copilot model emits null', async (t) => {
+  const s = await setup(t);
+  const handle = await s.backend.createSession(s.params());
+  const local = [];
+  handle.on("local", (p) => local.push(p));
+  record(handle);
+  await handle.start();
+  assert.deepEqual(local, [], "the session runs on a Copilot model");
+  await handle.setConfigOption("model", GEMMA);
+  assert.equal(handle.configOptions.find((o) => o.id === "model").currentValue, GEMMA);
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(local, [{ modelId: GEMMA }, { modelId: null }]);
+  await handle.close();
+});

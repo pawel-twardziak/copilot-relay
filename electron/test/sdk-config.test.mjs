@@ -136,6 +136,24 @@ describe("the options array", () => {
     assert.equal(byId(buildConfigOptions(base({ current: { modelId: "auto" } })), "reasoning_effort"), undefined);
   });
 
+  test("local models follow the Copilot ones", () => {
+    // the entry provider.add answers (design 2026-12-05-ollama-local-models, 5.2; shape of the scripted runtime's)
+    const gemma = {
+      id: "ollama-http-127.0.0.1-11434/gemma4:12b",
+      name: "gemma4:12b",
+      capabilities: { supports: { toolCalls: true, vision: false }, limits: { max_prompt_tokens: 128000, max_context_window_tokens: 128000 } },
+      policy: { state: "enabled", terms: "" },
+      billing: { multiplier: 0 },
+    };
+    const copilotA = MODELS[1];
+    const options = buildConfigOptions(base({ models: [copilotA], localModels: [gemma], current: { modelId: gemma.id } }));
+    const model = byId(options, "model");
+    assert.deepEqual(values(model), [copilotA.id, gemma.id]);
+    assert.equal(model.currentValue, gemma.id);
+    assert.deepEqual(model.options[1], { value: gemma.id, name: "gemma4:12b (local, free)", _meta: { copilotUsage: "0x" } });
+    assert.equal(byId(options, "reasoning_effort"), undefined);
+  });
+
   test("agent: Copilot first, then the custom agents; left out without any", () => {
     const agent = byId(buildConfigOptions(base()), "agent");
     assert.deepEqual(agent.options, [

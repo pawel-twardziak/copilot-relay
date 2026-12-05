@@ -49,6 +49,7 @@ import {
 } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome, isBuiltin, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
+import { discoverLocalModels, isLocalModelId } from "./sdk-local.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, RELAY_SERVER, resultFor } from "./sdk-permissions.mjs";
@@ -168,8 +169,9 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * summary, planContent, actions, recommendedAction, toolCall }: a plan-mode exit request, design 5.2), `planExitDone`
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
- * the app did not start began or ended, design 3.5) and `exit` ({ code, signal, stderr }: only for an end the app
- * did not ask for), nothing before start().
+ * the app did not start began or ended, design 3.5), `local` ({ modelId }: the session's model became a local
+ * Ollama one, or null when it left one for a Copilot model; design 2026-12-05-ollama-local-models) and `exit`
+ * ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
  * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
@@ -226,7 +228,10 @@ class SdkSession extends EventEmitter {
     permissionMode: null,
     permissionCapabilities: null,
     pending: null,
+    localModels: [], // the entries provider.add answered for the session's local models (#discoverLocal)
   };
+  #localAsked = false; // the discovery chain of local models went out: once per handle, a create or a resume
+  #localModel = null; // the local model id the last "local" event named (#trackLocal)
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
   #selected = null; // the AgentInfo of the last agent.select's answer (currentAgent); null after a deselect
   #shown = null; // the options and the live tier the window was last given, as JSON
@@ -330,6 +335,7 @@ class SdkSession extends EventEmitter {
     this.cwd = cwd;
     this.sessionId = null;
     this.configOptions = []; // Copilot's own options, as the window reads them (sdk-config.mjs); main adds the Context select
+    this.localModels = []; // { id, name, contextWindow } of the session's local models, once the chain ended (#discoverLocal)
     this.#turns = createTurns({
       onNotice: (text) => this.#emit("notice", { text }),
       onBusy: (busy) => {
@@ -607,6 +613,7 @@ class SdkSession extends EventEmitter {
   #track(event) {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
+    this.#trackLocal();
     c.pending = pendingSeen(c.pending, event);
     const root = !event?.agentId && event?.checkpoint !== true;
     // a root change wins over the last getCurrent()/mode.get() answer until the next read succeeds: a read that fails
@@ -1074,6 +1081,7 @@ class SdkSession extends EventEmitter {
       read("model.getCurrent", () => session.rpc.model.getCurrent(), (v) => {
         c.current = v && typeof v === "object" ? v : null;
         c.tracked = observeCurrent(c.tracked, v);
+        this.#trackLocal();
       }),
       // mode.get answers the mode itself (SessionMode); an object with `mode` is read too
       read("mode.get", () => session.rpc.mode.get(), (v) => {
@@ -1091,8 +1099,46 @@ class SdkSession extends EventEmitter {
       ),
       read("permissions.getMode", () => session.rpc.permissions.getMode(), (v) => typeof v?.mode === "string" && (c.permissionMode = v.mode)),
       read("permissions.getCapabilities", () => session.rpc.permissions.getCapabilities(), (v) => (c.permissionCapabilities = v && typeof v === "object" ? v : null)),
+      this.#discoverLocal(session),
     ]);
     await atMost(reads, this.#shared.configReadMs);
+  }
+
+  /** The session's local models (sdk-local.mjs; design 2026-12-05-ollama-local-models, 5.2): the chain runs with the
+   *  first read of the options, once per handle (provider.add holds them for this session object only, so a resume
+   *  is a new handle and runs it again). It never throws and has its own deadline; one that ends after the read let
+   *  go still builds, and #build tells the window. */
+  async #discoverLocal(session) {
+    if (this.#localAsked) return;
+    this.#localAsked = true;
+    let enabled = false;
+    try {
+      enabled = this.#shared.localModels()?.enabled === true;
+    } catch (e) {
+      console.warn(`[sdk] local models: the setting: ${e?.message ?? e}`);
+    }
+    if (!enabled) return;
+    const { found, models } = await discoverLocalModels(session.rpc);
+    if (this.#gone) return;
+    this.#cfg.localModels = models.map((m) => m.entry);
+    this.localModels = models.map(({ id, name, contextWindow }) => ({ id, name, contextWindow }));
+    try {
+      this.#shared.onLocalDiscovery({ at: Date.now(), found, models: this.localModels.map((m) => ({ ...m })) });
+    } catch (e) {
+      console.warn(`[sdk] local models: the discovery's listener threw: ${e?.message ?? e}`);
+    }
+    this.#build();
+  }
+
+  /** "local" when the session's model becomes a local one ({ modelId }), and { modelId: null } when it moves from a
+   *  local one to a Copilot one. No model (a deselect) says neither: main keeps the local model it knows. */
+  #trackLocal() {
+    const id = this.#cfg.tracked.modelId;
+    if (typeof id !== "string" || !id) return;
+    const local = isLocalModelId(id) ? id : null;
+    if (local === this.#localModel) return;
+    this.#localModel = local;
+    this.#emit("local", { modelId: local });
   }
 
   /** The options from what is known; the window gets them when they or the live tier changed since it last got
@@ -1102,6 +1148,7 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     this.configOptions = buildConfigOptions({
       models: c.models ?? [],
+      localModels: c.localModels,
       current: c.current,
       tracked: c.tracked,
       mode: c.mode,
@@ -1304,6 +1351,7 @@ class SdkSession extends EventEmitter {
       // a question changes nothing either (task 4.1): what its answer may carry is no snapshot of the switch
       if (result?.status !== "cancelled" && !confirmationOf(result)) {
         c.tracked = observeResult(c.tracked, result);
+        this.#trackLocal();
         // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
         if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
       }
@@ -2099,6 +2147,10 @@ const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput
  * @param {() => string} [deps.newId]     a new clientTurnId
  * @param {number} [deps.cutRetryMs]      how long a cut whose message is not found waits to read the history again
  *                                        (design 7: 500 ms)
+ * @param {() => { enabled: boolean }} [deps.localModels]  whether a session looks for local Ollama models (asked once
+ *                                        per create or resume; default off)
+ * @param {(d: { at: number, found: boolean, models: { id: string, name: string, contextWindow: number | null }[] }) => void} [deps.onLocalDiscovery]
+ *                                        the end of each discovery chain that ran
  */
 export function createSdkBackend({
   runtime,
@@ -2112,6 +2164,8 @@ export function createSdkBackend({
   configReadMs = 10_000,
   newId = randomUUID,
   cutRetryMs = 500,
+  localModels = () => ({ enabled: false }),
+  onLocalDiscovery = () => {},
 }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
   const shared = {
@@ -2121,6 +2175,8 @@ export function createSdkBackend({
     closeWaitMs,
     configReadMs,
     promptRoot,
+    localModels,
+    onLocalDiscovery,
     handles: new Set(),
     removeDir(dir) {
       try {
