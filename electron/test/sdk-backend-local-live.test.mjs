@@ -61,10 +61,11 @@ test("live: a local Ollama model answers a turn with a tool call, no premium req
   });
 
   const used = async () => {
-    const q = await rt.withClient(settings, (client) => client.rpc.account.getQuota({}));
+    const q = await rt.withClient({ command: settings.command, deadlineMs: 15_000 }, (client) => client.rpc.account.getQuota({}));
     return q.quotaSnapshots?.premium_interactions?.usedRequests;
   };
   const usedBefore = await used();
+  assert.ok(Number.isFinite(usedBefore), `the premium counter is readable: ${usedBefore}`);
   t.diagnostic(`premium usedRequests before: ${usedBefore}`);
 
   handle = await backend.createSession({ cwd, command: settings, tier: "default", tierOf: () => "default", promptText: "A live test of local models.", relay: null });
@@ -74,7 +75,10 @@ test("live: a local Ollama model answers a turn with a tool call, no premium req
   handle.on("permission", (card) => {
     answered.push(card.toolCall?.kind);
     t.diagnostic(`permission: ${card.toolCall?.kind} ${card.toolCall?.title}`);
-    handle.answerPermission(card.reqId, "allow_once");
+    const reject = card.options?.find((o) => o.kind === "reject_once")?.optionId ?? "reject_once";
+    // only reads are approved; a shell command is refused with a hint, so the model tries the read tool
+    if (card.toolCall?.kind === "read") handle.answerPermission(card.reqId, "allow_once");
+    else handle.answerPermission(card.reqId, reject, "Shell commands are not allowed. Use the read tool on secret.txt.");
   });
   await handle.start();
 
@@ -82,6 +86,7 @@ test("live: a local Ollama model answers a turn with a tool call, no premium req
   const local = handle.localModels.find((m) => m.id.endsWith(`/${MODEL}`));
   assert.ok(local, `${MODEL} is among ${handle.localModels.map((m) => m.id)}`);
   const modelOpt = handle.configOptions.find((o) => o.id === "model");
+  assert.ok(modelOpt, "the model option exists");
   assert.ok(modelOpt.options.some((o) => o.value === local.id), "the model option offers the local id");
   t.diagnostic(`local model: ${local.id}`);
 
@@ -101,6 +106,7 @@ test("live: a local Ollama model answers a turn with a tool call, no premium req
   assert.ok(answered.includes("read"), `a read permission was asked: ${answered}`);
 
   const usedAfter = await used();
+  assert.ok(Number.isFinite(usedAfter), `the premium counter is readable after: ${usedAfter}`);
   t.diagnostic(`premium usedRequests after: ${usedAfter}`);
   assert.equal(usedAfter, usedBefore, "no premium request was used");
 });
