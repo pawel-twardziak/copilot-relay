@@ -19,7 +19,7 @@ export function helperPart({ enabled, helperModel } = {}) {
 }
 
 /** The local model a session is pinned to ({ [sessionId]: modelId }); `set` throws when the file can't be written,
- *  `delete` only logs. */
+ *  `copy` (a fork: the source's pin, or none) and `delete` only log. */
 export function createPinStore(file) {
   const map = jsonFileMap(file, "local-pins");
   const put = (id, modelId) => {
@@ -32,6 +32,7 @@ export function createPinStore(file) {
   return {
     get: (id) => (typeof map.read()[id] === "string" ? map.read()[id] : null),
     set: put,
+    copy: (fromId, toId) => map.bestEffort(() => put(toId, map.read()[fromId] ?? null)),
     delete: (id) => map.bestEffort(() => put(id, null)),
   };
 }

@@ -53,6 +53,20 @@ test("pin store round-trips through a file and set(id, null) deletes", () => {
   });
 });
 
+test("pin store copies a session's pin to a fork, and no pin as none", () => {
+  withDir((dir) => {
+    const file = path.join(dir, "pins.json");
+    const s = createPinStore(file);
+    s.set("a", "ollama-local/x");
+    s.copy("a", "f");
+    assert.equal(createPinStore(file).get("f"), "ollama-local/x");
+    s.set("g", "ollama-local/y");
+    s.copy("none", "g");
+    assert.equal(s.get("g"), null);
+    assert.equal(s.get("a"), "ollama-local/x");
+  });
+});
+
 test("discovery state round-trips through a file", () => {
   withDir((dir) => {
     const file = path.join(dir, "d.json");

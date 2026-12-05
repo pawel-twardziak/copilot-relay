@@ -737,14 +737,18 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   assert.match(body("function promptFor("), /helperPart: helperPart\(normalizeLocalModels\(s\.localModels\)\)/);
   // no keeper turns for a pinned session
   assert.match(main, /const keeperOn = \(sessionId\) => [^\n]*&& !pins\.get\(sessionId\);/);
+  // ... nor timers armed before the pin came: the runner counts a pinned session as opted out
+  assert.match(main, /\n  optedOut: \(sessionId\) => keeperOptOut\.get\(sessionId\) \|\| Boolean\(pins\.get\(sessionId\)\),\n/);
   // the handle's events: its pin as it says, its hold to the window
   const wire = body("function attach(");
-  assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => pins\.set\(sessionId, modelId\)\);/);
+  assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => \{\n    pins\.set\(sessionId, modelId\);\n    keeper\.replan\(sessionId\);[^\n]*\n  \}\);/);
   assert.match(wire, /handle\.on\("hold", \(h\) => send\("session:hold", \{ sessionId, \.\.\.h \}\)\);/);
   // a create has no pin; a resume carries the stored one; a delete drops it
   assert.match(body("async function createSession("), /\n    localPin: null,/);
   assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);
   assert.match(body('handle("sessions:delete"'), /\n    pins\.delete\(sessionId\);\n/);
+  // a fork keeps its source's pin, so its first turn does not run on a paid model
+  assert.match(body('handle("sessions:fork"'), /\n  pins\.copy\(sessionId, res\.sessionId\);[^\n]*\n/);
   // Settings: the setting (normalized) and the last discovery; saved only when sent
   const get = main.slice(main.indexOf('handle("settings:get"'), main.indexOf('handle("settings:set"'));
   assert.match(get, /localModels: normalizeLocalModels\(loadSettings\(\)\.localModels\),/);

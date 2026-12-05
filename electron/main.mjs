@@ -522,7 +522,8 @@ const keeperOn = (sessionId) => normalizeKeeperSettings(loadSettings().cacheKeep
 
 const keeper = createKeeperRunner({
   settings: () => normalizeKeeperSettings(loadSettings().cacheKeeper),
-  optedOut: (sessionId) => keeperOptOut.get(sessionId),
+  // a session pinned to a local model counts as opted out: no premium cache to keep (see keeperOn)
+  optedOut: (sessionId) => keeperOptOut.get(sessionId) || Boolean(pins.get(sessionId)),
   facts: keeperFacts,
   readExpiry: (sessionId, modelId) => readCacheExpiry(sessionId, { modelId }),
   run: keeperRun,
@@ -594,7 +595,10 @@ function attach(sessionId, handle, cwd, relay, link) {
   // a line for the session's log from the backend
   handle.on("notice", ({ text }) => send("session:notice", { sessionId, text }));
   // the session moved to a local model ({ modelId }), or the owner chose a Copilot one ({ modelId: null }): its pin
-  handle.on("local", ({ modelId }) => pins.set(sessionId, modelId));
+  handle.on("local", ({ modelId }) => {
+    pins.set(sessionId, modelId);
+    keeper.replan(sessionId); // the pin decides whether the keeper acts: a timer armed before it goes, or one comes
+  });
   // its turns wait for its local model (held) or run again; the backend's notice says it once, the window keeps the state
   handle.on("hold", (h) => send("session:hold", { sessionId, ...h }));
   handle.on("permission", (card) => {
@@ -1728,6 +1732,7 @@ handle("sessions:fork", async (sessionId, target) => {
   tiers.copy(sessionId, res.sessionId); // a long history must not land in a smaller window
   prompts.copy(sessionId, res.sessionId);
   commands.copy(sessionId, res.sessionId);
+  pins.copy(sessionId, res.sessionId); // before the fork opens: a pinned source's fork must not run on a paid model
   return res;
 });
 
