@@ -49,6 +49,7 @@ import {
 } from "./sdk-config.mjs";
 import { compactedText, invokeOutcome, isBuiltin, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
+import { discoverLocalModels, holdText, isLocalModelId, LOCAL_RETRY_MS, localName } from "./sdk-local.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
 import { decide, RELAY_SERVER, resultFor } from "./sdk-permissions.mjs";
@@ -168,8 +169,11 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * summary, planContent, actions, recommendedAction, toolCall }: a plan-mode exit request, design 5.2), `planExitDone`
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
- * the app did not start began or ended, design 3.5) and `exit` ({ code, signal, stderr }: only for an end the app
- * did not ask for), nothing before start().
+ * the app did not start began or ended, design 3.5), `local` ({ modelId }: the session's model became a local
+ * Ollama one; null only for the owner's choice of a non-local model in the Model select, never for a move the
+ * runtime made by itself or a switch of the effort or the tier; design 2026-12-05-ollama-local-models, 5.2), `hold`
+ * ({ held, modelId, name }: the turns wait for the session's local model, or no longer; #holdOn) and `exit`
+ * ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
  * (`#readConfig`), the root session events (`observe`) and the model switches still queued (`pending`). They are read
@@ -226,7 +230,15 @@ class SdkSession extends EventEmitter {
     permissionMode: null,
     permissionCapabilities: null,
     pending: null,
+    localModels: [], // the entries provider.add answered for the session's local models (#discoverLocal)
   };
+  #localAsked = false; // the discovery chain of local models went out: once per handle, a create or a resume
+  #localModel = null; // the local model id the last "local" event named (#trackLocal), else main's pin: the session's pin
+  #pinning = null; // a check of the pin under way (#checkPin): turns wait for it
+  #holdChanged = null; // { promise, resolve }: what the turns held for the pin wait on (#heldWait); a change wakes them
+  #holdWaiting = 0; // how many turns wait on the hold: the retry runs while any does
+  #retry = null; // the timer of the next look for the pinned model while held (#armRetry)
+  #leaveQueued = false; // the switches queued (`pending`) hold the owner's choice of a non-local model (#switch)
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
   #selected = null; // the AgentInfo of the last agent.select's answer (currentAgent); null after a deselect
   #shown = null; // the options and the live tier the window was last given, as JSON
@@ -313,7 +325,7 @@ class SdkSession extends EventEmitter {
   #carry = { name: null, sets: new Map() };
   #recreated; // created again from a turnless close: start() sets what was carried first
 
-  constructor(shared, lease, { cwd, promptDir, relayOn, replay, stored = false, carry = null, tier = null, tierOf = null }) {
+  constructor(shared, lease, { cwd, promptDir, relayOn, replay, stored = false, carry = null, tier = null, tierOf = null, localPin = null }) {
     super();
     this.#knownTier = normalizeTier(tier);
     this.#tierOf = typeof tierOf === "function" ? tierOf : null;
@@ -330,6 +342,9 @@ class SdkSession extends EventEmitter {
     this.cwd = cwd;
     this.sessionId = null;
     this.configOptions = []; // Copilot's own options, as the window reads them (sdk-config.mjs); main adds the Context select
+    this.localModels = []; // { id, name, contextWindow } of the session's local models, once the chain ended (#discoverLocal)
+    this.localHold = null; // { modelId, name }: no turn goes until the pinned local model is back or the owner picks another (#holdOn)
+    if (isLocalModelId(localPin)) this.#localModel = localPin;
     this.#turns = createTurns({
       onNotice: (text) => this.#emit("notice", { text }),
       onBusy: (busy) => {
@@ -607,7 +622,11 @@ class SdkSession extends EventEmitter {
   #track(event) {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
+    const queued = c.pending;
     c.pending = pendingSeen(c.pending, event);
+    // the drain of the owner's deferred choice of a non-local model (pendingSeen counted it) leaves a local model;
+    // any other change does not
+    this.#trackLocal({ asked: queued != null && c.pending !== queued && this.#leaveQueued });
     const root = !event?.agentId && event?.checkpoint !== true;
     // a root change wins over the last getCurrent()/mode.get() answer until the next read succeeds: a read that fails
     // or times out after it must not leave the old model there for the next switch to name (it would undo the change)
@@ -674,6 +693,7 @@ class SdkSession extends EventEmitter {
       if (this.#gone) throw new Error(CLOSED_TEXT);
       this.#configStarted();
       this.#showCommands(commands);
+      if (this.#localModel) this.#checkPin();
       return { configOptions: this.configOptions };
     }
     // not bounded: a long history takes its time, and Close ends the wait. The
@@ -710,6 +730,9 @@ class SdkSession extends EventEmitter {
     setImmediate(() => {
       this.#drain(replayed);
       this.#peekMcp(); // after the held events: the answer is newer than they are; starts no server (design 3.7)
+      // a pinned session (main's localPin): back on its local model, or held, before any turn (design 5.2); after the
+      // held events, which say what the resume left the session on (a deselect)
+      if (this.#localModel) this.#checkPin();
     });
     return { configOptions: this.configOptions };
   }
@@ -865,6 +888,7 @@ class SdkSession extends EventEmitter {
       // a steering message the Stop's clear settled while it waited: Copilot may not have read it (unreadText)
       if (steer) this.#emit("notice", { text: unreadText(options.prompt) });
     }, () => {});
+    if (this.localHold) this.#checkPin({ discover: true }); // a new prompt looks for the pinned model again
     this.#chain = this.#chain.then(() => this.#link(token, options, steer)).catch((e) => console.warn(`[sdk] send chain: ${e?.message ?? e}`));
     return token.result;
   }
@@ -874,6 +898,11 @@ class SdkSession extends EventEmitter {
     // a Stop's gate, and a compaction Copilot runs for a model switch (confirmModelSwitch): what it does with a message
     // sent meanwhile was not run, so the message waits for the switch's answer (a Stop meanwhile cancels it)
     while (this.#gate || this.#compacting) await (this.#gate ?? this.#compacting);
+    // a session pinned to a local model sends nothing on another one (design 5.2): back on it first, or held (#pinned)
+    if (this.#localModel) {
+      await this.#pinned(() => token.state === "queued");
+      while (this.#gate || this.#compacting) await (this.#gate ?? this.#compacting);
+    }
     if (this.#gone || !this.#turns.sending(token)) return;
     // a prompt sent while one of the backend's runs (token.midTurn, set by sending()) waits in the runtime's queue
     // behind that turn: "enqueue" (design 4.2); #interrupt below makes it the next turn. A steering one (the owner's
@@ -956,6 +985,7 @@ class SdkSession extends EventEmitter {
     if (!this.#gate) this.#stopping ??= [];
     this.#cancelAsks("cancelled");
     this.#turns.cancelling(); // also for a second Stop while one runs: what was queued since then is cancelled too
+    this.#wakeHeld(); // the turns held for the pin settled "cancelled" above; a held command or compaction ends too
     if (this.#gate) return this.#gate;
     const underWay = this.#underWay;
     const giveUp = this.#giveUp;
@@ -1074,6 +1104,7 @@ class SdkSession extends EventEmitter {
       read("model.getCurrent", () => session.rpc.model.getCurrent(), (v) => {
         c.current = v && typeof v === "object" ? v : null;
         c.tracked = observeCurrent(c.tracked, v);
+        this.#trackLocal();
       }),
       // mode.get answers the mode itself (SessionMode); an object with `mode` is read too
       read("mode.get", () => session.rpc.mode.get(), (v) => {
@@ -1091,8 +1122,197 @@ class SdkSession extends EventEmitter {
       ),
       read("permissions.getMode", () => session.rpc.permissions.getMode(), (v) => typeof v?.mode === "string" && (c.permissionMode = v.mode)),
       read("permissions.getCapabilities", () => session.rpc.permissions.getCapabilities(), (v) => (c.permissionCapabilities = v && typeof v === "object" ? v : null)),
+      this.#discoverLocal(session),
     ]);
     await atMost(reads, this.#shared.configReadMs);
+  }
+
+  /** The session's local models (sdk-local.mjs; design 2026-12-05-ollama-local-models, 5.2): the chain runs with the
+   *  first read of the options, once per handle (provider.add holds them for this session object only, so a resume
+   *  is a new handle and runs it again). It never throws and has its own deadline; one that ends after the read let
+   *  go still builds, and #build tells the window. */
+  async #discoverLocal(session) {
+    if (this.#localAsked) return;
+    this.#localAsked = true;
+    await this.#findLocal(session);
+  }
+
+  /** The discovery chain and what its end changes; also run again, for a session held for its pinned model (#checkPin). */
+  async #findLocal(session) {
+    let enabled = false;
+    try {
+      enabled = this.#shared.localModels()?.enabled === true;
+    } catch (e) {
+      console.warn(`[sdk] local models: the setting: ${e?.message ?? e}`);
+    }
+    if (!enabled) return;
+    const { found, models } = await discoverLocalModels(session.rpc);
+    if (this.#gone) return;
+    this.#cfg.localModels = models.map((m) => m.entry);
+    this.localModels = models.map(({ id, name, contextWindow }) => ({ id, name, contextWindow }));
+    try {
+      this.#shared.onLocalDiscovery({ at: Date.now(), found, models: this.localModels.map((m) => ({ ...m })) });
+    } catch (e) {
+      console.warn(`[sdk] local models: the discovery's listener threw: ${e?.message ?? e}`);
+    }
+    this.#build();
+  }
+
+  /** "local" when the session's model becomes a local one ({ modelId }), from any path. { modelId: null } only when
+   *  the owner's choice of a non-local model in the Model select (`asked`: its answer, or the drain of it queued)
+   *  moved it from a local one: a move the runtime made by itself (a model_change it was not asked for, getCurrent
+   *  after a resume), a switch of the effort or the tier and no model (a deselect) say nothing, so main keeps the
+   *  session on its local model (design 5.2). */
+  #trackLocal({ asked = false } = {}) {
+    const id = this.#cfg.tracked.modelId;
+    if (typeof id !== "string" || !id) return;
+    const local = isLocalModelId(id) ? id : null;
+    if (local === this.#localModel || (!local && !asked)) return;
+    this.#localModel = local;
+    this.#emit("local", { modelId: local });
+    // the owner chose another model (or the session moved to another local one): the hold for the old pin ends
+    if (this.localHold && this.localHold.modelId !== local) this.#endHold();
+  }
+
+  // ---- the pin: a session that ran on a local model stays on it (design 2026-12-05-ollama-local-models, 5.2) ------
+  // The pin is #localModel: main's `localPin` at a resume, then what "local" says. Every turn (the send chain, a
+  // command, the keeper's compaction) passes #pinned first: on the pinned model it goes; on another one (a resume left
+  // the session on none, the runtime moved it) the session is switched back first; when the model is not in the
+  // session's list (Ollama down, model removed, the feature off) the turn waits, held, until the owner picks another
+  // model in the Model select (#trackLocal ends the hold) or a later look finds it (#checkPin with `discover`: on each
+  // new prompt or command while held, and every localRetryMs while a turn waits). A Stop ends the wait: a held prompt
+  // settles "cancelled" without having run. A turn that fails on the local model is a turn error: nothing switches.
+
+  /** Resolves when a turn may go: the session runs on its pin, or has none, or `wanted()` went false (a Stop), or the
+   *  handle ended. Waits while a check runs and while held. */
+  async #pinned(wanted) {
+    for (;;) {
+      if (this.#gone || !wanted()) return;
+      const pin = this.#localModel;
+      if (!pin) return;
+      if (this.#pinning) {
+        await this.#pinning;
+        continue;
+      }
+      if (this.localHold) {
+        await this.#heldWait();
+        continue;
+      }
+      if (this.#onPin(pin)) return;
+      await this.#checkPin();
+      // switched back, or the switch was applied without the session showing it yet (deferred): the turn goes, the
+      // runtime makes the switch before it. Held: the loop waits
+      if (!this.localHold) return;
+    }
+  }
+
+  /** The pinned model is in the session's list and runs. */
+  #onPin(pin) {
+    const c = this.#cfg;
+    return c.localModels.some((m) => m?.id === pin) && c.tracked.modelId === pin && currentModelId(c.current, c.tracked) === pin;
+  }
+
+  /** The check of the pin, one at a time (callers share it): `discover` runs the chain again first. Never rejects. */
+  #checkPin({ discover = false } = {}) {
+    this.#pinning ??= this.#restorePin(discover)
+      .catch((e) => console.warn(`[sdk] local models: the check of the pinned model: ${e?.message ?? e}`))
+      .finally(() => (this.#pinning = null));
+    return this.#pinning;
+  }
+
+  /** The pinned model listed: the session is switched to it (when it runs another one) and the hold ends; not listed,
+   *  or the switch not applied: held. */
+  async #restorePin(discover) {
+    const pin = this.#localModel;
+    if (!pin || this.#gone) return;
+    if (discover) await this.#findLocal(this.#session);
+    if (this.#gone || this.#localModel !== pin) return; // the owner chose another model meanwhile
+    if (!this.#cfg.localModels.some((m) => m?.id === pin)) return this.#holdOn(pin);
+    if (!this.#onPin(pin)) {
+      let applied = false;
+      try {
+        applied = await this.#switchToPin(pin);
+      } catch (e) {
+        if (this.#gone) return;
+        console.warn(`[sdk] local models: the switch back to ${pin}: ${e?.message ?? e}`);
+      }
+      if (this.#gone || this.#localModel !== pin) return;
+      if (!applied) return this.#holdOn(pin);
+    }
+    this.#endHold();
+  }
+
+  /** model.switchTo the pinned model through the handle's switches (#switch: after the catalog, requireAvailable).
+   *  true when applied or deferred; a question (the conversation is larger than its window) is answered "cancel":
+   *  nobody asked for this switch, the session is held. */
+  async #switchToPin(pin) {
+    // built when its turn in the switches comes: a choice of the owner's applied before it ended the pin, and nothing
+    // goes out (#switch answers no call)
+    const { call, result } = await this.#switch(() => (this.#localModel === pin ? setCall("model", pin, this.#switchState(pin)) : null));
+    if (call?.method !== "model.switchTo") return Boolean(call?.unchanged);
+    if (confirmationOf(result)) {
+      await this.#switch(() => decisionCall("cancel", pin)).catch((e) => console.warn(`[sdk] the cancel of a switch back to ${pin}: ${e?.message ?? e}`));
+      return false;
+    }
+    return outcomeOf("model", result, call.params).status !== "not_applied";
+  }
+
+  /** The turns wait for `pin`: "hold" and the notice, once per hold. */
+  #holdOn(pin) {
+    if (this.#gone || this.localHold?.modelId === pin) return;
+    const name = this.localModels.find((m) => m.id === pin)?.name ?? localName(pin);
+    this.localHold = { modelId: pin, name };
+    this.#build(); // the Model select shows the pin, not available (buildConfigOptions `held`)
+    this.#emit("hold", { held: true, modelId: pin, name });
+    this.#emit("notice", { text: holdText(name) });
+  }
+
+  /** The hold ends (the pin is back, or the owner chose another model): the held turns go. */
+  #endHold() {
+    const hold = this.localHold;
+    if (!hold) return;
+    this.localHold = null;
+    this.#stopRetry();
+    this.#build();
+    this.#emit("hold", { held: false, modelId: hold.modelId, name: hold.name });
+    this.#wakeHeld();
+  }
+
+  /** What a held turn awaits: the next change (#wakeHeld). While any turn waits, the pin is looked for again every
+   *  localRetryMs (#armRetry). */
+  #heldWait() {
+    if (!this.#holdChanged) {
+      let resolve;
+      const promise = new Promise((r) => (resolve = r));
+      this.#holdChanged = { promise, resolve };
+    }
+    this.#holdWaiting++;
+    this.#armRetry();
+    return this.#holdChanged.promise.finally(() => {
+      if (--this.#holdWaiting === 0) this.#stopRetry();
+    });
+  }
+
+  /** The held turns ask again: the hold ended, a Stop, the end of the handle. */
+  #wakeHeld() {
+    const changed = this.#holdChanged;
+    this.#holdChanged = null;
+    changed?.resolve();
+  }
+
+  #armRetry() {
+    if (this.#retry || !this.localHold || this.#gone) return;
+    this.#retry = setTimeout(() => {
+      this.#retry = null;
+      this.#checkPin({ discover: true }).then(() => {
+        if (this.localHold && this.#holdWaiting) this.#armRetry();
+      });
+    }, this.#shared.localRetryMs);
+  }
+
+  #stopRetry() {
+    clearTimeout(this.#retry);
+    this.#retry = null;
   }
 
   /** The options from what is known; the window gets them when they or the live tier changed since it last got
@@ -1102,6 +1322,7 @@ class SdkSession extends EventEmitter {
     const c = this.#cfg;
     this.configOptions = buildConfigOptions({
       models: c.models ?? [],
+      localModels: c.localModels,
       current: c.current,
       tracked: c.tracked,
       mode: c.mode,
@@ -1110,6 +1331,7 @@ class SdkSession extends EventEmitter {
       permissionMode: c.permissionMode,
       permissionCapabilities: c.permissionCapabilities,
       pending: c.pending,
+      held: this.localHold,
     });
     const shown = JSON.stringify([this.configOptions, this.liveTier]);
     if (shown === this.#shown) return;
@@ -1126,10 +1348,13 @@ class SdkSession extends EventEmitter {
   /** The model the next turn runs on (a switch still queued, else the live one) declares no vision: the only case in
    *  which images are refused (design 4.2). */
   #vision() {
+    return this.#listed(this.#baseModel())?.capabilities?.supports?.vision !== false;
+  }
+
+  /** A model of the Model select's lists: client.listModels(), else the session's local models (#discoverLocal). */
+  #listed(id) {
     const c = this.#cfg;
-    const id = this.#baseModel();
-    const model = (c.models ?? []).find((m) => m?.id === id);
-    return model?.capabilities?.supports?.vision !== false;
+    return (c.models ?? []).find((m) => m?.id === id) ?? c.localModels.find((m) => m?.id === id);
   }
 
   /** The `state` of setCall / tierCall (sdk-config.mjs): the live model and effort, the session's tier, what is
@@ -1138,7 +1363,7 @@ class SdkSession extends EventEmitter {
   #switchState(targetModel = null) {
     const c = this.#cfg;
     const effortsOf = (id) => {
-      const model = (c.models ?? []).find((m) => m?.id === id);
+      const model = this.#listed(id);
       if (!model) return undefined;
       return Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
     };
@@ -1267,7 +1492,7 @@ class SdkSession extends EventEmitter {
    * queued switch sent again at the idle (#resendPending), whose answer alone says what stays queued. Every call
    * waits through #untilEnd: one never answered rejects at the end with the end's words.
    */
-  #switch(build, resend = false) {
+  #switch(build, resend = false, { leaves = false } = {}) {
     if (this.#gone) return Promise.reject(new Error(CLOSED_TEXT));
     const before = this.#switches;
     const ready = build()?.method === "model.switchTo" ? this.#catalogReady() : null;
@@ -1300,10 +1525,14 @@ class SdkSession extends EventEmitter {
         this.#lostIf(e);
         throw e;
       }
-      c.pending = pendingAfter(resend ? null : c.pending, call, result);
+      const queued = resend ? null : c.pending;
+      c.pending = pendingAfter(queued, call, result);
+      // the queue holds the owner's choice of a non-local model until a queued switch to a local one replaces it
+      if (c.pending) this.#leaveQueued = leaves || (queued != null && !isLocalModelId(call.params?.modelId) && this.#leaveQueued);
       // a question changes nothing either (task 4.1): what its answer may carry is no snapshot of the switch
       if (result?.status !== "cancelled" && !confirmationOf(result)) {
         c.tracked = observeResult(c.tracked, result);
+        this.#trackLocal({ asked: leaves });
         // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
         if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
       }
@@ -1328,6 +1557,8 @@ class SdkSession extends EventEmitter {
    */
   async setConfigOption(id, value, { confirm = false } = {}) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    // the held session's own model picked again: no choice of another model, nothing changes (design 5.2)
+    if (id === "model" && this.localHold && value === this.localHold.modelId) return this.configOptions;
     const build = () => setCall(id, value, this.#switchState(id === "model" ? value : null));
     let call = build();
     if (call.unchanged) return this.configOptions;
@@ -1339,7 +1570,8 @@ class SdkSession extends EventEmitter {
     let result;
     try {
       // a switch is made again in its turn, from the state the switches before it left (#switch)
-      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build));
+      // the owner's choice of a non-local model ends a local one ("local"); no other switch does
+      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build, false, { leaves: id === "model" && !isLocalModelId(value) }));
       else result = await this.#rpcCall(call);
     } catch (e) {
       if (call.method !== "model.switchTo") this.#lostIf(e);
@@ -1479,7 +1711,7 @@ class SdkSession extends EventEmitter {
     try {
       // made in its turn (#switch): a switch asked for before it may have ended the queue, then nothing is sent. Its
       // answer alone says what stays queued: null when it applied or failed, tracked again when a new turn deferred it
-      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true);
+      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true, { leaves: this.#leaveQueued });
       if (result) {
         asked = call.params;
         const outcome = outcomeOf("model", result, call.params);
@@ -1542,7 +1774,7 @@ class SdkSession extends EventEmitter {
   /** "compact" (confirmModelSwitch): the switch with the decision, and the wait for it that a Stop ends. */
   #compactSwitch(open) {
     this.#switchCompacted = null; // the figures of this compaction, when its event comes (#track)
-    const run = this.#switch(() => decisionCall("compact", open.modelId, this.#switchState(open.modelId)));
+    const run = this.#switch(() => decisionCall("compact", open.modelId, this.#switchState(open.modelId)), false, { leaves: !isLocalModelId(open.modelId) });
     const compacting = run.then(
       () => {},
       () => {},
@@ -1587,7 +1819,7 @@ class SdkSession extends EventEmitter {
       this.#switch(() => decisionCall("cancel", open.modelId)).catch((e) => {
         if (!this.#gone) console.warn(`[sdk] the cancel before the long context window: ${e?.message ?? e}`);
       });
-      return await this.#decided(open, "long_context", this.#switch(() => decisionCall("long_context", open.modelId, this.#switchState(open.modelId))));
+      return await this.#decided(open, "long_context", this.#switch(() => decisionCall("long_context", open.modelId, this.#switchState(open.modelId)), false, { leaves: !isLocalModelId(open.modelId) }));
     } finally {
       setImmediate(() => {
         if (this.#tierAsked === asked) this.#tierAsked = null;
@@ -1678,9 +1910,9 @@ class SdkSession extends EventEmitter {
     });
   }
 
-  /** A model's name in the list (client.listModels), else its id. */
+  /** A model's name in the lists (#listed), else its id. */
   #modelName(modelId) {
-    const name = (this.#cfg.models ?? []).find((m) => m?.id === modelId)?.name;
+    const name = this.#listed(modelId)?.name;
     return typeof name === "string" && name ? name : modelId;
   }
 
@@ -1748,6 +1980,14 @@ class SdkSession extends EventEmitter {
     if (this.#compacting) throw new Error(COMPACTING_TEXT);
     const typed = typeof input === "string" ? input : "";
     const stops = this.#stops;
+    if (this.#localModel) {
+      // a built-in may run a model call (/compact): the pin first, as for a prompt (#pinned)
+      if (this.localHold) this.#checkPin({ discover: true });
+      await this.#pinned(() => this.#stops === stops);
+      if (this.#gone) throw this.#endError();
+      if (this.#stops !== stops) return "cancelled";
+      if (this.#compacting) throw new Error(COMPACTING_TEXT); // a compaction for a model switch began meanwhile
+    }
     let result;
     try {
       result = await this.#untilEnd(() => this.#session.rpc.commands.invoke({ name, ...(typed ? { input: typed } : {}) }));
@@ -1809,6 +2049,13 @@ class SdkSession extends EventEmitter {
   async compact(instructions) {
     if (this.#gone) throw new Error(CLOSED_TEXT);
     const params = typeof instructions === "string" && instructions.trim() ? { customInstructions: instructions } : {};
+    if (this.#localModel) {
+      // a compaction is a model call: the pin first (#pinned); a Stop while held ends it before it began
+      const stops = this.#stops;
+      await this.#pinned(() => this.#stops === stops);
+      if (this.#gone) throw this.#endError();
+      if (this.#stops !== stops) throw new Error("Stopped before the compaction began.");
+    }
     let result;
     try {
       result = await this.#untilEnd(() => this.#session.rpc.history.compact(params));
@@ -1973,6 +2220,8 @@ class SdkSession extends EventEmitter {
     for (const reject of this.#waits) reject(error); // a command or a compaction still waiting rejects with the end
     this.#waits.clear();
     this.#offExit();
+    this.#stopRetry();
+    this.#wakeHeld(); // the turns held for the pin end: their prompts are settled below
     this.#turns.closed(error);
     this.#perms.clear();
     // a question still asked, a plan exit still requested, is answered as cancelled (design 5.1, 5.2): its handler
@@ -2099,6 +2348,12 @@ const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput
  * @param {() => string} [deps.newId]     a new clientTurnId
  * @param {number} [deps.cutRetryMs]      how long a cut whose message is not found waits to read the history again
  *                                        (design 7: 500 ms)
+ * @param {() => { enabled: boolean }} [deps.localModels]  whether a session looks for local Ollama models (asked once
+ *                                        per create or resume; default off)
+ * @param {(d: { at: number, found: boolean, models: { id: string, name: string, contextWindow: number | null }[] }) => void} [deps.onLocalDiscovery]
+ *                                        the end of each discovery chain that ran
+ * @param {number} [deps.localRetryMs]    how often a session held for its pinned local model looks for it again while a
+ *                                        turn waits (design 2026-12-05-ollama-local-models, 5.2)
  */
 export function createSdkBackend({
   runtime,
@@ -2112,6 +2367,9 @@ export function createSdkBackend({
   configReadMs = 10_000,
   newId = randomUUID,
   cutRetryMs = 500,
+  localModels = () => ({ enabled: false }),
+  onLocalDiscovery = () => {},
+  localRetryMs = LOCAL_RETRY_MS,
 }) {
   const START_TIMEOUT_TEXT = `Copilot did not answer within ${startTimeoutMs / 1000} seconds.`;
   const shared = {
@@ -2121,6 +2379,9 @@ export function createSdkBackend({
     closeWaitMs,
     configReadMs,
     promptRoot,
+    localModels,
+    onLocalDiscovery,
+    localRetryMs,
     handles: new Set(),
     removeDir(dir) {
       try {
@@ -2221,7 +2482,7 @@ export function createSdkBackend({
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
    *  folder and the handle (`stored`, `carry`: see SdkSession). `lease`: one the caller took of the same command
    *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, retry = false }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, localPin = null, retry = false }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
     const held = taken ?? (await bounded(lease(command, { retry }), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
     let promptDir = null;
     try {
@@ -2233,7 +2494,7 @@ export function createSdkBackend({
           throw Object.assign(new Error(`Could not write this session's prompt to ${promptRoot}: ${e.message}`), { startFailure: true });
         }
       }
-      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, stored, carry, tier, tierOf });
+      const handle = new SdkSession(shared, held, { cwd, promptDir, relayOn: Boolean(server), replay, stored, carry, tier, tierOf, localPin });
       handle._command = command; // a history call on this session takes a lease of its runtime (onHistoryLease)
       return { lease: held, handle, server, promptDir };
     } catch (e) {
@@ -2387,7 +2648,9 @@ export function createSdkBackend({
     /** A new session. `params`: { cwd, command ({ command, source }), tier, tierOf?, promptText, name?, relay ({ url,
      *  headers } | null, or a function that gives it once the runtime runs), deadline? }. `tier` is the effective
      *  tier the session starts with; `tierOf(sessionId)` reads the one main stores later (a set, Settings), for the
-     *  switches and the `tier` event (design 4.5). Events that arrive before the create answers are held until
+     *  switches and the `tier` event (design 4.5). `localPin`: the local model main keeps for the session (its
+     *  selection id, or null): no turn runs on another model until the owner picks one (design
+     *  2026-12-05-ollama-local-models, 5.2; #pinned). Events that arrive before the create answers are held until
      *  start(). */
     async createSession(params) {
       const deadline = params.deadline ?? Date.now() + startTimeoutMs;

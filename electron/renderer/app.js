@@ -491,6 +491,7 @@ class SessionView {
     this.sendBtn = h("button", { class: "primary", onclick: () => this.send() }, "Send");
     this.stopBtn = h("button", { onclick: () => this.cancel(), disabled: true }, "Stop");
     this.statusEl = h("div", { class: "status-line" });
+    this.holdLine = h("div", { class: "status-line hold-line", hidden: true }); // setHeld
     this.bgEl = h("button", { type: "button", class: "bg-running", hidden: true, title: "Show the first running subagent" }); // "N subagents running": only the log's groups, never busy
     this.closeChildrenBtn = h(
       "button",
@@ -593,7 +594,7 @@ class SessionView {
       this.fallbackEl,
       this.queueEl,
       h("div", { class: "composer" }, this.cmdPopup, this.input, this.agentPicker, h("div", { class: "btns" }, this.sendBtn, this.stopBtn)),
-      h("div", { class: "status-bar" }, this.statusEl, this.holdBar, this.keeperLabel, this.bgEl), // the running line sits beside the status: no shift
+      h("div", { class: "status-bar" }, this.statusEl, this.holdLine, this.holdBar, this.keeperLabel, this.bgEl), // the running line sits beside the status: no shift
     );
     this.renderHeld(); // replies handed over from the view this one replaces
     this.loadHoldSwitch();
@@ -1464,6 +1465,12 @@ class SessionView {
     if (ViewCut.showPlan(shown, plan)) this.plan(plan);
     if (!this.log.childElementCount) this.system("No messages yet.");
     scheduleRefresh(); // the list's last activity is the cut history's
+  }
+
+  /** session:hold: the persistent line of a session whose turns wait for its local model; gone on held: false. */
+  setHeld({ held, name }) {
+    this.holdLine.hidden = !held;
+    this.holdLine.textContent = held ? `Waiting: the local model ${name ?? ""} is not available. Pick another model to go on.` : "";
   }
 
   system(text) {
@@ -4007,6 +4014,7 @@ class SessionView {
     this.error(text);
     lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
     this.setMcp([]);
+    this.setHeld({ held: false }); // nothing waits for a local model in a dead view
     this.setBusy(false);
   }
 }
@@ -5098,6 +5106,7 @@ async function openSettings() {
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
   $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
   $("#set-keeper-min").value = s.cacheKeeper ? s.cacheKeeper.minContext / 1000 : "";
+  renderLocalSettings(s);
   $("#set-context").value = s.contextTier;
   $("#set-activity").value = s.activityPanel ?? "off";
   $("#set-relay").disabled = !s.relayAvailable;
@@ -5223,6 +5232,23 @@ $("#store-clear").addEventListener("click", async (e) => {
   renderStorage(message);
 });
 
+/** The "Local models (Ollama)" card: the switch, the last discovery (only tool-capable models) and the helper select. */
+function renderLocalSettings(s) {
+  const d = s.localDiscovery;
+  const time = d ? new Date(d.at).toLocaleTimeString() : "";
+  $("#set-local").checked = s.localModels?.enabled === true;
+  $("#set-local-status").textContent = !d
+    ? "Not checked yet: open a session."
+    : d.found === false
+      ? `Ollama was not found at ${time}.`
+      : `Found at ${time}: ${d.models.map((m) => m.name).join(", ")}.`;
+  const helper = s.localModels?.helperModel ?? null;
+  const options = [["", "None"], ...(d?.models ?? []).map((m) => [m.id, m.name])];
+  if (helper && !options.some(([id]) => id === helper)) options.push([helper, `${helper} (not found)`]);
+  $("#set-helper").replaceChildren(...options.map(([value, text]) => h("option", { value }, text)));
+  $("#set-helper").value = helper ?? "";
+}
+
 $("#settings").addEventListener("close", async () => {
   if ($("#settings").returnValue !== "save") return;
   await api.setSettings({
@@ -5233,6 +5259,7 @@ $("#settings").addEventListener("close", async () => {
     steerMidTurn: $("#set-steer").checked, // main saves a missing one as off
     approveFallback: $("#set-fallback").checked, // main saves a missing one as on
     cacheKeeper: CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
+    localModels: { enabled: $("#set-local").checked, helperModel: $("#set-helper").value || null },
     activityPanel: $("#set-activity").value,
     brokerRepo: $("#set-broker-repo").value.trim() === brokerRepoDefault ? "" : $("#set-broker-repo").value,
     promptDefault: defaultDefault ? null : $("#set-prompt-default").value, // null: back to the built-in text
@@ -5268,6 +5295,11 @@ api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 // the cache keeper's state: the chip in the view and the ⏳ mark in the list (a view reads keeperGet when it opens)
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
+// a session whose local model is gone waits (its notice came as session:notice): the held line stays while it waits
+// (main sends held: false for every new handle); one for a view closed in this run is dropped
+api.onHold((e) => {
+  if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setHeld(e));
+});
 // a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
 // one for a view closed in this run is dropped
 api.onNotice((n) => {

@@ -68,6 +68,7 @@
       "copilot-runtime.mjs",
       "child-command.mjs",
       "session-prompts.mjs",
+      "local-models.mjs",
       "session-setup.mjs",
       "jobs.mjs",
       "job-runner.mjs",

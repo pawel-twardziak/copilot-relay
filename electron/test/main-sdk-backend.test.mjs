@@ -500,12 +500,23 @@ test("the MCP servers (design 3.7): main keeps the last list for a window that r
   // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
   const resume = body("async function resumeSession(");
   const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
-  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
+  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n/);
+  // and the hold of a session waiting for its local model (design 2026-12-05-ollama-local-models, 5.2), and the header
+  assert.match(already, /\n\s+if \(handle\.localHold\) send\("session:hold", \{ sessionId, held: true, \.\.\.handle\.localHold \}\);\n/);
+  assert.match(already, /return \{ sessionId, cwd, configOptions: viewConfig\(sessionId, open\.get\(sessionId\)\.configOptions\), $/);
+  // a new handle starts unheld: a view kept across a restart drops the old handle's line
+  assert.match(body("function attach("), /\n\s+send\("session:hold", \{ sessionId, held: false \}\);\n\s+handle\.on\("hold", /);
   const reload = body('handle("sessions:mcpReload"');
   const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
   assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
+});
+
+test("the hold line (design 2026-12-05-ollama-local-models, 5.2): dropped for a closed view, cleared in a dead one", () => {
+  assert.match(appJs, /\napi\.onHold\(\(e\) => \{\n\s+if \(!closedIds\.has\(e\.sessionId\)\) forView\(e\.sessionId, \(v\) => v\.setHeld\(e\)\);\n\}\);/);
+  const dead = appJs.slice(appJs.indexOf("  goDead(text) {"), appJs.indexOf("\n  }\n", appJs.indexOf("  goDead(text) {")));
+  assert.match(dead, /this\.setHeld\(\{ held: false \}\);/);
 });
 
 test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
@@ -723,4 +734,43 @@ test("pinned rules: the window's page is sandboxed and never navigates away", ()
   assert.match(make, /webPreferences: \{\n\s+preload: [^\n]*\n\s+contextIsolation: true,\n\s+sandbox: true,\n\s+nodeIntegration: false,\n/);
   assert.match(make, /win\.webContents\.on\("will-navigate", \(e, url\) => \{\n\s+if \(url !== win\.webContents\.getURL\(\)\) \{\n\s+e\.preventDefault\(\);\n\s+openWeb\(url\);/);
   assert.match(make, /win\.webContents\.setWindowOpenHandler\(\(\{ url \}\) => \{\n\s+openWeb\(url\);\n\s+return \{ action: "deny" \};/);
+});
+
+test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting, the discovery, the pins and the hold reach main's places", () => {
+  // the stores in userData
+  assert.match(main, /const pins = createPinStore\(path\.join\(app\.getPath\("userData"\), "local-pins\.json"\)\);/);
+  assert.match(main, /const discovery = createDiscoveryState\(path\.join\(app\.getPath\("userData"\), "local-discovery\.json"\)\);/);
+  // the backend asks the setting each time, and its latest discovery is stored
+  const made = main.slice(main.indexOf("const backend = createBackend({"), main.indexOf("/** Stop a handle"));
+  assert.match(made, /localModels: \(\) => normalizeLocalModels\(loadSettings\(\)\.localModels\),/);
+  assert.match(made, /onLocalDiscovery: \(r\) => discovery\.set\(r\),/);
+  // the helper line from Settings alone
+  assert.match(body("function promptFor("), /helperPart: helperPart\(normalizeLocalModels\(s\.localModels\)\)/);
+  // no keeper turns for a pinned session
+  assert.match(main, /const keeperOn = \(sessionId\) => [^\n]*&& !pins\.get\(sessionId\);/);
+  // ... nor timers armed before the pin came: the runner counts a pinned session as opted out
+  assert.match(main, /\n  optedOut: \(sessionId\) => keeperOptOut\.get\(sessionId\) \|\| Boolean\(pins\.get\(sessionId\)\),\n/);
+  // the handle's events: its pin as it says, its hold to the window
+  const wire = body("function attach(");
+  assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => \{\n    pins\.set\(sessionId, modelId\);\n    keeper\.replan\(sessionId\);[^\n]*\n  \}\);/);
+  assert.match(wire, /handle\.on\("hold", \(h\) => send\("session:hold", \{ sessionId, \.\.\.h \}\)\);/);
+  // a create has no pin; a resume carries the stored one; a delete drops it
+  assert.match(body("async function createSession("), /\n    localPin: null,/);
+  assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);
+  assert.match(body('handle("sessions:delete"'), /\n    pins\.delete\(sessionId\);\n/);
+  // a fork keeps its source's pin, so its first turn does not run on a paid model
+  assert.match(body('handle("sessions:fork"'), /\n  pins\.copy\(sessionId, res\.sessionId\);[^\n]*\n/);
+  // Settings: the setting (normalized) and the last discovery; saved only when sent
+  const get = main.slice(main.indexOf('handle("settings:get"'), main.indexOf('handle("settings:set"'));
+  assert.match(get, /localModels: normalizeLocalModels\(loadSettings\(\)\.localModels\),/);
+  assert.match(get, /localDiscovery: discovery\.get\(\),/);
+  assert.match(body('handle("settings:set"'), /if \(s\.localModels !== undefined\) next\.localModels = normalizeLocalModels\(s\.localModels\);/);
+});
+
+test("a create_session for a local model that is not available is refused to the parent, with no card", () => {
+  const req = body("async function sessionRequested(");
+  const refusal = req.indexOf("if (start.refused) {");
+  assert.ok(refusal > req.indexOf("const start = cardStart("), "after the start values");
+  assert.ok(refusal < req.indexOf('send("delegation:request"'), "before the card");
+  assert.match(req, /if \(start\.refused\) \{\n    pendingRequests\.take\(req\.requestId\);\n    tellParent\(req, "rejected", start\.refused\);\n    return /);
 });

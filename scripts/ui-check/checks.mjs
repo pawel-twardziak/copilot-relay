@@ -34,6 +34,8 @@ const SETTINGS_NOTE = "Changes here reach a running session the next time its Co
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); // the scripted runtime's scenarios
 const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
+const OLLAMA_SCENARIO = path.join(SCENARIOS, "ollama-scenario.mjs");
+const OLLAMA_DOWN_SCENARIO = path.join(SCENARIOS, "ollama-down-scenario.mjs");
 const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const QUESTION_SCENARIO = path.join(SCENARIOS, "question-scenario.mjs");
@@ -2023,6 +2025,122 @@ export const checks = [
       const after = await app.ev(`(() => { const v = views.get(${id}); return { dead: v.dead, busy: v.busy, errors: v.log.querySelectorAll(".msg.error").length, last: [...v.log.querySelectorAll(":scope > .msg.user")].at(-1)?.textContent.includes("One more.") }; })()`);
       assert.deepStrictEqual(after, { dead: false, busy: false, errors: 0, last: true });
       assert.equal(promptsOf(app, "scripted-work").at(-1), "One more.", "the runtime stored it");
+    },
+  },
+  {
+    // local models (design 2026-12-05-ollama-local-models, 5.1): with the setting on, the session's model select lists
+    // the tool-capable Ollama model ("gemma4:12b (local, free)", not the other one), and choosing it applies
+    name: "local-model-in-select",
+    scenario: OLLAMA_SCENARIO,
+    modes: ["off"],
+    settings: { localModels: { enabled: true } },
+    async run(app) {
+      await app.newSession();
+      const sel = `[...document.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.textContent.startsWith("gemma4:12b (local, free)")))`;
+      await app.check(`!!(${sel})`, "the local model in a model select");
+      assert.equal(await app.ev(`[...document.querySelectorAll("select option")].some((o) => o.textContent.startsWith("tiny:1b"))`), false, "no model without tools");
+      await app.ev(`(() => { const s = ${sel}; const o = [...s.options].find((x) => x.textContent.startsWith("gemma4:12b (local, free)")); s.value = o.value; s.dispatchEvent(new Event("change")); })()`);
+      await app.check(`(${sel}).selectedOptions[0].textContent.startsWith("gemma4:12b (local, free)")`, "the choice to stay");
+      assert.deepEqual(await app.ev(`[...document.querySelectorAll(".msg.error")].map((e) => e.textContent)`), [], "no error line");
+    },
+  },
+  {
+    // local models (5.2): the Settings card shows the last discovery once a session opened, saving it unchecked stores
+    // enabled: false (the helper kept), and the helper select lists the tool-capable model
+    name: "local-settings",
+    scenario: OLLAMA_SCENARIO,
+    modes: ["off"],
+    settings: { localModels: { enabled: true } },
+    async run(app) {
+      await app.ev(`document.querySelector("#btn-settings").click()`);
+      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      assert.equal(await app.ev(`document.querySelector("#set-local").checked`), true);
+      assert.match(await app.ev(`document.querySelector("#set-local-status").textContent`), /^Not checked yet: open a session\.$/);
+      await app.ev(`document.querySelector("#settings").close()`);
+      await app.newSession();
+      await app.ev(`document.querySelector("#btn-settings").click()`);
+      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`/^Found at .+: gemma4:12b\.$/.test(document.querySelector("#set-local-status").textContent)`, "the discovery line");
+      assert.deepEqual(await app.ev(`[...document.querySelector("#set-helper").options].map((o) => o.textContent)`), ["None", "gemma4:12b"]);
+      await app.ev(`(() => { const s = document.querySelector("#set-helper"); s.value = s.options[1].value; })()`);
+      await app.ev(`document.querySelector("#set-local").click()`);
+      await app.ev(`document.querySelector("#set-save").click()`);
+      await app.check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+      await app.check(`api.getSettings().then((s) => s.localModels.enabled === false)`, "the setting saved");
+      const l = await app.ev(`api.getSettings().then((s) => s.localModels)`);
+      assert.equal(l.enabled, false);
+      assert.match(l.helperModel, /\/gemma4:12b$/);
+    },
+  },
+  {
+    // local models (5.2): a session pinned to gemma whose Copilot restarts with Ollama down (a new Setup command whose
+    // runtime plays ollama-down-scenario.mjs) is held: the hold line names the model, the Model select shows it as
+    // "(local, not available)" and every Copilot model is a choice. A restart with Ollama up (the Settings command
+    // again) ends the hold in the kept view; held again, a window reload shows the line again; a prompt does not run;
+    // picking a Copilot model ends the hold and the prompt runs
+    name: "local-hold",
+    scenario: OLLAMA_SCENARIO,
+    modes: ["off"],
+    settings: { localModels: { enabled: true } },
+    sessionId: HISTORY_ID,
+    async run(app) {
+      const id = JSON.stringify(HISTORY_ID);
+      const V = `views.get(${id})`;
+      const D = `document.querySelector("#prompt-dialog")`;
+      const modelSel = `[...(${V}?.selects.querySelectorAll("select") ?? [])].find((x) => [...x.options].some((o) => o.textContent.startsWith("gemma4:12b (local")))`;
+      const shownModel = `(${modelSel})?.selectedOptions[0]?.textContent`;
+      const pinsFile = path.join(app.dir, "config", "copilot-relay-desktop", "local-pins.json");
+      const down = agentLine("--tag down", { SCRIPTED_SCENARIO: OLLAMA_DOWN_SCENARIO });
+      /** Setup with a new command (empty: the Settings command): the session's Copilot restarts, the view stays. */
+      const restartWith = async (command) => {
+        await app.ev(`${V}.el.querySelector(".head .prompt-btn").click()`);
+        await app.check(`${D}.open && !!${D}.querySelector(".pe-command")`, "the Setup dialog");
+        await app.ev(`(() => { const t = ${D}.querySelector(".pe-command"); t.value = ${JSON.stringify(command)}; t.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+        await app.ev(`document.querySelector("#prompt-ok").click()`);
+        await app.check(`!${D}.open`, "the dialog to close");
+      };
+      const held = async () => {
+        await app.check(`!${V}.holdLine.hidden`, "the hold line");
+        assert.match(await app.ev(`${V}.holdLine.textContent`), /gemma4:12b/);
+        await app.check(`${shownModel} === "gemma4:12b (local, not available)"`, "the pin, not available, as the current model");
+      };
+      await app.newSession();
+      await app.check(`!!(${modelSel})`, "the local model in the Model select");
+      await app.ev(`(() => { const s = ${modelSel}; s.value = [...s.options].find((x) => x.textContent.startsWith("gemma4:12b (local, free)")).value; s.dispatchEvent(new Event("change")); })()`);
+      await app.send("First.");
+      await app.idle();
+      await until(async () => existsSync(pinsFile) && /gemma4:12b/.test(readFileSync(pinsFile, "utf8")), "the pin stored");
+      // its Copilot restarts with Ollama down: held
+      await restartWith(down);
+      await held();
+      const copilot = await app.ev(`[...(${modelSel}).options].map((o) => o.value).filter((v) => !v.startsWith("ollama-"))`);
+      assert.deepEqual(copilot, ["claude-sonnet-5.5", "gpt-5.5"], "every Copilot model is a choice");
+      // a restart with Ollama up: the kept view's line goes, the session is back on gemma
+      await restartWith("");
+      await app.check(`${V}.holdLine.hidden`, "the hold line to go after a restart with Ollama up");
+      await app.check(`${shownModel}?.startsWith("gemma4:12b (local, free)")`, "the session back on gemma");
+      // held again; a window reload shows the line again (the session stays open in main)
+      await restartWith(down);
+      await held();
+      const cwd = await app.ev(`${V}.cwd`);
+      await app.ev(`(setTimeout(() => location.reload(), 0), true)`);
+      await app.check(`typeof views !== "undefined" && !views.has(${id}) && document.readyState === "complete"`, "the reloaded window");
+      await app.ev(`(openSession({ sessionId: ${id}, cwd: ${JSON.stringify(cwd)} }), true)`);
+      await app.check(`${V} && !${V}.resuming`, "the reopened view");
+      await app.check(`!${V}.holdLine.hidden`, "the hold line after the reload");
+      assert.match(await app.ev(`${V}.holdLine.textContent`), /gemma4:12b/);
+      // a prompt waits
+      await app.send("Second.");
+      await new Promise((r) => setTimeout(r, 1000));
+      assert.equal(promptsOf(app, HISTORY_ID).includes("Second."), false, "the held prompt did not run");
+      assert.equal(await app.ev(`!${V}.holdLine.hidden`), true, "still held");
+      // a Copilot model: the hold ends and the prompt runs
+      await app.check(`${shownModel} === "gemma4:12b (local, not available)"`, "the Model select after the reload");
+      await app.ev(`(() => { const s = ${modelSel}; s.value = "claude-sonnet-5.5"; s.dispatchEvent(new Event("change")); })()`);
+      await app.check(`${V}.holdLine.hidden`, "the hold line to go");
+      await app.idle();
+      await until(async () => promptsOf(app, HISTORY_ID).includes("Second."), "the prompt to run");
+      assert.deepEqual(await app.ev(`[...${V}.log.querySelectorAll(".msg.error")].map((e) => e.textContent)`), [], "no error line");
     },
   },
   {

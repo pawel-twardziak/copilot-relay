@@ -5,6 +5,7 @@
 // read it as they do today. The other way round it says which SDK call a select change becomes and what its
 // answer means. Nothing here throws on a value, a model or an option it does not know.
 import { normalizeTier } from "../context-tier.mjs";
+import { localLabel, localName, unavailableLabel } from "./sdk-local.mjs";
 
 /** The Model select's value while the session's model is not known yet (a new session before its first turn).
  *  The keeper and usage.mjs are meant to read it like "auto": any model (section 6). */
@@ -91,12 +92,14 @@ export function currentModelId(current, tracked) {
 
 /**
  * The config options in the order and shape the window reads: mode, model, reasoning_effort, agent, allow_all.
- * @param {{ models?: object[], current?: object, tracked?: object, mode?: string | null, agents?: object[],
- *           agent?: object | null, permissionMode?: string | null, permissionCapabilities?: object | null }} s
- *   `models`: client.listModels(); `current`: model.getCurrent(); `tracked`: what `observe` learned; `mode`:
+ * @param {{ models?: object[], localModels?: object[], current?: object, tracked?: object, mode?: string | null, agents?: object[],
+ *           agent?: object | null, permissionMode?: string | null, permissionCapabilities?: object | null,
+ *           held?: { modelId: string, name: string } | null }} s
+ *   `models`: client.listModels(); `localModels`: the entries provider.add answered for the session's local models
+ *   (sdk-local.mjs), listed after the Copilot ones; `current`: model.getCurrent(); `tracked`: what `observe` learned; `mode`:
  *   mode.get() (else the tracked mode); `agents`: agent.list({ includeBuiltInAgents: false }).agents; `agent`:
  *   agent.getCurrent().agent; `permissionMode`: permissions.getMode().mode; `permissionCapabilities`:
- *   permissions.getCapabilities(). An option whose current value was not read (null or undefined) is left out,
+ *   permissions.getCapabilities(); `held`: the handle's localHold. An option whose current value was not read (null or undefined) is left out,
  *   except the model, which shows "Default" until it is known.
  */
 export function buildConfigOptions(s = {}) {
@@ -104,15 +107,25 @@ export function buildConfigOptions(s = {}) {
   const mode = s.mode ?? s.tracked?.mode;
   if (isString(mode)) out.push(select("mode", "Mode", "mode", mode, MODES.map(([value, name]) => ({ value, name }))));
 
-  const all = (Array.isArray(s.models) ? s.models : []).filter((m) => isString(m?.id));
+  const copilot = (Array.isArray(s.models) ? s.models : []).filter((m) => isString(m?.id));
+  // the session's local models (design 2026-12-05-ollama-local-models, 5.2): client.listModels() does not have them
+  const local = (Array.isArray(s.localModels) ? s.localModels : [])
+    .filter((m) => isString(m?.id) && !copilot.some((c) => c.id === m.id))
+    .map((m) => ({ ...m, name: localLabel(isString(m.name) && m.name ? m.name : m.id) }));
+  const all = [...copilot, ...local];
   // a switch still queued is what the header shows (withCurrentValue showed it at the call): a rebuild during the
   // turn (a mode change, custom_agents_updated) must not snap it back, and the efforts are the coming model's
   const queued = pendingParams(s.pending);
-  const modelId = queued ? queued.modelId : currentModelId(s.current, s.tracked);
+  // a session held for a pinned local model its list does not have (`held`: its localHold; design 5.2) shows that
+  // model, not available, as current, whatever the runtime runs: every Copilot model in the select is then a choice
+  // the owner can make (one shown as current could not be picked)
+  const pin = isString(s.held?.modelId) && !all.some((m) => m.id === s.held.modelId) ? s.held.modelId : null;
+  const modelId = pin ?? (queued ? queued.modelId : currentModelId(s.current, s.tracked));
   const model = all.find((m) => m.id === modelId);
   // a model whose policy is not enabled is left out, unless the session runs on it: the select shows the truth
   const modelValues = all.filter((m) => enabled(m) || m === model).map(modelEntry);
   if (modelId === DEFAULT_MODEL) modelValues.unshift({ value: DEFAULT_MODEL, name: "Default" });
+  if (pin) modelValues.push({ value: pin, name: unavailableLabel(isString(s.held.name) && s.held.name ? s.held.name : localName(pin)) });
   out.push(select("model", "Model", "model", modelId, modelValues));
 
   const efforts = (Array.isArray(model?.supportedReasoningEfforts) ? model.supportedReasoningEfforts : []).filter(isString);
