@@ -599,7 +599,9 @@ function attach(sessionId, handle, cwd, relay, link) {
     pins.set(sessionId, modelId);
     keeper.replan(sessionId); // the pin decides whether the keeper acts: a timer armed before it goes, or one comes
   });
-  // its turns wait for its local model (held) or run again; the backend's notice says it once, the window keeps the state
+  // its turns wait for its local model (held) or run again; the backend's notice says it once, the window keeps the state.
+  // A new handle starts unheld: a view the window keeps (a restart in place) drops the line of the handle before it
+  send("session:hold", { sessionId, held: false });
   handle.on("hold", (h) => send("session:hold", { sessionId, ...h }));
   handle.on("permission", (card) => {
     const { reqId, toolCall, options } = card;
@@ -808,7 +810,10 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     // the MCP servers come only when they change: the new view gets the last list (design 3.7)
     const mcp = open.get(sessionId).mcp;
     if (mcp) send("session:update", { sessionId, update: mcp });
-    return { sessionId, cwd, configOptions: null, alreadyOpen: true };
+    // the hold comes only when it changes: the new view gets the line of a session still waiting for its local model
+    if (handle.localHold) send("session:hold", { sessionId, held: true, ...handle.localHold });
+    // and the header as it is (the options come only when they change): a held session's owner can pick another model
+    return { sessionId, cwd, configOptions: viewConfig(sessionId, open.get(sessionId).configOptions), alreadyOpen: true };
   }
   refuseWhileDeleting(sessionId);
   // a truncate closed it and is rewriting events.jsonl: a resume now would load (and write) a half-done history

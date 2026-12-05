@@ -4014,6 +4014,7 @@ class SessionView {
     this.error(text);
     lastMcp.delete(this.sessionId); // the servers were the gone process's: a resume reads its own
     this.setMcp([]);
+    this.setHeld({ held: false }); // nothing waits for a local model in a dead view
     this.setBusy(false);
   }
 }
@@ -5295,7 +5296,10 @@ api.onPlanExitDone((p) => views.get(p.sessionId)?.planExitDone(p));
 api.onKeeperState((st) => views.get(st.sessionId)?.keeperUpdate(st));
 api.onExit((e) => views.get(e.sessionId)?.markDead(e));
 // a session whose local model is gone waits (its notice came as session:notice): the held line stays while it waits
-api.onHold((e) => forView(e.sessionId, (v) => v.setHeld(e)));
+// (main sends held: false for every new handle); one for a view closed in this run is dropped
+api.onHold((e) => {
+  if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setHeld(e));
+});
 // a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
 // one for a view closed in this run is dropped
 api.onNotice((n) => {

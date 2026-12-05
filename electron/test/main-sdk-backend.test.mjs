@@ -500,12 +500,23 @@ test("the MCP servers (design 3.7): main keeps the last list for a window that r
   // the view a reloaded window builds for a session still open gets the list: it is sent only when it changes
   const resume = body("async function resumeSession(");
   const already = resume.slice(0, resume.indexOf("alreadyOpen: true"));
-  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n\s+return \{ sessionId, cwd, configOptions: null, $/);
+  assert.match(already, /const mcp = open\.get\(sessionId\)\.mcp;\n\s+if \(mcp\) send\("session:update", \{ sessionId, update: mcp \}\);\n/);
+  // and the hold of a session waiting for its local model (design 2026-12-05-ollama-local-models, 5.2), and the header
+  assert.match(already, /\n\s+if \(handle\.localHold\) send\("session:hold", \{ sessionId, held: true, \.\.\.handle\.localHold \}\);\n/);
+  assert.match(already, /return \{ sessionId, cwd, configOptions: viewConfig\(sessionId, open\.get\(sessionId\)\.configOptions\), $/);
+  // a new handle starts unheld: a view kept across a restart drops the old handle's line
+  assert.match(body("function attach("), /\n\s+send\("session:hold", \{ sessionId, held: false \}\);\n\s+handle\.on\("hold", /);
   const reload = body('handle("sessions:mcpReload"');
   const order = ["await keeper.whenIdle(sessionId);", "const entry = getOpen(sessionId);", "if (turnRunning(entry)) throw", "await entry.handle.reloadMcp();"].map((s) => reload.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
   assert.match(preload, /mcpReload: \(sessionId\) => call\("sessions:mcpReload", sessionId\),/);
+});
+
+test("the hold line (design 2026-12-05-ollama-local-models, 5.2): dropped for a closed view, cleared in a dead one", () => {
+  assert.match(appJs, /\napi\.onHold\(\(e\) => \{\n\s+if \(!closedIds\.has\(e\.sessionId\)\) forView\(e\.sessionId, \(v\) => v\.setHeld\(e\)\);\n\}\);/);
+  const dead = appJs.slice(appJs.indexOf("  goDead(text) {"), appJs.indexOf("\n  }\n", appJs.indexOf("  goDead(text) {")));
+  assert.match(dead, /this\.setHeld\(\{ held: false \}\);/);
 });
 
 test("the window's MCP chip: shown from mcp_servers_update, kept for a view not built yet, cleared with the view or its death; a notice waits for its view", () => {
