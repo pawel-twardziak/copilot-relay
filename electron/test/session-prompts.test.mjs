@@ -165,3 +165,9 @@ test("a stored value that is not text reads as empty", (t) => {
   fs.writeFileSync(file, JSON.stringify({ s: 7 }));
   assert.equal(createPromptStore(file).get("s"), "");
 });
+
+test("composePrompt puts the helper part between the child part and the own part, and drops an empty one", () => {
+  assert.equal(composePrompt({ defaultPart: "A", childPart: "B", helperPart: "H", own: "C", isChild: true }), "A\n\nB\n\nH\n\nC");
+  assert.equal(composePrompt({ defaultPart: "A", helperPart: "H", own: "C" }), "A\n\nH\n\nC");
+  assert.equal(composePrompt({ defaultPart: "A", helperPart: "", own: "C" }), "A\n\nC");
+});

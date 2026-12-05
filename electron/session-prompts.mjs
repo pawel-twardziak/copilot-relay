@@ -23,9 +23,10 @@ export const DEFAULT_PART = [
 export const CHILD_PART =
   "This session is the child of another session, its parent: it either started you with a task (the `[from …]` line of your first message) or the user linked you to it (`list_sessions` shows your parent). The parent cannot see this chat and waits for your report. When your work is done (the task you were given, or the work you were doing when you were linked), always finish with the `report_result` tool, exactly once: the result, or at least a short summary of what you did, or a note that the work is finished. If you could not finish, report that too, with what is missing. Use `send_message` only if you must ask the parent something before you can finish.";
 
-/** The non-empty (trimmed) parts joined by a blank line; the child part only for a child session. */
-export function composePrompt({ defaultPart, childPart, own, isChild } = {}) {
-  const parts = [defaultPart, isChild ? childPart : "", own];
+/** The non-empty (trimmed) parts joined by a blank line (default, child, helper, own); the child part only for a
+ *  child session. */
+export function composePrompt({ defaultPart, childPart, helperPart = "", own, isChild } = {}) {
+  const parts = [defaultPart, isChild ? childPart : "", helperPart, own];
   return parts
     .map((p) => (typeof p === "string" ? p.trim() : ""))
     .filter(Boolean)
