@@ -12,17 +12,19 @@ const BASAL = "ollama-http-127.0.0.1-11434/basal";
 const select = (id, currentValue, values) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, name: v.toUpperCase() })) });
 
 /** A scenario with two Copilot models (m-a runs) and the runtime's Ollama adapter: gemma4:12b calls tools, basal
- *  does not. Prompts: "auto model" (the runtime moves the session to m-b by itself), "wait" (a chunk, a pause, a
- *  chunk: a switch during it is deferred), anything else one answer. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
+ *  does not; the Copilot models have efforts. Prompts: "auto model" (the runtime moves the session to m-b by
+ *  itself), "wait" (a chunk, a pause, a chunk: a switch during it is deferred), "wait move" ("wait" with a move to m-a
+ *  by the runtime before its second chunk), anything else one answer. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
 function scenario(ollama = "", more = "") {
   return scenarioFile(`{
     ${more}
-    configOptions: ${JSON.stringify([select("mode", "interactive", ["interactive", "plan", "autopilot"]), select("model", "m-a", ["m-a", "m-b"])])},
+    configOptions: ${JSON.stringify([select("mode", "interactive", ["interactive", "plan", "autopilot"]), select("model", "m-a", ["m-a", "m-b"]), select("reasoning_effort", "medium", ["low", "medium", "high"])])},
     ollama: { models: [{ name: "gemma4:12b", toolCalls: true, contextWindow: 128000 }, { name: "basal", toolCalls: false, contextWindow: 8192 }], ${ollama} },
     prompts: (text, n) => {
       const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
       if (text === "auto model") return [{ switch: { modelId: "m-b", source: "automatic" } }, chunk("Done."), { end: "end_turn" }];
       if (text === "wait") return [chunk("Working"), { wait: 600 }, chunk(" done."), { end: "end_turn" }];
+      if (text === "wait move") return [chunk("Working"), { wait: 600 }, { switch: { modelId: "m-a", source: "automatic" } }, chunk(" done."), { end: "end_turn" }];
       return [chunk("Answer."), { end: "end_turn" }];
     },
   }`);
@@ -234,4 +236,63 @@ test('a resume the runtime deselects the local model of emits no "local"', async
   await sleep(200); // the deselect is a live event; give it time to come
   assert.deepEqual(local, []);
   await again.close();
+});
+
+/** `onGemma`, then the runtime moves the session to m-b by itself (no "local"). */
+async function movedOff(s) {
+  const on = await onGemma(s);
+  await on.handle.prompt([{ type: "text", text: "auto model" }]);
+  await until(() => on.handle.configOptions.find((o) => o.id === "model").currentValue === "m-b", 5000, "the runtime's move");
+  return on;
+}
+const turnRuns = (rec) => rec.wait((k, p) => k === "update" && p.sessionUpdate === "agent_message_chunk", 5000, "the turn");
+
+test('after an unasked move off the local model, an effort set emits no "local"', async (t) => {
+  const s = await setup(t);
+  const { handle, local } = await movedOff(s);
+  await handle.setConfigOption("reasoning_effort", "high");
+  assert.ok(s.calls.some(([p, params]) => p === "model.switchTo" && params?.modelId === "m-b" && params?.reasoningEffort === "high"), "the switch named m-b");
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await handle.close();
+});
+
+test('after an unasked move off the local model, a Context change emits no "local"', async (t) => {
+  const s = await setup(t);
+  const { handle, local } = await movedOff(s);
+  await handle.setContextTier("long_context");
+  assert.ok(s.calls.some(([p, params]) => p === "model.switchTo" && params?.modelId === "m-b" && params?.contextTier === "long_context"), "the switch named m-b");
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await handle.close();
+});
+
+test('after an unasked move off the local model, a deferred tier and effort switch drained emits no "local"', async (t) => {
+  const s = await setup(t);
+  const { handle, rec, local } = await movedOff(s);
+  const turn = handle.prompt([{ type: "text", text: "wait" }]);
+  await turnRuns(rec);
+  await handle.setConfigOption("reasoning_effort", "low");
+  await handle.setContextTier("long_context");
+  await turn;
+  // both drained: two root session.model_change of source "sdk" after the runtime's move
+  const drains = () => s.w.raw.filter((e) => e.type === "session.model_change" && !e.agentId && e.data?.source === "sdk").length;
+  await until(() => drains() === 3, 5000, "the drains"); // gemma's switch, then the effort's and the tier's
+  await sleep(100);
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await handle.close();
+});
+
+test("a queued choice of a Copilot model emits null at its drain; an unasked move before it does not", async (t) => {
+  const s = await setup(t);
+  const { handle, rec, local } = await onGemma(s);
+  const said = []; // the last model change the runtime had sent when each "local" came
+  handle.on("local", () => said.push(s.w.raw.filter((e) => e.type === "session.model_change").at(-1)?.data));
+  const turn = handle.prompt([{ type: "text", text: "wait move" }]);
+  await turnRuns(rec);
+  await handle.setConfigOption("model", "m-b"); // deferred
+  await turn;
+  await until(() => local.length === 2, 5000, "the drain");
+  assert.deepEqual(local, [{ modelId: GEMMA }, { modelId: null }]);
+  assert.deepEqual([said[0].newModel, said[0].source], ["m-b", "sdk"], "null came at the drain, not at the runtime's move to m-a");
+  assert.ok(s.w.raw.some((e) => e.type === "session.model_change" && e.data?.newModel === "m-a" && e.data?.source === "automatic"), "the move came");
+  await handle.close();
 });

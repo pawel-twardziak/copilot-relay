@@ -170,8 +170,8 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
  * the app did not start began or ended, design 3.5), `local` ({ modelId }: the session's model became a local
- * Ollama one; null when the app's own switch left it for a Copilot model, never for a move the runtime made by
- * itself; design 2026-12-05-ollama-local-models, 5.2) and `exit`
+ * Ollama one; null only for the owner's choice of a non-local model in the Model select, never for a move the
+ * runtime made by itself or a switch of the effort or the tier; design 2026-12-05-ollama-local-models, 5.2) and `exit`
  * ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
@@ -233,6 +233,7 @@ class SdkSession extends EventEmitter {
   };
   #localAsked = false; // the discovery chain of local models went out: once per handle, a create or a resume
   #localModel = null; // the local model id the last "local" event named (#trackLocal)
+  #leaveQueued = false; // the switches queued (`pending`) hold the owner's choice of a non-local model (#switch)
   #configReady = false; // start() built the first options (its answer carries them): later changes are told
   #selected = null; // the AgentInfo of the last agent.select's answer (currentAgent); null after a deselect
   #shown = null; // the options and the live tier the window was last given, as JSON
@@ -616,8 +617,9 @@ class SdkSession extends EventEmitter {
     c.tracked = observe(c.tracked, event);
     const queued = c.pending;
     c.pending = pendingSeen(c.pending, event);
-    // the drain of the app's own deferred switch (pendingSeen counted it) may leave a local model; any other change may not
-    this.#trackLocal({ asked: queued != null && c.pending !== queued });
+    // the drain of the owner's deferred choice of a non-local model (pendingSeen counted it) leaves a local model;
+    // any other change does not
+    this.#trackLocal({ asked: queued != null && c.pending !== queued && this.#leaveQueued });
     const root = !event?.agentId && event?.checkpoint !== true;
     // a root change wins over the last getCurrent()/mode.get() answer until the next read succeeds: a read that fails
     // or times out after it must not leave the old model there for the next switch to name (it would undo the change)
@@ -1134,9 +1136,10 @@ class SdkSession extends EventEmitter {
   }
 
   /** "local" when the session's model becomes a local one ({ modelId }), from any path. { modelId: null } only when
-   *  the app's own switch (`asked`: its answer, or the drain of its deferred one) moved it from a local one to a
-   *  Copilot one: a move the runtime made by itself (a model_change it was not asked for, getCurrent after a resume)
-   *  and no model (a deselect) say nothing, so main keeps the session on its local model (design 5.2). */
+   *  the owner's choice of a non-local model in the Model select (`asked`: its answer, or the drain of it queued)
+   *  moved it from a local one: a move the runtime made by itself (a model_change it was not asked for, getCurrent
+   *  after a resume), a switch of the effort or the tier and no model (a deselect) say nothing, so main keeps the
+   *  session on its local model (design 5.2). */
   #trackLocal({ asked = false } = {}) {
     const id = this.#cfg.tracked.modelId;
     if (typeof id !== "string" || !id) return;
@@ -1322,7 +1325,7 @@ class SdkSession extends EventEmitter {
    * queued switch sent again at the idle (#resendPending), whose answer alone says what stays queued. Every call
    * waits through #untilEnd: one never answered rejects at the end with the end's words.
    */
-  #switch(build, resend = false) {
+  #switch(build, resend = false, { leaves = false } = {}) {
     if (this.#gone) return Promise.reject(new Error(CLOSED_TEXT));
     const before = this.#switches;
     const ready = build()?.method === "model.switchTo" ? this.#catalogReady() : null;
@@ -1355,11 +1358,14 @@ class SdkSession extends EventEmitter {
         this.#lostIf(e);
         throw e;
       }
-      c.pending = pendingAfter(resend ? null : c.pending, call, result);
+      const queued = resend ? null : c.pending;
+      c.pending = pendingAfter(queued, call, result);
+      // the queue holds the owner's choice of a non-local model until a queued switch to a local one replaces it
+      if (c.pending) this.#leaveQueued = leaves || (queued != null && !isLocalModelId(call.params?.modelId) && this.#leaveQueued);
       // a question changes nothing either (task 4.1): what its answer may carry is no snapshot of the switch
       if (result?.status !== "cancelled" && !confirmationOf(result)) {
         c.tracked = observeResult(c.tracked, result);
-        this.#trackLocal({ asked: true });
+        this.#trackLocal({ asked: leaves });
         // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
         if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
       }
@@ -1395,7 +1401,8 @@ class SdkSession extends EventEmitter {
     let result;
     try {
       // a switch is made again in its turn, from the state the switches before it left (#switch)
-      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build));
+      // the owner's choice of a non-local model ends a local one ("local"); no other switch does
+      if (call.method === "model.switchTo") ({ call, result } = await this.#switch(build, false, { leaves: id === "model" && !isLocalModelId(value) }));
       else result = await this.#rpcCall(call);
     } catch (e) {
       if (call.method !== "model.switchTo") this.#lostIf(e);
@@ -1535,7 +1542,7 @@ class SdkSession extends EventEmitter {
     try {
       // made in its turn (#switch): a switch asked for before it may have ended the queue, then nothing is sent. Its
       // answer alone says what stays queued: null when it applied or failed, tracked again when a new turn deferred it
-      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true);
+      const { call, result } = await this.#switch(() => (c.pending ? { method: "model.switchTo", params: { ...c.pending.params, requireAvailable: true } } : {}), true, { leaves: this.#leaveQueued });
       if (result) {
         asked = call.params;
         const outcome = outcomeOf("model", result, call.params);
@@ -1598,7 +1605,7 @@ class SdkSession extends EventEmitter {
   /** "compact" (confirmModelSwitch): the switch with the decision, and the wait for it that a Stop ends. */
   #compactSwitch(open) {
     this.#switchCompacted = null; // the figures of this compaction, when its event comes (#track)
-    const run = this.#switch(() => decisionCall("compact", open.modelId, this.#switchState(open.modelId)));
+    const run = this.#switch(() => decisionCall("compact", open.modelId, this.#switchState(open.modelId)), false, { leaves: !isLocalModelId(open.modelId) });
     const compacting = run.then(
       () => {},
       () => {},
@@ -1643,7 +1650,7 @@ class SdkSession extends EventEmitter {
       this.#switch(() => decisionCall("cancel", open.modelId)).catch((e) => {
         if (!this.#gone) console.warn(`[sdk] the cancel before the long context window: ${e?.message ?? e}`);
       });
-      return await this.#decided(open, "long_context", this.#switch(() => decisionCall("long_context", open.modelId, this.#switchState(open.modelId))));
+      return await this.#decided(open, "long_context", this.#switch(() => decisionCall("long_context", open.modelId, this.#switchState(open.modelId)), false, { leaves: !isLocalModelId(open.modelId) }));
     } finally {
       setImmediate(() => {
         if (this.#tierAsked === asked) this.#tierAsked = null;
