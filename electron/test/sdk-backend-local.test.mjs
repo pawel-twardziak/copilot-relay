@@ -369,6 +369,13 @@ test("Ollama down at resume holds the turn", async (t) => {
   const { s, handle, holds, rec, from } = await heldSession(t);
   assert.deepEqual(holds, [{ held: true, modelId: GEMMA, name: "gemma4:12b" }]);
   assert.deepEqual(handle.localHold, { modelId: GEMMA, name: "gemma4:12b" });
+  // the Model select shows the pin, not available, as current: every Copilot model is a choice (design 5.2)
+  const select = handle.configOptions.find((o) => o.id === "model");
+  assert.equal(select.currentValue, GEMMA);
+  assert.deepEqual(select.options.at(-1), { value: GEMMA, name: "gemma4:12b (local, not available)" });
+  assert.ok(select.options.some((o) => o.value === "m-a") && select.options.some((o) => o.value === "m-b"));
+  const told = rec.of("update").filter((u) => u.sessionUpdate === "config_option_update").at(-1);
+  assert.equal(told?.configOptions.find((o) => o.id === "model").currentValue, GEMMA, "the window was told");
   const before = userMessages(s);
   const turn = handle.prompt(text("y"));
   const second = handle.prompt(text("z"));
@@ -412,6 +419,9 @@ test("picking another model releases the hold", async (t) => {
     { held: false, modelId: GEMMA, name: "gemma4:12b" },
   ]);
   assert.equal(handle.localHold, null);
+  const select = handle.configOptions.find((o) => o.id === "model");
+  assert.equal(select.currentValue, "m-b");
+  assert.ok(!select.options.some((o) => o.value === GEMMA), "no entry for the pin once the hold ended");
   await handle.close();
 });
 

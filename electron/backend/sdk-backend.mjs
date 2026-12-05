@@ -1262,6 +1262,7 @@ class SdkSession extends EventEmitter {
     if (this.#gone || this.localHold?.modelId === pin) return;
     const name = this.localModels.find((m) => m.id === pin)?.name ?? localName(pin);
     this.localHold = { modelId: pin, name };
+    this.#build(); // the Model select shows the pin, not available (buildConfigOptions `held`)
     this.#emit("hold", { held: true, modelId: pin, name });
     this.#emit("notice", { text: holdText(name) });
   }
@@ -1272,6 +1273,7 @@ class SdkSession extends EventEmitter {
     if (!hold) return;
     this.localHold = null;
     this.#stopRetry();
+    this.#build();
     this.#emit("hold", { held: false, modelId: hold.modelId, name: hold.name });
     this.#wakeHeld();
   }
@@ -1329,6 +1331,7 @@ class SdkSession extends EventEmitter {
       permissionMode: c.permissionMode,
       permissionCapabilities: c.permissionCapabilities,
       pending: c.pending,
+      held: this.localHold,
     });
     const shown = JSON.stringify([this.configOptions, this.liveTier]);
     if (shown === this.#shown) return;

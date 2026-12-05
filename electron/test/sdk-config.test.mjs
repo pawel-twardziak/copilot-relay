@@ -154,6 +154,26 @@ describe("the options array", () => {
     assert.equal(byId(options, "reasoning_effort"), undefined);
   });
 
+  test("a session held for a pin its list does not have shows the pin, not available, as current", () => {
+    // design 2026-12-05-ollama-local-models, 5.2: every Copilot model stays a real choice of the owner's
+    const pin = "ollama-http-127.0.0.1-11434/gemma4:12b";
+    const held = { modelId: pin, name: "gemma4:12b" };
+    for (const current of [{ modelId: pin }, { modelId: MODELS[1].id }, null]) {
+      const model = byId(buildConfigOptions(base({ models: MODELS, localModels: [], current, held })), "model");
+      assert.equal(model.currentValue, pin, `current ${JSON.stringify(current)}`);
+      assert.deepEqual(model.options.at(-1), { value: pin, name: "gemma4:12b (local, not available)" });
+      assert.equal(model.options.filter((o) => o.value === pin).length, 1);
+      assert.equal(byId(buildConfigOptions(base({ models: MODELS, localModels: [], current, held })), "reasoning_effort"), undefined);
+      for (const m of MODELS.filter((m) => m.policy?.state == null || m.policy.state === "enabled")) {
+        assert.ok(values(model).includes(m.id), `${m.id} offered`);
+      }
+    }
+    // the pin listed (the model is back): no synthetic entry
+    const gemma = { id: pin, name: "gemma4:12b", capabilities: {}, policy: { state: "enabled" } };
+    const listed = byId(buildConfigOptions(base({ models: MODELS, localModels: [gemma], current: { modelId: pin }, held })), "model");
+    assert.equal(listed.options.find((o) => o.value === pin).name, "gemma4:12b (local, free)");
+  });
+
   test("agent: Copilot first, then the custom agents; left out without any", () => {
     const agent = byId(buildConfigOptions(base()), "agent");
     assert.deepEqual(agent.options, [

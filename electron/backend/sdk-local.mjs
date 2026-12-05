@@ -21,6 +21,11 @@ export function localLabel(name) {
   return `${name} (local, free)`;
 }
 
+/** The name of a held session's pinned model that its list does not have (Ollama down, model removed; design 5.2). */
+export function unavailableLabel(name) {
+  return `${name} (local, not available)`;
+}
+
 /** How often a session held for its local model looks for it again while a turn waits (design 5.2), in ms. */
 export const LOCAL_RETRY_MS = 30000;
 
