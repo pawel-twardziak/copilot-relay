@@ -98,6 +98,12 @@ A session can also ask to link an existing open session as its child (`adopt_ses
 user must approve; the outcome arrives as a message from relay. A release only ends the link: both sessions stay open
 and keep their history. An adopted child owes its parent a report like a delegated one: it ends its work with `report_result`.
 
+When Ollama runs on the same computer, the app also offers its tool-capable models in each session's model select as
+`<name> (local, free)`: they cost no premium requests but are slower and weaker. One of them can be set as the
+*helper model*, to which sessions hand small, self-contained subtasks. If a session's local model disappears, its turns
+are held instead of going to a paid model. It needs a Copilot CLI with the built-in Ollama adapter. See
+[Local models](electron/README.md#copilot-relay) (**⚙ Settings → Local models (Ollama)**).
+
 ```bash
 npm run app:install   # once
 npm run app
@@ -167,6 +173,8 @@ You can also just use `/relay-name backend` inside the session. Either way the s
 |---|---|---|
 | installed extension | `~/.copilot/extensions/copilot-relay/` | `%USERPROFILE%\.copilot\extensions\copilot-relay\` |
 | session names | `~/Library/Application Support/copilot-relay/names.json` | `%LOCALAPPDATA%\copilot-relay\names.json` |
+| delegated-session links, kept messages | `~/Library/Application Support/copilot-relay/delegations.json` | `%LOCALAPPDATA%\copilot-relay\delegations.json` |
+| communication log (diagnostics) | `~/Library/Application Support/copilot-relay/communications.jsonl` | `%LOCALAPPDATA%\copilot-relay\communications.jsonl` |
 | Copilot logs | `~/.copilot/logs/` | `%USERPROFILE%\.copilot\logs\` |
 | managed policy | `/etc/github-copilot/policy.d/*.json` | `C:\ProgramData\GitHub\Copilot\policy.d\*.json`, registry `HKLM\Software\Policies\GitHub\Copilot` |
 
@@ -249,6 +257,7 @@ broker to this version with **Update and restart broker** in the app. See
 | `GET /api/sessions` | all peers |
 | `POST /api/sessions` `{ name, role?, cwd?, model? }` | start a GUI session (a Copilot session of the broker's own) |
 | `DELETE /api/sessions?name=x` | close a GUI session or forget a peer |
+| `POST /api/rename` `{ name, newName?, role? }` | rename a peer and/or set its role; answers `{ name }` (404 for an unknown name) |
 | `POST /api/send` `{ to: "x" \| "*", text }` | human message to a peer |
 | `POST /api/permission` `{ agent, reqId, optionId }`, `POST /api/cancel` `{ agent }` | a GUI session: the answer to a permission card (404 when the request is not open or the card has no such option) / stop the turn |
 | `GET /events` | GUI SSE stream (with history replay) |
@@ -257,9 +266,12 @@ broker to this version with **Update and restart broker** in the app. See
 | `POST /api/peer/ack` `{ key, id }` | a stored report or notice has been taken: remove it from disk |
 | `POST /api/peer/delegation-outcome` `{ key, requestId, kind, name, text }` | desktop app: what became of a session request |
 | `GET /api/links` | the sub-session tree: `{ links, held, heldByKind }`, every link with name, task, reported/online/busy state; `held`: unacknowledged replies of children per parent key; `heldByKind`: per recipient key, the unacknowledged `{ child, parent, other }` messages |
+| `GET /api/comms?key=` | the communication log of the session's tree: `{ root, keys, events, peers }` (empty when the broker runs without its log) |
+| `GET /api/comms/text?id=` | the full text of one logged message (404 for an unknown id) |
 | `POST /api/links/forget` `{ keys }` | desktop app: drop these `cli:` sessions from the tree and the messages kept for them (deleted in the app) |
 | `POST /api/links/missing` `{ keys }` | desktop app: these `cli:` sessions are gone from disk (logged by the broker) |
 | `POST /api/peer/task` `{ key, task }` | a delegated session's task, set once |
+| `POST /api/peer/fallback` `{ key, to, text }` | desktop app: forward the last reply of a session without relay tools to `to` (a peer key), as its report to the parent or as a message |
 | `POST /api/peer/state` `{ key, busy }` | whether the session is working |
 | `POST /api/peer/died` `{ key }` | the session's process died while open: notifies an unreported child's parent |
 | `POST /api/peer/link-answer` `{ key, requestId, approved }` | desktop app: the user's answer to a link or unlink card (404 when it is not pending) |
@@ -281,7 +293,7 @@ broker to this version with **Update and restart broker** in the app. See
 
 ## Limitations (prototype)
 
-- No persistence, apart from names and delegated-session links and reports. Restarting the broker forgets peers. Extensions reconnect automatically under the same name, but ordinary messages sent while the broker is down are lost.
+- No persistence, apart from names, delegated-session links and reports, and the communication log. Restarting the broker forgets peers. Extensions reconnect automatically under the same name, but ordinary messages sent while the broker is down are lost.
 - A terminal peer that disconnects is kept for 30 s, with messages queued, and then removed.
 - `/clear` in a terminal reloads the extension, which then registers as a new peer.
 - Copilot CLI extensions are a preview feature (tested against CLI 1.0.95-3). The GUI sessions run on
