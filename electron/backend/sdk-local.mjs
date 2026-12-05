@@ -21,6 +21,19 @@ export function localLabel(name) {
   return `${name} (local, free)`;
 }
 
+/** How often a session held for its local model looks for it again while a turn waits (design 5.2), in ms. */
+export const LOCAL_RETRY_MS = 30000;
+
+/** The model's name in a selection id, for a model the session's list does not have (Ollama down, model removed). */
+export function localName(id) {
+  return String(id).slice(String(id).indexOf("/") + 1);
+}
+
+/** The notice of a session held for its local model (design 5.2), once per hold. */
+export function holdText(name) {
+  return `The local model ${name} is not available: start Ollama, or pick another model.`;
+}
+
 class Deadline extends Error {}
 
 /**

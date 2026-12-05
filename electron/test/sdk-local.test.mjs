@@ -3,7 +3,7 @@
 // a completion-only model with toolCalls false.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { discoverLocalModels, isLocalModelId, localLabel, LOCAL_CHAIN_MS } from "../backend/sdk-local.mjs";
+import { discoverLocalModels, holdText, isLocalModelId, localLabel, localName, LOCAL_CHAIN_MS, LOCAL_RETRY_MS } from "../backend/sdk-local.mjs";
 
 const REFERENCE = { id: "ollama:http://127.0.0.1:11434" };
 const INSTANCE = { reference: REFERENCE, displayName: "Ollama", inferenceEndpoint: "http://127.0.0.1:11434/v1", inferenceType: "openai" };
@@ -145,4 +145,11 @@ describe("isLocalModelId", () => {
 
 test("localLabel", () => {
   assert.equal(localLabel("gemma4:12b"), "gemma4:12b (local, free)");
+});
+
+test("the hold of a pinned session: its retry, the name of a model not listed, the notice", () => {
+  assert.equal(LOCAL_RETRY_MS, 30000);
+  assert.equal(localName("ollama-http-127.0.0.1-11434/gemma4:12b"), "gemma4:12b");
+  assert.equal(localName("ollama-http-127.0.0.1-11434/library/qwen3:8b"), "library/qwen3:8b");
+  assert.equal(holdText("gemma4:12b"), "The local model gemma4:12b is not available: start Ollama, or pick another model.");
 });

@@ -5,7 +5,7 @@
 // RPC is answered in its place (spyRpc's impl, named in the test).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { created, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
+import { created, record, scenarioFile, settledState, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
 
 const GEMMA = "ollama-http-127.0.0.1-11434/gemma4:12b";
 const BASAL = "ollama-http-127.0.0.1-11434/basal";
@@ -14,7 +14,7 @@ const select = (id, currentValue, values) => ({ id, name: id, type: "select", cu
 /** A scenario with two Copilot models (m-a runs) and the runtime's Ollama adapter: gemma4:12b calls tools, basal
  *  does not; the Copilot models have efforts. Prompts: "auto model" (the runtime moves the session to m-b by
  *  itself), "wait" (a chunk, a pause, a chunk: a switch during it is deferred), "wait move" ("wait" with a move to m-a
- *  by the runtime before its second chunk), anything else one answer. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
+ *  by the runtime before its second chunk), "move wait" ("wait" after a move to m-b by the runtime), "fail" (a chunk, then the turn fails), anything else one answer. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
 function scenario(ollama = "", more = "") {
   return scenarioFile(`{
     ${more}
@@ -25,6 +25,8 @@ function scenario(ollama = "", more = "") {
       if (text === "auto model") return [{ switch: { modelId: "m-b", source: "automatic" } }, chunk("Done."), { end: "end_turn" }];
       if (text === "wait") return [chunk("Working"), { wait: 600 }, chunk(" done."), { end: "end_turn" }];
       if (text === "wait move") return [chunk("Working"), { wait: 600 }, { switch: { modelId: "m-a", source: "automatic" } }, chunk(" done."), { end: "end_turn" }];
+      if (text === "move wait") return [{ switch: { modelId: "m-b", source: "automatic" } }, chunk("Working"), { wait: 600 }, chunk(" done."), { end: "end_turn" }];
+      if (text === "fail") return [chunk("Trying"), { error: "The model failed." }];
       return [chunk("Answer."), { end: "end_turn" }];
     },
   }`);
@@ -266,10 +268,12 @@ test('after an unasked move off the local model, a Context change emits no "loca
 });
 
 test('after an unasked move off the local model, a deferred tier and effort switch drained emits no "local"', async (t) => {
+  // the move during the turn: a turn after it would go back to gemma first (the pin, task 4)
   const s = await setup(t);
-  const { handle, rec, local } = await movedOff(s);
-  const turn = handle.prompt([{ type: "text", text: "wait" }]);
+  const { handle, rec, local } = await onGemma(s);
+  const turn = handle.prompt([{ type: "text", text: "move wait" }]);
   await turnRuns(rec);
+  await until(() => handle.configOptions.find((o) => o.id === "model").currentValue === "m-b", 5000, "the runtime's move");
   await handle.setConfigOption("reasoning_effort", "low");
   await handle.setContextTier("long_context");
   await turn;
@@ -294,5 +298,198 @@ test("a queued choice of a Copilot model emits null at its drain; an unasked mov
   assert.deepEqual(local, [{ modelId: GEMMA }, { modelId: null }]);
   assert.deepEqual([said[0].newModel, said[0].source], ["m-b", "sdk"], "null came at the drain, not at the runtime's move to m-a");
   assert.ok(s.w.raw.some((e) => e.type === "session.model_change" && e.data?.newModel === "m-a" && e.data?.source === "automatic"), "the move came");
+  await handle.close();
+});
+
+// ---- the hold of a session pinned to a local model (design 5.2: it never runs a turn on another model unless the
+// owner picks one) -------------------------------------------------------------------------------------------------
+
+const HOLD_TEXT = "The local model gemma4:12b is not available: start Ollama, or pick another model.";
+const text = (t) => [{ type: "text", text: t }];
+const current = (handle) => handle.configOptions.find((o) => o.id === "model").currentValue;
+const switchesTo = (calls, id, from = 0) => calls.slice(from).filter(([p, params]) => p === "model.switchTo" && params?.modelId === id);
+const userMessages = (s) => s.w.raw.filter((e) => e.type === "user.message" && !e.agentId).length;
+
+/** Ollama as the session's discover sees it: up until `down` is set (a test cannot change the scenario's own
+ *  option between a create and a resume of one runtime). */
+function ollamaSwitch() {
+  const o = { down: false };
+  o.impl = { "providers.discover": (p, call) => (o.down ? Promise.resolve({ outcome: { code: "unreachable" }, instances: [] }) : call(p)) };
+  return o;
+}
+
+/** A session that ran a turn on gemma, closed: its next open is a resume. */
+async function storedOnGemma(s) {
+  const { handle } = await onGemma(s);
+  await handle.prompt(text("x"));
+  await handle.close();
+  return handle;
+}
+
+/** The resume of `stored` with main's pin, its "hold" and "local" events recorded from before its start(). */
+async function resumePinned(s, stored, localPin = GEMMA) {
+  const handle = await s.backend.openSession(s.params({ cwd: stored.cwd, sessionId: stored.sessionId, localPin }));
+  const holds = [];
+  const local = [];
+  handle.on("hold", (p) => holds.push(p));
+  handle.on("local", (p) => local.push(p));
+  const rec = record(handle);
+  await handle.start();
+  return { handle, rec, holds, local };
+}
+
+/** A pinned session resumed while Ollama is down: held, once the check after its start() ran. The runtime leaves the
+ *  session on no model (resumeDeselects), as the real one does for a model it does not have. */
+async function heldSession(t, deps = {}) {
+  const ollama = ollamaSwitch();
+  const s = await setup(t, { sc: scenario("resumeDeselects: true"), impl: ollama.impl, ...deps });
+  const stored = await storedOnGemma(s);
+  ollama.down = true;
+  const from = s.calls.length;
+  const on = await resumePinned(s, stored);
+  await until(() => on.holds.length === 1, 5000, "the hold");
+  return { s, ollama, from, ...on };
+}
+
+test("a pinned session resumes on its local model", async (t) => {
+  const s = await setup(t, { sc: scenario("resumeDeselects: true") });
+  const stored = await storedOnGemma(s);
+  const from = s.calls.length;
+  const { handle, holds } = await resumePinned(s, stored);
+  await until(() => current(handle) === GEMMA, 5000, "the switch back to gemma");
+  assert.equal(switchesTo(s.calls, GEMMA, from).length, 1, "one model.switchTo");
+  assert.equal(handle.localHold, null);
+  assert.deepEqual(holds, []);
+  assert.equal(await handle.prompt(text("y")), "end_turn");
+  assert.equal(current(handle), GEMMA);
+  await handle.close();
+});
+
+test("Ollama down at resume holds the turn", async (t) => {
+  const { s, handle, holds, rec, from } = await heldSession(t);
+  assert.deepEqual(holds, [{ held: true, modelId: GEMMA, name: "gemma4:12b" }]);
+  assert.deepEqual(handle.localHold, { modelId: GEMMA, name: "gemma4:12b" });
+  const before = userMessages(s);
+  const turn = handle.prompt(text("y"));
+  const second = handle.prompt(text("z"));
+  await sleep(200);
+  assert.equal(await settledState(turn), "pending");
+  assert.equal(await settledState(second), "pending");
+  assert.equal(userMessages(s), before, "nothing was sent");
+  assert.deepEqual(switchesTo(s.calls, "m-a", from), [], "no switch to a Copilot model");
+  assert.equal(rec.of("notice").filter((n) => n.text === HOLD_TEXT).length, 1, "one notice per hold");
+  await handle.close();
+  await assert.rejects(turn, /closed/);
+  await assert.rejects(second, /closed/);
+});
+
+test("a Stop settles a held turn unread", async (t) => {
+  const { s, handle } = await heldSession(t);
+  const before = userMessages(s);
+  let unread = 0;
+  const turn = handle.prompt(text("y"), { onUnread: () => unread++ });
+  await sleep(50);
+  await handle.cancel();
+  assert.equal(await turn, "cancelled");
+  assert.equal(unread, 1);
+  assert.equal(userMessages(s), before);
+  assert.ok(handle.localHold, "a Stop ends no hold");
+  await handle.close();
+});
+
+test("picking another model releases the hold", async (t) => {
+  const { s, handle, holds, local, from } = await heldSession(t);
+  const turn = handle.prompt(text("y"));
+  await sleep(50);
+  await handle.setConfigOption("model", "m-b");
+  assert.equal(await turn, "end_turn");
+  assert.equal(current(handle), "m-b");
+  assert.equal(switchesTo(s.calls, "m-b", from).length, 1);
+  assert.deepEqual(switchesTo(s.calls, GEMMA, from), []);
+  assert.deepEqual(local, [{ modelId: null }]);
+  assert.deepEqual(holds, [
+    { held: true, modelId: GEMMA, name: "gemma4:12b" },
+    { held: false, modelId: GEMMA, name: "gemma4:12b" },
+  ]);
+  assert.equal(handle.localHold, null);
+  await handle.close();
+});
+
+test("picking the pinned model again keeps the hold", async (t) => {
+  const { s, handle, holds, local, from } = await heldSession(t);
+  const turn = handle.prompt(text("y"));
+  await handle.setConfigOption("model", GEMMA);
+  await sleep(100);
+  assert.equal(await settledState(turn), "pending");
+  assert.deepEqual(s.calls.slice(from).filter(([p]) => p === "model.switchTo"), [], "no switch went out");
+  assert.deepEqual(holds, [{ held: true, modelId: GEMMA, name: "gemma4:12b" }]);
+  assert.deepEqual(local, []);
+  await handle.close();
+  await assert.rejects(turn, /closed/);
+});
+
+test("the model coming back releases the hold", async (t) => {
+  const { s, ollama, handle, holds, from } = await heldSession(t);
+  const first = handle.prompt(text("y"));
+  await sleep(50);
+  ollama.down = false;
+  const second = handle.prompt(text("z")); // the chain runs again
+  assert.deepEqual(await Promise.all([first, second]), ["end_turn", "end_turn"]);
+  assert.equal(switchesTo(s.calls, GEMMA, from).length, 1);
+  assert.deepEqual(switchesTo(s.calls, "m-a", from), []);
+  assert.equal(current(handle), GEMMA);
+  assert.deepEqual(holds.map((h) => h.held), [true, false]);
+  await handle.close();
+});
+
+test("a held turn goes once the retry finds the model", async (t) => {
+  const { s, ollama, handle, holds, from } = await heldSession(t, { localRetryMs: 100 });
+  const turn = handle.prompt(text("y"));
+  await sleep(50);
+  ollama.down = false;
+  assert.equal(await turn, "end_turn");
+  assert.equal(switchesTo(s.calls, GEMMA, from).length, 1);
+  assert.deepEqual(holds.map((h) => h.held), [true, false]);
+  await handle.close();
+});
+
+test("feature off at resume holds a pinned session", async (t) => {
+  let enabled = true;
+  const s = await setup(t, { localModels: () => ({ enabled }) });
+  const stored = await storedOnGemma(s);
+  enabled = false;
+  const { handle, holds } = await resumePinned(s, stored);
+  await until(() => holds.length === 1, 5000, "the hold");
+  assert.deepEqual(handle.localHold, { modelId: GEMMA, name: "gemma4:12b" });
+  const turn = handle.prompt(text("y"));
+  await sleep(100);
+  assert.equal(await settledState(turn), "pending");
+  await handle.close();
+  await assert.rejects(turn, /closed/);
+});
+
+test("a turn error on a local model does not switch", async (t) => {
+  const s = await setup(t);
+  const { handle } = await onGemma(s);
+  const from = s.calls.length;
+  await assert.rejects(handle.prompt(text("fail")), /The model failed/);
+  await sleep(100);
+  assert.deepEqual(s.calls.slice(from).filter(([p]) => p === "model.switchTo"), []);
+  assert.equal(current(handle), GEMMA);
+  await handle.close();
+});
+
+test("after the runtime moved a session off its local model, the next turn switches back first", async (t) => {
+  const s = await setup(t);
+  const { handle } = await movedOff(s);
+  const from = s.calls.length;
+  const raw = s.w.raw.length;
+  assert.equal(await handle.prompt(text("y")), "end_turn");
+  assert.equal(switchesTo(s.calls, GEMMA, from).length, 1);
+  const after = s.w.raw.slice(raw);
+  const back = after.findIndex((e) => e.type === "session.model_change" && e.data?.newModel === GEMMA);
+  const sent = after.findIndex((e) => e.type === "user.message" && !e.agentId);
+  assert.ok(back >= 0 && back < sent, "the switch came before the turn's message");
+  assert.equal(current(handle), GEMMA);
   await handle.close();
 });
