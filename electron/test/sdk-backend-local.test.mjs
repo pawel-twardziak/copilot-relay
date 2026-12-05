@@ -12,9 +12,10 @@ const BASAL = "ollama-http-127.0.0.1-11434/basal";
 const select = (id, currentValue, values) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, name: v.toUpperCase() })) });
 
 /** A scenario with two Copilot models (m-a runs) and the runtime's Ollama adapter: gemma4:12b calls tools, basal
- *  does not. `ollama` is more of that option ("down: true"). */
-function scenario(ollama = "") {
+ *  does not. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
+function scenario(ollama = "", more = "") {
   return scenarioFile(`{
+    ${more}
     configOptions: ${JSON.stringify([select("mode", "interactive", ["interactive", "plan", "autopilot"]), select("model", "m-a", ["m-a", "m-b"])])},
     ollama: { models: [{ name: "gemma4:12b", toolCalls: true, contextWindow: 128000 }, { name: "basal", toolCalls: false, contextWindow: 8192 }], ${ollama} },
     prompts: (text, n) => [{ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: "Answer." } } }, { end: "end_turn" }],
@@ -136,5 +137,33 @@ test('a switch to the local model emits "local"; back to a Copilot model emits n
   assert.deepEqual(local, [{ modelId: GEMMA }]);
   await handle.setConfigOption("model", "m-b");
   assert.deepEqual(local, [{ modelId: GEMMA }, { modelId: null }]);
+  await handle.close();
+});
+
+test("a local model is a listed model: its entry says no vision, no efforts", async (t) => {
+  // the entry provider.add answered (vision false, no supportedReasoningEfforts), as a Copilot model's would
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  assert.equal(handle.capabilities.images, true, "m-a lists no vision flag");
+  await handle.setConfigOption("model", GEMMA);
+  assert.equal(handle.capabilities.images, false, "gemma's entry declares no vision");
+  await assert.rejects(handle.setConfigOption("reasoning_effort", "low"), /this model has no reasoning effort levels/);
+  assert.ok(!s.calls.some(([p, params]) => p === "model.switchTo" && params?.reasoningEffort), "no effort went out");
+  await handle.close();
+});
+
+test("a switch to a local model nobody can confirm names the model by its entry's name", async (t) => {
+  // the conversation does not fit gemma's window; the answer here names no display name, so the handle's list does
+  const s = await setup(t, {
+    sc: scenario("", `overflow: { tokens: 150000, limits: { ${JSON.stringify(GEMMA)}: 1000 } },`),
+    impl: {
+      "model.switchTo": async (p, call) => {
+        const r = await call(p);
+        return r?.confirmation ? { ...r, confirmation: { ...r.confirmation, targetModelDisplayName: undefined } } : r;
+      },
+    },
+  });
+  const { handle } = await created(t, s);
+  await assert.rejects(handle.setConfigOption("model", GEMMA), /^Error: Copilot did not switch to gemma4:12b: /);
   await handle.close();
 });

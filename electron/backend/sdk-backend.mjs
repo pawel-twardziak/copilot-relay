@@ -1173,10 +1173,13 @@ class SdkSession extends EventEmitter {
   /** The model the next turn runs on (a switch still queued, else the live one) declares no vision: the only case in
    *  which images are refused (design 4.2). */
   #vision() {
+    return this.#listed(this.#baseModel())?.capabilities?.supports?.vision !== false;
+  }
+
+  /** A model of the Model select's lists: client.listModels(), else the session's local models (#discoverLocal). */
+  #listed(id) {
     const c = this.#cfg;
-    const id = this.#baseModel();
-    const model = (c.models ?? []).find((m) => m?.id === id);
-    return model?.capabilities?.supports?.vision !== false;
+    return (c.models ?? []).find((m) => m?.id === id) ?? c.localModels.find((m) => m?.id === id);
   }
 
   /** The `state` of setCall / tierCall (sdk-config.mjs): the live model and effort, the session's tier, what is
@@ -1185,7 +1188,7 @@ class SdkSession extends EventEmitter {
   #switchState(targetModel = null) {
     const c = this.#cfg;
     const effortsOf = (id) => {
-      const model = (c.models ?? []).find((m) => m?.id === id);
+      const model = this.#listed(id);
       if (!model) return undefined;
       return Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : [];
     };
@@ -1726,9 +1729,9 @@ class SdkSession extends EventEmitter {
     });
   }
 
-  /** A model's name in the list (client.listModels), else its id. */
+  /** A model's name in the lists (#listed), else its id. */
   #modelName(modelId) {
-    const name = (this.#cfg.models ?? []).find((m) => m?.id === modelId)?.name;
+    const name = this.#listed(modelId)?.name;
     return typeof name === "string" && name ? name : modelId;
   }
 
