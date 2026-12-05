@@ -5,20 +5,26 @@
 // RPC is answered in its place (spyRpc's impl, named in the test).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { created, record, scenarioFile, setup as setupWith, spyRpc } from "./sdk-backend-helper.mjs";
+import { created, record, scenarioFile, setup as setupWith, sleep, spyRpc, until } from "./sdk-backend-helper.mjs";
 
 const GEMMA = "ollama-http-127.0.0.1-11434/gemma4:12b";
 const BASAL = "ollama-http-127.0.0.1-11434/basal";
 const select = (id, currentValue, values) => ({ id, name: id, type: "select", currentValue, options: values.map((v) => ({ value: v, name: v.toUpperCase() })) });
 
 /** A scenario with two Copilot models (m-a runs) and the runtime's Ollama adapter: gemma4:12b calls tools, basal
- *  does not. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
+ *  does not. Prompts: "auto model" (the runtime moves the session to m-b by itself), "wait" (a chunk, a pause, a
+ *  chunk: a switch during it is deferred), anything else one answer. `ollama` is more of that option ("down: true"), `more` more scenario source ("overflow: ..."). */
 function scenario(ollama = "", more = "") {
   return scenarioFile(`{
     ${more}
     configOptions: ${JSON.stringify([select("mode", "interactive", ["interactive", "plan", "autopilot"]), select("model", "m-a", ["m-a", "m-b"])])},
     ollama: { models: [{ name: "gemma4:12b", toolCalls: true, contextWindow: 128000 }, { name: "basal", toolCalls: false, contextWindow: 8192 }], ${ollama} },
-    prompts: (text, n) => [{ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: "Answer." } } }, { end: "end_turn" }],
+    prompts: (text, n) => {
+      const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
+      if (text === "auto model") return [{ switch: { modelId: "m-b", source: "automatic" } }, chunk("Done."), { end: "end_turn" }];
+      if (text === "wait") return [chunk("Working"), { wait: 600 }, chunk(" done."), { end: "end_turn" }];
+      return [chunk("Answer."), { end: "end_turn" }];
+    },
   }`);
 }
 
@@ -166,4 +172,66 @@ test("a switch to a local model nobody can confirm names the model by its entry'
   const { handle } = await created(t, s);
   await assert.rejects(handle.setConfigOption("model", GEMMA), /^Error: Copilot did not switch to gemma4:12b: /);
   await handle.close();
+});
+
+/** A new session of `s` switched to gemma, its "local" events in `local` from before its start(). */
+async function onGemma(s) {
+  const handle = await s.backend.createSession(s.params());
+  const local = [];
+  handle.on("local", (p) => local.push(p));
+  const rec = record(handle);
+  await handle.start();
+  await handle.setConfigOption("model", GEMMA);
+  return { handle, rec, local };
+}
+
+test('a model change the runtime makes by itself away from the local model emits no "local"', async (t) => {
+  // design 5.2: the session stays on its local model; main keeps it (task 4 switches back or holds)
+  const s = await setup(t);
+  const { handle, local } = await onGemma(s);
+  await handle.prompt([{ type: "text", text: "auto model" }]);
+  await until(() => handle.configOptions.find((o) => o.id === "model").currentValue === "m-b", 5000, "the runtime's move");
+  await sleep(100); // the refresh after it (getCurrent) has come too
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await handle.close();
+});
+
+test("the drain of the app's own deferred switch away from the local model emits null", async (t) => {
+  const s = await setup(t);
+  const { handle, rec, local } = await onGemma(s);
+  const turn = handle.prompt([{ type: "text", text: "wait" }]);
+  await rec.wait((k, p) => k === "update" && p.sessionUpdate === "agent_message_chunk", 5000, "the turn");
+  await handle.setConfigOption("model", "m-b");
+  assert.deepEqual(local, [{ modelId: GEMMA }], "deferred: nothing changed yet");
+  await turn;
+  await until(() => local.length === 2, 5000, "the drain");
+  assert.deepEqual(local, [{ modelId: GEMMA }, { modelId: null }]);
+  await handle.close();
+});
+
+test('a resume whose model is a local one emits "local" with it during start()', async (t) => {
+  const s = await setup(t);
+  const { handle } = await onGemma(s);
+  await handle.prompt([{ type: "text", text: "x" }]); // stored: its next open is a resume
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd: handle.cwd, sessionId: handle.sessionId }));
+  const local = [];
+  again.on("local", (p) => local.push(p));
+  await again.start();
+  assert.deepEqual(local, [{ modelId: GEMMA }]);
+  await again.close();
+});
+
+test('a resume the runtime deselects the local model of emits no "local"', async (t) => {
+  const s = await setup(t, { sc: scenario("resumeDeselects: true") });
+  const { handle } = await onGemma(s);
+  await handle.prompt([{ type: "text", text: "x" }]);
+  await handle.close();
+  const again = await s.backend.openSession(s.params({ cwd: handle.cwd, sessionId: handle.sessionId }));
+  const local = [];
+  again.on("local", (p) => local.push(p));
+  await again.start();
+  await sleep(200); // the deselect is a live event; give it time to come
+  assert.deepEqual(local, []);
+  await again.close();
 });

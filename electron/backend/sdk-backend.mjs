@@ -170,7 +170,8 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
  * the app did not start began or ended, design 3.5), `local` ({ modelId }: the session's model became a local
- * Ollama one, or null when it left one for a Copilot model; design 2026-12-05-ollama-local-models) and `exit`
+ * Ollama one; null when the app's own switch left it for a Copilot model, never for a move the runtime made by
+ * itself; design 2026-12-05-ollama-local-models, 5.2) and `exit`
  * ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start().
  *
  * The config options (design section 6) are built by sdk-config.mjs from what the handle read and saw: the RPCs
@@ -613,8 +614,10 @@ class SdkSession extends EventEmitter {
   #track(event) {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
-    this.#trackLocal();
+    const queued = c.pending;
     c.pending = pendingSeen(c.pending, event);
+    // the drain of the app's own deferred switch (pendingSeen counted it) may leave a local model; any other change may not
+    this.#trackLocal({ asked: queued != null && c.pending !== queued });
     const root = !event?.agentId && event?.checkpoint !== true;
     // a root change wins over the last getCurrent()/mode.get() answer until the next read succeeds: a read that fails
     // or times out after it must not leave the old model there for the next switch to name (it would undo the change)
@@ -1130,13 +1133,15 @@ class SdkSession extends EventEmitter {
     this.#build();
   }
 
-  /** "local" when the session's model becomes a local one ({ modelId }), and { modelId: null } when it moves from a
-   *  local one to a Copilot one. No model (a deselect) says neither: main keeps the local model it knows. */
-  #trackLocal() {
+  /** "local" when the session's model becomes a local one ({ modelId }), from any path. { modelId: null } only when
+   *  the app's own switch (`asked`: its answer, or the drain of its deferred one) moved it from a local one to a
+   *  Copilot one: a move the runtime made by itself (a model_change it was not asked for, getCurrent after a resume)
+   *  and no model (a deselect) say nothing, so main keeps the session on its local model (design 5.2). */
+  #trackLocal({ asked = false } = {}) {
     const id = this.#cfg.tracked.modelId;
     if (typeof id !== "string" || !id) return;
     const local = isLocalModelId(id) ? id : null;
-    if (local === this.#localModel) return;
+    if (local === this.#localModel || (!local && !asked)) return;
     this.#localModel = local;
     this.#emit("local", { modelId: local });
   }
@@ -1354,7 +1359,7 @@ class SdkSession extends EventEmitter {
       // a question changes nothing either (task 4.1): what its answer may carry is no snapshot of the switch
       if (result?.status !== "cancelled" && !confirmationOf(result)) {
         c.tracked = observeResult(c.tracked, result);
-        this.#trackLocal();
+        this.#trackLocal({ asked: true });
         // an applied switch's modelState is what getCurrent() says from now on ([run]); a deferred one's is the old state
         if (result?.deferred !== true && result?.modelState && typeof result.modelState === "object") c.current = { ...result.modelState };
       }
