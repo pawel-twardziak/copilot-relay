@@ -130,6 +130,14 @@ these run without a permission prompt.
   keep-alive prompts to keep its prompt cache warm, then compacts it. The header chip shows "♻ Keeping the cache warm (n/N)"
   or "⏳ Compacting in m:ss" with **Not now**; the status-bar switch **Keep cache** opts one session out; the list shows
   ⏳ next to a session about to be compacted. Queued messages or text in the message box hold the keeper back.
+- Local models (Ollama): **⚙ Settings → Local models (Ollama)**, on by default. When Ollama runs on this computer, each
+  session looks for it as it opens and adds its tool-capable models to the model select as "<name> (local, free)": they
+  cost no premium requests but are slower and weaker. The card shows what the last look found. The **helper model** is
+  one local model that sessions are told to give small, self-contained subtasks (`create_session` with that model);
+  only one local model fits in memory at a time, so pick one. If a session's local model is gone (Ollama stopped or the
+  model removed), its turns are held, not sent to another model: the status bar says so until you pick another model or
+  the local one is back (a Stop does not end the hold). Changes apply to sessions opened after saving. It needs Ollama
+  running on this computer and a Copilot CLI with the built-in Ollama adapter; tested on CLI 1.0.120.
 - Queue: off by default (**⚙ Settings → Deliver queued messages during a turn**). When on, messages and your own
   prompts sent while the session works are queued and delivered after the current tool step (never while a tool
   runs). This holds for approved messages and, with **My messages while busy** off, for your own prompts; with that

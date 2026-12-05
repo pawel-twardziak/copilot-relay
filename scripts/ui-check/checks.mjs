@@ -34,6 +34,7 @@ const SETTINGS_NOTE = "Changes here reach a running session the next time its Co
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SCENARIOS = path.join(ROOT, "electron", "test", "fixtures", "scenarios"); // the scripted runtime's scenarios
 const HEADER_SCENARIO = path.join(SCENARIOS, "header-scenario.mjs");
+const OLLAMA_SCENARIO = path.join(SCENARIOS, "ollama-scenario.mjs");
 const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const QUESTION_SCENARIO = path.join(SCENARIOS, "question-scenario.mjs");
@@ -2023,6 +2024,51 @@ export const checks = [
       const after = await app.ev(`(() => { const v = views.get(${id}); return { dead: v.dead, busy: v.busy, errors: v.log.querySelectorAll(".msg.error").length, last: [...v.log.querySelectorAll(":scope > .msg.user")].at(-1)?.textContent.includes("One more.") }; })()`);
       assert.deepStrictEqual(after, { dead: false, busy: false, errors: 0, last: true });
       assert.equal(promptsOf(app, "scripted-work").at(-1), "One more.", "the runtime stored it");
+    },
+  },
+  {
+    // local models (design 2026-12-05-ollama-local-models, 5.1): with the setting on, the session's model select lists
+    // the tool-capable Ollama model ("gemma4:12b (local, free)", not the other one), and choosing it applies
+    name: "local-model-in-select",
+    scenario: OLLAMA_SCENARIO,
+    modes: ["off"],
+    settings: { localModels: { enabled: true } },
+    async run(app) {
+      await app.newSession();
+      const sel = `[...document.querySelectorAll("select")].find((x) => [...x.options].some((o) => o.textContent.startsWith("gemma4:12b (local, free)")))`;
+      await app.check(`!!(${sel})`, "the local model in a model select");
+      assert.equal(await app.ev(`[...document.querySelectorAll("select option")].some((o) => o.textContent.startsWith("tiny:1b"))`), false, "no model without tools");
+      await app.ev(`(() => { const s = ${sel}; const o = [...s.options].find((x) => x.textContent.startsWith("gemma4:12b (local, free)")); s.value = o.value; s.dispatchEvent(new Event("change")); })()`);
+      await app.check(`(${sel}).selectedOptions[0].textContent.startsWith("gemma4:12b (local, free)")`, "the choice to stay");
+      assert.deepEqual(await app.ev(`[...document.querySelectorAll(".msg.error")].map((e) => e.textContent)`), [], "no error line");
+    },
+  },
+  {
+    // local models (5.2): the Settings card shows the last discovery once a session opened, saving it unchecked stores
+    // enabled: false (the helper kept), and the helper select lists the tool-capable model
+    name: "local-settings",
+    scenario: OLLAMA_SCENARIO,
+    modes: ["off"],
+    settings: { localModels: { enabled: true } },
+    async run(app) {
+      await app.ev(`document.querySelector("#btn-settings").click()`);
+      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      assert.equal(await app.ev(`document.querySelector("#set-local").checked`), true);
+      assert.match(await app.ev(`document.querySelector("#set-local-status").textContent`), /^Not checked yet: open a session\.$/);
+      await app.ev(`document.querySelector("#settings").close()`);
+      await app.newSession();
+      await app.ev(`document.querySelector("#btn-settings").click()`);
+      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`/^Found at .+: gemma4:12b\.$/.test(document.querySelector("#set-local-status").textContent)`, "the discovery line");
+      assert.deepEqual(await app.ev(`[...document.querySelector("#set-helper").options].map((o) => o.textContent)`), ["None", "gemma4:12b"]);
+      await app.ev(`(() => { const s = document.querySelector("#set-helper"); s.value = s.options[1].value; })()`);
+      await app.ev(`document.querySelector("#set-local").click()`);
+      await app.ev(`document.querySelector("#set-save").click()`);
+      await app.check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+      await app.check(`api.getSettings().then((s) => s.localModels.enabled === false)`, "the setting saved");
+      const l = await app.ev(`api.getSettings().then((s) => s.localModels)`);
+      assert.equal(l.enabled, false);
+      assert.match(l.helperModel, /\/gemma4:12b$/);
     },
   },
   {

@@ -94,6 +94,18 @@
               </label>
               <p class="hint">Spends a few AI credits per pause to save the cost of rewriting the cache. Compaction replaces the conversation with a summary.</p>
             </section>
+            <section class="set-card">
+              <h3>Local models (Ollama)</h3>
+              <label class="check">
+                <span><input id="set-local" type="checkbox" /> Offer local Ollama models</span>
+              </label>
+              <p class="hint" id="set-local-status"></p>
+              <label>
+                Helper model for small delegated subtasks
+                <select id="set-helper"></select>
+              </label>
+              <p class="hint">Only one local model fits in memory at a time; pick one helper. Changes apply to sessions opened after saving; open sessions keep their models until reopened.</p>
+            </section>
             <section class="set-card wide">
               <h3>Prompts</h3>
               <label>
