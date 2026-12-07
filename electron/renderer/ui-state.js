@@ -16,12 +16,16 @@ const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
  * Every row is listed once; every folder keeps its group, empty when its sessions are elsewhere (not while searching).
  * Trees (and groups) are ordered by their newest member.
  * rows: the listed sessions plus open views Copilot does not list (unique ids). tree: a SessionTree.index result.
- * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group is
- * shown expanded (the stored state is untouched).
- * Returns { pinned: Row[], open: Row[], groups: { cwd, rows, count, collapsed }[] }, Row = { s, depth, showProject }
- * (showProject: its folder is shown, in Pinned and Open in app always, in a group when it differs from its root's).
+ * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group and
+ * every tree is shown expanded (the stored state is untouched).
+ * folded: ids of sessions whose descendants are hidden (not while filtering); the folded row lists them in `hidden`.
+ * Returns { pinned: Row[], open: Row[], groups: { cwd, rows, count, collapsed }[] },
+ * Row = { s, depth, showProject, hasChildren, folded, hidden }
+ * (showProject: its folder is shown, in Pinned and Open in app always, in a group when it differs from its root's;
+ * hasChildren: it has child rows; hidden: the ids of its hidden descendants, depth-first, [] unless folded).
+ * A group's count includes its hidden sessions.
  */
-function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), query = "", tree = NO_TREE } = {}) {
+function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), query = "", tree = NO_TREE } = {}) {
   const match = (s) => `${s.title ?? ""} ${s.cwd ?? ""} ${s.sessionId}`.toLowerCase().includes(query);
   const byId = new Map(rows.map((s) => [s.sessionId, s]));
   const done = new Set();
@@ -57,8 +61,23 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
     }
   }
   const byLatest = (a, b) => (b.latest > a.latest) - (b.latest < a.latest); // stable for equal (and both Infinity)
-  const flatten = (list, allFolders = false) =>
-    [...list].sort(byLatest).flatMap((t) => t.members.map(({ s, depth }) => ({ s, depth, showProject: allFolders || s.cwd !== t.root.cwd })));
+  // members are depth-first, so a member's descendants are the members right after it with a greater depth
+  const treeRows = (t, allFolders) => {
+    const out = [];
+    const m = t.members;
+    for (let i = 0; i < m.length; ) {
+      const { s, depth } = m[i];
+      const hasChildren = (m[i + 1]?.depth ?? -1) > depth;
+      const isFolded = hasChildren && !query && folded.has(s.sessionId);
+      let end = i + 1;
+      if (isFolded) while (end < m.length && m[end].depth > depth) end++;
+      const hidden = m.slice(i + 1, end).map((x) => x.s.sessionId);
+      out.push({ s, depth, showProject: allFolders || s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
+      i = end;
+    }
+    return out;
+  };
+  const flatten = (list, allFolders = false) => [...list].sort(byLatest).flatMap((t) => treeRows(t, allFolders));
   // every folder keeps its group (its header and "+"), empty when all its sessions are in Pinned or Open in app,
   // in the place of its newest session; a search shows only the groups with matches
   const folderLatest = new Map();
@@ -66,11 +85,27 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
   if (!query) for (const cwd of folderLatest.keys()) if (!groups.has(cwd)) groups.set(cwd, []);
   const out = [...groups.entries()].map(([cwd, list]) => {
     const groupRows = flatten(list);
+    const count = list.reduce((n, t) => n + t.members.length, 0); // hidden (folded) sessions count too
     const latest = Math.max(folderLatest.get(cwd) ?? -Infinity, ...list.map((t) => t.latest));
-    return { cwd, rows: groupRows, count: groupRows.length, collapsed: collapsed.has(cwd) && !query, latest };
+    return { cwd, rows: groupRows, count, collapsed: collapsed.has(cwd) && !query, latest };
   });
   out.sort(byLatest);
   return { pinned: flatten(top, true), open: flatten(opened, true), groups: out.map(({ latest, ...g }) => g) };
+}
+
+/** The markers of a folded row: how many hidden sessions are in each state (busy counts only a live one, as a row
+ *  draws one dot), the sum of their held messages and how many are hidden.
+ *  states: { busy, dead, attention, keeper, held }[], one per hidden session. */
+function foldMarks(states) {
+  const out = { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, hidden: states.length };
+  for (const x of states) {
+    if (x.attention) out.attention++;
+    if (x.dead) out.dead++;
+    else if (x.busy) out.busy++;
+    if (x.keeper) out.keeper++;
+    out.held += x.held || 0;
+  }
+  return out;
 }
 
 // Chat text scale: Left Ctrl + wheel / + / - / 0
@@ -189,6 +224,6 @@ function clampSplit(ratio, total, min = 120) {
   return Math.max(min / total, Math.min(1 - min / total, ratio));
 }
 
-const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, activityAt, CHAT_SCALE, stepScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

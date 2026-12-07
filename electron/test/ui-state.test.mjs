@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const UiState = createRequire(import.meta.url)("../renderer/ui-state.js");
-const { listModel, stepScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
+const { listModel, foldMarks, stepScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
 
 const SessionTree = createRequire(import.meta.url)("../renderer/session-tree.js");
 
@@ -191,6 +191,70 @@ test("a cycle lists each member once", () => {
   const all = ids(allRows(listModel(rows, { tree: T(L("a", "b", 1), L("b", "a", 2)) })));
   assert.equal(all.length, 2);
   assert.deepEqual(new Set(all), new Set(["a", "b"]));
+});
+
+// folds: r → a, d; a → b, c (all in /a)
+const foldRows = ["r", "a", "b", "c", "d"].map((id, i) => S(id, "/a", `2026-11-0${i + 1}T10:00:00Z`));
+const foldTree = T(L("a", "r", 1), L("d", "r", 2), L("b", "a", 3), L("c", "a", 4));
+
+test("a folded root hides all its descendants", () => {
+  const g = listModel(foldRows, { tree: foldTree, folded: new Set(["r"]) }).groups[0];
+  assert.deepEqual(flat(g.rows), ["r:0"]);
+  assert.deepEqual(g.rows[0].hidden, ["a", "b", "c", "d"]);
+  assert.equal(g.rows[0].folded, true);
+  assert.equal(g.count, 5);
+});
+
+test("a folded child hides only its subtree", () => {
+  const g = listModel(foldRows, { tree: foldTree, folded: new Set(["a"]) }).groups[0];
+  assert.deepEqual(flat(g.rows), ["r:0", "a:1", "d:1"]);
+  assert.deepEqual(g.rows[1].hidden, ["b", "c"]);
+  assert.deepEqual(g.rows[0].hidden, []);
+});
+
+test("nested folds: the visible fold lists every hidden id once, the inner fold is kept", () => {
+  const folded = new Set(["r", "a"]);
+  assert.deepEqual(listModel(foldRows, { tree: foldTree, folded }).groups[0].rows[0].hidden, ["a", "b", "c", "d"]);
+  folded.delete("r");
+  const g = listModel(foldRows, { tree: foldTree, folded }).groups[0];
+  assert.deepEqual(flat(g.rows), ["r:0", "a:1", "d:1"]);
+  assert.equal(g.rows[1].folded, true);
+});
+
+test("a query shows every tree unfolded and leaves the folds as they are", () => {
+  const folded = new Set(["r"]);
+  const g = listModel(foldRows, { tree: foldTree, folded, query: "b" }).groups[0];
+  assert.deepEqual(flat(g.rows), ["r:0", "a:1", "b:2", "c:2", "d:1"]);
+  assert.ok(g.rows.every((r) => !r.folded && r.hidden.length === 0));
+  assert.deepEqual([...folded], ["r"]);
+});
+
+test("a fold without listed children has no toggle and hides nothing", () => {
+  const g = listModel([S("x", "/a", "2026-11-01T10:00:00Z")], { tree: T(), folded: new Set(["x"]) }).groups[0];
+  assert.deepEqual(g.rows.map((r) => [r.hasChildren, r.folded, r.hidden.length]), [[false, false, 0]]);
+});
+
+test("hasChildren only on rows with child rows", () => {
+  const g = listModel(foldRows, { tree: foldTree }).groups[0];
+  assert.deepEqual(g.rows.map((r) => `${r.s.sessionId}:${r.hasChildren}`), ["r:true", "a:true", "b:false", "c:false", "d:false"]);
+});
+
+test("a folded tree in Pinned stays folded there", () => {
+  const m = listModel(foldRows, { tree: foldTree, folded: new Set(["r"]), pinned: new Set(["c"]) });
+  assert.deepEqual(flat(m.pinned), ["r:0"]);
+  assert.deepEqual(m.pinned[0].hidden, ["a", "b", "c", "d"]);
+});
+
+test("foldMarks counts each state; busy only when not dead; held sums", () => {
+  assert.deepEqual(foldMarks([{ busy: true }, { busy: true, dead: true }, { attention: true, held: 2 }, { keeper: true, held: 1 }, {}]), {
+    attention: 1,
+    busy: 1,
+    dead: 1,
+    keeper: 1,
+    held: 3,
+    hidden: 5,
+  });
+  assert.deepEqual(foldMarks([]), { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, hidden: 0 });
 });
 
 test("stepScale steps by 10 % and clamps to 70-200 %", () => {
