@@ -8,26 +8,29 @@ import { RELAY_SERVER } from "./sdk-permissions.mjs";
 export const CLIENT_NAME = "copilot-relay-desktop";
 
 /** Every permission request is decided from its permission.requested event and answered by RPC (section 5): the
- *  handler only keeps the runtime from failing the tool at once, which it does when no handler is registered. */
+ *  handler only keeps the runtime from failing the tool at once, which it does when no handler is registered. The
+ *  handle's own handler (`onPermission`) refuses what comes before the open answers
+ *  (docs/superpowers/specs/2026-12-07-early-permission-requests-design.md) and answers this otherwise. */
 const noResult = () => ({ kind: "no-result" });
 
 /**
  * The options of `client.createSession` (`create: true`) or `client.resumeSession`. `relay` is the relay's MCP
  * server ({ url, headers }) or null when the relay is off; `promptDir` the session's prompt folder or null; `tier`
- * the session's stored context tier; `name` is passed on create only; `onUserInput` the handle's answer to a
+ * the session's stored context tier; `name` is passed on create only; `onPermission` the handle's permission
+ * handler (no-result without it); `onUserInput` the handle's answer to a
  * question of the agent (section 5.1): with it the model is offered the question-and-answer form of `ask_user`;
  * `onExitPlanMode` the handle's answer to a plan-mode exit request (section 5.2): with it the model is offered
  * `exit_plan_mode` (without it the model never called the tool [run]). No `model` (a new session runs on the
  * account's default), and no other `interaction` handler (the automatic model switch is not
  * built, section 4.1).
  */
-export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, onUserInput = null, onExitPlanMode = null, create = false }) {
+export function sessionOptions({ cwd, relay = null, promptDir = null, tier = null, name, onEvent, onPermission = null, onUserInput = null, onExitPlanMode = null, create = false }) {
   const options = {
     clientName: CLIENT_NAME,
     workingDirectory: cwd,
     enableConfigDiscovery: true,
     events: { streaming: true, includeSubAgentStreamingEvents: true, onEvent },
-    permissions: { onRequest: noResult },
+    permissions: { onRequest: typeof onPermission === "function" ? onPermission : noResult },
   };
   const interaction = {
     ...(typeof onUserInput === "function" ? { onUserInputRequest: onUserInput } : {}),

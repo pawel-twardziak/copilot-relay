@@ -2997,3 +2997,58 @@ test("a held .requested event of the other kind does not touch a held card of th
   assert.equal(handle.answerPlanExit("same", null), true);
   assert.deepEqual(await decision, KEPT);
 });
+
+// ---- permission requests before the open answers (docs/superpowers/specs/2026-12-07-early-permission-requests-design.md)
+
+// What the SDK does with a permission.requested event (session.js _dispatchEvent): the onRequest handler first, then
+// onEvent, in one synchronous dispatch. Returns the handler's answer (the SDK sends one other than no-result by RPC).
+function ask(session, requestId, permissionRequest) {
+  const answer = session.options.permissions.onRequest(permissionRequest, { sessionId: session.sessionId });
+  session.emit({ id: `p-${requestId}`, type: "permission.requested", data: { requestId, permissionRequest } });
+  return answer;
+}
+const REFUSED_OTHER = "Copilot asked to start the extension user:other before the session was open. The app refused, because it cannot ask you until the session is open.";
+const REFUSED_SHELL = "Copilot asked for permission (ls) before the session was open. The app refused, because it cannot ask you until the session is open.";
+
+test("a permission request before the create answers is refused: a notice, no card, none for the relay's own extension; one after the open gets a card", async (t) => {
+  const s = setup(t);
+  const answers = [];
+  s.rt.impl.create = (session) => {
+    answers.push(ask(session, "r-ext", { kind: "extension-launch", extensionName: "user:other" }));
+    answers.push(ask(session, "r-relay", { kind: "extension-launch", extensionName: "user:copilot-relay" }));
+    answers.push(ask(session, "r-shell", { kind: "shell", toolCallId: "c1", fullCommandText: "ls", commands: [{ identifier: "ls" }] }));
+    // a hook answered it: the SDK does not call the handler
+    session.emit({ id: "p-hook", type: "permission.requested", data: { requestId: "r-hook", resolvedByHook: true, permissionRequest: { kind: "shell", toolCallId: "c2", fullCommandText: "pwd" } } });
+    return session;
+  };
+  const { handle, session, seen } = await created(t, s);
+  assert.deepEqual(answers, [{ kind: "reject" }, { kind: "reject" }, { kind: "reject" }]);
+  assert.deepEqual(seen.filter(([k]) => k === "permission"), []);
+  assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), [REFUSED_OTHER, REFUSED_SHELL]);
+  assert.equal(handle.pendingPermissions, 0);
+  assert.deepEqual(ask(session, "r-late", { kind: "shell", toolCallId: "c3", fullCommandText: "ls", commands: [{ identifier: "ls" }] }), { kind: "no-result" });
+  await tick();
+  assert.deepEqual(seen.filter(([k]) => k === "permission").map(([, p]) => p.reqId), ["r-late"]);
+});
+
+test("a permission request before a resume or a recreate answers is refused too: the open goes on, a notice, no card", async (t) => {
+  const s = setup(t);
+  const turnless = await created(t, s);
+  await turnless.handle.close();
+  const answers = [];
+  const early = (session) => (answers.push(ask(session, `r-${session.sessionId}`, { kind: "extension-launch", extensionName: "user:other" })), session);
+  s.rt.impl.resume = early;
+  s.rt.impl.create = early;
+  for (const sessionId of ["old", turnless.handle.sessionId]) {
+    const handle = await s.backend.openSession(s.params({ sessionId }));
+    const seen = record(handle);
+    await handle.start();
+    await tick(); // a resume plays the held events after start() resolved
+    assert.deepEqual(seen.filter(([k]) => k === "permission"), [], sessionId);
+    assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), [REFUSED_OTHER], sessionId);
+    await handle.close();
+  }
+  assert.deepEqual(answers, [{ kind: "reject" }, { kind: "reject" }]);
+  assert.ok(s.rt.log.includes("resumeSession old"), "the first open is a resume");
+  assert.ok(s.rt.log.includes(`createSession ${turnless.handle.sessionId}`), "the second open is a recreate");
+});

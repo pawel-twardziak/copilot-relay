@@ -174,6 +174,19 @@ function bareToolName(request, start, promptRequest) {
   return name.startsWith(prefix) ? name.slice(prefix.length) : name;
 }
 
+// The launch Copilot asks for, before the open, in a folder without a stored approval: the relay's own extension does
+// nothing in the app's sessions (COPILOT_RELAY_MANAGED, extension/copilot-relay/extension.mjs)
+const RELAY_EXTENSION = "user:copilot-relay";
+
+/** The notice for a request that came before the session was open, which the handle refused
+ *  (docs/superpowers/specs/2026-12-07-early-permission-requests-design.md); null for the relay extension's launch. */
+export function earlyRefusalText(request) {
+  const r = request ?? {};
+  if (r.kind === "extension-launch" && r.extensionName === RELAY_EXTENSION) return null;
+  const asked = r.kind === "extension-launch" ? `to start the extension ${text(r.extensionName)}` : `for permission (${describe(r).title})`;
+  return `Copilot asked ${asked} before the session was open. The app refused, because it cannot ask you until the session is open.`;
+}
+
 /** The card's tool call: the fields the window's card and the changes tracker read today. */
 export function toolCallOf(request, owner) {
   const r = request ?? {};

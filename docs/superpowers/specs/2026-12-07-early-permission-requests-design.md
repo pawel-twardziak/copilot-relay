@@ -1,6 +1,6 @@
 # Permission requests before a session opens
 
-A small change. Status: proposed, waiting for the owner's approval.
+A small change. Status: approved by the owner on 2026-12-07.
 
 ## Why
 
