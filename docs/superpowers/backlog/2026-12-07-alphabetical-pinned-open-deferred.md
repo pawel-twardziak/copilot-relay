@@ -41,10 +41,18 @@ Spec: `docs/superpowers/specs/2026-12-07-alphabetical-pinned-open-design.md`.
 - **The guard `if (inTree.has(c.sessionId))` in `alphabetical` (`electron/renderer/ui-state.js`) is needed but not
   explained.** In a cycle a sibling's subtree can take a later sibling; the comment says only "inTree also stops a
   cycle".
-- **Flaky test** `electron/test/job-runner.test.mjs`, "a background grandchild holding the pipes does not delay or
-  change the result": `assert.throws(() => process.kill(grandchild, 0))` after a 300 ms wait failed in 2 of 4 full
-  `npm test` runs on this branch, passed 3 of 3 runs of the file alone and 1 of 1 full run on `main`'s code. The
-  branch does not touch the job runner; under the load of the full suite the grandchild likely outlives the 300 ms.
+- **Flaky tests in full `npm test` runs.** Of 11 full runs on this branch, 7 passed and 4 failed on one test each that
+  depends on process or file timing (the first of them also on the old Pinned order test, fixed in the same task):
+  - `electron/test/job-runner.test.mjs`, "a background grandchild holding the pipes does not delay or change the
+    result" (twice): `assert.throws(() => process.kill(grandchild, 0))` after a 300 ms wait.
+  - `electron/test/scheduler.test.mjs:262`, "abortAllSync kills a job that ignores SIGTERM right away": the killed
+    process is still there when `assert.throws` checks.
+  - "flush with nothing pending does not rewrite the file": `notStrictEqual` failed.
+  - Each passes when its file runs alone (job-runner and scheduler 3 of 3). `main`'s code passed 4 of 4 full runs,
+    and the last 3 branch runs, back to back with 3 `main` runs, all passed; the failures came while other work
+    (UI checks, the reviewer's probes) ran on the machine. The branch touches only the sidebar's order.
+  - *Proposal:* poll for the process's exit (or the file's state) with a deadline instead of one check after a fixed
+    wait.
 - **UI check `settings-page` fails on `main` too** ("the sections, in order"): the page shows a section
   "Local models (Ollama)" that the check's expected list does not have. Reproduced on `083a634`'s code on this
   machine; not checked whether the section shows only where Ollama runs.
