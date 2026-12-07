@@ -4384,8 +4384,9 @@ function openRelative(id) {
 
 /** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
  *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed).
- *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel). */
-function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false } = {}) {
+ *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel); a
+ *  folded row shows the markers of the sessions it hides (hidden: their ids). */
+function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false, hidden = [] } = {}) {
   const heldCount = HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: s.sessionId });
   const pinned = ui.pinned.has(s.sessionId);
   const parent = tree.parentOf.get(s.sessionId);
@@ -4413,7 +4414,12 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
         v?.keeperState?.phase === "countdown" && h("span", { class: "keeper-mark", title: "Compacting soon" }, "⏳"),
         heldCount > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(heldCount) }, `⏸ ${heldCount}`),
       ),
-      h("div", { class: "m" }, [relation, showProject && baseName(s.cwd), UiState.activityAt(s) ? ago(UiState.activityAt(s)) : "", s.sessionId.slice(0, 8)].filter(Boolean).join(" · ")),
+      h(
+        "div",
+        { class: "m" },
+        h("span", { class: "m-text" }, [relation, showProject && baseName(s.cwd), UiState.activityAt(s) ? ago(UiState.activityAt(s)) : "", s.sessionId.slice(0, 8)].filter(Boolean).join(" · ")),
+        folded && foldMarksEl(hidden),
+      ),
     ),
     hasChildren &&
       h(
@@ -4427,6 +4433,34 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
       h("button", { class: "item-pin" + (pinned ? " pinned" : ""), title: pinned ? "Unpin" : "Pin to top", "aria-pressed": String(pinned), onclick: () => togglePin(s.sessionId) }, "📌"),
       h("button", { class: "item-del danger", title: "Delete this session", onclick: () => deleteSessionFlow({ ...s, title: v?.title || s.title }) }, "🗑"),
     ),
+  );
+}
+
+/** A folded row's markers, right in its meta line: the hidden sessions' states read as item() reads a row's own (one
+ *  dot each: dead over busy), with counts, then how many it hides. A count of 0 draws nothing. */
+function foldMarksEl(hidden) {
+  const m = UiState.foldMarks(
+    hidden.map((id) => {
+      const v = views.get(id);
+      return {
+        attention: v?.needsAttention,
+        busy: v && !v.dead && v.busy,
+        dead: v?.dead,
+        keeper: v?.keeperState?.phase === "countdown",
+        held: HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: id }),
+      };
+    }),
+  );
+  const dot = (cls, n, title) => n > 0 && h("span", { class: "fold-dot", title }, h("span", { class: "dot " + cls }), String(n));
+  return h(
+    "span",
+    { class: "fold-marks" },
+    m.attention > 0 && h("span", { class: "attention", title: `${m.attention} waiting for your answer` }, `! ${m.attention}`),
+    dot("busy", m.busy, `${m.busy} working`),
+    dot("dead", m.dead, `${m.dead}: its Copilot process ended`),
+    m.keeper > 0 && h("span", { class: "keeper-mark", title: `${m.keeper} compacting soon` }, `⏳ ${m.keeper}`),
+    m.held > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(m.held) }, `⏸ ${m.held}`),
+    h("span", { class: "count", title: `${m.hidden} hidden sub-sessions` }, String(m.hidden)),
   );
 }
 

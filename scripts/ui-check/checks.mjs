@@ -5283,7 +5283,9 @@ export const checks = [
     async run(app) {
       await app.newSession();
       const out = await app.ev(`(() => {
-        const keep = { sessions, links, folded: new Set(ui.folded), active: activeId, stored: localStorage.getItem(UI_KEY) };
+        const sv = views.get("scripted-work");
+        const card = {};
+        const keep = { sessions, links, held: heldByKey, heldByKind: heldByKindKey, busy: sv.busy, folded: new Set(ui.folded), active: activeId, stored: localStorage.getItem(UI_KEY) };
         const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
         const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
         const rows = () => [...document.querySelectorAll("#session-list .item-row")].filter((r) => ["P", "C", "G"].includes(idOf(r)));
@@ -5323,15 +5325,27 @@ export const checks = [
           activate("G");
           r.unfolded = [...ui.folded];
           r.unfoldedRows = read();
+          // a folded row's markers: the hidden open view works and waits for an answer, G (closed) holds 2 messages
+          setLinks({ links: [...links, { key: "cli:scripted-work", parent: "cli:C", createdAt: 3, parentDeleted: false }], held: { "cli:G": 2 } });
+          sv.busy = true;
+          sv.openCards.add(card);
+          ui.folded.add("P");
+          renderList();
+          const pRow = rows().find((x) => idOf(x) === "P");
+          r.marks = [...pRow.querySelectorAll(".fold-marks > *")].map((m) => [m.className, m.textContent, ...[...m.querySelectorAll(".dot")].map((d) => d.className)].join("|"));
+          r.mText = pRow.querySelector(".m .m-text")?.textContent ?? null;
+          r.listed = rows().length;
           return r;
         } finally {
+          sv.busy = keep.busy;
+          sv.openCards.delete(card);
           $("#search").value = "";
           sessions = keep.sessions;
           ui.folded.clear();
           for (const id of keep.folded) ui.folded.add(id);
           if (keep.stored === null) localStorage.removeItem(UI_KEY);
           else localStorage.setItem(UI_KEY, keep.stored);
-          setLinks(keep.links);
+          setLinks({ links: keep.links, held: keep.held, heldByKind: keep.heldByKind });
           activate(keep.active);
         }
       })()`);
@@ -5350,6 +5364,9 @@ export const checks = [
       assert.deepEqual(out.searchAfter, out.search);
       assert.deepEqual(out.unfolded, [], "activating a hidden session unfolds its ancestors");
       assert.deepEqual(out.unfoldedRows, ["P:0", "C:1", "G:2"]);
+      assert.deepEqual(out.marks, ["attention|! 1", "fold-dot|1|dot busy", "held-mark|⏸ 2", "count|3"], "the hidden sessions' markers (none for 0), then how many are hidden");
+      assert.match(out.mText, /^\S.* · P$/, "time and id stay on the left");
+      assert.equal(out.listed, 1, "P alone is listed");
     },
   },
   {

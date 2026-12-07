@@ -96,7 +96,13 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .item.active { background: #1f6feb33; border-color: #1f6feb66; }
 .item .t { display: flex; align-items: center; gap: 6px; }
 .item .t b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-.item .m { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .m { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+/* time and id: the part an ellipsis cuts; a folded row's markers keep their place on the right */
+.item .m .m-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.item .m .fold-marks { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.item .m .fold-marks > * { margin: 0; }
+.item .m .fold-dot { display: inline-flex; align-items: center; gap: 3px; }
+.item .m .fold-marks .count { padding: 0 6px; border-radius: 8px; background: var(--border); line-height: 15px; } /* visible on a hovered row too */
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
 .dot.busy { background: var(--warn); animation: pulse 1s infinite alternate; }
 .dot.off { background: none; box-shadow: inset 0 0 0 1px var(--muted); }
