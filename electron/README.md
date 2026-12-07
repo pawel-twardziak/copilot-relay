@@ -11,6 +11,10 @@ It runs on Windows, macOS and Linux.
 - **Collapse** a folder in the list by clicking its name (▸ / ▾, the number is its session count). **Pin** a session
   with 📌 (on hover): pinned sessions are listed on top, above the folders. Both are remembered. While you filter the
   list every folder is shown expanded.
+- **Fold** a session's sub-sessions with the ▸ / ▾ before its title, at any level of the tree. A folded session shows on
+  the right of its second line how many of the hidden sub-sessions wait for your answer (`!`), work, ended, compact
+  soon (⏳) or hold messages (⏸), then how many sessions it hides. Folds are remembered. While you filter the list every
+  tree is shown unfolded, and opening a hidden session unfolds the sessions above it.
 - Chat with streamed answers, file diffs and permission prompts. Tool calls and thinking collapse into groups, and each
   subagent has its own collapsed group. A work group whose tools ended in different ways shows a count per outcome
   (`✓ 25 · ✗ 1`). In a group's header, ○ means no news (a background subagent sent nothing more
