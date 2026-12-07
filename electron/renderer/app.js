@@ -5144,7 +5144,7 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree });
+  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
   if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...rowItems(model.pinned));
   if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...rowItems(model.open));
   for (const g of model.groups) out.push(...groupBlock(g));

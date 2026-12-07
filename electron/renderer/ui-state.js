@@ -7,6 +7,8 @@
 const activityAt = (s) => s.lastActivityAt ?? s.updatedAt;
 /** Sort key: an open view Copilot does not list yet (no dates: just created) counts as the newest. */
 const time = (s) => (activityAt(s) == null ? Infinity : new Date(activityAt(s)).getTime() || 0);
+/** A title's first line with text, "" when it has none (app.js's shortTitle shows the same line). */
+const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? "";
 
 const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
 
@@ -14,7 +16,9 @@ const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
  * The sidebar's structure, built from session trees (a root and all its descendants by the links): a tree with a
  * pinned member goes to `pinned`, else one with an open member to `open`, else to the group of its root's folder.
  * Every row is listed once; every folder keeps its group, empty when its sessions are elsewhere (not while searching).
- * Trees (and groups) are ordered by their newest member.
+ * In the groups, trees (and the groups) are ordered by their newest member, children by the link's creation time; in
+ * `pinned` and `open`, trees by their root's name and every session's children by name (nameOf(s): the name its row
+ * shows, default the title's first line with text; equal names by id).
  * rows: the listed sessions plus open views Copilot does not list (unique ids). tree: a SessionTree.index result.
  * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group and
  * every tree is shown expanded (the stored state is untouched).
@@ -25,7 +29,7 @@ const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
  * hasChildren: it has child rows; hidden: the ids of its hidden descendants, depth-first, [] unless folded).
  * A group's count includes its hidden sessions.
  */
-function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), query = "", tree = NO_TREE } = {}) {
+function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), query = "", tree = NO_TREE, nameOf = (s) => firstLine(s.title) } = {}) {
   const match = (s) => `${s.title ?? ""} ${s.cwd ?? ""} ${s.sessionId}`.toLowerCase().includes(query);
   const byId = new Map(rows.map((s) => [s.sessionId, s]));
   const done = new Set();
@@ -77,20 +81,38 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
     }
     return out;
   };
-  const flatten = (list, allFolders = false) => [...list].sort(byLatest).flatMap((t) => treeRows(t, allFolders));
+  const flatten = (list, allFolders = false) => list.flatMap((t) => treeRows(t, allFolders));
+  const byName = (a, b) =>
+    nameOf(a).localeCompare(nameOf(b), undefined, { sensitivity: "base", numeric: true }) || (a.sessionId > b.sessionId) - (a.sessionId < b.sessionId);
+  // the same members, emitted again from the root with each session's children by name (inTree also stops a cycle)
+  const alphabetical = (list) =>
+    list
+      .map((t) => {
+        const inTree = new Set(t.members.map(({ s }) => s.sessionId));
+        const members = [];
+        const emit = (s, depth) => {
+          inTree.delete(s.sessionId);
+          members.push({ s, depth });
+          const kids = (tree.childrenOf.get(s.sessionId) ?? []).filter((c) => inTree.has(c)).map((c) => byId.get(c));
+          for (const c of kids.sort(byName)) if (inTree.has(c.sessionId)) emit(c, depth + 1);
+        };
+        emit(t.root, 0);
+        return { ...t, members };
+      })
+      .sort((a, b) => byName(a.root, b.root));
   // every folder keeps its group (its header and "+"), empty when all its sessions are in Pinned or Open in app,
   // in the place of its newest session; a search shows only the groups with matches
   const folderLatest = new Map();
   for (const s of rows) folderLatest.set(s.cwd, Math.max(folderLatest.get(s.cwd) ?? -Infinity, time(s)));
   if (!query) for (const cwd of folderLatest.keys()) if (!groups.has(cwd)) groups.set(cwd, []);
   const out = [...groups.entries()].map(([cwd, list]) => {
-    const groupRows = flatten(list);
+    const groupRows = flatten([...list].sort(byLatest));
     const count = list.reduce((n, t) => n + t.members.length, 0); // hidden (folded) sessions count too
     const latest = Math.max(folderLatest.get(cwd) ?? -Infinity, ...list.map((t) => t.latest));
     return { cwd, rows: groupRows, count, collapsed: collapsed.has(cwd) && !query, latest };
   });
   out.sort(byLatest);
-  return { pinned: flatten(top, true), open: flatten(opened, true), groups: out.map(({ latest, ...g }) => g) };
+  return { pinned: flatten(alphabetical(top), true), open: flatten(alphabetical(opened), true), groups: out.map(({ latest, ...g }) => g) };
 }
 
 /** The markers of a folded row: how many hidden sessions are in each state (busy counts only a live one, as a row

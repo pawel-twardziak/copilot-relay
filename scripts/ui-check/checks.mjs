@@ -5240,7 +5240,8 @@ export const checks = [
       await app.newSession();
       // one synchronous evaluation: no list refresh can come between setting the rows and reading the sidebar
       const out = await app.ev(`(() => {
-        const keep = { sessions, links, pinned: new Set(ui.pinned) };
+        const view = views.get("scripted-work");
+        const keep = { sessions, links, pinned: new Set(ui.pinned), title: view.title };
         const S = (sessionId, cwd, updatedAt) => ({ sessionId, cwd, title: sessionId, updatedAt });
         const read = () => [...document.querySelectorAll("#session-list > *")].flatMap((el) =>
           el.classList.contains("group-title")
@@ -5258,8 +5259,15 @@ export const checks = [
           const first = read();
           ui.pinned.add("C");
           renderList();
-          return { first, second: read() };
+          const second = read();
+          // the row shows the open view's title, not the listed one, and sorts by it
+          sessions = [...sessions, { sessionId: "scripted-work", cwd: view.cwd, title: "zzz listed", updatedAt: "2026-11-22T10:00:00Z" }];
+          view.title = "AAA view";
+          ui.pinned.add("scripted-work");
+          renderList();
+          return { first, second, third: read() };
         } finally {
+          view.title = keep.title;
           sessions = keep.sessions;
           ui.pinned.clear();
           for (const id of keep.pinned) ui.pinned.add(id);
@@ -5272,7 +5280,8 @@ export const checks = [
       const meta = out.first.find((r) => r.startsWith("C:")).split(" | ")[1];
       assert.match(meta, /^b · /, "the child shows its own folder");
       assert.doesNotMatch(meta, /child of/);
-      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "Q:0", "P:0", "C:1", "# Open in app", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
+      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "P:0", "C:1", "Q:0", "# Open in app", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
+      assert.deepEqual(strip(out.third).slice(0, 5), ["# 📌 Pinned", "scripted-work:0", "P:0", "C:1", "Q:0"]);
     },
   },
   {
