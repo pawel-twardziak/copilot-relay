@@ -5325,8 +5325,17 @@ export const checks = [
           activate("G");
           r.unfolded = [...ui.folded];
           r.unfoldedRows = read();
+          // a new link that puts the shown session under a folded parent unfolds it; your own fold of it stays
+          activate("scripted-work");
+          ui.folded.add("P");
+          setLinks([...links, { key: "cli:scripted-work", parent: "cli:C", createdAt: 3, parentDeleted: false }]);
+          r.linkUnfolded = !ui.folded.has("P") && JSON.parse(localStorage.getItem(UI_KEY)).folded.length === 0;
+          fold("P").click();
+          setLinks(links); // a later broadcast without a new link keeps it
+          r.ownFold = ui.folded.has("P");
+          activate("G");
           // a folded row's markers: the hidden open view works and waits for an answer, G (closed) holds 2 messages
-          setLinks({ links: [...links, { key: "cli:scripted-work", parent: "cli:C", createdAt: 3, parentDeleted: false }], held: { "cli:G": 2 } });
+          setLinks({ links, held: { "cli:G": 2 } });
           sv.busy = true;
           sv.openCards.add(card);
           ui.folded.add("P");
@@ -5364,6 +5373,8 @@ export const checks = [
       assert.deepEqual(out.searchAfter, out.search);
       assert.deepEqual(out.unfolded, [], "activating a hidden session unfolds its ancestors");
       assert.deepEqual(out.unfoldedRows, ["P:0", "C:1", "G:2"]);
+      assert.equal(out.linkUnfolded, true, "a new link unfolds the shown session's ancestors, stored");
+      assert.equal(out.ownFold, true, "folding the shown session's parent yourself is kept (as with folders)");
       assert.deepEqual(out.marks, ["attention|! 1", "fold-dot|1|dot busy", "held-mark|⏸ 2", "count|3"], "the hidden sessions' markers (none for 0), then how many are hidden");
       assert.match(out.mText, /^\S.* · P$/, "time and id stay on the left");
       assert.equal(out.listed, 1, "P alone is listed");

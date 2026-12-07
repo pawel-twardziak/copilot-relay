@@ -23,7 +23,8 @@ Accepted proposals:
 
 - While filtering (search), every tree is shown unfolded; the stored state is untouched (as for project folders).
 - Opening a hidden session from elsewhere (relation bar, link, relay) unfolds its ancestors so the active row is
-  visible. This changes the stored state.
+  visible. This changes the stored state. A new link that puts the shown session under a folded session unfolds it
+  too. Folding the shown session's parent yourself is allowed and kept, as collapsing its folder is.
 - The toggle (`▸`/`▾`) sits before the title; rows without children keep an empty slot of the same width, so the
   titles of one level line up.
 - When the meta line is short (deep levels: 14 px of indent per level), the time and id are cut with an ellipsis, the
@@ -62,6 +63,8 @@ session) and, for a folded row, the markers in the meta line, right-aligned, bui
 `dot busy`, `dot dead`, `attention`, `keeper-mark`, `held-mark`) and a tooltip per marker.
 
 **Unfold on open.** Activating a session unfolds its folded ancestors (`tree.parentOf` up to the root) and saves.
+`setLinks` does the same for the shown session's ancestors that the new links added (not for those it already had, so
+a later broadcast keeps your own fold).
 
 ## Non-goals
 

@@ -4071,14 +4071,7 @@ function activate(id, { keepSchedules = false } = {}) {
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
   }
   $("#empty").style.display = id ? "none" : "";
-  // the shown session is never hidden under a folded ancestor (cycle-safe)
-  let unfolded = false;
-  const seen = new Set([id]);
-  for (let p = tree.parentOf.get(id); p != null && !seen.has(p); p = tree.parentOf.get(p)) {
-    seen.add(p);
-    unfolded = ui.folded.delete(p) || unfolded;
-  }
-  if (unfolded) saveUi();
+  unfoldAncestors(id);
   renderList();
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
@@ -4340,12 +4333,31 @@ function togglePin(id) {
 }
 
 /** Fold / unfold a session's sub-sessions. While filtering every tree is shown unfolded and the stored folds stay as
- *  they were (as folders do). */
+ *  they were (as folders do). Folding the shown session's parent is allowed, as collapsing its folder is. */
 function toggleFold(id) {
   if ($("#search").value.trim()) return setStatus("Clear the filter to fold or unfold sub-sessions.");
   if (!ui.folded.delete(id)) ui.folded.add(id);
   saveUi();
   renderList();
+}
+
+/** The sessions above id in the tree, nearest first (cycle-safe). */
+function ancestorsOf(id) {
+  const out = [];
+  const seen = new Set([id]);
+  for (let p = tree.parentOf.get(id); p != null && !seen.has(p); p = tree.parentOf.get(p)) {
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+/** Opening a session, or a new link that puts it under a folded parent, unfolds the sessions above it; `known`
+ *  ancestors (above it before the new links) keep a fold you made yourself. */
+function unfoldAncestors(id, known = []) {
+  let unfolded = false;
+  for (const p of ancestorsOf(id)) if (!known.includes(p)) unfolded = ui.folded.delete(p) || unfolded;
+  if (unfolded) saveUi();
 }
 
 /** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
@@ -5422,7 +5434,9 @@ function setLinks(next) {
   links = Array.isArray(list) ? list : [];
   heldByKey = (!Array.isArray(next) && next?.held) || {};
   heldByKindKey = (!Array.isArray(next) && next?.heldByKind) || {};
+  const above = ancestorsOf(activeId);
   tree = SessionTree.index(links);
+  unfoldAncestors(activeId, above); // a new link must not hide the shown session
   for (const v of views.values()) v.updatePanelShown(); // a session may have joined or left a tree
   commsLinksChanged();
   renderList(); // redraws the relation bars too
