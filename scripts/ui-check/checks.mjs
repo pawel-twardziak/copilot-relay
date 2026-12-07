@@ -5276,6 +5276,83 @@ export const checks = [
     },
   },
   {
+    // a session with sub-sessions folds at any level: its descendants leave the list and the fold is stored; a filter
+    // shows every tree unfolded and refuses a toggle; activating a hidden session unfolds its ancestors
+    name: "sidebar-folds",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(() => {
+        const keep = { sessions, links, folded: new Set(ui.folded), active: activeId, stored: localStorage.getItem(UI_KEY) };
+        const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
+        const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
+        const rows = () => [...document.querySelectorAll("#session-list .item-row")].filter((r) => ["P", "C", "G"].includes(idOf(r)));
+        const read = () => rows().map((r) => idOf(r) + ":" + (r.style.getPropertyValue("--depth") || "0"));
+        const fold = (id) => rows().find((r) => idOf(r) === id)?.querySelector(".item-fold") ?? null;
+        const r = {};
+        try {
+          sessions = [S("P"), S("C"), S("G")];
+          ui.folded.clear();
+          setLinks([{ key: "cli:C", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:G", parent: "cli:C", createdAt: 2, parentDeleted: false }]);
+          r.open = read();
+          r.toggles = ["P", "C", "G"].map((id) => fold(id)?.getAttribute("aria-expanded") ?? null);
+          // the toggle sits over its row's slot in the title line; G keeps an empty slot so the titles line up
+          r.onSlot = ["P", "C"].map((id) => {
+            const t = fold(id).getBoundingClientRect();
+            const s = rows().find((x) => idOf(x) === id).querySelector(".item .fold-slot").getBoundingClientRect();
+            return Math.abs(t.left - s.left) <= 1 && Math.abs(t.top + t.height / 2 - (s.top + s.height / 2)) <= 2;
+          });
+          r.slotG = rows().find((x) => idOf(x) === "G").querySelector(".item .fold-slot") !== null;
+          const before = activeId;
+          fold("P").click();
+          r.folded = read();
+          r.activeKept = activeId === before;
+          r.foldedToggle = fold("P").getAttribute("aria-expanded");
+          r.stored = JSON.parse(localStorage.getItem(UI_KEY)).folded;
+          r.loaded = loadUi().folded.has("P");
+          $("#search").value = "g";
+          renderList();
+          r.search = read();
+          fold("P").click();
+          r.searchStatus = $("#side-status").textContent;
+          r.searchFolded = [...ui.folded];
+          r.searchAfter = read();
+          $("#search").value = "";
+          ui.folded.add("C");
+          renderList();
+          activate("G");
+          r.unfolded = [...ui.folded];
+          r.unfoldedRows = read();
+          return r;
+        } finally {
+          $("#search").value = "";
+          sessions = keep.sessions;
+          ui.folded.clear();
+          for (const id of keep.folded) ui.folded.add(id);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+          activate(keep.active);
+        }
+      })()`);
+      assert.deepEqual(out.open, ["P:0", "C:1", "G:2"]);
+      assert.deepEqual(out.toggles, ["true", "true", null], "a toggle on each session with sub-sessions");
+      assert.deepEqual(out.onSlot, [true, true], "the toggle sits on the slot, at every depth");
+      assert.equal(out.slotG, true, "a row without sub-sessions keeps the slot");
+      assert.deepEqual(out.folded, ["P:0"], "folding the root hides every level under it");
+      assert.equal(out.activeKept, true, "a toggle click does not open the session");
+      assert.equal(out.foldedToggle, "false");
+      assert.ok(out.stored.includes("P"), "the fold is stored");
+      assert.equal(out.loaded, true, "and read back after a restart");
+      assert.deepEqual(out.search, ["P:0", "C:1", "G:2"], "a filter shows the tree unfolded");
+      assert.equal(out.searchStatus, "Clear the filter to fold or unfold sub-sessions.");
+      assert.deepEqual(out.searchFolded, ["P"], "the stored fold is untouched while filtering");
+      assert.deepEqual(out.searchAfter, out.search);
+      assert.deepEqual(out.unfolded, [], "activating a hidden session unfolds its ancestors");
+      assert.deepEqual(out.unfoldedRows, ["P:0", "C:1", "G:2"]);
+    },
+  },
+  {
     // one context select: Copilot's own option is hidden; a switch goes through it live (no reopen, the same Copilot)
     // and is stored as the session's override for the next start
     name: "header-one-context",

@@ -4071,6 +4071,14 @@ function activate(id, { keepSchedules = false } = {}) {
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
   }
   $("#empty").style.display = id ? "none" : "";
+  // the shown session is never hidden under a folded ancestor (cycle-safe)
+  let unfolded = false;
+  const seen = new Set([id]);
+  for (let p = tree.parentOf.get(id); p != null && !seen.has(p); p = tree.parentOf.get(p)) {
+    seen.add(p);
+    unfolded = ui.folded.delete(p) || unfolded;
+  }
+  if (unfolded) saveUi();
   renderList();
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
@@ -4331,6 +4339,15 @@ function togglePin(id) {
   renderList();
 }
 
+/** Fold / unfold a session's sub-sessions. While filtering every tree is shown unfolded and the stored folds stay as
+ *  they were (as folders do). */
+function toggleFold(id) {
+  if ($("#search").value.trim()) return setStatus("Clear the filter to fold or unfold sub-sessions.");
+  if (!ui.folded.delete(id)) ui.folded.add(id);
+  saveUi();
+  renderList();
+}
+
 /** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
  *  (from its view or its link), else the start of its id. */
 function parentLabel(id) {
@@ -4366,15 +4383,16 @@ function openRelative(id) {
 }
 
 /** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
- *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed). */
-function item(s, v, { showProject = false, depth = 0 } = {}) {
+ *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed).
+ *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel). */
+function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false } = {}) {
   const heldCount = HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: s.sessionId });
   const pinned = ui.pinned.has(s.sessionId);
   const parent = tree.parentOf.get(s.sessionId);
   const relation = depth > 0 ? null : parent && parent !== s.sessionId ? `child of ${parentLabel(parent)}` : tree.link.get(s.sessionId)?.parentDeleted ? "parent deleted" : null;
   return h(
     "div",
-    { class: "item-row", style: depth > 0 ? `--depth: ${depth}` : null },
+    { class: "item-row" + (folded ? " folded" : ""), style: depth > 0 ? `--depth: ${depth}` : null },
     h(
       "button",
       {
@@ -4388,6 +4406,7 @@ function item(s, v, { showProject = false, depth = 0 } = {}) {
         "div",
         { class: "t" },
         depth > 0 && h("span", { class: "branch", "aria-hidden": "true" }, "└"),
+        h("span", { class: "fold-slot", "aria-hidden": "true" }), // the toggle sits over it (a button can't hold one)
         v && h("span", v.dead ? { class: "dot dead", title: "Its Copilot process ended" } : { class: "dot" + (v.busy ? " busy" : "") }),
         h("b", {}, shortTitle(v?.title || s.title)),
         v?.needsAttention && h("span", { class: "attention", title: "Waiting for your answer" }, "!"),
@@ -4396,6 +4415,12 @@ function item(s, v, { showProject = false, depth = 0 } = {}) {
       ),
       h("div", { class: "m" }, [relation, showProject && baseName(s.cwd), UiState.activityAt(s) ? ago(UiState.activityAt(s)) : "", s.sessionId.slice(0, 8)].filter(Boolean).join(" · ")),
     ),
+    hasChildren &&
+      h(
+        "button",
+        { class: "item-fold", title: folded ? "Unfold sub-sessions" : "Fold sub-sessions", "aria-expanded": String(!folded), onclick: () => toggleFold(s.sessionId) },
+        h("span", {}, "▸"),
+      ),
     h(
       "div",
       { class: "row-actions" },
@@ -4511,7 +4536,7 @@ async function deleteOne(s) {
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
     }
     deletedIds.add(s.sessionId);
-    if (ui.pinned.delete(s.sessionId)) saveUi();
+    if (ui.pinned.delete(s.sessionId) | ui.folded.delete(s.sessionId)) saveUi(); // both run
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
@@ -4590,8 +4615,8 @@ function askDeleteTree(s, idx, below) {
   });
 }
 
-// Sidebar state kept across restarts: pinned sessions, collapsed project folders, chat text scale, the activity
-// panel's width and collapsed state.
+// Sidebar state kept across restarts: pinned sessions, collapsed project folders, folded sessions (their sub-sessions
+// hidden), chat text scale, the activity panel's width and collapsed state.
 const UI_KEY = "copilot-sessions.ui.v1";
 function loadUi() {
   let raw = {};
@@ -4602,6 +4627,7 @@ function loadUi() {
   return {
     pinned: set(raw.pinned),
     collapsed: set(raw.collapsed),
+    folded: set(raw.folded),
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
     panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
@@ -4758,8 +4784,8 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
   } catch {}
 }
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
@@ -4971,7 +4997,7 @@ function groupBlock(g) {
 
 /** The model's rows (UiState.listModel) as sidebar items. */
 function rowItems(rows) {
-  return rows.map(({ s, depth, showProject }) => item(s, views.get(s.sessionId), { depth, showProject }));
+  return rows.map(({ s, depth, showProject, hasChildren, folded, hidden }) => item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden }));
 }
 
 /** The sessions the sidebar lists: Copilot's list plus the open views it does not list (a child just created, say). */
@@ -5072,7 +5098,7 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, query: q, tree });
+  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree });
   if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...rowItems(model.pinned));
   if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...rowItems(model.open));
   for (const g of model.groups) out.push(...groupBlock(g));

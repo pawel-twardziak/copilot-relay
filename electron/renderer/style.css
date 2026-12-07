@@ -90,7 +90,9 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .item:hover { background: var(--panel-2); }
 /* a sub-session under its parent in the same group (--depth set on .item-row) */
 .item { padding-left: calc(8px + var(--depth, 0) * 14px); }
-.item .t .branch { flex: none; color: var(--muted); line-height: 1; margin-right: -2px; }
+.item .t .branch { flex: none; width: 8px; color: var(--muted); line-height: 1; margin-right: -2px; }
+/* the fold toggle's place in the title line: every row has it, so titles of a level line up */
+.item .t .fold-slot { flex: none; width: 12px; height: 16px; }
 .item.active { background: #1f6feb33; border-color: #1f6feb66; }
 .item .t { display: flex; align-items: center; gap: 6px; }
 .item .t b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
@@ -522,6 +524,15 @@ dialog .del-row label { flex-direction: row; align-items: center; gap: 6px; font
 .item-row:hover .item .t b { padding-right: 52px; }
 .item-row:has(.item-pin.pinned) .item .t b { padding-right: 28px; }
 .item-row:hover:has(.item-pin.pinned) .item .t b { padding-right: 52px; }
+/* the fold toggle, over .fold-slot: the .item's border and padding, the indent, and after └ (8px, -2px, gap 6px) */
+.item-row .item-fold {
+  position: absolute; top: 8px; left: calc(9px + var(--depth, 0) * 14px + min(var(--depth, 0), 1) * 12px);
+  width: 12px; height: 16px; padding: 0; border: 0; border-radius: 3px; background: none;
+  color: var(--muted); font-size: 10px; line-height: 16px; text-align: center;
+}
+.item-row .item-fold:hover { color: var(--text); background: var(--border); }
+.item-row .item-fold > span { display: inline-block; }
+.item-row .item-fold[aria-expanded="true"] > span { transform: rotate(90deg); }
 
 /* the message recalled into the message box with Left Shift+Up/Down */
 .msg.recalled { outline: 2px solid #1f6feb99; outline-offset: 2px; }
