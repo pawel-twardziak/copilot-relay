@@ -1173,7 +1173,9 @@ A session without a permission handler gets no request at all: the tool call fai
 session registers a handler, and the handler always answers `{ kind: "no-result" }`: the decision is made from the
 `permission.requested` event and sent with `session.rpc.permissions.handlePendingPermissionRequest({ requestId,
 result })`. One path for every request, an answer may come minutes later **[run]**, and `pendingRequests()` can
-rebuild the cards if that is ever needed.
+rebuild the cards if that is ever needed. The one exception: a request that comes before the create, resume or
+recreate answered is refused by the handler (`reject`), and `start()` shows a notice instead of a card
+(`2026-12-07-early-permission-requests-design.md`).
 
 `backend/sdk-permissions.mjs` is pure: `decide(event, context)` returns `{ answer: null }` (nothing to do) or
 `{ card, approval, relay }`, and `resultFor(decided, optionId, feedback)` returns the decision. `context` is `{ relay, start }`: `relay`

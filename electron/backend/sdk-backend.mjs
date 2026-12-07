@@ -52,7 +52,7 @@ import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { discoverLocalModels, holdText, isLocalModelId, LOCAL_RETRY_MS, localName } from "./sdk-local.mjs";
 import { createMcpServers } from "./sdk-mcp.mjs";
 import { cutName, isLostConnection, isUnknownMethod, sendOptions, sessionEntries, sessionOptions } from "./sdk-options.mjs";
-import { decide, RELAY_SERVER, resultFor } from "./sdk-permissions.mjs";
+import { decide, earlyRefusalText, RELAY_SERVER, resultFor } from "./sdk-permissions.mjs";
 import { CANCELLED as PLAN_KEPT, decisionFor, planExitCard } from "./sdk-plan-exit.mjs";
 import { answerFor, askToolCall, CANCELLED, questionCard } from "./sdk-questions.mjs";
 import { createTurns } from "./sdk-turns.mjs";
@@ -206,6 +206,7 @@ class SdkSession extends EventEmitter {
   #started = null;
   #replay = false; // start() replays the stored history (an opened session)
   #perms = new Map(); // requestId -> what decide() said, for the cards shown and not answered
+  #refused = new Set(); // requestId of the permission requests _permissionRequest refused before the open answered
   // reqId -> { kind, card, resolve, shown }: the questions of the agent (design 5.1) and the plan-mode exit requests
   // (5.2) not answered; `kind` is a key of ASKS
   #asks = new Map();
@@ -372,6 +373,8 @@ class SdkSession extends EventEmitter {
     // Copilot stores a session from its first turn on (design 4.6): the turn's root user.message, also of a turn the
     // app did not start
     if (event?.type === "user.message" && !event.agentId) this.#stored = this.#turned = true;
+    // the SDK called _permissionRequest just before, in the same dispatch: refused, it gets a notice, not a card
+    if (!this.#session && event?.type === "permission.requested" && !event.data?.resolvedByHook) this.#refused.add(event.data?.requestId);
     if (this.#holding) this.#held.push({ event });
     else this.#live(event);
   }
@@ -379,6 +382,14 @@ class SdkSession extends EventEmitter {
   /** Internal to the backend: a line held for start() (the in-use notice). */
   _notice(text) {
     this.#held.push({ notice: text });
+  }
+
+  /** Internal to the backend: the SDK's permission handler of this session. A request before the create, resume or
+   *  recreate answered is refused: nobody can answer it then, and Copilot answers the open only after it
+   *  (docs/superpowers/specs/2026-12-07-early-permission-requests-design.md). Every other one is answered by RPC
+   *  from its event (design 5). */
+  _permissionRequest() {
+    return this.#session ? { kind: "no-result" } : { kind: "reject" };
   }
 
   /** Internal to the backend: the SDK's user-input handler of this session (design 5.1): #ask's question. */
@@ -659,6 +670,11 @@ class SdkSession extends EventEmitter {
     const data = event.data ?? {};
     if (event.type === "permission.completed") {
       this.#perms.delete(data.requestId);
+      return;
+    }
+    if (this.#refused.delete(data.requestId)) {
+      const text = earlyRefusalText(data.permissionRequest);
+      if (text) this.#emit("notice", { text });
       return;
     }
     const toolCallId = data.permissionRequest?.toolCallId;
@@ -2332,7 +2348,7 @@ async function listEntry(client, sessionId) {
 
 /** What a session's options call on its handle (sessionOptions): its events, the questions of the agent (design 5.1)
  *  and the plan-mode exit requests (5.2), at every create, resume and recreate. */
-const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onUserInput: (r) => handle._userInput(r), onExitPlanMode: (r) => handle._exitPlanMode(r) });
+const handleCalls = (handle) => ({ onEvent: (e) => handle._event(e), onPermission: (r) => handle._permissionRequest(r), onUserInput: (r) => handle._userInput(r), onExitPlanMode: (r) => handle._exitPlanMode(r) });
 
 /**
  * @param {object} deps
