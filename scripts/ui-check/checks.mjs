@@ -5328,6 +5328,7 @@ export const checks = [
           // a new link that puts the shown session under a folded parent unfolds it; your own fold of it stays
           activate("scripted-work");
           ui.folded.add("P");
+          saveUi(); // stored folded, so the check below sees the link's unfold saved
           setLinks([...links, { key: "cli:scripted-work", parent: "cli:C", createdAt: 3, parentDeleted: false }]);
           r.linkUnfolded = !ui.folded.has("P") && JSON.parse(localStorage.getItem(UI_KEY)).folded.length === 0;
           fold("P").click();
