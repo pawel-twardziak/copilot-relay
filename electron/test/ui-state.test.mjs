@@ -74,7 +74,7 @@ test("stale pinned ids are ignored", () => {
 
 test("a folder whose sessions are all pinned keeps an empty group", () => {
   const m = listModel(sessions, { pinned: new Set(["s3", "s1"]) });
-  assert.deepEqual(ids(m.pinned), ["s3", "s1"]);
+  assert.deepEqual(ids(m.pinned), ["s1", "s3"]);
   assert.deepEqual(
     m.groups.map((g) => [g.cwd, ids(g.rows), g.count]),
     [
@@ -137,10 +137,10 @@ test("an open child pulls its tree into Open in app", () => {
   assert.deepEqual(m.groups.flatMap((g) => ids(g.rows)), ["x"]);
 });
 
-test("an open session Copilot does not list yet sorts as the newest", () => {
-  const rows = [S("q", "/a", "2026-11-05T10:00:00Z"), { sessionId: "new", cwd: "/a", title: "new" }, { sessionId: "new2", cwd: "/b", title: "new2" }];
-  const m = listModel(rows, { open: new Set(["q", "new", "new2"]) });
-  assert.deepEqual(ids(m.open), ["new", "new2", "q"]);
+test("a folder with an open session Copilot does not list yet sorts first", () => {
+  const rows = [S("q", "/a", "2026-11-05T10:00:00Z"), S("r", "/b", "2026-11-01T10:00:00Z"), { sessionId: "new", cwd: "/b", title: "new" }];
+  const m = listModel(rows, { open: new Set(["new"]) });
+  assert.deepEqual(m.groups.map((g) => g.cwd), ["/b", "/a"]);
 });
 
 test("Pinned wins over Open in app", () => {
@@ -158,6 +158,41 @@ test("grandchildren nest depth-first in link order", () => {
   const rows = ["p", "a", "b", "g"].map((id) => S(id, "/a", "2026-11-01T10:00:00Z"));
   const m = listModel(rows, { tree: T(L("b", "p", 2), L("a", "p", 1), L("g", "a", 3)) });
   assert.deepEqual(flat(m.groups[0].rows), ["p:0", "a:1", "g:2", "b:1"]);
+});
+
+test("Pinned and Open in app list trees alphabetically, not by activity", () => {
+  const rows = [S("1", "/a", "2026-11-05T10:00:00Z", "beta"), S("2", "/a", "2026-11-01T10:00:00Z", "Alfa"), S("3", "/b", "2026-11-09T10:00:00Z", "gamma"),
+    S("4", "/a", "2026-11-07T10:00:00Z", "Łódź"), S("5", "/a", "2026-11-02T10:00:00Z", "lato"), S("6", "/b", "2026-11-03T10:00:00Z", "Session 10"), S("7", "/b", "2026-11-04T10:00:00Z", "Session 2")];
+  const m = listModel(rows, { pinned: new Set(["1", "2", "3"]), open: new Set(["4", "5", "6", "7"]) });
+  assert.deepEqual(ids(m.pinned), ["2", "1", "3"]);
+  assert.deepEqual(ids(m.open), ["5", "4", "7", "6"]);
+});
+
+test("children are alphabetical at every level in Pinned and Open in app, by link order in projects", () => {
+  // p → z (link 1), a (link 2); a → y (link 3), b (link 4)
+  const rows = [S("p", "/a", "2026-11-01T10:00:00Z", "root"), S("z", "/a", "2026-11-02T10:00:00Z", "zeta"), S("a", "/a", "2026-11-03T10:00:00Z", "alfa"),
+    S("y", "/a", "2026-11-04T10:00:00Z", "ypsilon"), S("b", "/a", "2026-11-05T10:00:00Z", "beta")];
+  const tree = T(L("z", "p", 1), L("a", "p", 2), L("y", "a", 3), L("b", "a", 4));
+  assert.deepEqual(flat(listModel(rows, { tree, pinned: new Set(["p"]) }).pinned), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
+  assert.deepEqual(flat(listModel(rows, { tree, open: new Set(["b"]) }).open), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
+  assert.deepEqual(flat(listModel(rows, { tree }).groups[0].rows), ["p:0", "z:1", "a:1", "y:2", "b:2"]);
+});
+
+test("a tree in Pinned sorts by its root's name, folded rows hide alphabetically", () => {
+  const rows = [S("p", "/a", "2026-11-01T10:00:00Z", "mid"), S("c", "/a", "2026-11-09T10:00:00Z", "aaa"), S("d", "/a", "2026-11-08T10:00:00Z", "bbb"),
+    S("q", "/a", "2026-11-02T10:00:00Z", "kkk")];
+  const tree = T(L("d", "p", 1), L("c", "p", 2));
+  const m = listModel(rows, { tree, pinned: new Set(["c", "q"]), folded: new Set(["p"]) });
+  assert.deepEqual(flat(m.pinned), ["q:0", "p:0"]);
+  assert.deepEqual(m.pinned[1].hidden, ["c", "d"]);
+});
+
+test("the name is the title's first non-empty line; untitled first; equal names by id; nameOf overrides", () => {
+  const rows = [S("b", "/a", "2026-11-01T10:00:00Z", "\n  \nsame\nzzz"), S("a", "/a", "2026-11-02T10:00:00Z", "same"), { sessionId: "u", cwd: "/a", title: "" },
+    S("c", "/a", "2026-11-03T10:00:00Z", "x\naaa")];
+  assert.deepEqual(ids(listModel(rows, { open: new Set(["a", "b", "c", "u"]) }).open), ["u", "a", "b", "c"]);
+  const nameOf = (s) => ({ a: "4", b: "3", c: "2", u: "1" })[s.sessionId];
+  assert.deepEqual(ids(listModel(rows, { open: new Set(["a", "b", "c", "u"]), nameOf }).open), ["u", "c", "b", "a"]);
 });
 
 test("search on a child shows the whole tree", () => {
