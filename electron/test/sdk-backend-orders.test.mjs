@@ -3031,7 +3031,7 @@ test("a permission request before the create answers is refused: a notice, no ca
   assert.deepEqual(seen.filter(([k]) => k === "permission").map(([, p]) => p.reqId), ["r-late"]);
 });
 
-test("a permission request before a resume or a recreate answers is refused too: the open goes on, a notice, no card", async (t) => {
+test("a permission request before a resume or a recreate answers is refused too: the open goes on, a notice, no card; one after the open but before start() still gets a card", async (t) => {
   const s = setup(t);
   const turnless = await created(t, s);
   await turnless.handle.close();
@@ -3042,9 +3042,11 @@ test("a permission request before a resume or a recreate answers is refused too:
   for (const sessionId of ["old", turnless.handle.sessionId]) {
     const handle = await s.backend.openSession(s.params({ sessionId }));
     const seen = record(handle);
+    const mid = ask(s.rt.sessions.at(-1), `r-mid-${sessionId}`, { kind: "shell", toolCallId: "c1", fullCommandText: "ls", commands: [{ identifier: "ls" }] });
+    assert.deepEqual(mid, { kind: "no-result" }, sessionId);
     await handle.start();
     await tick(); // a resume plays the held events after start() resolved
-    assert.deepEqual(seen.filter(([k]) => k === "permission"), [], sessionId);
+    assert.deepEqual(seen.filter(([k]) => k === "permission").map(([, p]) => p.reqId), [`r-mid-${sessionId}`], sessionId);
     assert.deepEqual(seen.filter(([k]) => k === "notice").map(([, n]) => n.text), [REFUSED_OTHER], sessionId);
     await handle.close();
   }
