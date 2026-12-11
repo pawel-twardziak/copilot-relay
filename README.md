@@ -65,8 +65,9 @@ survives broker restarts and `copilot --resume`. To change it:
 
 Terminal sessions (extension) get `relay_list_sessions`, `relay_send_message(to, text)` and `relay_set_name(name, role?)`.
 MCP clients get `list_sessions`, `send_message`, `set_name`, `read_inbox` and `wait_for_message(timeout_seconds)`.
-Desktop-app sessions also get `create_session(name, task, agent?, model?, folder?, prompt?, context?, command?)`, `report_result(text)`,
-`adopt_session(name)` and `release_session(name)`, see
+Desktop-app sessions also get `create_session(name, task, agent?, model?, reasoning_effort?, folder?, prompt?, context?, command?)`,
+`report_result(text)`, `adopt_session(name)`, `release_session(name)`, `insert_input(text, name?)`,
+`close_session(name?)`, `set_pinned(pinned, name?)` and `delete_session(name?)`, see
 [Delegated sessions](electron/README.md#delegated-sessions).
 
 ### Other MCP clients (e.g. VS Code `mcp.json`)
@@ -86,8 +87,9 @@ talks to it through the Copilot SDK. The app keeps the copilot-relay extension o
 to the broker itself, with the same names and the same tools.
 
 In the app, a session can also ask for a *delegated* session for one task (`create_session`), optionally with its own
-agent, model, folder, context size, prompt part and `copilot` arguments. Every creation needs a click on **Approve**
-in the app, where every value except the name and the task can be changed. The child is an ordinary session in the
+agent, model, reasoning effort, folder, context size, prompt part and `copilot` arguments. Every creation needs a click
+on **Approve** in the app, where every value except the task can be changed. The **New session** dialog offers the
+same fields (without the task). The child is an ordinary session in the
 **same folder and branch as its parent by default, with no isolation**, and sends its result back with `report_result`. A child
 can create children of its own, to any depth, with no limit on their number. The app shows them as a tree, in the
 session list and in a relation bar in each session. Session names are unique and permanent (`<base>-<6 hex>`).
@@ -97,6 +99,11 @@ A session can also ask to link an existing open session as its child (`adopt_ses
 (`release_session`), only when the user asked for it in the conversation. Each request is a card in the app that the
 user must approve; the outcome arrives as a message from relay. A release only ends the link: both sessions stay open
 and keep their history. An adopted child owes its parent a report like a delegated one: it ends its work with `report_result`.
+
+On the user's request in the conversation, a session can also act on itself or one of its direct children: put text
+into its message box without sending it (`insert_input`), or close, pin/unpin or delete it (`close_session`,
+`set_pinned`, `delete_session`), each of these three after the user approves a card. The outcome arrives as a
+message from relay that does not start a turn.
 
 When Ollama runs on the same computer, the app also offers its tool-capable models in each session's model select as
 `<name> (local, free)`: they cost no premium requests but are slower and weaker. One of them can be set as the

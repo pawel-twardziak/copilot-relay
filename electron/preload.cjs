@@ -16,9 +16,10 @@ contextBridge.exposeInMainWorld("api", {
   listSessions: () => call("sessions:list"),
   // { sessions, complete }: complete is false when Copilot had more pages than main fetches
   listSessionsChecked: () => call("sessions:listChecked"),
-  // own: the session's own part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot
-  // command, "" for the Settings command
-  newSession: (cwd, own = "", command = "") => call("sessions:new", cwd, own, command),
+  // fields: { cwd, name, tier, agent, model, effort, own, command } (see main's sessions:new). own: the session's own
+  // part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot command, "" for the
+  // Settings command; name, tier, agent, model, effort: "" for none (the Settings tier, the default model)
+  newSession: (fields) => call("sessions:new", fields),
   // restart: the user asked for this start (a Setup save, the reopen of a dead view), see main's sessions:open
   openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
@@ -98,6 +99,10 @@ contextBridge.exposeInMainWorld("api", {
   answerReopen: (sessionId, requestId, approved, reason) => call("reopen:answer", sessionId, requestId, approved, reason),
   // the user's answer to a link card (adopt_session, release_session): { result, text }, or false when no longer pending
   answerLink: (sessionId, requestId, approved) => call("link:answer", sessionId, requestId, approved),
+  // the user's answer to an action card (close, pin, unpin, delete): { result, text }, or false when no longer pending
+  answerAction: (sessionId, requestId, approved) => call("action:answer", sessionId, requestId, approved),
+  // what came of an approved action, for the session that asked (text is never empty); false when the broker dropped it
+  actionDone: (sessionId, requestId, ok, text) => call("action:done", sessionId, requestId, ok, text),
   pickDir: (title, defaultPath) => call("dialog:pickDir", title, defaultPath),
   // the Settings "Relay broker" section: status = the restart snapshot + working sessions + broker-web sessions
   brokerStatus: () => call("broker:status"),
@@ -174,6 +179,8 @@ contextBridge.exposeInMainWorld("api", {
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),
+  // the New session dialog's lists for a folder and a command: { models, agents, defaultModel, warning? }
+  startLists: (cwd, command) => call("start:lists", cwd, command),
   quotaGet: (opts) => call("quota:get", opts),
   onNotice: on("session:notice"),
   // a session's turns wait for its local model, or run again { sessionId, held, modelId, name }
@@ -191,4 +198,8 @@ contextBridge.exposeInMainWorld("api", {
   onReopenRequest: on("reopen:request"),
   // { sessionId (the parent that asked), requestId, kind ("adopt" | "release"), childSessionId, childName, childCwd, parentName, task }
   onLinkRequest: on("link:request"),
+  // { sessionId (the session that asked), requestId, op ("close" | "pin" | "unpin" | "delete"), targetSessionId, targetName, self, callerName }
+  onActionRequest: on("action:request"),
+  // { sessionId (the session whose input field gets the text), text }
+  onInsertInput: on("input:insert"),
 });

@@ -25,10 +25,26 @@ const LINK = {
   reopenDropped: (target) => `The link to "${target}" was ended; your queued message was not delivered.`,
 };
 
+// replies of insert_input / close_session / set_pinned / delete_session and the notices of their outcome
+const ACTION = {
+  oldApp: "This app version cannot do that.",
+  noChild: (name) => `No session named "${name}" is your direct child.`,
+  notOpen: (name) => `"${name}" is not open.`,
+  inserted: (name) => `Sent to the app for the input of "${name}".`,
+  asked: (op, name) => `The user was asked to approve: ${op} "${name}". The outcome arrives later as a message from relay. Do not wait for it.`,
+  rejected: (op, name) => `The user rejected the request to ${op} "${name}".`,
+};
+
 export class Delegation {
   #listeners = [];
   /** Link requests waiting for the user's answer, in memory only: requestId -> { requestId, kind, parentKey, childKey }. */
   #linkRequests = new Map();
+  /**
+   * Action requests (close, pin, unpin, delete) waiting for the user, in memory only, like the link requests:
+   * requestId -> { requestId, op, callerKey, targetKey, go }. `go`: the user approved and the app is doing it; the
+   * request stays until the app reports the outcome (actionDone).
+   */
+  #actionRequests = new Map();
   #logWarned = new Set();
 
   /**
@@ -242,13 +258,13 @@ export class Delegation {
     return block ? `${prompt}\n\n${block}` : prompt;
   }
 
-  requestCreate(callerKey, { name, task, agent, model, folder, prompt, context, command }) {
+  requestCreate(callerKey, { name, task, agent, model, reasoning_effort, folder, prompt, context, command }) {
     const peer = this.registry.get(callerKey);
     if (!peer) return "You are not registered with the relay broker.";
     if (!peer.control) return "Your app connection is not connected, so a session cannot be requested now.";
     const requestId = this.newId();
     try {
-      peer.control("session_request", { requestId, name, task, agent, model, folder, prompt, context, command });
+      peer.control("session_request", { requestId, name, task, agent, model, reasoning_effort, folder, prompt, context, command });
     } catch {
       return "Your app connection is not connected, so a session cannot be requested now.";
     }
@@ -540,6 +556,118 @@ export class Delegation {
     }
   }
 
+  /**
+   * The session an action tool of `callerKey` aims at: the caller itself (no name) or one of its direct children, by
+   * name, open or not. Returns { targetKey } or { refusal } (the reply for the model).
+   */
+  #actionTarget(callerKey, name) {
+    const caller = this.registry.get(callerKey);
+    if (!caller) return { refusal: LINK.notRegistered };
+    if (!caller.control || !caller.app) return { refusal: LINK.noApp };
+    if (!caller.actionCards) return { refusal: ACTION.oldApp };
+    const wanted = String(name ?? "").trim();
+    if (!wanted) return { targetKey: callerKey };
+    const targetKey = this.store.childrenOf(callerKey).find((k) => this.#answersTo(k, wanted));
+    return targetKey ? { targetKey } : { refusal: ACTION.noChild(wanted) };
+  }
+
+  /** Close and insert_input need an open target; pin, unpin and delete also work on a closed session. */
+  #actionRefusal(callerKey, op, name) {
+    const { targetKey, refusal } = this.#actionTarget(callerKey, name);
+    if (refusal) return { refusal };
+    if ((op === "close" || op === "insert") && !this.registry.get(targetKey)?.online) return { refusal: ACTION.notOpen(this.#nameOf(targetKey)) };
+    return { targetKey };
+  }
+
+  /** insert_input: `callerKey` puts `text` in the input box of its own or its child's chat; the user sends it. */
+  insertInput(callerKey, name, text) {
+    const { targetKey, refusal } = this.#actionRefusal(callerKey, "insert", name);
+    if (refusal) return refusal;
+    try {
+      this.registry.get(callerKey).control("insert_input", { targetKey, text });
+    } catch {
+      return LINK.noApp;
+    }
+    return ACTION.inserted(this.#nameOf(targetKey));
+  }
+
+  /**
+   * close_session / set_pinned / delete_session: `callerKey` asks to `op` ("close", "pin", "unpin", "delete") on
+   * itself or a direct child. Nothing happens until the user answers the card (answerAction) and the app reports
+   * the outcome (actionDone). Returns the reply for the model.
+   */
+  requestAction(callerKey, op, name) {
+    const { targetKey, refusal } = this.#actionRefusal(callerKey, op, name);
+    if (refusal) return refusal;
+    const existing = [...this.#actionRequests.values()].find((r) => !r.go && r.callerKey === callerKey && r.op === op && r.targetKey === targetKey);
+    const request = existing ?? { requestId: this.newId(), op, callerKey, targetKey, go: false };
+    if (!this.#askAction(request)) return LINK.noApp;
+    this.#actionRequests.set(request.requestId, request);
+    return ACTION.asked(op, this.#nameOf(targetKey));
+  }
+
+  /** A close or delete of the caller itself: the caller is gone then, so it is told nothing. */
+  #selfEnd({ op, callerKey, targetKey }) {
+    return callerKey === targetKey && (op === "close" || op === "delete");
+  }
+
+  /**
+   * The user answered the card of `callerKey`'s action request. Approved requests are validated again; "go" means
+   * the app may do it now (the request stays until actionDone). Null when `callerKey` has no such pending request.
+   */
+  answerAction(callerKey, requestId, approved) {
+    const request = this.#actionRequests.get(requestId);
+    if (!request || request.callerKey !== callerKey || request.go) return null;
+    const { op, targetKey } = request;
+    const name = this.#nameOf(targetKey);
+    if (approved !== true) {
+      this.#actionRequests.delete(requestId);
+      const text = ACTION.rejected(op, name);
+      if (!this.#selfEnd(request)) this.#inform(callerKey, text);
+      return { result: "rejected", text };
+    }
+    const own = targetKey === callerKey ? "" : name;
+    const { refusal } = this.#actionRefusal(callerKey, op, own);
+    if (refusal) {
+      this.#actionRequests.delete(requestId);
+      if (!this.#selfEnd(request)) this.#inform(callerKey, refusal);
+      return { result: "refused", text: refusal };
+    }
+    request.go = true;
+    return { result: "go", text: "" };
+  }
+
+  /**
+   * The app reports how the approved (or already settled, e.g. "already pinned") action ended. False when `callerKey`
+   * has no such request. The caller is told without being woken, unless it ended itself.
+   */
+  actionDone(callerKey, requestId, { text } = {}) {
+    const request = this.#actionRequests.get(requestId);
+    if (!request || request.callerKey !== callerKey) return false;
+    this.#actionRequests.delete(requestId);
+    if (!this.#selfEnd(request) && typeof text === "string" && text) this.#inform(callerKey, text);
+    return true;
+  }
+
+  /** Emit the action card for `request` on its caller's control stream; false when that is not possible. */
+  #askAction({ requestId, op, callerKey, targetKey }) {
+    const caller = this.registry.get(callerKey);
+    if (!caller?.control || !caller.app || !caller.actionCards) return false;
+    try {
+      caller.control("action_request", {
+        requestId,
+        op,
+        targetKey,
+        targetName: this.#nameOf(targetKey),
+        self: targetKey === callerKey,
+        callerName: caller.name,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   #dropLinkRequests(matches) {
     for (const [id, request] of this.#linkRequests) if (matches(request)) this.#linkRequests.delete(id);
   }
@@ -613,6 +741,12 @@ export class Delegation {
     for (const item of this.store.pending(key)) if (this.#deliver(item, { redelivered: true })) this.#status(item.id, "delivered");
     for (const reopen of this.store.reopensFrom(key)) this.#askReopen(reopen);
     for (const request of this.#linkRequests.values()) if (request.parentKey === key) this.#askLink(request);
+    // an approved request belonged to the app that is gone now and its outcome may never arrive: drop it
+    for (const [id, request] of this.#actionRequests) {
+      if (request.callerKey !== key) continue;
+      if (request.go) this.#actionRequests.delete(id);
+      else this.#askAction(request);
+    }
     this.#changed();
   }
 

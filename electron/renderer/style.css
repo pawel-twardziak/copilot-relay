@@ -287,6 +287,7 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 .perm .fields dd { margin: 0; overflow-wrap: anywhere; }
 .perm.reopen .task { max-height: 120px; }
 .perm.link .note { margin-bottom: 8px; overflow-wrap: anywhere; }
+.perm.action .note { margin-bottom: 8px; overflow-wrap: anywhere; }
 .perm.question .question-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .perm.question .question-free { display: flex; gap: 6px; flex-basis: 100%; }
 .perm.question .question-free input { flex: 1; min-width: 200px; }
@@ -375,10 +376,16 @@ dialog .set-card > h3 { margin: 0 0 2px; }
 .perm .delegation-prompt { margin-bottom: 8px; }
 .perm .delegation-error { color: var(--err); margin: 0 0 8px; overflow-wrap: anywhere; }
 .perm .delegation-prompt .prompt-editor { margin-bottom: 0; }
-/* the card's fields: each value with its "from" mark, a note under it when the parent's value was not taken */
-.perm .fields .dc-value { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.perm .fields .folder-row { flex: 1; min-width: 200px; margin: 0; }
-.perm .fields select { min-width: 160px; }
+/* the start fields (start-fields.js) of a child's card and of the New session dialog: each value with its "from"
+   mark on the card, a note under it when the parent's value was not taken */
+.start-fields { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 10px; font-size: 12.5px; }
+.start-fields dt { color: var(--muted); }
+.start-fields dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.start-fields .dc-value { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.start-fields .folder-row { flex: 1; min-width: 200px; margin: 0; }
+.start-fields select { min-width: 160px; }
+.start-fields .sf-name { flex: 1; min-width: 160px; max-width: 320px; }
+.sf-lists-note { margin: -4px 0 10px; color: var(--warn); overflow-wrap: anywhere; }
 .dc-marks { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 .dc-from { color: var(--muted); font-size: 11.5px; font-style: italic; white-space: nowrap; }
 .dc-warning { color: var(--warn); }
@@ -503,7 +510,7 @@ dialog h3 { font-size: 13px; margin: 16px 0 8px; color: var(--muted); text-trans
 .del-row .branch { color: var(--muted); }
 .del-row .del-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .del-row .del-meta { color: var(--muted); font-size: 12px; white-space: nowrap; }
-dialog .del-row label { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+dialog .del-row label, .perm .del-row label { flex-direction: row; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
 
 .cmd-popup { position: absolute; left: 14px; right: 14px; bottom: 100%; max-height: 224px; overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 -4px 16px rgba(0, 0, 0, 0.4); z-index: 20; }
 .cmd-popup[hidden] { display: none; }

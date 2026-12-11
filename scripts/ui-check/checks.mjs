@@ -159,6 +159,8 @@ const CHANGES_SCENARIO = path.join(SCENARIOS, "changes-scenario.mjs");
 const LINK_SCENARIO = path.join(SCENARIOS, "link-scenario.mjs");
 const CHILD_PROMPT_SCENARIO = path.join(SCENARIOS, "child-prompt-scenario.mjs");
 const CHILD_PARAMS_SCENARIO = path.join(SCENARIOS, "child-params-scenario.mjs");
+const START_FIELDS_SCENARIO = path.join(SCENARIOS, "start-fields-scenario.mjs");
+const ACTION_SCENARIO = path.join(SCENARIOS, "action-scenario.mjs");
 const PERMISSION_WAIT_SCENARIO = path.join(SCENARIOS, "permission-wait-scenario.mjs");
 const PANEL_MODES = ["subagents", "all"];
 const savedMode = (app) => app.ev(`api.getSettings().then((s) => s.activityPanel)`);
@@ -2768,6 +2770,208 @@ export const checks = [
       assert.match(await app.ev(release), /becomes a top-level session and keeps its own sub-sessions\./);
     },
   },
+  {
+    // the action cards of close_session, set_pinned and delete_session, as main would send them (no broker request
+    // stands behind them): actionCalls, the cards' calls to main, are replaced (window.api is frozen), Approve is
+    // answered "go" and Reject "rejected"; a confirm() would fail the check (the card is the question)
+    name: "action-card",
+    modes: ["off"],
+    async run(app) {
+      const PARENT = "scripted-work";
+      const CHILD = "scripted-child";
+      const OTHER = "scripted-other";
+      const C = `views.get(${J(CHILD)})`;
+      await firstTurn(app);
+      for (const id of [CHILD, OTHER]) {
+        const dir = path.join(app.dir, id.replace("scripted-", ""));
+        mkdirSync(dir);
+        await app.startSession(dir);
+        await app.check(`!!views.get(${J(id)}) && !views.get(${J(id)}).busy`, `the session ${id}`);
+      }
+      await app.ev(`activate(${J(PARENT)})`);
+      // two children, the second with a grandchild that is not open here
+      await app.ev(`setLinks({ links: [
+        { key: "cli:${PARENT}", parent: null, name: "work", createdAt: 1 },
+        { key: "cli:${CHILD}", parent: "cli:${PARENT}", name: "child", createdAt: 2 },
+        { key: "cli:${OTHER}", parent: "cli:${PARENT}", name: "other", createdAt: 3 },
+        { key: "cli:scripted-grand", parent: "cli:${OTHER}", name: "grand", createdAt: 4 },
+      ] })`);
+      await app.ev(`(() => {
+        window.__answers = [];
+        window.__done = [];
+        actionCalls.answer = async (sessionId, requestId, approved) => (window.__answers.push([sessionId, requestId, approved]), approved ? { result: "go", text: "" } : { result: "rejected", text: "You rejected it." });
+        window.__openAtDone = []; // whether the session that asked was still open when it was told
+        actionCalls.done = async (...a) => (window.__done.push(a), window.__openAtDone.push(views.has(a[0])), true);
+        window.confirm = (q) => { throw new Error("confirm: " + q); };
+      })()`);
+      const card = (op, id, target, name, self = false) =>
+        app.ev(`${V}.actionCard({ sessionId: ${J(PARENT)}, requestId: ${J(id)}, op: ${J(op)}, targetSessionId: ${J(target)}, targetName: ${J(name)}, self: ${self}, callerName: "work" })`);
+      const cards = `${V}.el.querySelectorAll(".perm.action")`;
+      const last = `[...${cards}].at(-1)`;
+      const done = () => app.ev(`window.__done`);
+      const click = (approve) => app.ev(`${last}.querySelector(${J(approve ? ".opts button.primary" : ".opts button:not(.primary)")}).click()`);
+      const result = () => app.ev(`${last}.querySelector(".opts").textContent`);
+
+      // pin: Approve pins the child and tells the session that asked
+      await card("pin", "a-pin", CHILD, "child");
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /Pin a session/);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to pin "child"\./);
+      await card("pin", "a-pin", CHILD, "child"); // main sends an open card again (a view opened, a reload): one card
+      assert.equal(await app.ev(`${cards}.length`), 1, "one card for a request id");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the pin card to be done");
+      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
+      assert.deepEqual(await done(), [[PARENT, "a-pin", true, 'Pinned "child".']]);
+      assert.equal(await result(), 'Pinned "child".');
+
+      // a pin of a pinned session: no card, the app answers at once
+      await card("pin", "a-pin-2", CHILD, "child");
+      assert.equal(await app.ev(`${cards}.length`), 1, "no card for a session that is already pinned");
+      assert.deepEqual((await done())[1], [PARENT, "a-pin-2", true, '"child" is already pinned.']);
+
+      // delete: the card lists the sub-session with an unchecked "Delete too"; Reject deletes nothing. The target is
+      // working (as the delete dialog says, the card says it is stopped)
+      const delRows = () => app.ev(`[...${last}.querySelectorAll(".del-row")].map((r) => [r.querySelector(".del-name").textContent, r.querySelector("input[type=checkbox]").checked, r.querySelector("label").textContent])`);
+      await app.ev(`Object.defineProperty(views.get(${J(OTHER)}), "prompting", { value: true, configurable: true })`);
+      await card("delete", "a-del", OTHER, "other");
+      await app.ev(`delete views.get(${J(OTHER)}).prompting`);
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to delete "other" from disk\./);
+      assert.match(await app.ev(`[...${last}.querySelectorAll(":scope > .note")].at(-1).textContent`), /^Copilot is still working in it and will be stopped\. Its whole history is removed/);
+      assert.deepEqual(await delRows(), [["grand", false, "Delete too"]]);
+      await click(false);
+      await app.check(`${last}.classList.contains("done")`, "the delete card to be done");
+      assert.equal(await result(), "You rejected it.");
+      assert.equal(await app.ev(`views.has(${J(OTHER)})`), true, "nothing was deleted");
+      assert.equal((await done()).length, 2, "a rejected request runs nothing and reports nothing");
+
+      // a delete of a session that is no longer listed (and not open): nothing runs, the session that asked is told
+      await card("delete", "a-del-gone", "scripted-gone", "gone");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the missing session to be done");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-del-gone", false, '"gone" is no longer there.']);
+
+      // a target the window cannot name (not a cli: key): Approve is refused on the card, main is not asked
+      await card("close", "a-nokey", null, "web-peer");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the unknown session to be done");
+      assert.equal(await result(), "This session cannot be found here.");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-nokey", false, "This session cannot be found here."]);
+      assert.equal((await app.ev(`window.__answers`)).some(([, id]) => id === "a-nokey"), false);
+
+      // an action that throws: the card ends with the error (no "Approving…" left), the session that asked is told
+      await app.ev(`(() => { window.__togglePin = togglePin; window.togglePin = () => { throw new Error("boom"); }; })()`);
+      await card("pin", "a-throw", OTHER, "other");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the failed action to be done");
+      await app.ev(`window.togglePin = window.__togglePin`);
+      assert.equal(await result(), 'Could not pin "other": boom');
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-throw", false, 'Could not pin "other": boom']);
+
+      // close: the child (with a paused queued message of yours, which closeViews would ask about) closes, no question
+      await app.ev(`(() => { const v = ${C}; v.paused = true; v.queue.push({ kind: "app", text: "left", prompt: "left" }); v.renderQueue(); })()`);
+      await card("close", "a-close", CHILD, "child");
+      assert.match(await app.ev(`${last}.textContent`), /Its open sub-sessions close too; all stay resumable\. If it is working, it is stopped\./);
+      await click(true);
+      await app.check(`!views.has(${J(CHILD)})`, "the child's view to close");
+      await app.check(`${last}.classList.contains("done")`, "the close card to be done");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-close", true, 'Closed "child".']);
+
+      // close itself during its own turn: approved, it waits for the turn's end, reports first, then closes
+      await app.send("Run both checks."); // its permission keeps the turn running
+      await app.check(`${V}.busy && !!${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary")`, "a running turn with a permission card");
+      await card("close", "a-self", PARENT, "work", true);
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to close itself\./);
+      assert.match(await app.ev(`${last}.textContent`), /It closes when its turn has ended; its open sub-sessions close too \(a working one is stopped\)\. All stay resumable\./);
+      await click(true);
+      await app.check(`window.__answers.some(([, id]) => id === "a-self")`, "the self-close to be answered");
+      await keeperSleep(300);
+      assert.equal(await app.ev(`views.has(${J(PARENT)})`), true, "the view stays while its turn runs");
+      assert.equal((await done()).some(([, id]) => id === "a-self"), false, "nothing reported during the turn");
+      await app.ev(`${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary").click()`);
+      await app.check(`!views.has(${J(PARENT)})`, "the view to close after its turn");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-self", true, 'Closed "work".']);
+      assert.equal(await app.ev(`window.__openAtDone.at(-1)`), true, "told before its view closed");
+    },
+  },
+  {
+    // an approved delete card (as in action-card): the target is deleted from disk, its sub-session (unchecked) is
+    // not, and no dialog asks again. The session that asks is the driver's, the target a second one in a folder named
+    // by a UUID, which the scripted runtime takes as its id (main deletes a UUID session only)
+    name: "action-card-delete",
+    modes: ["off"],
+    async run(app) {
+      const PARENT = "scripted-work";
+      const P = V;
+      await app.newSession();
+      const dir = path.join(app.dir, HISTORY_ID);
+      mkdirSync(dir);
+      await app.startSession(dir);
+      await app.check(`!!views.get(${J(HISTORY_ID)}) && !views.get(${J(HISTORY_ID)}).busy`, "the session to delete");
+      await app.ev(`activate(${J(PARENT)})`);
+      await app.ev(`setLinks({ links: [
+        { key: "cli:${PARENT}", parent: null, name: "parent", createdAt: 1 },
+        { key: "cli:${HISTORY_ID}", parent: "cli:${PARENT}", name: "target", createdAt: 2 },
+        { key: "cli:scripted-grand", parent: "cli:${HISTORY_ID}", name: "grand", createdAt: 3 },
+      ] })`);
+      await app.ev(`(() => {
+        window.__done = [];
+        actionCalls.answer = async () => ({ result: "go", text: "" });
+        actionCalls.done = async (...a) => (window.__done.push(a), true);
+        window.confirm = (q) => { throw new Error("confirm: " + q); };
+      })()`);
+      await app.ev(`${P}.actionCard({ sessionId: ${J(PARENT)}, requestId: "a-del", op: "delete", targetSessionId: ${J(HISTORY_ID)}, targetName: "target", self: false, callerName: "parent" })`);
+      const card = `${P}.el.querySelector(".perm.action")`;
+      assert.deepEqual(await app.ev(`[...${card}.querySelectorAll(".del-row input[type=checkbox]")].map((b) => b.checked)`), [false], "the sub-session's box, unchecked");
+      assert.equal(await shown(app, card), true, "the card shows");
+      await app.ev(`${card}.querySelector(".opts button.primary").click()`);
+      await app.check(`${card}.classList.contains("done")`, "the delete card to be done");
+      // the harness runs without a relay: the broker cannot forget the deleted session's links, a problem the card names
+      const TOLD = 'Deleted "target". Problems: the sub-session tree could not be updated: The relay is switched off in this app.';
+      assert.equal(await app.ev(`${card}.querySelector(".opts").textContent`), TOLD);
+      assert.equal(await app.ev(`views.has(${J(HISTORY_ID)})`), false, "the target's view is gone");
+      assert.deepEqual(await app.ev(`[...deletedIds]`), [HISTORY_ID], "only the target was deleted");
+      assert.equal(await app.ev(`document.querySelector("#delete-tree").open`), false, "no delete-tree dialog");
+      assert.deepEqual(await app.ev(`window.__done`), [[PARENT, "a-del", true, TOLD]]);
+    },
+  },
+  {
+    // insert_input (as main would send it): the text goes after what the box holds, nothing is sent
+    name: "insert-input",
+    modes: ["off"],
+    async run(app) {
+      await firstTurn(app);
+      const before = promptsOf(app, "scripted-work").length;
+      assert.ok(before > 0, "the runtime stores the session's prompts");
+      const mine = `${V}.log.querySelectorAll(":scope > .msg.user").length`;
+      const sent = await app.ev(mine);
+      await app.ev(`(() => { const v = ${V}; v.input.value = "abc"; })()`);
+      await app.ev(`${V}.insertInput("/rename x")`);
+      assert.equal(await app.ev(`${V}.input.value`), "abc /rename x");
+      assert.deepEqual(await app.ev(`[${V}.input.selectionStart, ${V}.input.selectionEnd]`), [13, 13], "the caret at the end");
+      await keeperSleep(500);
+      assert.equal(await app.ev(mine), sent, "no message sent");
+      assert.equal(promptsOf(app, "scripted-work").length, before, "no prompt reached Copilot");
+      assert.equal(await app.ev(`${V}.busy`), false);
+      // a programmatic value fires no "input" event: the cache keeper is told the box holds text all the same
+      assert.equal(await app.ev(`${V}.keeperHeldSent`), true, "the keeper is told the box holds text");
+
+      // recall mode (Shift+Up showed an earlier message): the typed draft comes back and the text goes after it
+      await app.ev(`(() => { const v = ${V}; v.input.value = "typed"; v.recall(-1); })()`);
+      assert.notEqual(await app.ev(`${V}.input.value`), "typed", "an earlier message is in the box");
+      assert.equal(await app.ev(`!!${V}.recallEl`), true);
+      await app.ev(`${V}.insertInput("more")`);
+      assert.equal(await app.ev(`${V}.input.value`), "typed more", "the typed draft kept, the text after it");
+      assert.equal(await app.ev(`!${V}.recallEl && !${V}.log.querySelector(".recalled") && ${V}.draft === ""`), true, "recall mode ended");
+
+      // an inserted "/command" opens the slash popup as typed text does
+      await app.ev(`(() => { const v = ${V}; v.commands = [{ name: "rename", description: "Rename this session" }]; v.input.value = ""; v.hidePopup(); })()`);
+      await app.ev(`${V}.insertInput("/ren")`);
+      assert.equal(await app.ev(`!${V}.cmdPopup.hidden && ${V}.cmdPopup.textContent.includes("/rename")`), true, "the slash popup shows");
+    },
+  },
   ...[
     ["child-prompt", {}, (own) => `D\n\n${CHILD_PART}\n\n${own}`],
     ["child-prompt-no-child-part", { promptChild: "" }, (own) => `D\n\n${own}`],
@@ -2801,6 +3005,79 @@ export const checks = [
       assert.equal(app.runtimes().length, 1, "one runtime: the child has the parent's command");
     },
   })),
+  {
+    // the card's name and effort (createChild): the child is named after the card, not the request, and the effort is
+    // set after the model it inherits from the parent
+    name: "child-name-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      await app.newSession();
+      await app.check(`(() => { const v = ${V}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`, "the parent to connect to the broker");
+      await app.ev(`api.onDelegationRequest((r) => { window.__request = r.requestId; })`);
+      await app.send("create_session kid Do-it");
+      await app.check(`!!window.__request && !!${V}.el.querySelector(".perm.delegation")`, "the delegation card");
+      const result = await app.ev(`api.answerDelegation(window.__request, true, "K", undefined, { name: "renamed", effort: "high" })`);
+      assert.deepEqual(result, { outcome: "created" });
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      await app.check(`!!${C}?.relayName`, "the child to connect to the broker");
+      assert.match(await app.ev(`${C}.relayName`), /^renamed-[0-9a-f]{6}$/);
+      const record = runtimeRecord(app, CHILD);
+      assert.equal(startsOf(app, CHILD)[0]?.options.name, "renamed", "named after the card at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-a", "the parent's model");
+      assert.equal(record.model.reasoningEffort, "high", "the card's effort");
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+    },
+  },
+  {
+    // the card's name and effort fields (start-fields.js): the name the parent asked for, editable; the effort the
+    // parent asked for, from that model's list, which follows the model ("" is the parent's model: its efforts);
+    // Approve sends both, as the child shows
+    name: "card-name-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      await app.newSession();
+      await app.check(`(() => { const v = ${V}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`, "the parent to connect to the broker");
+      // the parent runs on m-a once it had a turn
+      await app.send("Hello.");
+      await app.idle();
+      const C0 = `${V}.el.querySelector(".perm.delegation")`;
+      await app.send(`create_session_json ${J({ name: "kid", task: "Do-it", model: "m-b", reasoning_effort: "low" })}`);
+      await app.check(`!!${C0} && !${C0}.querySelector(".opts button.primary").disabled`, "the delegation card");
+      const sel = (cls) => `${C0}.querySelector("select.${cls}")`;
+      const effort = () => app.ev(`(() => { const s = ${sel("dc-effort")}; return { disabled: s.disabled, value: s.value, labels: [...s.options].map((o) => o.textContent) }; })()`);
+      const choose = (cls, v) => app.ev(`(() => { const s = ${sel(cls)}; s.value = ${J(v)}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      assert.deepEqual(await app.ev(`[...${C0}.querySelectorAll(".start-fields > dt")].map((e) => e.textContent)`), ["Name", "Folder", "Context", "Agent", "Model", "Reasoning effort"]);
+      assert.deepEqual(await app.ev(`(() => { const n = ${C0}.querySelector(".sf-name"); return [n.value, n.disabled, n.required]; })()`), ["kid", false, true]);
+      assert.equal(await app.ev(`${sel("dc-model")}.value`), "m-b");
+      assert.deepEqual(await effort(), { disabled: false, value: "low", labels: ["default", "low", "high"] });
+      assert.equal(await app.ev(`${sel("dc-effort")}.closest(".dc-value").querySelector(".dc-from")?.textContent ?? null`), `from ${await app.ev(`${V}.relayName`)}`);
+      // the inherited model offers the parent's model's efforts
+      await choose("dc-model", "");
+      assert.deepEqual(await effort(), { disabled: false, value: "low", labels: ["default", "low", "medium", "high"] });
+      await choose("dc-model", "m-b");
+      await choose("dc-effort", "high");
+      await app.ev(`(() => { const n = ${C0}.querySelector(".sf-name"); n.value = "renamed"; n.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await app.ev(`${C0}.querySelector(".opts button.primary").click()`);
+      await app.check(`${C0}.classList.contains("done")`, "the card to be answered");
+      assert.match(await app.ev(`${C0}.querySelector(".opts").textContent`), /Approved/);
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      await app.check(`!!${C}?.relayName`, "the child to connect to the broker");
+      assert.match(await app.ev(`${C}.relayName`), /^renamed-[0-9a-f]{6}$/);
+      const record = runtimeRecord(app, CHILD);
+      assert.equal(startsOf(app, CHILD)[0]?.options.name, "renamed", "named after the card");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the card's model");
+      assert.equal(record.model.reasoningEffort, "high", "the card's effort");
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+    },
+  },
   {
     // adopt_session and release_session through a real broker (the driver's: its own port and state files): the
     // agent calls the tool, main carries the card to the window and the answer back, the broker changes the link and
@@ -2924,6 +3201,105 @@ export const checks = [
       await click(4, true);
       assert.equal(await answered(4), `Session "${childName}" is closed now. Open it and ask again.`);
       assert.equal(await linkedOnBroker(), false, "nothing linked after the refusal");
+    },
+  },
+  {
+    // set_pinned, insert_input and close_session through a real broker (as link-e2e; the child is delegated as in
+    // child-prompt): the agent calls the tool without Copilot's permission card, main carries the action card to the
+    // window and the answers back (actionCalls not replaced), the window does the action and the broker tells the
+    // session that asked without waking it; insert_input fills the child's box and sends nothing; a self-close
+    // approved during the turn waits for the turn's end
+    name: "action-e2e",
+    modes: ["off"],
+    scenario: ACTION_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const PARENT = "scripted-work";
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      const connected = (v) => `(() => { const v = ${v}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`;
+      const online = async (id) => (await (await fetch(`${app.broker.url}/api/peer/list?key=none`)).json()).find((p) => p.key === `cli:${id}`)?.online;
+      await app.newSession();
+      await app.check(connected(V), "the parent to connect to the broker");
+      await app.send("create_session kid Do-it");
+      const delegation = `${V}.el.querySelector(".perm.delegation")`;
+      await app.check(`!!${delegation} && !${delegation}.querySelector(".opts button.primary").disabled`, "the delegation card");
+      await app.ev(`${delegation}.querySelector(".opts button.primary").click()`);
+      await app.check(`${delegation}.classList.contains("done")`, "the delegation card to be answered");
+      await app.check(connected(C), "the child to connect to the broker");
+      await app.ev(`activate(${J(PARENT)})`);
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+      const parentName = await app.ev(`${V}.relayName`);
+      const childName = await app.ev(`${C}.relayName`);
+
+      const replies = ":scope > .msg.agent > .md"; // the body only: its Markdown is rendered after the element exists
+      const texts = (v, sel) => app.ev(`[...${v}.log.querySelectorAll(${J(sel)})].map((e) => e.textContent)`);
+      /** Sends the tool's prompt in the parent; the agent's reply is the tool's text. */
+      const call = async (tool, args, expected) => {
+        const before = (await texts(V, replies)).length;
+        await app.send(`relay_json ${tool} ${J(args)}`);
+        await app.check(`!!${V}.log.querySelectorAll(${J(replies)})[${before}]?.textContent.trim()`, `the reply to ${tool}`);
+        assert.equal((await texts(V, replies))[before].trim(), expected, `the reply to ${tool}`);
+      };
+      const asked = (op, name) => `The user was asked to approve: ${op} "${name}". The outcome arrives later as a message from relay. Do not wait for it.`;
+      const card = `[...${V}.el.querySelectorAll(".perm.action")].at(-1)`;
+      const openCard = async (what) => {
+        await app.check(`!!${card} && !${card}.classList.contains("done")`, what);
+        return app.ev(`${card}.textContent`);
+      };
+      const approve = () => app.ev(`${card}.querySelector(".opts button.primary").click()`);
+      const cardResult = () => app.ev(`${card}.querySelector(".opts").textContent`);
+      const parentPrompts = () => promptsOf(app, PARENT).length;
+
+      // 1. pin the child: no Copilot permission card, an action card; Approve pins it in the sidebar
+      await call("set_pinned", { pinned: true, name: childName }, asked("pin", childName));
+      await app.idle();
+      assert.equal(await app.ev(`${V}.el.querySelectorAll(".perm:not(.delegation):not(.action)").length`), 0, "no permission card for the relay tool");
+      const pin = await openCard("the pin card");
+      assert.match(pin, /Pin a session/);
+      assert.ok(pin.includes(`${parentName} asks to pin "${childName}".`), pin);
+      const before = parentPrompts();
+      await approve();
+      await app.check(`${card}.classList.contains("done")`, "the pin card to be done");
+      const OUTCOME = `Pinned "${childName}".`;
+      assert.equal(await cardResult(), OUTCOME);
+      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
+
+      // 2. the outcome reaches the parent without waking it: a line in its view, kept for its next prompt
+      await app.check(`[...${V}.log.querySelectorAll(":scope > .msg.system")].some((e) => e.textContent.includes(${J(OUTCOME)}))`, "the parent's line of the outcome");
+      await app.check(`${V}.pendingNotes.some((n) => n.startsWith(${J(`[from relay]\n${OUTCOME}`)}))`, "the outcome kept for the parent's next prompt");
+      await keeperSleep(500);
+      assert.equal(await app.ev(`${V}.busy`), false, "the outcome started no turn");
+      assert.equal(parentPrompts(), before, "no prompt reached Copilot for the outcome");
+
+      // 3. insert_input into the child (no card): its box holds the text, nothing is sent; the parent's prompt that
+      // called it carries the pin's outcome
+      const childBefore = promptsOf(app, CHILD).length;
+      await call("insert_input", { text: "/rename better", name: childName }, `Sent to the app for the input of "${childName}".`);
+      await app.idle();
+      assert.ok(promptsOf(app, PARENT).at(-1).startsWith(`[from relay]\n${OUTCOME}\n\n`), "the next prompt carries the outcome");
+      assert.equal(await app.ev(`${V}.pendingNotes.length`), 0, "the note went with that prompt");
+      await app.check(`${C}.input.value === "/rename better"`, "the text in the child's box");
+      await keeperSleep(300);
+      assert.equal(promptsOf(app, CHILD).length, childBefore, "nothing sent in the child");
+      assert.equal(await app.ev(`${C}.busy`), false, "the child started no turn");
+      assert.equal(await app.ev(`${V}.el.querySelectorAll(".perm:not(.delegation):not(.action)").length`), 0, "no permission card for insert_input");
+
+      // 4. the parent closes itself: approved while its turn still runs (a tool waits for its permission), it closes
+      // only after that turn, its open child with it
+      await call("close_session", {}, asked("close", parentName));
+      const close = await openCard("the close card");
+      assert.ok(close.includes(`${parentName} asks to close itself.`), close);
+      await app.check(`${V}.busy && !!${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary")`, "the turn running with a permission card");
+      await approve();
+      await app.check(`${card}.querySelector(".opts").textContent.includes("Closes when this turn has ended")`, "the close to wait for the turn");
+      await keeperSleep(300);
+      assert.equal(await app.ev(`views.has(${J(PARENT)})`), true, "the parent stays while its turn runs");
+      await app.ev(`${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary").click()`);
+      await app.check(`!views.has(${J(PARENT)})`, "the parent to close after its turn");
+      await app.check(`!views.has(${J(CHILD)})`, "its open child to close with it");
+      await until(async () => (await online(PARENT)) === false, "the broker to see the parent offline");
     },
   },
   {
@@ -4334,6 +4710,130 @@ export const checks = [
       assert.equal(await app.ev(`views.size`), shown, "no view");
     },
   },
+  {
+    // the start fields of a new session (sessions:new): named at its create and renamed to the relay's final name
+    // (with its suffix) once it registered, as a delegated child is; the model set, then the effort from that model's
+    // list. Called through the API: the dialog's fields are not built yet
+    name: "new-session-fields-start",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const res = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "fix-login", tier: "default", agent: "", model: "m-b", effort: "high", own: "", command: "" })`);
+      assert.equal(res.sessionId, "scripted-work");
+      const record = runtimeRecord(app, res.sessionId);
+      assert.match(record.name, /^fix-login-[0-9a-f]{6}$/, "the native name is the relay's final name");
+      assert.equal(startsOf(app, res.sessionId)[0]?.options.name, "fix-login", "named at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the session's model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
+      const shown = (id) => res.configOptions.find((o) => o.id === id)?.currentValue;
+      assert.deepEqual([shown("model"), shown("reasoning_effort")], ["m-b", "high"], "the options the window gets");
+    },
+  },
+  {
+    // the New session dialog's start fields (start-fields.js): the six rows in order, the lists of start:lists (the
+    // scripted account's models), asked again for another folder and kept when a command is refused; the effort list
+    // follows the model; Start sends the name and the effort (as new-session-fields-start checks them)
+    name: "new-session-dialog-fields",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const other = path.join(app.dir, "other");
+      mkdirSync(other, { recursive: true });
+      const D = `document.querySelector("#prompt-dialog")`;
+      const sel = (cls) => `${D}.querySelector("select.${cls}")`;
+      const labels = (cls) => app.ev(`[...${sel(cls)}.options].map((o) => o.textContent)`);
+      const choose = (cls, v) => app.ev(`(() => { const s = ${sel(cls)}; s.value = ${J(v)}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      const effort = () => app.ev(`(() => { const s = ${sel("dc-effort")}; return { disabled: s.disabled, value: s.value, labels: [...s.options].map((o) => o.textContent) }; })()`);
+      const note = () => app.ev(`(() => { const n = ${D}.querySelector(".sf-lists-note"); return n.hidden ? null : n.textContent; })()`);
+      const listsIn = () => app.check(`!${sel("dc-model")}.disabled`, "the lists");
+      await app.ev(`(window.__newSession = newSession(${J(work)}), true)`);
+      await app.check(`${D}.open`, "the prompt dialog");
+      assert.deepEqual(await app.ev(`[...${D}.querySelectorAll(".start-fields > dt")].map((e) => e.textContent)`), ["Name", "Folder", "Context", "Agent", "Model", "Reasoning effort"]);
+      assert.equal(await app.ev(`${D}.querySelector(".sf-name").placeholder`), "optional, e.g. fix-login");
+      assert.equal(await app.ev(`${D}.querySelector(".folder-path").textContent`), work);
+      assert.deepEqual(await labels("dc-context"), ["default (200k)", "200k", "1M"], "the Settings context first");
+      await listsIn();
+      assert.deepEqual(await labels("dc-model"), ["default", "m-a", "m-b"]);
+      assert.deepEqual(await app.ev(`[${sel("dc-agent")}.disabled, [...${sel("dc-agent")}.options].map((o) => o.textContent)]`), [true, ["default"]], "no session open in the folder: only the default agent");
+      assert.deepEqual(await effort(), { disabled: true, value: "", labels: ["default"] }, "the default model has no efforts");
+      assert.equal(await note(), null);
+      // the effort list follows the model
+      await choose("dc-model", "m-b");
+      assert.deepEqual(await effort(), { disabled: false, value: "", labels: ["default", "low", "high"] });
+      await choose("dc-model", "m-a");
+      assert.deepEqual(await effort(), { disabled: false, value: "", labels: ["default", "low", "medium", "high"] });
+      await choose("dc-model", "m-b");
+      await choose("dc-effort", "high");
+      // another folder: the lists are asked again ("loading…" until they come), and what was chosen stays
+      const loading = await app.ev(`(() => { ${D}.querySelector(".folder-row")._row.set(${J(other)}); return [...${sel("dc-model")}.options].map((o) => o.textContent); })()`);
+      assert.deepEqual(loading, ["loading…"]);
+      await listsIn();
+      assert.deepEqual([await app.ev(`${sel("dc-model")}.value`), (await effort()).value], ["m-b", "high"]);
+      // a command main refuses: the reason, and the lists stay; a usable one again clears it
+      const command = (v) => app.ev(`(() => { const c = ${D}.querySelector(".pe-command"); c.value = ${J(v)}; c.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await command("x".repeat(4001));
+      await app.check(`${D}.querySelector(".sf-lists-note").hidden === false`, "the refusal in the dialog");
+      assert.equal(await note(), "Could not read the lists: The command is longer than 4000 characters.");
+      assert.deepEqual(await labels("dc-model"), ["default", "m-a", "m-b"], "the lists stay");
+      await command("");
+      await app.check(`${D}.querySelector(".sf-lists-note").hidden`, "the note to go");
+      await listsIn();
+      await app.ev(`${D}.querySelector(".folder-row")._row.set(${J(work)})`);
+      await app.ev(`(() => { const n = ${D}.querySelector(".sf-name"); n.value = "fix-login"; n.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      // Start right after a change does not wait for the lists: it sends what the fields hold (the chosen model and
+      // effort stay chosen while the lists load)
+      await app.ev(`document.querySelector("#prompt-ok").click()`);
+      await app.ev(`window.__newSession`, "newSession to return");
+      assert.equal(await app.ev(`${D}.open`), false);
+      const id = "scripted-work";
+      await app.check(`!!views.get(${J(id)})`, "the new session's view");
+      const record = runtimeRecord(app, id);
+      assert.match(record.name, /^fix-login-[0-9a-f]{6}$/, "the native name is the relay's final name");
+      assert.equal(startsOf(app, id)[0]?.options.name, "fix-login", "named at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the session's model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
+    },
+  },
+  {
+    // an effort with no model on a fresh session, whose live model is not known yet (Copilot refuses an effort then:
+    // "send a prompt first"): the model is set explicitly first (the first one listed), then the effort applies
+    name: "new-session-effort-only",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const res = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "", tier: "", agent: "", model: "", effort: "high", own: "", command: "" }).then((r) => r, (e) => ({ error: e.message }))`);
+      assert.equal(res.error, undefined, res.error);
+      const record = runtimeRecord(app, res.sessionId);
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-a", "the scripted default model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
+      assert.deepEqual(record.switches.map((s) => [s.modelId, s.reasoningEffort ?? null]), [["m-a", null], ["m-a", "high"]], "the model first, then the effort");
+    },
+  },
+  withRuntimeLog({
+    // an effort the chosen model does not offer: the start fails with the reason and the new session goes, deleted
+    // as it never had a turn
+    name: "new-session-bad-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const shown = await app.ev(`views.size`);
+      const error = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "", tier: "", agent: "", model: "m-b", effort: "max", own: "", command: "" }).then(() => null, (e) => e.message)`);
+      assert.match(error ?? "", /Unknown reasoning effort "max" for this model\. Valid efforts: low, high\./);
+      assert.equal(await app.ev(`views.size`), shown, "no view");
+      // an unnamed session without a turn is deleted by its close already (design 4.6), then by the discard
+      await until(async () => runtimeCalls("session.delete").length > 0, "the discarded session's delete");
+      assert.deepEqual([...new Set(runtimeCalls("session.delete").map((p) => p.sessionId))], ["scripted-work"]);
+      assert.equal(existsSync(sessionFolder(app, "scripted-work")), false, "its folder is gone");
+    },
+  }),
   {
     // a command that runs and ends by itself with its own message (here a shell line; with Copilot, an argument it does
     // not take): the note carries that message and says to check the command, not to install Copilot

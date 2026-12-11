@@ -6,8 +6,20 @@ It runs on Windows, macOS and Linux.
 
 - **Resume** any existing Copilot CLI session, including sessions started in a terminal. The list comes from
   Copilot's own session list and is grouped by folder. Opening a session replays its history.
-- **Start** a new session in any folder: use **+ New session**, `Ctrl/Cmd+N`, or the `+` next to a folder in the list;
-  the dialog's folder row has **Change…**.
+- **Start** a new session in any folder: use **+ New session**, `Ctrl/Cmd+N`, or the `+` next to a folder in the list.
+  The dialog has the start fields of a child's card (see [Delegated sessions](#delegated-sessions)), except the task:
+  **Name** (optional), **Folder** (with **Change…**), **Context**, **Agent**, **Model**, **Reasoning effort**, then the
+  own prompt part and the **Copilot command**. A name such as `fix-login` becomes the session's relay name with its
+  suffix (`fix-login-3fa9c1`), and that same text is its Copilot name; without one, Copilot titles the session after
+  its first prompt, as before. The models come from the account's model list of the Copilot command the dialog will
+  start, plus the local Ollama models the last look found (as "<name> (local, free)", when **Local models** is on); a
+  session started on a local model stays on it, as one switched to it in its header does. **Reasoning effort** lists
+  the efforts of the model chosen and changes with it ("default" only, and greyed out, for a model that has none). The
+  agents come from a session that is open in the same folder; with none open the list has only "default". The lists
+  are read again when the folder or the command changes (the selects show "loading…" meanwhile); **Start** does not
+  wait for them. A value the new session does not take (a model or agent that folder or policy refuses, an effort the
+  model does not offer) fails the start: the dialog stays open with the reason and the half-started session is
+  discarded.
 - **Collapse** a folder in the list by clicking its name (▸ / ▾, the number is its session count). **Pin** a session
   with 📌 (on hover): pinned sessions are listed on top, above the folders. Both are remembered. While you filter the
   list every folder is shown expanded.
@@ -122,8 +134,9 @@ The app starts Copilot with `COPILOT_RELAY_MANAGED` set, so the copilot-relay ex
 opened here. The app does the extension's job itself. Every open session joins the relay broker under the same
 identity it has in a terminal (`cli:<sessionId>`), so it keeps its relay name. It also gets the relay tools
 (`relay-list_sessions`, `relay-send_message`, and `relay-create_session` / `relay-report_result` /
-`relay-adopt_session` / `relay-release_session`, see [Delegated sessions](#delegated-sessions)) as an MCP server, and
-these run without a permission prompt.
+`relay-adopt_session` / `relay-release_session` / `relay-insert_input` / `relay-close_session` / `relay-set_pinned` /
+`relay-delete_session`, see [Delegated sessions](#delegated-sessions)) as an MCP server, and these run without
+Copilot's permission prompt (the ones that change something are approved on the app's own card instead).
 
 - The header shows the session's relay name (e.g. `relay: swift-otter`). Click it to rename the session.
 - Messages from other sessions appear as purple "from …" bubbles. By default they are held until you approve
@@ -237,19 +250,24 @@ A click opens a full-screen preview instead of the system app: the changes brows
 A session can ask for a new session dedicated to one task, a *delegated* (child) session. Unlike a subagent, a child is
 an ordinary session: it appears in the list, you can open it, read what it did, keep talking to it, and resume it later.
 
-- **`create_session(name, task, agent?, model?, folder?, prompt?, context?, command?)`** is called by the parent.
-  `folder` is an absolute path (default: the parent's folder), `prompt` is the child's own prompt part, `context` is
+- **`create_session(name, task, agent?, model?, reasoning_effort?, folder?, prompt?, context?, command?)`** is called
+  by the parent. `reasoning_effort` is one of the efforts the chosen model offers (`low`, `high`…), `folder` is an
+  absolute path (default: the parent's folder), `prompt` is the child's own prompt part, `context` is
   `default` (200k) or `long_context` (1M), and `command` may only be `copilot` with plain arguments, which are added
   after the command the parent itself runs; anything else is refused with "Not sent: …". A card appears in the
-  parent's view with the name and the full task (read-only) and every other value editable: the folder with a
-  **Change…** button (the system folder picker), **Context**, **Agent** and **Model** (the parent's lists), the own
-  prompt part and the **Copilot command** (see "A command per session"), with **Approve** and **Reject**. A value the
-  parent filled is marked "from <parent>", and a command it wrote says it runs when you approve and lists, in full,
-  the arguments it added (the command field is one line and can hide its end). A value that could not be taken (a
-  missing or network folder, a bad command, an unknown agent or model) falls back to the default, with a note under
-  its field. A folder on a network location (a UNC path, a mapped drive, a network mount) is never looked at before
-  you approve, as anywhere else in the app: it gets its own note. When the child runs in another folder, the parent
-  is told so.
+  parent's view with the full task (read-only) and every other value editable: the **Name** the child is created with
+  (its relay name gets the usual suffix, and that is also its Copilot name), the folder with a **Change…** button (the
+  system folder picker), **Context**, **Agent** and **Model** (the parent's lists), **Reasoning effort**, the own
+  prompt part and the **Copilot command** (see "A command per session"), with **Approve** and **Reject**. The
+  **Reasoning effort** select lists the efforts of the model chosen on the card and changes with it. A child that keeps
+  the parent's model starts at the parent's current effort (when the parent did not ask for one); with another model
+  it starts at that model's default. The dialog **New session** has the same fields (one shared form), without the
+  task. A value the parent filled is marked "from <parent>", and a command it wrote says it runs when you approve and
+  lists, in full, the arguments it added (the command field is one line and can hide its end). A value that could not
+  be taken (a missing or network folder, a bad command, an unknown agent, model or effort) falls back to the default,
+  with a note under its field. A folder on a network location (a UNC path, a mapped drive, a network mount) is never
+  looked at before you approve, as anywhere else in the app: it gets its own note. When the child runs in another
+  folder, the parent is told so.
   **Every creation needs your click**: there is no "always allow", and no model or message can answer the card. The
   parent is marked `!` in the list, and an OS notification fires if the window is not focused. The tool returns at
   once; the outcome arrives later as a message from `relay`, so the parent can keep working. If the child's Copilot
@@ -263,7 +281,8 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   as text, so a line that ends in a pipe or a comment sends them to the last program or into the comment instead of
   Copilot; the card shows the whole line.
   `folder`, `prompt`, `context` and `command` need the broker of this version: use **Update and restart broker** in
-  Settings. With an older broker the tool has none of them (only `name`, `task`, `agent` and `model`).
+  Settings. With an older broker the tool has none of them (only `name`, `task`, `agent` and `model`), and the same
+  goes for `reasoning_effort`.
 - **The child** gets only its task, not the parent's history, so the parent has to put the context it needs in the
   task. If `model` is left out, the child uses the parent's current model. If `agent` is left out, it uses the
   default Copilot agent; the parent's agent is not inherited. An agent or model the parent's session does not offer
@@ -285,6 +304,29 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   already sent are still delivered. The parent is told the outcome; an open child is told when the link is made or ended. A card whose answer did not reach the
   broker keeps its buttons; one the broker no longer has (after a broker restart, or when one of the two sessions
   went away) says "This request is no longer pending."
+- **Actions on your request.** When you ask a session in the chat to do one of these things, it can do it for itself or
+  for one of its **direct children** (no other session: not a grandchild, a sibling or its parent). `name` is the
+  child's name; without it the session acts on itself. The descriptions tell the model to use them only when you asked.
+  - **`insert_input(text, name?)`** puts the text in the target's message box, after what is typed there (a space or a
+    line break between them), e.g. `/rename better-name`. Nothing is sent and there is no card: your Enter is the
+    approval, and you can edit the text first. The target must be open.
+  - **`close_session(name?)`** closes the target (it must be open), its open sub-sessions with it; all stay
+    resumable. A child that is working is stopped.
+  - **`set_pinned(pinned, name?)`** pins or unpins the target in the session list (open or closed). Pins live only in
+    the window, so a session that already is pinned (or unpinned) gets no card: the session is told so at once.
+  - **`delete_session(name?)`** deletes the target from disk (open or closed). The card lists its sub-sessions as the
+    delete dialog does, each with **Delete too** (unchecked by default); the ones you keep are closed and stay
+    resumable. There is no second dialog after **Approve**.
+
+  Close, pin/unpin and delete each show a card in the view of the session that asked (**Close a session**, **Pin a
+  session**, **Unpin a session**, **Delete a session**) with **Approve** and **Reject**; nothing happens without your
+  click. The tool returns at once. The outcome ("Pinned …", "The user rejected …", "Could not …") reaches the session
+  that asked as a line from relay that **does not start a turn**: it is shown in its chat and given to the model with
+  your next prompt, so a pin costs no extra request. A session that closes or deletes itself waits until its current
+  turn has ended (it first sees its tool's answer), and is told nothing after that. The card is checked again on
+  **Approve** (the target may have closed or gone). An unanswered card comes back after a window reload; one the broker
+  no longer has (after a broker restart) says "This request is no longer open." These tools need the broker of this
+  version: use **Update and restart broker** in Settings.
 - **Messages wait for you.** A message that arrives in the chat of an open session does not start a turn there; it waits
   in a list above the message box, oldest first, each row with the sender's name, the time and the first line (a click
   shows the whole text). There are four kinds, each with its own list:
@@ -359,8 +401,15 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   resumable. With no child open and no waiting request, a reload asks nothing.
 - **Quitting** while a child has not reported asks for confirmation; **Cancel** keeps everything running. Children are
   never resumed automatically.
-- `create_session`, `report_result`, `adopt_session` and `release_session` exist only for sessions opened in this app,
-  not for terminal sessions or sessions started from the broker's web GUI.
+- `create_session`, `report_result`, `adopt_session`, `release_session`, `insert_input`, `close_session`,
+  `set_pinned` and `delete_session` exist only for sessions opened in this app, not for terminal sessions or sessions
+  started from the broker's web GUI.
+- **Known limitations.** The efforts a model offers come from the account's model list; an account that offers only
+  `auto` shows no efforts at all, so real per-model effort lists are still to be checked on an account with more
+  models.
+  The **Agent** list of the **New session** dialog is exact only when a session is open in the chosen folder. A model
+  the dialog lists can still be refused by the new session (a folder or policy difference): the dialog stays open with
+  the reason.
 
 ## Session prompts
 
@@ -385,9 +434,9 @@ linked, so editing or deleting a template later changes no session.
 
 **Where you edit the own part:**
 
-- On creation: **New session** opens the editor before Start, with the folder row (**Change…** opens the system
-  folder picker; the folder of an existing session cannot be changed); a forked session starts with a copy of its source's
-  own part.
+- On creation: **New session** opens the editor before Start, under the start fields (name, folder with **Change…**,
+  which opens the system folder picker, context, agent, model, reasoning effort; the folder of an existing session
+  cannot be changed); a forked session starts with a copy of its source's own part.
 - On a child's card: the card that asks you to approve a new child has the editor, so you can add to the child's
   prompt before you click **Approve**. It can start with the parent's proposed prompt, marked "from …".
 - In a running session: the **Setup** button, with the session's own part and its Copilot command. **Save** gives a

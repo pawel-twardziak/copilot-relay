@@ -26,6 +26,7 @@ async function branchTexts() {
   const keeperWait = await load("keeper-scenario.mjs", "?ping-wait");
   delete process.env.SCRIPTED_KEEPER_PING_WAIT_MS;
   return [
+    { file: "action-scenario.mjs", texts: ["relay_json close_session {}", 'relay_json set_pinned {"pinned":true}'] },
     { file: "backend-scenario.mjs", texts: ["/rename New", "/compact nothing", "/compact now", "perm wait", "perm", "tier", "tier back", "wait", "hello"] },
     { file: "comms-scenario.mjs", texts: ["a\nwork", `the task ${comms.SLOW}`, `create_session x ${comms.SLOW}`, "send_message a hi"], same: [[2, 3]] },
     {

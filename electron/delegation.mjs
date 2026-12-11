@@ -43,6 +43,30 @@ export function resolveConfig(options, { agent, model, inheritedModel } = {}) {
   return { sets };
 }
 
+const findEffortOption = (options) => (options ?? []).find((o) => o?.id === "reasoning_effort");
+
+/** The step after the model: the option "reasoning_effort" is read after the model's set, so its values are the new
+ *  model's. `""`/null asks for none. */
+export function resolveEffort(options, effort) {
+  if (!effort) return {};
+  const values = valuesOf(findEffortOption(options));
+  if (!values.includes(effort)) {
+    return { error: `Unknown reasoning effort "${effort}" for this model. Valid efforts: ${values.length ? list(values) : "none"}.` };
+  }
+  return { set: { configId: "reasoning_effort", value: effort } };
+}
+
+/** The model to set explicitly before an effort, so the effort list is that model's: the chosen one, else the
+ *  parent's if listed, else the one the session has, else the first named one listed (a session whose live model is
+ *  not known yet lists "" (Default) first, which is no model to switch to). */
+export function modelForEffort(options, { model, inheritedModel } = {}) {
+  const modelOption = findModelOption(options);
+  if (model) return model;
+  const values = valuesOf(modelOption);
+  if (inheritedModel && values.includes(inheritedModel)) return inheritedModel;
+  return modelOption?.currentValue || values.find((v) => v);
+}
+
 const optionList = (option) => {
   const seen = new Set();
   const out = [];
@@ -83,9 +107,9 @@ export async function folderState(folder, { allow, isDir }) {
  *  touches the disk. A value the parent asked for that cannot be taken gets a note and the default; `from` says which
  *  values are the parent's, `addedArgs` the arguments it appended to the parent's command line. `refused` is set (the
  *  parent's answer, no card) when the asked model is a local one the parent does not offer. */
-export function cardStart(request, parent, { folderState = "missing" } = {}) {
+export function cardStart(request, parent, { folderState = "missing", efforts = {}, parentEffort = "" } = {}) {
   const notes = {};
-  const from = { cwd: false, tier: false, agent: false, model: false, own: false, command: false };
+  const from = { cwd: false, tier: false, agent: false, model: false, effort: false, own: false, command: false };
   const str = (v) => (typeof v === "string" ? v : "");
 
   let cwd = parent.cwd;
@@ -164,16 +188,37 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
     }
   }
 
+  // The effort is read against the model the card starts with: the asked one, else the parent's current model (shown
+  // as "inherited"). A missing key in `efforts` means that model has none.
+  const effortModel = model || modelOption?.currentValue || "";
+  const effortsOf = (value) => efforts[value] ?? [];
+  const listed = effortsOf(effortModel);
+  let effort = "";
+  const askedEffort = str(request.reasoning_effort);
+  if (askedEffort) {
+    if (listed.includes(askedEffort)) {
+      effort = askedEffort;
+      from.effort = true;
+    } else {
+      notes.effort = `Asked for the effort "${echo(askedEffort)}", which ${echo(effortModel || "the model")} does not offer. Valid efforts: ${listed.length ? list(listed) : "none"}.`;
+    }
+  } else if (model === "" && parentEffort && listed.includes(parentEffort)) {
+    // the owner's decision: a child that keeps the parent's model keeps its live effort too
+    effort = parentEffort;
+  }
+
   return {
     cwd,
     tier,
     agent,
     model,
+    effort,
+    name: request.name,
     own,
     command,
     addedArgs,
     agents,
-    models,
+    models: models.map((m) => ({ ...m, efforts: effortsOf(m.value) })),
     currentModel: modelOption?.currentValue ?? null,
     parentName: parent.name || "the session",
     from,
@@ -182,7 +227,8 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
   };
 }
 
-/** The card's answer as main uses it: an absolute folder, a valid tier, agent and model as text. */
+/** The card's answer as main uses it: an absolute folder, a valid tier, agent, model, effort and name as text (a
+ *  blank name means the request's own). */
 export function answerFields(fields, { parentCwd, parentTier }) {
   const f = fields && typeof fields === "object" ? fields : {};
   return {
@@ -190,6 +236,8 @@ export function answerFields(fields, { parentCwd, parentTier }) {
     tier: normalizeTier(f.tier) ?? parentTier,
     agent: typeof f.agent === "string" ? f.agent : "",
     model: typeof f.model === "string" ? f.model : "",
+    name: typeof f.name === "string" ? f.name.trim() : "",
+    effort: typeof f.effort === "string" ? f.effort : "",
   };
 }
 
@@ -243,14 +291,22 @@ export function unreportedChildren(entries) {
 }
 
 /** The relay's own tools, by the server-prefixed title of their tool call: they run without Copilot's prompt
- *  (adopt_session and release_session are approved on the app's link card instead). */
+ *  (adopt_session and release_session are approved on the app's link card instead, close_session, set_pinned and
+ *  delete_session on its action card; insert_input sends nothing, the user's Enter is its approval). */
 export function isRelayTool(title) {
-  return /^relay-(send_message|list_sessions|create_session|report_result|adopt_session|release_session)$/.test(title ?? "");
+  return /^relay-(send_message|list_sessions|create_session|report_result|adopt_session|release_session|insert_input|close_session|set_pinned|delete_session)$/.test(title ?? "");
 }
 
 /** The window's link card for the broker's link_request, shown in the view of `sessionId` (the parent that asked). */
 export function linkCardOf(sessionId, { requestId, kind, childKey, childName, childCwd, parentName, task }) {
   return { sessionId, requestId, kind, childSessionId: String(childKey ?? "").replace(/^cli:/, ""), childName, childCwd, parentName, task };
+}
+
+/** The window's action card for the broker's action_request (close, pin, unpin, delete), shown in the view of
+ *  `sessionId` (the session that asked). `targetSessionId` is null for a key that is not a "cli:" one. */
+export function actionCardOf(sessionId, { requestId, op, targetKey, targetName, self, callerName }) {
+  const m = /^cli:(.+)$/.exec(String(targetKey ?? ""));
+  return { sessionId, requestId, op, targetSessionId: m ? m[1] : null, targetName, self, callerName };
 }
 
 export class PendingRequests {

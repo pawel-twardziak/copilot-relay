@@ -1100,12 +1100,22 @@ function checkpoint(s, { ttlMs, model }) {
   emit(s, { type: "session.usage_checkpoint", data: { totalNanoAiu: 0, totalPremiumRequests: 0, modelCacheState: [cache] } });
 }
 
-/** The relay tool a prompt names, as the scripted agent reads it: { tool, args }, or null. */
+/** The relay tool a prompt names, as the scripted agent reads it: { tool, args }, or null. "relay_json <tool> <json>"
+ *  calls any relay tool with the JSON object as its arguments. */
 function relayCall(text) {
-  const m = /(?:^|\n\n)(adopt_session|release_session|send_message|report_result|create_session_json|create_session) ([^\n]*)$/.exec(text);
+  const m = /(?:^|\n\n)(adopt_session|release_session|send_message|report_result|create_session_json|create_session|relay_json) ([^\n]*)$/.exec(text);
   if (!m) return null;
   let tool = m[1];
   let args = { name: m[2] };
+  if (m[1] === "relay_json") {
+    const [name, ...rest] = m[2].split(" ");
+    tool = name;
+    try {
+      args = JSON.parse(rest.join(" ") || "{}");
+    } catch (e) {
+      args = { error: `relay_json: ${e.message}` };
+    }
+  }
   if (m[1] === "report_result") args = { text: m[2] };
   if (m[1] === "create_session") {
     const [name, ...rest] = m[2].split(" ");

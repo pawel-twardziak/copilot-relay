@@ -419,6 +419,12 @@ test("the default create bound: a create that never answers fails after startTim
   assert.ok(s.rt.log.includes("disconnect s1"));
 });
 
+test("the default create bound covers a runtime that never starts: the start's words, not a caller's", async (t) => {
+  const s = setup(t, { startTimeoutMs: 150 });
+  s.rt.impl.acquire = () => new Promise(() => {});
+  await assert.rejects(s.backend.createSession(s.params()), /^Error: Copilot did not answer within 0\.15 seconds\.$/);
+});
+
 test("a checkInUse that fails or does not answer: the open goes on without the notice", async (t) => {
   const s = setup(t, { checkInUseMs: 100 });
   const warn = t.mock.method(console, "warn", () => {});
@@ -611,6 +617,16 @@ test("an open the user asked for (`retry`: a Setup save, a dead view's reopen) a
   const plain = await s.backend.openSession(s.params({ sessionId: "x2" }));
   assert.deepEqual(acquired, [null, { retry: true }, { retry: true }, null]);
   for (const h of [recreated, resumed, plain]) await h.close();
+});
+
+test("a create the user asked for (`retry`: a Start in the New session dialog) asks the runtime to start a held failed command again; other creates keep the hold", async (t) => {
+  const s = setup(t);
+  const acquired = [];
+  s.rt.impl.acquire = async (command, options) => void acquired.push(options ?? null);
+  const asked = await s.backend.createSession(s.params({ retry: true }));
+  const plain = await s.backend.createSession(s.params());
+  assert.deepEqual(acquired, [{ retry: true }, null]);
+  for (const h of [asked, plain]) await h.close();
 });
 
 test("an open of a session closed before its first turn creates it again: the same id, the open's command and options, the selects and the name set again, nothing replayed; its close deletes it again", async (t) => {

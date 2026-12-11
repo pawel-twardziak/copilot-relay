@@ -25,7 +25,7 @@ import { TURN_CONTENT } from "./session-updates.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
-import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, reloadWarning, resolveConfig, unreportedChildren, withDeadline } from "./delegation.mjs";
+import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
 import { fallbackNote, listRelayTools, neededTool } from "./relay-tools.mjs";
@@ -42,7 +42,9 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
+import { isLocalModelId } from "./backend/sdk-local.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -71,6 +73,8 @@ const reopenCards = new Map();
 // link cards (adopt_session, release_session) shown and not answered yet (requestId -> the link:request payload),
 // kept like reopenCards: the broker asks again when the parent registers anew
 const linkCards = new Map();
+// action cards (close, pin, unpin, delete a session) shown and not answered yet (requestId -> the action:request payload)
+const actionCards = new Map();
 
 // relay-client.mjs is copied from ../extension by `npm start` / `npm run dist`; without it the relay is off
 const { RelayClient } = await import("./relay-client.mjs").catch(() => ({}));
@@ -218,7 +222,7 @@ function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
     parentKey,
     brokerScript: cfg.brokerScript,
     nodePath: cfg.nodePath,
-    caps: ["links"], // this app shows link cards (adopt_session, release_session)
+    caps: ["links", "actions"], // this app shows link cards (adopt_session, release_session) and action cards
     // `human` is set by the broker (true only for messages typed by a person in the relay GUI), not by the sender's name
     // human: true/false from this broker, undefined from an older one (the renderer then falls back to the sender name)
     onMessage: (m) => {
@@ -255,6 +259,8 @@ function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
     onRenamed: () => status(),
     onReopenRequest: (req) => reopenRequested(sessionId, req),
     onLinkRequest: (req) => linkRequested(sessionId, req),
+    onActionRequest: (req) => actionRequested(sessionId, req),
+    onInsertInput: (p) => insertInput(p),
     // the user linked or released this session (adopt_session, release_session): parentKey null when released
     onParentChanged: ({ parentKey, adopted } = {}) => {
       const entry = open.get(sessionId);
@@ -461,7 +467,7 @@ const waitsForUser = (handle) =>
 function keeperFacts(sessionId) {
   const e = open.get(sessionId);
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
-  const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
+  const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values(), ...actionCards.values()].some((c) => c.sessionId === sessionId);
   return {
     // Autopilot goes on working by itself after a turn: a ping would start autonomous work nobody watches (V23)
     busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || autopilotOn(e.configOptions) || historyBusy.has(sessionId),
@@ -687,6 +693,42 @@ function handle(channel, fn) {
   });
 }
 
+// The Copilot catalog of the New session dialog, per resolved command, kept 10 minutes (the runtime keeps none)
+const CATALOG_TTL_MS = 10 * 60_000;
+const catalogs = new Map(); // command -> { at, models }
+async function catalogFor(command) {
+  const hit = catalogs.get(command);
+  if (hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.models;
+  const models = await runtime.withClient({ command, deadlineMs: 10_000 }, (client) => client.listModels());
+  catalogs.set(command, { at: Date.now(), models });
+  return models;
+}
+
+// The dialog's lists for a folder and a command: models of the command's catalog, local ones, agents of an open
+// session in that folder. A failed catalog fetch leaves the local models and a warning.
+handle("start:lists", async (cwd, command) => {
+  const typed = normalizeCommand(typeof command === "string" ? command : "");
+  if (typed.refused) throw new Error(typed.refused);
+  const resolved = resolveCommand({ own: typed.command, ownSource: "session", settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH });
+  let catalog = null;
+  let warning;
+  try {
+    catalog = await catalogFor(resolved.command);
+  } catch (err) {
+    warning = `Copilot's model list could not be read: ${friendly(err)}`;
+  }
+  const folder = typeof cwd === "string" && cwd ? path.resolve(cwd) : null;
+  const match = folder ? [...open.values()].find((e) => e.cwd && path.resolve(e.cwd) === folder) : null;
+  const lists = startLists({
+    catalog,
+    discovery: discovery.get(),
+    localEnabled: normalizeLocalModels(loadSettings().localModels).enabled,
+    agentOption: (match?.configOptions ?? []).find((o) => o?.id === "agent") ?? null,
+    defaultModel: null,
+  });
+  return warning ? { ...lists, warning } : lists;
+});
+
 handle("quota:get", async (o) => quotaView(await quota.get({ force: o?.force === true })));
 
 const addLastActivity = createLastActivity();
@@ -706,10 +748,14 @@ handle("sessions:list", async () => (await listSessions()).sessions);
 // the sidebar's refresh: only a complete list may prune the sub-session tree
 handle("sessions:listChecked", listSessions);
 
-/** Create a new session on its command's Copilot runtime and attach it. `link` ({ name, parentKey }) is for delegated sessions;
- *  `tier` is the context tier to start with (null: the Settings default); `own` the session's own prompt part;
- *  `command` its own Copilot command ("" = Settings), `commandSource` where it comes from ("card" for a child: its approval card). */
-async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session") {
+/** Create a new session on its command's Copilot runtime and attach it. `link` ({ name, parentKey }) is for delegated
+ *  sessions and named new ones (a name and no parent); `tier` is the context tier to start with (null: the Settings
+ *  default); `own` the session's own prompt part; `command` its own Copilot command ("" = Settings), `commandSource`
+ *  where it comes from ("card" for a child: its approval card); `localPin` a local model the session starts pinned to
+ *  (kept in the pin store, as a pick in the header would), null for none. `retry`: the user asked for this start (a
+ *  Start in the New session dialog): a failed start of the command the runtime module still holds (left by the
+ *  dialog's lists fetch, start:lists) is tried again, as sessions:open does with `restart`. */
+async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session", localPin = null, retry = false) {
   requireDir(cwd);
   const typed = normalizeCommand(command);
   if (typed.refused) throw new Error(typed.refused);
@@ -725,11 +771,13 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     promptText: prompt,
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
-    localPin: null, // a new session has no pin yet
+    localPin,
+    retry,
   });
   try {
     prompts.set(handle.sessionId, own); // throws when it can't be saved: the next start would lose it
     commands.set(handle.sessionId, command);
+    if (localPin) pins.set(handle.sessionId, localPin);
     const entry = attach(handle.sessionId, handle, cwd, relay, link);
     // the agent may send updates (available_commands_update…) before the create answers: start() plays them
     await handle.start();
@@ -761,10 +809,37 @@ function dropFailedStart(sessionId, handle) {
   stopHandle(handle);
 }
 
-handle("sessions:new", async (cwd, own = "", command = "") => {
+/** A session of the New session dialog: `fields` { cwd, name, tier, agent, model, effort, own, command }. A name makes
+ *  it named as a delegated child is: named at its create, renamed to the relay's final name (with its suffix) once it
+ *  registered. Agent, model and effort are set after the start (applyStart); a local model is the session's pin
+ *  instead. A failure before the session exists throws; a value the session does not offer discards it (deleted: it
+ *  had no turn) and throws, so the dialog stays open with the reason. */
+handle("sessions:new", async (fields) => {
+  const f = fields && typeof fields === "object" ? fields : {};
+  const text = (v) => (typeof v === "string" ? v : "");
+  const own = f.own ?? "";
   if (typeof own !== "string") throw new Error("The session's prompt must be text.");
-  const { sessionId, cwd: dir, configOptions } = await createSession(cwd, {}, undefined, null, own, command);
-  return { sessionId, cwd: dir, configOptions: viewConfig(sessionId, configOptions) }; // the entry stays here: it can't cross IPC
+  const name = text(f.name).trim();
+  const model = text(f.model);
+  const effort = text(f.effort);
+  const local = isLocalModelId(model) ? model : null;
+  if (local && effort) throw new Error(resolveEffort([], effort).error); // a local model has no efforts
+  const tier = normalizeTier(f.tier);
+  // the user's Start: a failure the dialog's lists fetch left held is tried again
+  const { sessionId, cwd, entry } = await createSession(f.cwd, name ? { name } : {}, undefined, tier, own, text(f.command), "session", local, true);
+  if (tier) tiers.set(sessionId, tier); // as an override, so a later reopen keeps it (as a child's)
+  try {
+    const applied = await applyStart(sessionId, entry, { agent: text(f.agent), model: local ? "" : model, effort }, Date.now() + CHILD_SETUP_TIMEOUT_MS);
+    if (applied.error) throw new Error(applied.error);
+    // an unregistered session keeps the name it was created with: it works on, only without the suffix
+    if (name && entry.relay && (await waitRegistered(entry.relay, REGISTER_TIMEOUT_MS))) await renameToRelayName(sessionId, entry, "sessions");
+  } catch (e) {
+    await closeDiscarded(sessionId, entry);
+    // registered with the broker meanwhile: it must not stay in the tree (best effort)
+    if (entry.relay) await brokerPost("/api/links/forget", { keys: [`cli:${sessionId}`] }).then(refreshLinks, (err) => console.warn(`[links] forget: ${err.message}`));
+    throw e;
+  }
+  return { sessionId, cwd, configOptions: viewConfig(sessionId, entry.configOptions) }; // the entry stays here: it can't cross IPC
 });
 
 // sessions being opened (id -> number of opens in flight) / deleted: a delete must not race a resume that hasn't
@@ -801,6 +876,7 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
+    for (const card of actionCards.values()) if (card.sessionId === sessionId) send("action:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
     // a model switch question (task 4.1): the window opens a session it has no live view of, so the dialog is gone
     // with the old view; the handle's question is answered "cancel" (the model stays, the new view shows it)
@@ -1214,6 +1290,9 @@ const isDirectoryAsync = async (p) => {
   }
 };
 
+/** The live value of one of a session's config options (e.g. its reasoning effort), "" when it has none. */
+const parentOptionValue = (options, id) => (options ?? []).find((o) => o?.id === id)?.currentValue ?? "";
+
 async function sessionRequested(parentSessionId, request) {
   const parent = open.get(parentSessionId);
   const id = request?.requestId;
@@ -1232,7 +1311,7 @@ async function sessionRequested(parentSessionId, request) {
   const start = cardStart(
     req,
     { cwd: parent.cwd, tier: sessionTier(parentSessionId), storedCommand, command: shellLine(commandFor(parentSessionId).command, []), configOptions: parent.configOptions, name: parent.relay?.name },
-    { folderState: folder },
+    { folderState: folder, efforts: typeof parent.handle?.modelEfforts === "function" ? parent.handle.modelEfforts() : {}, parentEffort: parentOptionValue(parent.configOptions, "reasoning_effort") },
   );
   // a local helper that is not available now: the parent hears why and does the work itself, no card
   if (start.refused) {
@@ -1289,6 +1368,7 @@ function linkRequested(sessionId, req) {
 /** The session's relay connection is gone: the broker asks again when it registers anew. */
 function dropLinkCards(sessionId) {
   for (const [id, card] of linkCards) if (card.sessionId === sessionId) linkCards.delete(id);
+  for (const [id, card] of actionCards) if (card.sessionId === sessionId) actionCards.delete(id);
   keeper.replan(sessionId);
 }
 
@@ -1309,6 +1389,54 @@ handle("link:answer", async (sessionId, requestId, approved) => {
   linkCards.delete(requestId);
   keeper.activity(sessionId);
   return answer;
+});
+
+/** The broker asks the user (through the view of the session that asked) to approve closing, pinning or deleting a session. */
+function actionRequested(sessionId, req) {
+  const repeat = actionCards.has(req.requestId);
+  if (!repeat) notifyIfUnfocused("A session asks to change a session", req.callerName);
+  const card = actionCardOf(sessionId, req);
+  actionCards.set(card.requestId, card); // a repeated request comes with the same id: it replaces the card, the window is not told twice
+  if (!repeat) send("action:request", card);
+}
+
+/** Text for the input field of a session. Only a session open here has one: for any other the text is dropped. */
+function insertInput({ targetKey, text }) {
+  const targetSessionId = String(targetKey ?? "").replace(/^cli:/, "");
+  if (!open.has(targetSessionId)) return console.info(`[actions] input for ${targetSessionId}: that session is not open here, text dropped`);
+  send("input:insert", { sessionId: targetSessionId, text });
+}
+
+/** The relay client of the session that asked; a card of a session whose connection is gone cannot be answered. */
+function actionRelay(sessionId) {
+  const relay = open.get(sessionId)?.relay;
+  if (!relay) throw new Error("The session that asked is no longer connected to copilot-relay.");
+  return relay;
+}
+
+// reachable only from the window, like link:answer. Resolves { result, text } (go, rejected, refused), or false when
+// the broker has no such pending request.
+handle("action:answer", async (sessionId, requestId, approved) => {
+  const relay = actionRelay(sessionId);
+  try {
+    const answer = await relay.answerAction(String(requestId), approved === true);
+    actionCards.delete(requestId);
+    keeper.activity(sessionId);
+    return answer;
+  } catch (e) {
+    if (e.status !== 404) throw e; // not answered: the card stays answerable
+    actionCards.delete(requestId);
+    keeper.activity(sessionId);
+    return false;
+  }
+});
+
+// the window did what the user approved, or settled a request without a card (already pinned): the broker tells the
+// session that asked. false: the broker dropped the request.
+handle("action:done", async (sessionId, requestId, ok, text) => {
+  actionCards.delete(requestId); // a request settled without a card has no answer that would forget it
+  keeper.activity(sessionId);
+  return actionRelay(sessionId).actionDone(String(requestId), ok === true, String(text));
 });
 
 /** Resolves true once the relay client has registered, false after `ms`. */
@@ -1351,14 +1479,63 @@ async function deleteDiscarded(sessionId) {
   if (!(await settledOrAfter(deleting, DISCARD_DELETE_WAIT_MS))) console.warn(`[delegation] the delete of the discarded session ${sessionId} did not answer within ${DISCARD_DELETE_WAIT_MS / 1000} s`);
 }
 
+/** A new session (a child, or one of the New session dialog) that is not kept: closed, and deleted when it never had a
+ *  turn. Only the entry its start made: a restart meanwhile (a new tier or command) closed that one and opened the
+ *  session again under the same id, as a resume the user may already work in; that one is closed but never deleted,
+ *  nor is a session still opening. */
+async function closeDiscarded(sessionId, entry) {
+  const { handle } = entry;
+  const own = open.get(sessionId) === entry && !opening.has(sessionId);
+  const closed = await closeEntry(sessionId).then(
+    () => true,
+    () => false,
+  );
+  // a session without a turn is deleted, folder included (owner's decision of 2026-12-04, design 4.6): named at its
+  // create, Copilot would keep it as an empty session it lists. One the user typed into meanwhile keeps that work
+  // (hadTurn, read after the close: a send it cut off counts)
+  if (own && closed && handle.hadTurn === false) await deleteDiscarded(sessionId);
+}
+
+/** The start fields after a new session's create (a child's card, the New session dialog): the agent and the model
+ *  (resolveConfig), then the effort. The effort is read from the options as the model's set left them (the list is
+ *  that model's), and an effort with no model to set sets one explicitly first (modelForEffort): Copilot refuses an
+ *  effort while the session's live model is not known ("send a prompt first", sdk-config.mjs setCall), as on a fresh
+ *  session. { error } for a value the session does not offer; a set that fails or passes `deadline` throws. */
+async function applyStart(sessionId, entry, { agent, model, effort, inheritedModel }, deadline) {
+  const set = (configId, value) => withDeadline(setConfigFollowing(sessionId, entry, configId, value), deadline, SETUP_TIMEOUT_TEXT);
+  const config = resolveConfig(entry.configOptions, { agent, model, inheritedModel });
+  if (config.error) return { error: config.error };
+  for (const { configId, value } of config.sets) await set(configId, value);
+  if (!effort) return {};
+  if (!config.sets.some((c) => c.configId === "model")) {
+    const explicit = modelForEffort(entry.configOptions, { model, inheritedModel });
+    if (explicit && explicit !== findModelOption(entry.configOptions)?.currentValue) await set("model", explicit);
+  }
+  const chosen = resolveEffort(entry.configOptions, effort); // entry.configOptions: the handle's, refreshed by the set
+  if (chosen.error) return { error: chosen.error };
+  await set(chosen.set.configId, chosen.set.value);
+  return {};
+}
+
+/** A named start takes the relay's final name (with its suffix) as its Copilot name too. A failed or unanswered rename
+ *  only costs the title. */
+function renameToRelayName(sessionId, entry, tag) {
+  let timer;
+  const late = new Promise((r) => (timer = setTimeout(r, RENAME_TIMEOUT_MS)));
+  const renaming = slashRename(sessionId, entry, entry.relay.name).catch((e) => console.warn(`[${tag}] /rename: ${e.message}`));
+  return Promise.race([renaming, late]).finally(() => clearTimeout(timer));
+}
+
 /** Create the approved child and link it to its parent. Never throws; resolves to what the card is told:
  *  { outcome: "created" } or { outcome: "failed", text, retry }. With `retry` the child's Copilot never started, the
  *  parent has been told nothing and the request stays open; every other failure ends as an outcome for the parent.
  *  `command`: what the approval card's command field held ("" for the Settings command); without one (undefined,
- *  e.g. an older window) the parent's stored command is used. `fields`: { cwd, tier, agent, model } from the card,
- *  already normalised by `answerFields`; the child starts in that folder and tier and gets that agent and model. */
+ *  e.g. an older window) the parent's stored command is used. `fields`: { cwd, tier, agent, model, name, effort } from
+ *  the card, already normalised by `answerFields`; the child starts in that folder and tier, named after the card (its
+ *  name, else the request's), and gets that agent, model and effort. */
 async function createChild(req, own = "", command = undefined, fields) {
-  const { parentSessionId, name, task } = req;
+  const { parentSessionId, task } = req;
+  const name = fields.name || req.name;
   const parent = open.get(parentSessionId);
   if (!parent) return { outcome: "failed", text: "The session that asked for it is no longer open.", retry: false };
   // a failure after the child's Copilot started: the child is discarded and the parent told, the request is over
@@ -1371,19 +1548,7 @@ async function createChild(req, own = "", command = undefined, fields) {
   let announced = false; // the renderer knows this child and has to be told when it goes away
   const discard = async () => {
     if (!child) return;
-    const { handle } = child.entry;
-    // only the entry createChild made: a restart during the registration wait (a new tier or command) closed it and
-    // opened the session again under the same id, as a resume the user may already work in; that one is closed but
-    // never deleted, nor is a session still opening
-    const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);
-    const closed = await closeEntry(child.sessionId).then(
-      () => true,
-      () => false,
-    );
-    // a child without a turn (it never got its task) is deleted, folder included (owner's decision of 2026-12-04,
-    // design 4.6): named at its create, Copilot would keep it as an empty session it lists. One the user typed into
-    // meanwhile keeps that work (hadTurn, read after the close: a send it cut off counts)
-    if (own && closed && handle.hadTurn === false) await deleteDiscarded(child.sessionId);
+    await closeDiscarded(child.sessionId, child.entry); // a child without a turn never got its task
     if (announced) send("delegation:closed", { sessionId: child.sessionId });
     // its link was made on registration: a child that never came to be must not stay in the tree (best effort)
     await brokerPost("/api/links/forget", { keys: [`cli:${child.sessionId}`] }).then(refreshLinks, (e) => console.warn(`[links] forget: ${e.message}`));
@@ -1405,14 +1570,14 @@ async function createChild(req, own = "", command = undefined, fields) {
     tiers.set(sessionId, tier); // as an override, so a later reopen keeps it
     if (!entry.relay) throw new Error("The relay is switched off in this app, so the new session cannot be linked to its parent.");
 
-    const config = resolveConfig(entry.configOptions, { agent: fields.agent, model: fields.model, inheritedModel: findModelOption(parent.configOptions)?.currentValue });
+    const inheritedModel = findModelOption(parent.configOptions)?.currentValue;
+    const config = await applyStart(sessionId, entry, { agent: fields.agent, model: fields.model, effort: fields.effort, inheritedModel }, deadline);
     if (config.error) {
       await discard();
       // the card's choice is not valid for this child: the request stays open for another answer (if its parent is)
       if (open.get(parentSessionId) === parent) return { outcome: "failed", text: config.error, retry: true };
       return failed("invalid", config.error);
     }
-    for (const { configId, value } of config.sets) await withDeadline(setConfigFollowing(sessionId, entry, configId, value), deadline, SETUP_TIMEOUT_TEXT);
 
     send("delegation:created", { sessionId, cwd: child.cwd, configOptions: viewConfig(sessionId, entry.configOptions), parentSessionId, title: name });
     announced = true;
@@ -1423,8 +1588,7 @@ async function createChild(req, own = "", command = undefined, fields) {
     }
     await entry.relay.setTask(task); // the broker keeps the task with the link (shown in the tree); false only costs that
     const finalName = entry.relay.name;
-    // Copilot titles a session after its first prompt unless it was named. A failed or unanswered rename only costs the title.
-    await Promise.race([slashRename(sessionId, entry, finalName).catch((e) => console.warn(`[delegation] /rename: ${e.message}`)), new Promise((r) => setTimeout(r, RENAME_TIMEOUT_MS))]);
+    await renameToRelayName(sessionId, entry, "delegation"); // Copilot titles a session after its first prompt unless it was named
     tellParent(req, "created", createdText({ name: finalName, childCwd: child.cwd, parentCwd: parent.cwd }), finalName);
     // parent's current name; if it closed meanwhile, the last one known (the child still runs and its report is durable)
     const parentEntry = open.get(parentSessionId) ?? parent;

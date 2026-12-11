@@ -124,3 +124,12 @@ test("a pick that fails keeps the value, warns, and leaves the button usable", a
   await button.click();
   assert.equal(calls, 2, "a pick is possible again afterwards");
 });
+
+test("onChange is called when the folder changes, by a pick or by set", async () => {
+  const seen = [];
+  const row = createFolderRow({ value: "/a", pick: async () => "/b", h, onChange: (p) => seen.push(p) });
+  await parts(row)[1].click();
+  row.set("/c");
+  row.set("/c"); // the same folder: no change
+  assert.deepEqual(seen, ["/b", "/c"]);
+});

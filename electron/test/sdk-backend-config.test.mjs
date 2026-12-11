@@ -74,6 +74,15 @@ async function setup(t, { scenario: sc = scenario(), impl = {}, ...deps } = {}) 
   return { ...s, calls };
 }
 
+test("modelEfforts lists each catalog model's efforts", async (t) => {
+  const catalog = [{ id: "m1", supportedReasoningEfforts: ["low", "high"] }, { id: "m2" }];
+  const s = await setup(t, { wrap: { client: { listModels: () => async () => catalog } } });
+  const handle = await s.backend.createSession(s.params({ cwd: fresh() }));
+  assert.deepEqual(handle.modelEfforts(), {}, "no catalog before start");
+  await handle.start();
+  assert.deepEqual(handle.modelEfforts(), { m1: ["low", "high"], m2: [] });
+});
+
 // ---- config options (3.12, 3.13) --------------------------------------------------------------------------------
 
 test("start: Copilot's options in the window's order and shape, read from the RPCs; the answer carries them, no update does", async (t) => {

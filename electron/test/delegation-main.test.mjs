@@ -13,9 +13,12 @@ import {
   findModelOption,
   folderState,
   isRelayTool,
+  modelForEffort,
+  actionCardOf,
   linkCardOf,
   reloadWarning,
   resolveConfig,
+  resolveEffort,
   unreportedChildren,
   withDeadline,
 } from "../delegation.mjs";
@@ -133,8 +136,10 @@ test("unreportedChildren counts adopted children", () => {
   assert.deepEqual(unreportedChildren(entries), [entries[0]]);
 });
 
-test("isRelayTool knows the relay's six tools by their prefixed title", () => {
-  for (const n of ["send_message", "list_sessions", "create_session", "report_result", "adopt_session", "release_session"])
+test("isRelayTool knows the relay's ten tools by their prefixed title", () => {
+  const tools = ["send_message", "list_sessions", "create_session", "report_result", "adopt_session", "release_session"];
+  // the action tools too: their card (or, for insert_input, the user's Enter) is the approval
+  for (const n of [...tools, "insert_input", "close_session", "set_pinned", "delete_session"])
     assert.equal(isRelayTool(`relay-${n}`), true);
   assert.equal(isRelayTool("relay-adopt_session-x"), false);
   assert.equal(isRelayTool("adopt_session"), false);
@@ -146,6 +151,18 @@ test("linkCardOf turns the broker's request into the window's card", () => {
     linkCardOf("s1", { requestId: "r", kind: "release", childKey: "cli:abc", childName: "c", childCwd: "/w", parentName: "p", task: "t" }),
     { sessionId: "s1", requestId: "r", kind: "release", childSessionId: "abc", childName: "c", childCwd: "/w", parentName: "p", task: "t" },
   );
+});
+
+test("actionCardOf maps the target key to a session id", () => {
+  assert.deepEqual(
+    actionCardOf("s1", { requestId: "r", op: "close", targetKey: "cli:abc", targetName: "t", self: false, callerName: "c" }),
+    { sessionId: "s1", requestId: "r", op: "close", targetSessionId: "abc", targetName: "t", self: false, callerName: "c" },
+  );
+  assert.equal(actionCardOf("s1", { requestId: "r", op: "pin", targetKey: "web:x" }).targetSessionId, null);
+});
+
+test("actionCardOf keeps self", () => {
+  assert.equal(actionCardOf("s1", { requestId: "r", op: "delete", targetKey: "cli:s1", self: true }).self, true);
 });
 
 test("the reload warning names what it stops and discards", () => {
@@ -215,7 +232,7 @@ const req = (extra = {}) => ({ requestId: "r", name: "kid", task: "t", agent: ""
 // main's verdict on the asked folder (folderState); cardStart itself never touches the disk
 const atDir = { folderState: "dir" };
 const missing = { folderState: "missing" };
-const noFrom = { cwd: false, tier: false, agent: false, model: false, own: false, command: false };
+const noFrom = { cwd: false, tier: false, agent: false, model: false, effort: false, own: false, command: false };
 
 test("cardStart takes valid parent values", () => {
   const s = cardStart(
@@ -229,7 +246,7 @@ test("cardStart takes valid parent values", () => {
   assert.equal(s.model, "gpt-b");
   assert.equal(s.own, "be brief");
   assert.equal(s.command, "copilot --resolved --foo");
-  assert.deepEqual(s.from, { cwd: true, tier: true, agent: true, model: true, own: true, command: true });
+  assert.deepEqual(s.from, { cwd: true, tier: true, agent: true, model: true, effort: false, own: true, command: true });
   assert.deepEqual(s.notes, {});
   assert.equal(s.parentName, "Boss");
   assert.equal(s.currentModel, "gpt-a");
@@ -291,17 +308,64 @@ test("cardStart refuses a local model the parent does not offer; an unknown Copi
 
 test("cardStart deduplicates the lists", () => {
   const s = cardStart(req(), parentOf(), missing);
-  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a" }, { value: "gpt-b", name: "gpt-b" }]);
+  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a", efforts: [] }, { value: "gpt-b", name: "gpt-b", efforts: [] }]);
   assert.deepEqual(s.agents, [{ value: "", name: "Default" }, { value: "reviewer", name: "Reviewer" }]);
 });
 
 test("answerFields normalises the card's values", () => {
   const ctx = { parentCwd: "/work/parent", parentTier: "long_context" };
-  assert.deepEqual(answerFields({ cwd: "/a/b/../c", tier: "default", agent: "x", model: "y" }, ctx), { cwd: path.resolve("/a/c"), tier: "default", agent: "x", model: "y" });
-  assert.deepEqual(answerFields({ cwd: "rel", tier: "huge", agent: 1, model: null }, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
-  assert.deepEqual(answerFields({}, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
-  assert.deepEqual(answerFields(undefined, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
+  assert.deepEqual(answerFields({ cwd: "/a/b/../c", tier: "default", agent: "x", model: "y" }, ctx), { cwd: path.resolve("/a/c"), tier: "default", agent: "x", model: "y", name: "", effort: "" });
+  assert.deepEqual(answerFields({ cwd: "rel", tier: "huge", agent: 1, model: null }, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
+  assert.deepEqual(answerFields({}, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
+  assert.deepEqual(answerFields(undefined, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
   assert.deepEqual(answerFields("x", ctx).cwd, "/work/parent");
+});
+
+test("answerFields passes name and effort", () => {
+  const ctx = { parentCwd: "/work/parent", parentTier: "default" };
+  const a = answerFields({ name: "  kid2  ", effort: "high" }, ctx);
+  assert.equal(a.name, "kid2");
+  assert.equal(a.effort, "high");
+  const b = answerFields({ name: 5, effort: null }, ctx);
+  assert.equal(b.name, "");
+  assert.equal(b.effort, "");
+});
+
+// ---- effort ----
+const effortOpts = [opt("model", "gpt-a", ["gpt-a", "gpt-b"]), opt("agent", "", [""])];
+const effortParent = parentOf({ configOptions: effortOpts });
+const efforts = { "gpt-a": ["low", "high"], "gpt-b": ["medium"] };
+
+test("cardStart takes a listed effort and marks it from the parent", () => {
+  const s = cardStart(req({ reasoning_effort: "medium", model: "gpt-b" }), effortParent, { ...missing, efforts });
+  assert.equal(s.effort, "medium");
+  assert.equal(s.from.effort, true);
+  assert.deepEqual(s.notes, {});
+  assert.equal(cardStart(req({ reasoning_effort: "high" }), effortParent, { ...missing, efforts }).effort, "high");
+});
+
+test("cardStart notes an effort the model does not offer", () => {
+  const s = cardStart(req({ reasoning_effort: "xhigh", model: "gpt-b" }), effortParent, { ...missing, efforts, parentEffort: "low" });
+  assert.equal(s.effort, "");
+  assert.equal(s.from.effort, false);
+  assert.equal(s.notes.effort, 'Asked for the effort "xhigh", which gpt-b does not offer. Valid efforts: medium.');
+});
+
+test("cardStart inherits the parent's live effort with the inherited model", () => {
+  const s = cardStart(req(), effortParent, { ...missing, efforts, parentEffort: "high" });
+  assert.equal(s.effort, "high");
+  assert.equal(s.from.effort, false);
+  assert.equal(cardStart(req(), effortParent, { ...missing, efforts, parentEffort: "none" }).effort, "");
+});
+
+test("cardStart does not inherit the effort with another model", () => {
+  const s = cardStart(req({ model: "gpt-b" }), effortParent, { ...missing, efforts, parentEffort: "high" });
+  assert.equal(s.effort, "");
+});
+
+test("cardStart model entries carry their efforts", () => {
+  const s = cardStart(req(), effortParent, { ...missing, efforts: { "gpt-a": ["low"] } });
+  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a", efforts: ["low"] }, { value: "gpt-b", name: "gpt-b", efforts: [] }]);
 });
 
 test("createdText names another folder only", () => {
@@ -378,4 +442,36 @@ test("a quoted parent command keeps its quotes when arguments are appended", () 
   const line = shellLine("C:\\Program Files\\gh\\copilot.exe", [], { platform: "win32", isFile: () => true });
   const s = cardStart(req({ command: "copilot --foo" }), parentOf({ command: line }), missing);
   assert.equal(s.command, '"C:\\Program Files\\gh\\copilot.exe" --foo');
+});
+
+const withEffort = [...options, opt("reasoning_effort", "low", ["low", "high"])];
+
+test("resolveEffort sets a listed effort", () => {
+  assert.deepEqual(resolveEffort(withEffort, "high"), { set: { configId: "reasoning_effort", value: "high" } });
+});
+
+test("resolveEffort refuses an unlisted one", () => {
+  assert.match(resolveEffort(withEffort, "max").error, /Unknown reasoning effort "max".*low, high/);
+});
+
+test("resolveEffort without an effort option refuses", () => {
+  assert.match(resolveEffort(options, "high").error, /Valid efforts: none/);
+});
+
+test("resolveEffort with no effort is empty", () => {
+  assert.deepEqual(resolveEffort(withEffort, ""), {});
+  assert.deepEqual(resolveEffort(withEffort, null), {});
+});
+
+test("modelForEffort prefers the chosen, then inherited, then current", () => {
+  assert.equal(modelForEffort(options, { model: "x", inheritedModel: "gpt-b" }), "x");
+  assert.equal(modelForEffort(options, { inheritedModel: "gpt-b" }), "gpt-b");
+  assert.equal(modelForEffort(options, { inheritedModel: "nope" }), "gpt-a");
+  assert.equal(modelForEffort([opt("model", "", ["gpt-a", "gpt-b"])], {}), "gpt-a");
+});
+
+test("modelForEffort on a session whose model is not known yet takes the first named model, not Default", () => {
+  // the SDK handle lists "" (Default) first while the live model is unknown (sdk-config.mjs buildConfigOptions)
+  assert.equal(modelForEffort([opt("model", "", ["", "gpt-a", "gpt-b"])], {}), "gpt-a");
+  assert.equal(modelForEffort([opt("agent", "", [""])], {}), undefined);
 });

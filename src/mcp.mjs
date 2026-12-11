@@ -24,8 +24,8 @@ const PROMPT_MAX = 20000;
 const NAME_MAX = 200; // an agent or a model name
 
 /** Builds the session request from create_session's input, or refuses it (the model sees the reason). */
-export function createSessionInput({ name, task, agent, model, folder, prompt, context, command }) {
-  const limits = [["agent", agent, NAME_MAX], ["model", model, NAME_MAX], ["folder", folder, FOLDER_MAX], ["prompt", prompt, PROMPT_MAX]];
+export function createSessionInput({ name, task, agent, model, reasoning_effort, folder, prompt, context, command }) {
+  const limits = [["agent", agent, NAME_MAX], ["model", model, NAME_MAX], ["reasoning_effort", reasoning_effort, NAME_MAX], ["folder", folder, FOLDER_MAX], ["prompt", prompt, PROMPT_MAX]];
   for (const [field, value, max] of limits)
     if (typeof value === "string" && value.length > max) return { refused: `Not sent: "${field}" is longer than ${max} characters.` };
   let cmd = "";
@@ -35,7 +35,7 @@ export function createSessionInput({ name, task, agent, model, folder, prompt, c
     cmd = command.trim();
   }
   return {
-    request: { name, task, agent: agent ?? "", model: model ?? "", folder: folder ?? "", prompt: prompt ?? "", context: context ?? "", command: cmd },
+    request: { name, task, agent: agent ?? "", model: model ?? "", reasoning_effort: reasoning_effort ?? "", folder: folder ?? "", prompt: prompt ?? "", context: context ?? "", command: cmd },
   };
 }
 
@@ -78,7 +78,8 @@ function buildServer(registry, getKey, { mailbox, delegation = null, fixedKey = 
         (delegation && delegationToolsAllowed(fixedKey)
           ? " create_session asks the user to approve a new delegated session (you cannot approve it yourself); " +
             "a delegated or adopted session ends its work with report_result. list_sessions also shows your children and your parent. " +
-            "adopt_session and release_session ask the user to link or unlink an existing session as your child; use them only when the user explicitly asks."
+            "adopt_session and release_session ask the user to link or unlink an existing session as your child; use them only when the user explicitly asks. " +
+            "insert_input, close_session, set_pinned and delete_session act on your own session or a direct child; use them only when the user explicitly asks."
           : ""),
     },
   );
@@ -116,6 +117,12 @@ function buildServer(registry, getKey, { mailbox, delegation = null, fixedKey = 
           task: z.string().describe("The task the new session should work on"),
           agent: z.string().optional().describe("Optional agent to use. The user can change it before approving."),
           model: z.string().optional().describe("Optional model to use. The user can change it before approving."),
+          reasoning_effort: z
+            .string()
+            .optional()
+            .describe(
+              "Optional reasoning effort for the new session's model (see its list in the model's options). Default: yours when it keeps your model. The user can change it before approving.",
+            ),
           folder: z
             .string()
             .optional()
@@ -173,6 +180,66 @@ function buildServer(registry, getKey, { mailbox, delegation = null, fixedKey = 
         const key = getKey();
         if (!key) return traced("release_session", key, "You are not registered with the relay broker.");
         return traced("release_session", key, delegation.requestLink(key, "release", name));
+      },
+    );
+    server.registerTool(
+      "insert_input",
+      {
+        description:
+          "Put text in the input box of the target session's chat in the app; the user reads it and sends it themselves. Nothing is sent to the model. The target must be open. " +
+          "Use it only when the user has explicitly asked, in this conversation. Never on your own initiative. " +
+          "The target is the caller itself (no name) or one of your direct children.",
+        inputSchema: { text: z.string().min(1).max(4000).describe("The text to put in the input box"), name: z.string().optional().describe("Name of your child session; leave out for your own session") },
+      },
+      async ({ text: t, name }) => {
+        const key = getKey();
+        if (!key) return traced("insert_input", key, "You are not registered with the relay broker.");
+        return traced("insert_input", key, delegation.insertInput(key, name, t));
+      },
+    );
+    server.registerTool(
+      "close_session",
+      {
+        description:
+          "Ask the user to close the target session (it can be reopened later; its history stays). The target must be open. The user must approve a card in the app; the outcome arrives later as a message from relay. Do not wait for it. " +
+          "Use it only when the user has explicitly asked, in this conversation. Never on your own initiative. " +
+          "The target is the caller itself (no name) or one of your direct children.",
+        inputSchema: { name: z.string().optional().describe("Name of your child session; leave out for your own session") },
+      },
+      async ({ name }) => {
+        const key = getKey();
+        if (!key) return traced("close_session", key, "You are not registered with the relay broker.");
+        return traced("close_session", key, delegation.requestAction(key, "close", name));
+      },
+    );
+    server.registerTool(
+      "set_pinned",
+      {
+        description:
+          "Ask the user to pin or unpin the target session in the app's sidebar. The user must approve a card in the app; the outcome arrives later as a message from relay. Do not wait for it. " +
+          "Use it only when the user has explicitly asked, in this conversation. Never on your own initiative. " +
+          "The target is the caller itself (no name) or one of your direct children.",
+        inputSchema: { pinned: z.boolean().describe("true to pin, false to unpin"), name: z.string().optional().describe("Name of your child session; leave out for your own session") },
+      },
+      async ({ pinned, name }) => {
+        const key = getKey();
+        if (!key) return traced("set_pinned", key, "You are not registered with the relay broker.");
+        return traced("set_pinned", key, delegation.requestAction(key, pinned ? "pin" : "unpin", name));
+      },
+    );
+    server.registerTool(
+      "delete_session",
+      {
+        description:
+          "Ask the user to delete the target session for good (its chat history is removed). The user must approve a card in the app; the outcome arrives later as a message from relay. Do not wait for it. " +
+          "Use it only when the user has explicitly asked, in this conversation. Never on your own initiative. " +
+          "The target is the caller itself (no name) or one of your direct children.",
+        inputSchema: { name: z.string().optional().describe("Name of your child session; leave out for your own session") },
+      },
+      async ({ name }) => {
+        const key = getKey();
+        if (!key) return traced("delete_session", key, "You are not registered with the relay broker.");
+        return traced("delete_session", key, delegation.requestAction(key, "delete", name));
       },
     );
     server.registerTool(

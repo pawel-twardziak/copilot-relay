@@ -72,5 +72,16 @@ export function linksRoutes({ delegation, comms, registry, log = console.log }) 
       const out = delegation.answerLink(key, requestId, approved === true);
       return out ? { status: 200, json: out } : { status: 404, json: { error: "This link request is not pending." } };
     }),
+    "POST /api/peer/action-answer": withKey(({ key, requestId, approved }) => {
+      if (typeof requestId !== "string") return bad("requestId required");
+      const out = delegation.answerAction(key, requestId, approved === true);
+      return out ? { status: 200, json: out } : { status: 404, json: { error: "This action request is not pending." } };
+    }),
+    "POST /api/peer/action-done": withKey(({ key, requestId, ok, text }) => {
+      if (typeof requestId !== "string") return bad("requestId required");
+      return delegation.actionDone(key, requestId, { ok: ok === true, text: typeof text === "string" ? text : "" })
+        ? done
+        : { status: 404, json: { error: "This action request is not pending." } };
+    }),
   };
 }
