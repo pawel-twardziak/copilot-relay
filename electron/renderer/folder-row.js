@@ -8,18 +8,24 @@
 
   /**
    * value: the folder it starts with; pick(current): resolves to the chosen folder or null (cancelled); h: the app's
-   * DOM helper. el._row is the returned object, for the UI checks (the native picker cannot be driven).
+   * DOM helper; onChange(path) (optional): called when the folder changes, picked or set. el._row is the returned
+   * object, for the UI checks (the native picker cannot be driven).
    * @returns {{ el: HTMLElement, value(): string, set(path: string): void, setDisabled(b: boolean): void }}
    */
-  function createFolderRow({ value, pick, h }) {
+  function createFolderRow({ value, pick, h, onChange }) {
     let current = value;
     let picking = false;
     const path = h("span", { class: "folder-path" });
     const button = h("button", { type: "button", class: "folder-change", onclick: change }, CHANGE);
-    const set = (p) => {
+    const show = (p) => {
       current = p;
       path.textContent = p;
       path.title = p;
+    };
+    const set = (p) => {
+      if (p === current) return;
+      show(p);
+      onChange?.(p);
     };
     async function change() {
       if (picking) return;
@@ -34,7 +40,7 @@
         picking = false;
       }
     }
-    set(value);
+    show(value);
     const row = {
       el: h("div", { class: "folder-row" }, path, button),
       value: () => current,

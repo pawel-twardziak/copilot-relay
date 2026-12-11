@@ -2784,50 +2784,35 @@ class SessionView {
   }
 
   /** This session asks for a new session. Everything on the card is model-written: plain text only, never Markdown.
-   *  `start` is what main made of the request (delegation.mjs cardStart): the folder, context, agent and model the
-   *  card starts with, their lists, the own part and the Copilot command, which values came from the parent (`from`)
-   *  and why a value it asked for was not taken (`notes`). Every one of them can be changed on the card; Approve
-   *  sends what the card shows, Reject nothing. Approve waits until the prompt editor has its Settings parts. A child
+   *  `start` is what main made of the request (delegation.mjs cardStart): the name, folder, context, agent, model and
+   *  reasoning effort the card starts with (the start fields, start-fields.js, shared with the New session dialog),
+   *  their lists, the own part and the Copilot command, which values came from the parent (`from`) and why a value it
+   *  asked for was not taken (`notes`). Every one of them can be changed on the card; Approve sends what the card
+   *  shows, Reject nothing. Approve waits until the prompt editor has its Settings parts. A child
    *  whose start fails (its command, its folder, or an agent or model its folder does not offer) leaves the card open
    *  with the reason, for another value and a second Approve, or a Reject: main keeps the request and has told the
    *  parent nothing. */
   delegationCard({ requestId, name, task, start = {} }) {
     this.flush();
     const from = start.from ?? {};
-    const notes = start.notes ?? {};
     const command = start.command ?? "";
-    const fromMark = (key) => (from[key] ? h("span", { class: "dc-from" }, `from ${start.parentName || "the session"}`) : null);
-    const note = (key) => (notes[key] ? h("p", { class: "hint dc-note" }, notes[key]) : null);
-    const select = (cls, entries, value) => {
-      const sel = h("select", { class: cls }, entries.map(([v, label]) => h("option", { value: v }, label)));
-      sel.value = value ?? "";
-      if (sel.selectedIndex < 0) sel.selectedIndex = 0;
-      return sel;
-    };
-    // "" is the default agent and the inherited model: the first entry stands for it
-    const listed = (list) => (list ?? []).filter((o) => o.value !== "").map((o) => [o.value, o.name || o.value]);
-    const row = FolderRow.createFolderRow({ value: start.cwd ?? "", pick: (cur) => api.pickDir("Folder for the new session", cur), h });
-    const contextSel = select("dc-context", [["default", "200k"], ["long_context", "1M"]], start.tier);
-    const agentSel = select("dc-agent", [["", "default"], ...listed(start.agents)], start.agent);
-    if (agentSel.options.length < 2) agentSel.disabled = true; // no custom agents: only the default
-    const modelSel = select("dc-model", [["", start.currentModel ? `inherited (${start.currentModel})` : "inherited"], ...listed(start.models)], start.model);
-    const field = (label, value, key) => [h("dt", {}, label), h("dd", {}, key ? [h("div", { class: "dc-value" }, value, fromMark(key)), note(key)] : value)];
-    const fieldsEl = h(
-      "dl",
-      { class: "fields" },
-      field("Name", name),
-      field("Folder", row.el, "cwd"),
-      field("Context", contextSel, "tier"),
-      field("Agent", agentSel, "agent"),
-      field("Model", modelSel, "model"),
-    );
+    // the "" model entry is the parent's current model: its efforts are offered for it
+    const inheritedEfforts = (start.models ?? []).find((m) => m.value === start.currentModel)?.efforts ?? [];
+    const fields = StartFields.createStartFields({
+      start: { ...start, name: start.name ?? name },
+      mode: "card",
+      h,
+      pick: (cur) => api.pickDir("Folder for the new session", cur),
+      inheritedEfforts,
+    });
+    const fromMark = (key) => StartFields.fromMark(h, start, key);
     // the command field's marks: whose it is, the warning for a parent-written one, the arguments it added in full
     // (the one-line field can hide its end), why the parent's was not taken
     const addedArgs = from.command ? (start.addedArgs ?? []) : [];
     const commandMarks = () => [
       from.command ? h("div", { class: "dc-marks" }, fromMark("command"), h("span", { class: "dc-warning" }, "Written by the session that asked. It runs when you approve.")) : null,
       addedArgs.length ? h("p", { class: "hint dc-args" }, `Arguments added by ${start.parentName || "the session"}: ${addedArgs.join(" ")}`) : null,
-      note("command"),
+      StartFields.noteOf(h, start, "command"),
     ];
     let editor = null;
     const promptSlot = h("div", { class: "delegation-prompt" }, h("p", { class: "hint" }, "Loading the prompt parts…"));
@@ -2837,18 +2822,20 @@ class SessionView {
       const own = approved ? (editor?.value() ?? "") : "";
       // without the editor (Settings could not be read) the child takes the command main gave, which the hint shows
       const childCommand = editor ? editor.command() : command;
-      const fields = approved ? { cwd: row.value(), tier: contextSel.value, agent: agentSel.value, model: modelSel.value } : undefined;
+      const values = approved ? fields.values() : undefined;
       // while it is answered nothing is edited; only what was usable is given back if the card takes another answer
-      const frozen = [fieldsEl, promptSlot].flatMap((el) => [...el.querySelectorAll("textarea, select, button, input")]).filter((c) => !c.disabled);
+      fields.setDisabled(true);
+      const frozen = [...promptSlot.querySelectorAll("textarea, select, button, input")].filter((c) => !c.disabled);
       for (const c of frozen) c.disabled = true;
       errorEl.hidden = true;
       opts.replaceChildren(h("span", {}, approved ? "Creating the session…" : "Rejecting…"));
       let result;
       try {
-        const res = await api.answerDelegation(requestId, approved, own, childCommand, fields);
+        const res = await api.answerDelegation(requestId, approved, own, childCommand, values);
         if (res?.outcome === "failed" && res.retry && card.isConnected) {
           // the child did not start: the request is still open in main, and so is the card (a card a cut took away
           // during the start is not opened again: main ended its request, delegation:answer)
+          fields.setDisabled(false);
           for (const c of frozen) c.disabled = false;
           // without the editor there is no command field to change: say so, as the text points at the card
           errorEl.textContent = editor ? res.text : `${res.text}\n\nThis card could not load its command field. Reject it and let the session ask again.`;
@@ -2873,7 +2860,7 @@ class SessionView {
       "div",
       { class: "perm delegation" },
       h("div", { class: "q" }, h("b", {}, "New session requested")),
-      fieldsEl,
+      fields.el,
       h("div", { class: "task" }, task),
       promptSlot,
       errorEl,
@@ -4145,8 +4132,10 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   }
 }
 
-/** A new session in cwd (picked when not given): the prompt editor asks for its own prompt part first; Cancel
- *  starts nothing, a start that fails keeps the dialog open with the text and says why. */
+/** A new session in cwd (picked when not given): the dialog shows the start fields (start-fields.js, as a child's
+ *  card does) and the prompt editor; Cancel starts nothing, a start that fails keeps the dialog open with the text and
+ *  says why. The fields' lists (start:lists) are asked for at open and again when the folder or the command changes
+ *  (agents depend on the folder, models on the command); Start waits for the last ones. */
 async function newSession(cwd) {
   try {
     if ($("#prompt-dialog").open) return; // one editor at a time
@@ -4154,23 +4143,62 @@ async function newSession(cwd) {
     if (!cwd) return;
     const s = await api.getSettings();
     const editor = PromptEditor.createPromptEditor({ defaultPart: s.defaultPart ?? "", childPart: null, templates: s.promptTemplates ?? [], own: "", command: { value: "", settings: s.effective, platform: s.platform }, h });
-    const row = FolderRow.createFolderRow({ value: cwd, pick: (cur) => api.pickDir("Folder for the new session", cur), h });
+    const fields = StartFields.createStartFields({ start: { cwd, defaultTier: s.contextTier }, mode: "dialog", h, pick: (cur) => api.pickDir("Folder for the new session", cur) });
+    // why the lists could not be read (a refused command) or are not complete (no Copilot catalog): Start still works
+    const listsNote = h("p", { class: "hint sf-lists-note", hidden: true });
+    const say = (text) => {
+      listsNote.textContent = text ?? "";
+      listsNote.hidden = !text;
+    };
+    let shown = { models: [], agents: [] }; // the last lists that came: kept when the next ones cannot be read
+    let asked = 0;
+    let lists = null; // the lists being asked for; only the last call's answer is used
+    const askLists = () => {
+      const n = ++asked;
+      fields.setLists(null);
+      lists = api.startLists(fields.values().cwd, editor.command()).then(
+        (res) => {
+          if (n !== asked) return;
+          shown = res;
+          fields.setLists(res);
+          say(res.warning);
+        },
+        (e) => {
+          if (n !== asked) return;
+          fields.setLists(shown);
+          say(`Could not read the lists: ${e.message}`);
+        },
+      );
+    };
+    fields.onChange((key) => {
+      if (key === "cwd") askLists();
+    });
+    // the command when it is committed (Enter is held by the editor, so: on leaving the field), not on every key
+    editor.el.querySelector(".pe-command")?.addEventListener("change", askLists);
+    askLists();
     let res = null;
     const onOk = async (own, command) => {
-      setStatus(`Starting Copilot in ${row.value()}…`);
-      row.setDisabled(true);
+      // the fields show what Start sends only once their lists came; a change while Start waits asks again
+      let waited;
+      do {
+        waited = lists;
+        await waited;
+      } while (waited !== lists);
+      const values = fields.values();
+      setStatus(`Starting Copilot in ${values.cwd}…`);
+      fields.setDisabled(true);
       try {
-        res = await api.newSession({ cwd: row.value(), name: "", tier: "", agent: "", model: "", effort: "", own, command });
+        res = await api.newSession({ ...values, own, command });
       } catch (e) {
-        row.setDisabled(false);
+        fields.setDisabled(false);
         return `Could not start the session: ${e.message}`;
       } finally {
         setStatus("");
       }
     };
-    const wrapper = h("div", {}, row.el, editor.el);
+    const wrapper = h("div", {}, fields.el, listsNote, editor.el);
     if ((await PromptEditor.openPromptDialog({ title: "New session", okLabel: "Start", editor: { ...editor, el: wrapper }, onOk })) == null) return;
-    cwd = row.value();
+    cwd = fields.values().cwd;
     const v = new SessionView({ sessionId: res.sessionId, cwd, title: "" });
     views.set(res.sessionId, v);
     flushEarly(v);

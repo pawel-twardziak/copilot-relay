@@ -2830,6 +2830,52 @@ export const checks = [
     },
   },
   {
+    // the card's name and effort fields (start-fields.js): the name the parent asked for, editable; the effort the
+    // parent asked for, from that model's list, which follows the model ("" is the parent's model: its efforts);
+    // Approve sends both, as the child shows
+    name: "card-name-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      await app.newSession();
+      await app.check(`(() => { const v = ${V}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`, "the parent to connect to the broker");
+      // the parent runs on m-a once it had a turn
+      await app.send("Hello.");
+      await app.idle();
+      const C0 = `${V}.el.querySelector(".perm.delegation")`;
+      await app.send(`create_session_json ${J({ name: "kid", task: "Do-it", model: "m-b", reasoning_effort: "low" })}`);
+      await app.check(`!!${C0} && !${C0}.querySelector(".opts button.primary").disabled`, "the delegation card");
+      const sel = (cls) => `${C0}.querySelector("select.${cls}")`;
+      const effort = () => app.ev(`(() => { const s = ${sel("dc-effort")}; return { disabled: s.disabled, value: s.value, labels: [...s.options].map((o) => o.textContent) }; })()`);
+      const choose = (cls, v) => app.ev(`(() => { const s = ${sel(cls)}; s.value = ${J(v)}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      assert.deepEqual(await app.ev(`[...${C0}.querySelectorAll(".start-fields > dt")].map((e) => e.textContent)`), ["Name", "Folder", "Context", "Agent", "Model", "Reasoning effort"]);
+      assert.deepEqual(await app.ev(`(() => { const n = ${C0}.querySelector(".sf-name"); return [n.value, n.disabled, n.required]; })()`), ["kid", false, true]);
+      assert.equal(await app.ev(`${sel("dc-model")}.value`), "m-b");
+      assert.deepEqual(await effort(), { disabled: false, value: "low", labels: ["default", "low", "high"] });
+      assert.equal(await app.ev(`${sel("dc-effort")}.closest(".dc-value").querySelector(".dc-from")?.textContent ?? null`), `from ${await app.ev(`${V}.relayName`)}`);
+      // the inherited model offers the parent's model's efforts
+      await choose("dc-model", "");
+      assert.deepEqual(await effort(), { disabled: false, value: "low", labels: ["default", "low", "medium", "high"] });
+      await choose("dc-model", "m-b");
+      await choose("dc-effort", "high");
+      await app.ev(`(() => { const n = ${C0}.querySelector(".sf-name"); n.value = "renamed"; n.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await app.ev(`${C0}.querySelector(".opts button.primary").click()`);
+      await app.check(`${C0}.classList.contains("done")`, "the card to be answered");
+      assert.match(await app.ev(`${C0}.querySelector(".opts").textContent`), /Approved/);
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      await app.check(`!!${C}?.relayName`, "the child to connect to the broker");
+      assert.match(await app.ev(`${C}.relayName`), /^renamed-[0-9a-f]{6}$/);
+      const record = runtimeRecord(app, CHILD);
+      assert.equal(startsOf(app, CHILD)[0]?.options.name, "renamed", "named after the card");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the card's model");
+      assert.equal(record.model.reasoningEffort, "high", "the card's effort");
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+    },
+  },
+  {
     // adopt_session and release_session through a real broker (the driver's: its own port and state files): the
     // agent calls the tool, main carries the card to the window and the answer back, the broker changes the link and
     // tells both sessions. The parent is the driver's session, the child a second one in <app.dir>/child.
@@ -4382,6 +4428,73 @@ export const checks = [
       assert.equal(record.model.reasoningEffort, "high", "the session's effort");
       const shown = (id) => res.configOptions.find((o) => o.id === id)?.currentValue;
       assert.deepEqual([shown("model"), shown("reasoning_effort")], ["m-b", "high"], "the options the window gets");
+    },
+  },
+  {
+    // the New session dialog's start fields (start-fields.js): the six rows in order, the lists of start:lists (the
+    // scripted account's models), asked again for another folder and kept when a command is refused; the effort list
+    // follows the model; Start sends the name and the effort (as new-session-fields-start checks them)
+    name: "new-session-dialog-fields",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const other = path.join(app.dir, "other");
+      mkdirSync(other, { recursive: true });
+      const D = `document.querySelector("#prompt-dialog")`;
+      const sel = (cls) => `${D}.querySelector("select.${cls}")`;
+      const labels = (cls) => app.ev(`[...${sel(cls)}.options].map((o) => o.textContent)`);
+      const choose = (cls, v) => app.ev(`(() => { const s = ${sel(cls)}; s.value = ${J(v)}; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      const effort = () => app.ev(`(() => { const s = ${sel("dc-effort")}; return { disabled: s.disabled, value: s.value, labels: [...s.options].map((o) => o.textContent) }; })()`);
+      const note = () => app.ev(`(() => { const n = ${D}.querySelector(".sf-lists-note"); return n.hidden ? null : n.textContent; })()`);
+      const listsIn = () => app.check(`!${sel("dc-model")}.disabled`, "the lists");
+      await app.ev(`(window.__newSession = newSession(${J(work)}), true)`);
+      await app.check(`${D}.open`, "the prompt dialog");
+      assert.deepEqual(await app.ev(`[...${D}.querySelectorAll(".start-fields > dt")].map((e) => e.textContent)`), ["Name", "Folder", "Context", "Agent", "Model", "Reasoning effort"]);
+      assert.equal(await app.ev(`${D}.querySelector(".sf-name").placeholder`), "optional, e.g. fix-login");
+      assert.equal(await app.ev(`${D}.querySelector(".folder-path").textContent`), work);
+      assert.deepEqual(await labels("dc-context"), ["default (200k)", "200k", "1M"], "the Settings context first");
+      await listsIn();
+      assert.deepEqual(await labels("dc-model"), ["default", "m-a", "m-b"]);
+      assert.deepEqual(await app.ev(`[${sel("dc-agent")}.disabled, [...${sel("dc-agent")}.options].map((o) => o.textContent)]`), [true, ["default"]], "no session open in the folder: only the default agent");
+      assert.deepEqual(await effort(), { disabled: true, value: "", labels: ["default"] }, "the default model has no efforts");
+      assert.equal(await note(), null);
+      // the effort list follows the model
+      await choose("dc-model", "m-b");
+      assert.deepEqual(await effort(), { disabled: false, value: "", labels: ["default", "low", "high"] });
+      await choose("dc-model", "m-a");
+      assert.deepEqual(await effort(), { disabled: false, value: "", labels: ["default", "low", "medium", "high"] });
+      await choose("dc-model", "m-b");
+      await choose("dc-effort", "high");
+      // another folder: the lists are asked again ("loading…" until they come), and what was chosen stays
+      const loading = await app.ev(`(() => { ${D}.querySelector(".folder-row")._row.set(${J(other)}); return [...${sel("dc-model")}.options].map((o) => o.textContent); })()`);
+      assert.deepEqual(loading, ["loading…"]);
+      await listsIn();
+      assert.deepEqual([await app.ev(`${sel("dc-model")}.value`), (await effort()).value], ["m-b", "high"]);
+      // a command main refuses: the reason, and the lists stay; a usable one again clears it
+      const command = (v) => app.ev(`(() => { const c = ${D}.querySelector(".pe-command"); c.value = ${J(v)}; c.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await command("x".repeat(4001));
+      await app.check(`${D}.querySelector(".sf-lists-note").hidden === false`, "the refusal in the dialog");
+      assert.equal(await note(), "Could not read the lists: The command is longer than 4000 characters.");
+      assert.deepEqual(await labels("dc-model"), ["default", "m-a", "m-b"], "the lists stay");
+      await command("");
+      await app.check(`${D}.querySelector(".sf-lists-note").hidden`, "the note to go");
+      await listsIn();
+      await app.ev(`${D}.querySelector(".folder-row")._row.set(${J(work)})`);
+      await app.ev(`(() => { const n = ${D}.querySelector(".sf-name"); n.value = "fix-login"; n.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      // Start right after a change: it waits for the lists, then sends what the fields show
+      await app.ev(`document.querySelector("#prompt-ok").click()`);
+      await app.ev(`window.__newSession`, "newSession to return");
+      assert.equal(await app.ev(`${D}.open`), false);
+      const id = "scripted-work";
+      await app.check(`!!views.get(${J(id)})`, "the new session's view");
+      const record = runtimeRecord(app, id);
+      assert.match(record.name, /^fix-login-[0-9a-f]{6}$/, "the native name is the relay's final name");
+      assert.equal(startsOf(app, id)[0]?.options.name, "fix-login", "named at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the session's model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
     },
   },
   {
