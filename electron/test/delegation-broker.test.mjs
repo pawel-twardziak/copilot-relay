@@ -1399,3 +1399,146 @@ test("fallback to a parent that left the registry still stores the report", () =
   assert.equal(store.isReported("cli:child"), true);
   assert.equal(store.pending("cli:parent").length, 1);
 });
+
+// ---- insert_input / close_session / set_pinned / delete_session: action requests the user approves ----
+
+/** linkSetup() with "cli:c" a child of "cli:p", "cli:p" a child of "cli:x" and the actions cap on. */
+function actionSetup() {
+  const s = linkSetup();
+  for (const k of ["cli:p", "cli:c", "cli:x"]) s.registry.get(k).actionCards = true;
+  s.d.link("cli:c", "cli:p");
+  s.d.link("cli:p", "cli:x");
+  s.asks = (k) => s.controls[k].filter((c) => c[0] === "action_request").map((c) => c[1]);
+  return s;
+}
+
+test("an action targets the caller without a name", () => {
+  const s = actionSetup();
+  const reply = s.d.requestAction("cli:p", "pin", "");
+  assert.equal(reply, `The user was asked to approve: pin "${s.nm("cli:p")}". The outcome arrives later as a message from relay. Do not wait for it.`);
+  const [ask] = s.asks("cli:p");
+  assert.deepEqual(ask, { requestId: ask.requestId, op: "pin", targetKey: "cli:p", targetName: s.nm("cli:p"), self: true, callerName: s.nm("cli:p") });
+});
+
+test("an action targets a direct child", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "close", s.nm("cli:c").toUpperCase());
+  const [ask] = s.asks("cli:p");
+  assert.equal(ask.targetKey, "cli:c");
+  assert.equal(ask.self, false);
+});
+
+test("a grandchild is refused", () => {
+  const s = actionSetup();
+  assert.match(s.d.requestAction("cli:x", "close", s.nm("cli:c")), /^No session named ".*" is your direct child\.$/);
+  assert.equal(s.asks("cli:x").length, 0);
+});
+
+test("close of a closed child is refused, pin and delete of it are asked", () => {
+  const s = actionSetup();
+  const name = s.nm("cli:c");
+  s.registry.remove("cli:c");
+  assert.equal(s.d.requestAction("cli:p", "close", name), `"${name}" is not open.`);
+  assert.match(s.d.requestAction("cli:p", "pin", name), /^The user was asked to approve: pin/);
+  assert.match(s.d.requestAction("cli:p", "delete", name), /^The user was asked to approve: delete/);
+  assert.deepEqual(s.asks("cli:p").map((a) => [a.op, a.targetName]), [["pin", name], ["delete", name]]);
+});
+
+test("insert_input needs the target open and emits insert_input", () => {
+  const s = actionSetup();
+  const name = s.nm("cli:c");
+  assert.equal(s.d.insertInput("cli:p", name, "hello"), `Sent to the app for the input of "${name}".`);
+  assert.deepEqual(s.controls["cli:p"].at(-1), ["insert_input", { targetKey: "cli:c", text: "hello" }]);
+  s.registry.remove("cli:c");
+  assert.equal(s.d.insertInput("cli:p", name, "hello"), `"${name}" is not open.`);
+});
+
+test("a repeated request reuses its id", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "delete", s.nm("cli:c"));
+  s.d.requestAction("cli:p", "delete", s.nm("cli:c"));
+  const [a, b] = s.asks("cli:p");
+  assert.equal(a.requestId, b.requestId);
+});
+
+test("a request is asked again on reattach, also after the peer was removed", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", "");
+  s.d.attached("cli:p");
+  assert.equal(s.asks("cli:p").length, 2);
+  s.registry.remove("cli:p");
+  s.registry.upsert({ key: "cli:p", name: "szef", kind: "cli", app: true, actionCards: true, push: () => true, control: (...a) => s.controls["cli:p"].push(a) });
+  s.d.attached("cli:p");
+  assert.equal(s.asks("cli:p").length, 3);
+});
+
+test("approve re-validates: a released child is refused", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", s.nm("cli:c"));
+  s.d.requestLink("cli:p", "release", s.nm("cli:c"));
+  s.d.answerLink("cli:p", s.controls["cli:p"].find((c) => c[0] === "link_request")[1].requestId, true);
+  const out = s.d.answerAction("cli:p", s.asks("cli:p")[0].requestId, true);
+  assert.equal(out.result, "refused");
+  assert.match(out.text, /is your direct child/);
+  assert.equal(s.pushes["cli:p"].at(-1).wake, false);
+  assert.equal(s.d.answerAction("cli:p", s.asks("cli:p")[0].requestId, true), null);
+});
+
+test("approve goes and the request stays until actionDone informs without waking", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", s.nm("cli:c"));
+  const { requestId } = s.asks("cli:p")[0];
+  assert.deepEqual(s.d.answerAction("cli:p", requestId, true), { result: "go", text: "" });
+  s.d.attached("cli:p");
+  assert.equal(s.asks("cli:p").length, 1); // an approved request is not asked again
+  assert.equal(s.d.actionDone("cli:p", requestId, { ok: true, text: "Pinned." }), true);
+  assert.equal(s.pushes["cli:p"].at(-1).wake, false);
+  assert.match(s.pushes["cli:p"].at(-1).text, /Pinned\./);
+  assert.equal(s.d.actionDone("cli:p", requestId, { ok: true, text: "x" }), false);
+});
+
+test("reject informs without waking and stores nothing", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "close", s.nm("cli:c"));
+  const out = s.d.answerAction("cli:p", s.asks("cli:p")[0].requestId, false);
+  assert.equal(out.result, "rejected");
+  const item = s.pushes["cli:p"].at(-1);
+  assert.equal(item.wake, false);
+  assert.match(item.text, /rejected the request to close/);
+  assert.deepEqual(s.store.pending("cli:p"), []);
+});
+
+test("a self delete sends no outcome, on reject, refusal or done", () => {
+  const s = actionSetup();
+  const before = s.pushes["cli:p"].length;
+  s.d.requestAction("cli:p", "delete", "");
+  assert.equal(s.d.answerAction("cli:p", s.asks("cli:p")[0].requestId, false).result, "rejected");
+  s.d.requestAction("cli:p", "close", "");
+  const closeId = s.asks("cli:p")[1].requestId;
+  s.registry.get("cli:p").actionCards = false;
+  assert.equal(s.d.answerAction("cli:p", closeId, true).result, "refused");
+  s.registry.get("cli:p").actionCards = true;
+  s.d.requestAction("cli:p", "delete", "");
+  const id = s.asks("cli:p")[2].requestId;
+  s.d.answerAction("cli:p", id, true);
+  assert.equal(s.d.actionDone("cli:p", id, { ok: true, text: "Deleted." }), true);
+  assert.equal(s.pushes["cli:p"].length, before);
+});
+
+test("actionDone on a pending request informs and drops it", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", "");
+  const { requestId } = s.asks("cli:p")[0];
+  assert.equal(s.d.actionDone("cli:p", requestId, { ok: true, text: "Already pinned." }), true);
+  assert.match(s.pushes["cli:p"].at(-1).text, /Already pinned/);
+  assert.equal(s.d.answerAction("cli:p", requestId, true), null);
+});
+
+test("an app without the actions cap is refused, an unregistered caller too", () => {
+  const s = actionSetup();
+  s.registry.get("cli:p").actionCards = false;
+  assert.equal(s.d.requestAction("cli:p", "pin", ""), "This app version cannot do that.");
+  assert.equal(s.d.insertInput("cli:p", "", "x"), "This app version cannot do that.");
+  assert.equal(s.d.requestAction("cli:nobody", "pin", ""), "You are not registered with the relay broker.");
+  assert.equal(s.asks("cli:p").length, 0);
+});

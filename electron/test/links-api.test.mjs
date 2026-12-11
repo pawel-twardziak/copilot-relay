@@ -282,3 +282,21 @@ test("fallback forwards the reply and answers its result; missing to or text is 
   assert.equal(routes["POST /api/peer/fallback"]({ key: "cli:child", text: "x" }).status, 400);
   assert.equal(routes["POST /api/peer/fallback"]({ to: "cli:parent", text: "x" }).status, 400);
 });
+
+test("action-answer and action-done answer 200 for a pending request and 404 afterwards", () => {
+  const { routes, registry, delegation, controls } = setup();
+  registry.get("cli:parent").actionCards = true;
+  delegation.requestAction("cli:parent", "pin", "");
+  const { requestId } = controls.find((c) => c[1] === "action_request")[2];
+  assert.equal(routes["POST /api/peer/action-answer"]({ key: "cli:parent" }).status, 400);
+  assert.equal(routes["POST /api/peer/action-answer"]({ key: "cli:child", requestId, approved: true }).status, 404);
+  const ok = routes["POST /api/peer/action-answer"]({ key: "cli:parent", requestId, approved: true });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.result, "go");
+  assert.equal(routes["POST /api/peer/action-answer"]({ key: "cli:parent", requestId, approved: true }).status, 404);
+  assert.equal(routes["POST /api/peer/action-done"]({ key: "cli:parent" }).status, 400);
+  assert.equal(routes["POST /api/peer/action-done"]({ key: "cli:parent", requestId, ok: true, text: "Pinned." }).status, 204);
+  const again = routes["POST /api/peer/action-done"]({ key: "cli:parent", requestId, ok: true, text: "Pinned." });
+  assert.equal(again.status, 404);
+  assert.match(again.json.error, /not pending/);
+});

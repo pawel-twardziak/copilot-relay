@@ -490,7 +490,9 @@ const server = http.createServer(async (req, res) => {
           }
           sent(event, data, res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
         };
-        const linkCards = (q.get("caps") ?? "").split(",").includes("links");
+        const caps = (q.get("caps") ?? "").split(",");
+        const linkCards = caps.includes("links");
+        const actionCards = caps.includes("actions");
         const parent = q.get("parent");
         if (parent) delegation.link(key, parent); // before upsert: the first message may already depend on the link
         const onRenamed = (ev) => ev.key === key && write("renamed", { name: ev.name });
@@ -516,6 +518,7 @@ const server = http.createServer(async (req, res) => {
           control,
           app,
           linkCards,
+          actionCards,
         });
         // explicit name (COPILOT_RELAY_NAME) on a fresh start wins even if the peer is still known; compared in its
         // final <base>-<suffix> form, so a peer already carrying it is not renamed on every registration
