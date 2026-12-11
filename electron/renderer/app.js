@@ -1729,12 +1729,18 @@ class SessionView {
   }
 
   /** insert_input: the text goes after what the box holds (ActionCard.insertText), the caret to its end. Nothing is
-   *  sent: your Enter is the approval (design 3.5). */
+   *  sent: your Enter is the approval (design 3.5). In recall mode the box shows an earlier message, not yours: what
+   *  you typed comes back first (the next recall would overwrite the draft it is kept in). */
   insertInput(text) {
-    if (this.recallEl) this.setRecalled(null); // the recalled text is now part of the draft
+    if (this.recallEl) {
+      this.input.value = this.draft;
+      this.setRecalled(null);
+      this.draft = "";
+    }
     this.input.value = ActionCard.insertText(this.input.value, String(text ?? ""));
     this.input.setSelectionRange(this.input.value.length, this.input.value.length);
-    this.autosize();
+    this.autosize(); // also tells the cache keeper the box holds text: a programmatic value fires no "input" event
+    this.updatePopup(); // an inserted "/command" shows the popup as typed text does
   }
 
   /** Your queued messages back into the box, in front of what is typed there; false when none is queued. */
@@ -3100,15 +3106,28 @@ class SessionView {
         if (views.get(this.sessionId) !== this) return; // you closed it meanwhile
         await reportAction(this.sessionId, requestId, true, ActionCard.doneText(op, targetName));
       }
-      const out = await runAction(op, targetSessionId, targetName, checked);
+      let out;
+      try {
+        out = await runAction(op, targetSessionId, targetName, checked);
+      } catch (e) {
+        // the card must not stay at "Approving…" with no outcome
+        out = { ok: false, text: `Could not ${op} "${targetName}": ${e.message}` };
+      }
+      // a session that ends with its own action was told before the run: then only the card shows a failure
       if (!ends) reportAction(this.sessionId, requestId, out.ok, out.text);
       finish(out.text);
     };
     const buttons = () => [h("button", { class: "primary", onclick: () => answer(true) }, "Approve"), h("button", { onclick: () => answer(false) }, "Reject")];
     const opts = h("div", { class: "opts" }, buttons());
+    // what goes with it, as the close and delete dialogs say (runAction closes the open sub-sessions too)
+    const target = views.get(targetSessionId);
     const note = {
-      close: self ? "It closes when its turn has ended." : "Its open sub-sessions close too; all stay resumable. If it is working, it is stopped.",
-      delete: (self ? "It is deleted when its turn has ended. " : "") + DELETE_WARNING,
+      close: self
+        ? "It closes when its turn has ended; its open sub-sessions close too (a working one is stopped). All stay resumable."
+        : "Its open sub-sessions close too; all stay resumable. If it is working, it is stopped.",
+      delete:
+        (self ? "It is deleted when its turn has ended. " : target?.prompting && !target.dead ? "Copilot is still working in it and will be stopped. " : "") +
+        DELETE_WARNING,
     }[op];
     const card = h(
       "div",

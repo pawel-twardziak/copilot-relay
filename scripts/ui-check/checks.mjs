@@ -2830,11 +2830,15 @@ export const checks = [
       assert.equal(await app.ev(`${cards}.length`), 1, "no card for a session that is already pinned");
       assert.deepEqual((await done())[1], [PARENT, "a-pin-2", true, '"child" is already pinned.']);
 
-      // delete: the card lists the sub-session with an unchecked "Delete too"; Reject deletes nothing
+      // delete: the card lists the sub-session with an unchecked "Delete too"; Reject deletes nothing. The target is
+      // working (as the delete dialog says, the card says it is stopped)
       const delRows = () => app.ev(`[...${last}.querySelectorAll(".del-row")].map((r) => [r.querySelector(".del-name").textContent, r.querySelector("input[type=checkbox]").checked, r.querySelector("label").textContent])`);
+      await app.ev(`Object.defineProperty(views.get(${J(OTHER)}), "prompting", { value: true, configurable: true })`);
       await card("delete", "a-del", OTHER, "other");
+      await app.ev(`delete views.get(${J(OTHER)}).prompting`);
       await frames(app);
       assert.match(await app.ev(`${last}.textContent`), /work asks to delete "other" from disk\./);
+      assert.match(await app.ev(`[...${last}.querySelectorAll(":scope > .note")].at(-1).textContent`), /^Copilot is still working in it and will be stopped\. Its whole history is removed/);
       assert.deepEqual(await delRows(), [["grand", false, "Delete too"]]);
       await click(false);
       await app.check(`${last}.classList.contains("done")`, "the delete card to be done");
@@ -2856,9 +2860,19 @@ export const checks = [
       assert.deepEqual((await done()).at(-1), [PARENT, "a-nokey", false, "This session cannot be found here."]);
       assert.equal((await app.ev(`window.__answers`)).some(([, id]) => id === "a-nokey"), false);
 
+      // an action that throws: the card ends with the error (no "Approving…" left), the session that asked is told
+      await app.ev(`(() => { window.__togglePin = togglePin; window.togglePin = () => { throw new Error("boom"); }; })()`);
+      await card("pin", "a-throw", OTHER, "other");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the failed action to be done");
+      await app.ev(`window.togglePin = window.__togglePin`);
+      assert.equal(await result(), 'Could not pin "other": boom');
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-throw", false, 'Could not pin "other": boom']);
+
       // close: the child (with a paused queued message of yours, which closeViews would ask about) closes, no question
       await app.ev(`(() => { const v = ${C}; v.paused = true; v.queue.push({ kind: "app", text: "left", prompt: "left" }); v.renderQueue(); })()`);
       await card("close", "a-close", CHILD, "child");
+      assert.match(await app.ev(`${last}.textContent`), /Its open sub-sessions close too; all stay resumable\. If it is working, it is stopped\./);
       await click(true);
       await app.check(`!views.has(${J(CHILD)})`, "the child's view to close");
       await app.check(`${last}.classList.contains("done")`, "the close card to be done");
@@ -2870,6 +2884,7 @@ export const checks = [
       await card("close", "a-self", PARENT, "work", true);
       await frames(app);
       assert.match(await app.ev(`${last}.textContent`), /work asks to close itself\./);
+      assert.match(await app.ev(`${last}.textContent`), /It closes when its turn has ended; its open sub-sessions close too \(a working one is stopped\)\. All stay resumable\./);
       await click(true);
       await app.check(`window.__answers.some(([, id]) => id === "a-self")`, "the self-close to be answered");
       await keeperSleep(300);
@@ -2940,6 +2955,21 @@ export const checks = [
       assert.equal(await app.ev(mine), sent, "no message sent");
       assert.equal(promptsOf(app, "scripted-work").length, before, "no prompt reached Copilot");
       assert.equal(await app.ev(`${V}.busy`), false);
+      // a programmatic value fires no "input" event: the cache keeper is told the box holds text all the same
+      assert.equal(await app.ev(`${V}.keeperHeldSent`), true, "the keeper is told the box holds text");
+
+      // recall mode (Shift+Up showed an earlier message): the typed draft comes back and the text goes after it
+      await app.ev(`(() => { const v = ${V}; v.input.value = "typed"; v.recall(-1); })()`);
+      assert.notEqual(await app.ev(`${V}.input.value`), "typed", "an earlier message is in the box");
+      assert.equal(await app.ev(`!!${V}.recallEl`), true);
+      await app.ev(`${V}.insertInput("more")`);
+      assert.equal(await app.ev(`${V}.input.value`), "typed more", "the typed draft kept, the text after it");
+      assert.equal(await app.ev(`!${V}.recallEl && !${V}.log.querySelector(".recalled") && ${V}.draft === ""`), true, "recall mode ended");
+
+      // an inserted "/command" opens the slash popup as typed text does
+      await app.ev(`(() => { const v = ${V}; v.commands = [{ name: "rename", description: "Rename this session" }]; v.input.value = ""; v.hidePopup(); })()`);
+      await app.ev(`${V}.insertInput("/ren")`);
+      assert.equal(await app.ev(`!${V}.cmdPopup.hidden && ${V}.cmdPopup.textContent.includes("/rename")`), true, "the slash popup shows");
     },
   },
   ...[
