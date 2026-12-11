@@ -13,9 +13,11 @@ import {
   findModelOption,
   folderState,
   isRelayTool,
+  modelForEffort,
   linkCardOf,
   reloadWarning,
   resolveConfig,
+  resolveEffort,
   unreportedChildren,
   withDeadline,
 } from "../delegation.mjs";
@@ -378,4 +380,30 @@ test("a quoted parent command keeps its quotes when arguments are appended", () 
   const line = shellLine("C:\\Program Files\\gh\\copilot.exe", [], { platform: "win32", isFile: () => true });
   const s = cardStart(req({ command: "copilot --foo" }), parentOf({ command: line }), missing);
   assert.equal(s.command, '"C:\\Program Files\\gh\\copilot.exe" --foo');
+});
+
+const withEffort = [...options, opt("reasoning_effort", "low", ["low", "high"])];
+
+test("resolveEffort sets a listed effort", () => {
+  assert.deepEqual(resolveEffort(withEffort, "high"), { set: { configId: "reasoning_effort", value: "high" } });
+});
+
+test("resolveEffort refuses an unlisted one", () => {
+  assert.match(resolveEffort(withEffort, "max").error, /Unknown reasoning effort "max".*low, high/);
+});
+
+test("resolveEffort without an effort option refuses", () => {
+  assert.match(resolveEffort(options, "high").error, /Valid efforts: none/);
+});
+
+test("resolveEffort with no effort is empty", () => {
+  assert.deepEqual(resolveEffort(withEffort, ""), {});
+  assert.deepEqual(resolveEffort(withEffort, null), {});
+});
+
+test("modelForEffort prefers the chosen, then inherited, then current", () => {
+  assert.equal(modelForEffort(options, { model: "x", inheritedModel: "gpt-b" }), "x");
+  assert.equal(modelForEffort(options, { inheritedModel: "gpt-b" }), "gpt-b");
+  assert.equal(modelForEffort(options, { inheritedModel: "nope" }), "gpt-a");
+  assert.equal(modelForEffort([opt("model", "", ["gpt-a", "gpt-b"])], {}), "gpt-a");
 });

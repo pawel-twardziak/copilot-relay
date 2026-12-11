@@ -1367,6 +1367,21 @@ class SdkSession extends EventEmitter {
     return this.#listed(this.#baseModel())?.capabilities?.supports?.vision !== false;
   }
 
+  /** The reasoning efforts of each model of the Model select's lists, by id: the catalog's (client.listModels()) and
+   *  the session's local models (none). A listed model that names none has []. `{}` while no catalog is known: the
+   *  card of a new session then offers no effort. */
+  modelEfforts() {
+    const c = this.#cfg;
+    const out = {};
+    for (const m of c.models ?? []) {
+      if (typeof m?.id === "string") out[m.id] = Array.isArray(m.supportedReasoningEfforts) ? [...m.supportedReasoningEfforts] : [];
+    }
+    for (const m of c.localModels) {
+      if (typeof m?.id === "string" && !(m.id in out)) out[m.id] = [];
+    }
+    return out;
+  }
+
   /** A model of the Model select's lists: client.listModels(), else the session's local models (#discoverLocal). */
   #listed(id) {
     const c = this.#cfg;

@@ -43,6 +43,29 @@ export function resolveConfig(options, { agent, model, inheritedModel } = {}) {
   return { sets };
 }
 
+const findEffortOption = (options) => (options ?? []).find((o) => o?.id === "reasoning_effort");
+
+/** The step after the model: the option "reasoning_effort" is read after the model's set, so its values are the new
+ *  model's. `""`/null asks for none. */
+export function resolveEffort(options, effort) {
+  if (!effort) return {};
+  const values = valuesOf(findEffortOption(options));
+  if (!values.includes(effort)) {
+    return { error: `Unknown reasoning effort "${effort}" for this model. Valid efforts: ${values.length ? list(values) : "none"}.` };
+  }
+  return { set: { configId: "reasoning_effort", value: effort } };
+}
+
+/** The model to set explicitly before an effort, so the effort list is that model's: the chosen one, else the
+ *  parent's if listed, else the one the session has, else the first listed. */
+export function modelForEffort(options, { model, inheritedModel } = {}) {
+  const modelOption = findModelOption(options);
+  if (model) return model;
+  const values = valuesOf(modelOption);
+  if (inheritedModel && values.includes(inheritedModel)) return inheritedModel;
+  return modelOption?.currentValue || values[0];
+}
+
 const optionList = (option) => {
   const seen = new Set();
   const out = [];
