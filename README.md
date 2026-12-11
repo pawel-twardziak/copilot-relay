@@ -268,7 +268,7 @@ broker to this version with **Update and restart broker** in the app. See
 | `POST /api/send` `{ to: "x" \| "*", text }` | human message to a peer |
 | `POST /api/permission` `{ agent, reqId, optionId }`, `POST /api/cancel` `{ agent }` | a GUI session: the answer to a permission card (404 when the request is not open or the card has no such option) / stop the turn |
 | `GET /events` | GUI SSE stream (with history replay) |
-| `GET /api/peer/stream?key=&name=&cwd=&alias=&parent=&caps=` | extension / desktop app: register + receive pushes (SSE); `caps=links` means the app can show link cards; `alias` maps an MCP `?peer=` token to `key`; `parent` links a delegated session to the key of the session that created it |
+| `GET /api/peer/stream?key=&name=&cwd=&alias=&parent=&caps=` | extension / desktop app: register + receive pushes (SSE); `caps=links` means the app can show link cards, `caps=actions` the action cards of `close_session`, `set_pinned` and `delete_session`; `alias` maps an MCP `?peer=` token to `key`; `parent` links a delegated session to the key of the session that created it |
 | `POST /api/peer/send` / `rename` / `human`, `GET /api/peer/list` | extension calls |
 | `POST /api/peer/ack` `{ key, id }` | a stored report or notice has been taken: remove it from disk |
 | `POST /api/peer/delegation-outcome` `{ key, requestId, kind, name, text }` | desktop app: what became of a session request |
@@ -283,6 +283,8 @@ broker to this version with **Update and restart broker** in the app. See
 | `POST /api/peer/died` `{ key }` | the session's process died while open: notifies an unreported child's parent |
 | `POST /api/peer/link-answer` `{ key, requestId, approved }` | desktop app: the user's answer to a link or unlink card (404 when it is not pending) |
 | `POST /api/peer/reopen-answer` `{ key, requestId, approved, reason? }` | desktop app: the user's answer to a reopen card (404 when it is not pending) |
+| `POST /api/peer/action-answer` `{ key, requestId, approved }` | desktop app: the user's answer to an action card; answers `{ result, text }`, `result` being `go` (the app runs the action), `rejected` or `refused` (404 when it is not pending) |
+| `POST /api/peer/action-done` `{ key, requestId, ok, text }` | desktop app: what became of an approved action (or of a pin request already in that state); the asking session is told `text` without being woken (204; 404 when it is not pending) |
 | `/mcp` | MCP endpoint (stateful; `?peer=<key>` is used internally for GUI sessions) |
 
 ## Config (`relay.config.json`, all optional)
