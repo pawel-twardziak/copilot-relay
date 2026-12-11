@@ -599,9 +599,9 @@ export class Delegation {
   requestAction(callerKey, op, name) {
     const { targetKey, refusal } = this.#actionRefusal(callerKey, op, name);
     if (refusal) return refusal;
-    const existing = [...this.#actionRequests.values()].find((r) => r.callerKey === callerKey && r.op === op && r.targetKey === targetKey);
+    const existing = [...this.#actionRequests.values()].find((r) => !r.go && r.callerKey === callerKey && r.op === op && r.targetKey === targetKey);
     const request = existing ?? { requestId: this.newId(), op, callerKey, targetKey, go: false };
-    if (!request.go && !this.#askAction(request)) return LINK.noApp;
+    if (!this.#askAction(request)) return LINK.noApp;
     this.#actionRequests.set(request.requestId, request);
     return ACTION.asked(op, this.#nameOf(targetKey));
   }
@@ -741,7 +741,12 @@ export class Delegation {
     for (const item of this.store.pending(key)) if (this.#deliver(item, { redelivered: true })) this.#status(item.id, "delivered");
     for (const reopen of this.store.reopensFrom(key)) this.#askReopen(reopen);
     for (const request of this.#linkRequests.values()) if (request.parentKey === key) this.#askLink(request);
-    for (const request of this.#actionRequests.values()) if (request.callerKey === key && !request.go) this.#askAction(request);
+    // an approved request belonged to the app that is gone now and its outcome may never arrive: drop it
+    for (const [id, request] of this.#actionRequests) {
+      if (request.callerKey !== key) continue;
+      if (request.go) this.#actionRequests.delete(id);
+      else this.#askAction(request);
+    }
     this.#changed();
   }
 

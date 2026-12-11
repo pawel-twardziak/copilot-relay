@@ -1489,8 +1489,6 @@ test("approve goes and the request stays until actionDone informs without waking
   s.d.requestAction("cli:p", "pin", s.nm("cli:c"));
   const { requestId } = s.asks("cli:p")[0];
   assert.deepEqual(s.d.answerAction("cli:p", requestId, true), { result: "go", text: "" });
-  s.d.attached("cli:p");
-  assert.equal(s.asks("cli:p").length, 1); // an approved request is not asked again
   assert.equal(s.d.actionDone("cli:p", requestId, { ok: true, text: "Pinned." }), true);
   assert.equal(s.pushes["cli:p"].at(-1).wake, false);
   assert.match(s.pushes["cli:p"].at(-1).text, /Pinned\./);
@@ -1541,4 +1539,24 @@ test("an app without the actions cap is refused, an unregistered caller too", ()
   assert.equal(s.d.insertInput("cli:p", "", "x"), "This app version cannot do that.");
   assert.equal(s.d.requestAction("cli:nobody", "pin", ""), "You are not registered with the relay broker.");
   assert.equal(s.asks("cli:p").length, 0);
+});
+
+test("a repeat after approval gets a new card", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", "");
+  s.d.answerAction("cli:p", s.asks("cli:p")[0].requestId, true);
+  s.d.requestAction("cli:p", "pin", "");
+  const [a, b] = s.asks("cli:p");
+  assert.equal(s.asks("cli:p").length, 2);
+  assert.notEqual(a.requestId, b.requestId);
+});
+
+test("a re-attach drops approved requests", () => {
+  const s = actionSetup();
+  s.d.requestAction("cli:p", "pin", "");
+  const { requestId } = s.asks("cli:p")[0];
+  s.d.answerAction("cli:p", requestId, true);
+  s.d.attached("cli:p");
+  assert.equal(s.asks("cli:p").length, 1);
+  assert.equal(s.d.actionDone("cli:p", requestId, { ok: true, text: "x" }), false);
 });
