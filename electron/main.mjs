@@ -748,8 +748,10 @@ handle("sessions:listChecked", listSessions);
  *  sessions and named new ones (a name and no parent); `tier` is the context tier to start with (null: the Settings
  *  default); `own` the session's own prompt part; `command` its own Copilot command ("" = Settings), `commandSource`
  *  where it comes from ("card" for a child: its approval card); `localPin` a local model the session starts pinned to
- *  (kept in the pin store, as a pick in the header would), null for none. */
-async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session", localPin = null) {
+ *  (kept in the pin store, as a pick in the header would), null for none. `retry`: the user asked for this start (a
+ *  Start in the New session dialog): a failed start of the command the runtime module still holds (left by the
+ *  dialog's lists fetch, start:lists) is tried again, as sessions:open does with `restart`. */
+async function createSession(cwd, link = {}, deadline, tier = null, own = "", command = "", commandSource = "session", localPin = null, retry = false) {
   requireDir(cwd);
   const typed = normalizeCommand(command);
   if (typed.refused) throw new Error(typed.refused);
@@ -766,6 +768,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     command: resolveCommand({ own: command, ownSource: commandSource, settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH }),
     relay: () => (relay = relayPrepare()).server,
     localPin,
+    retry,
   });
   try {
     prompts.set(handle.sessionId, own); // throws when it can't be saved: the next start would lose it
@@ -818,7 +821,8 @@ handle("sessions:new", async (fields) => {
   const local = isLocalModelId(model) ? model : null;
   if (local && effort) throw new Error(resolveEffort([], effort).error); // a local model has no efforts
   const tier = normalizeTier(f.tier);
-  const { sessionId, cwd, entry } = await createSession(f.cwd, name ? { name } : {}, undefined, tier, own, text(f.command), "session", local);
+  // the user's Start: a failure the dialog's lists fetch left held is tried again
+  const { sessionId, cwd, entry } = await createSession(f.cwd, name ? { name } : {}, undefined, tier, own, text(f.command), "session", local, true);
   if (tier) tiers.set(sessionId, tier); // as an override, so a later reopen keeps it (as a child's)
   try {
     const applied = await applyStart(sessionId, entry, { agent: text(f.agent), model: local ? "" : model, effort }, Date.now() + CHILD_SETUP_TIMEOUT_MS);

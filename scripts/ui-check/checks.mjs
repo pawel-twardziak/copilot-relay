@@ -4484,7 +4484,8 @@ export const checks = [
       await listsIn();
       await app.ev(`${D}.querySelector(".folder-row")._row.set(${J(work)})`);
       await app.ev(`(() => { const n = ${D}.querySelector(".sf-name"); n.value = "fix-login"; n.dispatchEvent(new Event("input", { bubbles: true })); })()`);
-      // Start right after a change: it waits for the lists, then sends what the fields show
+      // Start right after a change does not wait for the lists: it sends what the fields hold (the chosen model and
+      // effort stay chosen while the lists load)
       await app.ev(`document.querySelector("#prompt-ok").click()`);
       await app.ev(`window.__newSession`, "newSession to return");
       assert.equal(await app.ev(`${D}.open`), false);

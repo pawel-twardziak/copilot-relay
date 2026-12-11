@@ -2512,9 +2512,10 @@ export function createSdkBackend({
 
   /** What create and open share: the lease, the relay (asked once the runtime runs, as main expects), the prompt
    *  folder and the handle (`stored`, `carry`: see SdkSession). `lease`: one the caller took of the same command
-   *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here. */
-  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, localPin = null, retry = false }, { deadline, replay, stored = false, carry = null, lease: taken = null }) {
-    const held = taken ?? (await bounded(lease(command, { retry }), deadline, deadline == null ? START_TIMEOUT_TEXT : setupTimeoutText, (l) => l.release()));
+   *  already (the recreate's check); it is the handle's from here on, given back on a failure as one taken here.
+   *  `timeoutText`: the words of a lease that misses `deadline` (a caller's deadline has its own, setupTimeoutText). */
+  async function prepare({ cwd, command = settingsCommand(), promptText, relay, tier, tierOf, localPin = null, retry = false }, { deadline, timeoutText = START_TIMEOUT_TEXT, replay, stored = false, carry = null, lease: taken = null }) {
+    const held = taken ?? (await bounded(lease(command, { retry }), deadline, timeoutText, (l) => l.release()));
     let promptDir = null;
     try {
       const server = typeof relay === "function" ? relay() : (relay ?? null);
@@ -2681,13 +2682,14 @@ export function createSdkBackend({
      *  tier the session starts with; `tierOf(sessionId)` reads the one main stores later (a set, Settings), for the
      *  switches and the `tier` event (design 4.5). `localPin`: the local model main keeps for the session (its
      *  selection id, or null): no turn runs on another model until the owner picks one (design
-     *  2026-12-05-ollama-local-models, 5.2; #pinned). Events that arrive before the create answers are held until
-     *  start(). */
+     *  2026-12-05-ollama-local-models, 5.2; #pinned). `retry`: the user asked for this start (the New session
+     *  dialog's Start): a failed start the runtime module holds is tried again (lease). Events that arrive before the
+     *  create answers are held until start(). */
     async createSession(params) {
       const deadline = params.deadline ?? Date.now() + startTimeoutMs;
       const text = params.deadline != null ? setupTimeoutText : START_TIMEOUT_TEXT;
       // a session named at create (a delegated child) is stored from the start: listed and resumed without a turn [run]
-      const prepared = await prepare(params, { deadline, replay: false, stored: Boolean(cutName(params.name)) });
+      const prepared = await prepare(params, { deadline, timeoutText: text, replay: false, stored: Boolean(cutName(params.name)) });
       const { handle, lease: held } = prepared;
       const options = sessionOptions({ cwd: params.cwd, relay: prepared.server, promptDir: prepared.promptDir?.dir, tier: params.tier, name: params.name, ...handleCalls(handle), create: true });
       // a create that answers after the deadline: nobody holds that session, it is disconnected

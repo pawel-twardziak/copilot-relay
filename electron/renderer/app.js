@@ -4135,7 +4135,8 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
 /** A new session in cwd (picked when not given): the dialog shows the start fields (start-fields.js, as a child's
  *  card does) and the prompt editor; Cancel starts nothing, a start that fails keeps the dialog open with the text and
  *  says why. The fields' lists (start:lists) are asked for at open and again when the folder or the command changes
- *  (agents depend on the folder, models on the command); Start waits for the last ones. */
+ *  (agents depend on the folder, models on the command). They only fill the selects: Start does not wait for them
+ *  (before they come it sends the default entries), main checks every value at the start. */
 async function newSession(cwd) {
   try {
     if ($("#prompt-dialog").open) return; // one editor at a time
@@ -4152,11 +4153,11 @@ async function newSession(cwd) {
     };
     let shown = { models: [], agents: [] }; // the last lists that came: kept when the next ones cannot be read
     let asked = 0;
-    let lists = null; // the lists being asked for; only the last call's answer is used
     const askLists = () => {
       const n = ++asked;
       fields.setLists(null);
-      lists = api.startLists(fields.values().cwd, editor.command()).then(
+      // only the last call's answer is used
+      api.startLists(fields.values().cwd, editor.command()).then(
         (res) => {
           if (n !== asked) return;
           shown = res;
@@ -4178,12 +4179,6 @@ async function newSession(cwd) {
     askLists();
     let res = null;
     const onOk = async (own, command) => {
-      // the fields show what Start sends only once their lists came; a change while Start waits asks again
-      let waited;
-      do {
-        waited = lists;
-        await waited;
-      } while (waited !== lists);
       const values = fields.values();
       setStatus(`Starting Copilot in ${values.cwd}…`);
       fields.setDisabled(true);

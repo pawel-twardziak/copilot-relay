@@ -766,6 +766,11 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   assert.match(body("async function createSession("), /\n    localPin,\n/);
   assert.match(body("async function createSession("), /\n    if \(localPin\) pins\.set\(handle\.sessionId, localPin\);\n/);
   assert.match(body('handle("sessions:new"'), /const local = isLocalModelId\(model\) \? model : null;/);
+  // a Start in the dialog is the user's: a failed start the dialog's lists fetch left held is tried again (as
+  // sessions:open with restart); a child's create keeps the hold
+  assert.match(body('handle("sessions:new"'), /await createSession\(f\.cwd, name \? \{ name \} : \{\}, undefined, tier, own, text\(f\.command\), "session", local, true\);/);
+  assert.match(body("async function createSession("), /\n    retry,\n/);
+  assert.doesNotMatch(body("async function createChild("), /"card", [^)]*true\)/);
   assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);
   assert.match(body('handle("sessions:delete"'), /\n    pins\.delete\(sessionId\);\n/);
   // a fork keeps its source's pin, so its first turn does not run on a paid model
