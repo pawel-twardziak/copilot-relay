@@ -4160,7 +4160,7 @@ async function newSession(cwd) {
       setStatus(`Starting Copilot in ${row.value()}…`);
       row.setDisabled(true);
       try {
-        res = await api.newSession(row.value(), own, command);
+        res = await api.newSession({ cwd: row.value(), name: "", tier: "", agent: "", model: "", effort: "", own, command });
       } catch (e) {
         row.setDisabled(false);
         return `Could not start the session: ${e.message}`;

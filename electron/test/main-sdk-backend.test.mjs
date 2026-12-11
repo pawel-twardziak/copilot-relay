@@ -465,14 +465,19 @@ test("a delegated child discarded before its task prompt is deleted once its han
   const create = body("async function createChild(");
   const from = create.indexOf("const discard = async () => {");
   const discard = create.slice(from, create.indexOf("\n  };", from));
-  const order = ["const { handle } = child.entry;", "const own = open.get(child.sessionId) === child.entry && !opening.has(child.sessionId);", "closeEntry(child.sessionId)", "deleteDiscarded(child.sessionId)", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
+  const steps = ["await closeDiscarded(child.sessionId, child.entry);", 'send("delegation:closed"'].map((s) => discard.indexOf(s));
+  assert.ok(steps.every((at, i) => at !== -1 && (i === 0 || at > steps[i - 1])), `in order: ${steps}`);
+  // the close and delete, shared with a discarded session of the New session dialog (sessions:new)
+  const closing = body("async function closeDiscarded(");
+  const order = ["const { handle } = entry;", "const own = open.get(sessionId) === entry && !opening.has(sessionId);", "closeEntry(sessionId)", "deleteDiscarded(sessionId)"].map((s) => closing.indexOf(s));
   assert.ok(order.every((at, i) => at !== -1 && (i === 0 || at > order[i - 1])), `in order: ${order}`);
-  // only a child without a turn (the user may have typed into it meanwhile), read from the SDK handle after the close,
-  // and only the entry createChild made, read before the close: a restart during the registration wait reopened
+  // only a session without a turn (the user may have typed into it meanwhile), read from the SDK handle after the
+  // close, and only the entry the start made, read before the close: a restart during the registration wait reopened
   // the session under the same id (a resume the user may work in), and that one is never deleted
-  assert.match(discard, /\n\s+if \(own && closed && handle\.hadTurn === false\) await deleteDiscarded\(child\.sessionId\);/);
-  assert.doesNotMatch(discard, /closeEntry\(child\.sessionId, \{/, "a plain close");
-  assert.equal((discard.match(/deleteDiscarded\(/g) ?? []).length, 1);
+  assert.match(closing, /\n\s+if \(own && closed && handle\.hadTurn === false\) await deleteDiscarded\(sessionId\);/);
+  assert.doesNotMatch(closing, /closeEntry\(sessionId, \{/, "a plain close");
+  assert.equal((closing.match(/deleteDiscarded\(/g) ?? []).length, 1);
+  assert.match(body('handle("sessions:new"'), /\} catch \(e\) \{\n\s+await closeDiscarded\(sessionId, entry\);/);
   // every discard goes through it: the card's choice refused, the relay not registered in time, a setup error
   assert.equal((create.match(/await discard\(\);/g) ?? []).length, 3);
   const del = body("async function deleteDiscarded(");
@@ -621,7 +626,9 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   // the delegated child's sets and every other caller ask without it: nobody to show a question there (the handle
   // answers it "cancel" and refuses)
   assert.match(body("async function setConfigFollowing("), /const updated = await entry\.handle\.setConfigOption\(configId, value, opts\);/);
-  assert.match(main, /for \(const \{ configId, value \} of config\.sets\) await withDeadline\(setConfigFollowing\(sessionId, entry, configId, value\), deadline, SETUP_TIMEOUT_TEXT\);/);
+  const start = body("async function applyStart(");
+  assert.match(start, /const set = \(configId, value\) => withDeadline\(setConfigFollowing\(sessionId, entry, configId, value\), deadline, SETUP_TIMEOUT_TEXT\);/);
+  assert.match(start, /for \(const \{ configId, value \} of config\.sets\) await set\(configId, value\);/);
   // a set's answer: the options, or an object whose options go through viewConfig (the Context select with them)
   const view = body("const viewSet = ");
   assert.match(view, /if \(Array\.isArray\(res\)\) return viewConfig\(sessionId, res\);/);
@@ -754,8 +761,11 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   const wire = body("function attach(");
   assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => \{\n    pins\.set\(sessionId, modelId\);\n    keeper\.replan\(sessionId\);[^\n]*\n  \}\);/);
   assert.match(wire, /handle\.on\("hold", \(h\) => send\("session:hold", \{ sessionId, \.\.\.h \}\)\);/);
-  // a create has no pin; a resume carries the stored one; a delete drops it
-  assert.match(body("async function createSession("), /\n    localPin: null,/);
+  // a create has the pin it is given (a local model of the New session dialog), kept in the store; a resume carries
+  // the stored one; a delete drops it
+  assert.match(body("async function createSession("), /\n    localPin,\n/);
+  assert.match(body("async function createSession("), /\n    if \(localPin\) pins\.set\(handle\.sessionId, localPin\);\n/);
+  assert.match(body('handle("sessions:new"'), /const local = isLocalModelId\(model\) \? model : null;/);
   assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);
   assert.match(body('handle("sessions:delete"'), /\n    pins\.delete\(sessionId\);\n/);
   // a fork keeps its source's pin, so its first turn does not run on a paid model

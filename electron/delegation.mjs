@@ -57,13 +57,14 @@ export function resolveEffort(options, effort) {
 }
 
 /** The model to set explicitly before an effort, so the effort list is that model's: the chosen one, else the
- *  parent's if listed, else the one the session has, else the first listed. */
+ *  parent's if listed, else the one the session has, else the first named one listed (a session whose live model is
+ *  not known yet lists "" (Default) first, which is no model to switch to). */
 export function modelForEffort(options, { model, inheritedModel } = {}) {
   const modelOption = findModelOption(options);
   if (model) return model;
   const values = valuesOf(modelOption);
   if (inheritedModel && values.includes(inheritedModel)) return inheritedModel;
-  return modelOption?.currentValue || values[0];
+  return modelOption?.currentValue || values.find((v) => v);
 }
 
 const optionList = (option) => {

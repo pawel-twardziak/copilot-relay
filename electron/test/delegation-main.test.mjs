@@ -454,3 +454,9 @@ test("modelForEffort prefers the chosen, then inherited, then current", () => {
   assert.equal(modelForEffort(options, { inheritedModel: "nope" }), "gpt-a");
   assert.equal(modelForEffort([opt("model", "", ["gpt-a", "gpt-b"])], {}), "gpt-a");
 });
+
+test("modelForEffort on a session whose model is not known yet takes the first named model, not Default", () => {
+  // the SDK handle lists "" (Default) first while the live model is unknown (sdk-config.mjs buildConfigOptions)
+  assert.equal(modelForEffort([opt("model", "", ["", "gpt-a", "gpt-b"])], {}), "gpt-a");
+  assert.equal(modelForEffort([opt("agent", "", [""])], {}), undefined);
+});

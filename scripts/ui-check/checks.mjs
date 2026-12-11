@@ -159,6 +159,7 @@ const CHANGES_SCENARIO = path.join(SCENARIOS, "changes-scenario.mjs");
 const LINK_SCENARIO = path.join(SCENARIOS, "link-scenario.mjs");
 const CHILD_PROMPT_SCENARIO = path.join(SCENARIOS, "child-prompt-scenario.mjs");
 const CHILD_PARAMS_SCENARIO = path.join(SCENARIOS, "child-params-scenario.mjs");
+const START_FIELDS_SCENARIO = path.join(SCENARIOS, "start-fields-scenario.mjs");
 const PERMISSION_WAIT_SCENARIO = path.join(SCENARIOS, "permission-wait-scenario.mjs");
 const PANEL_MODES = ["subagents", "all"];
 const savedMode = (app) => app.ev(`api.getSettings().then((s) => s.activityPanel)`);
@@ -2802,6 +2803,33 @@ export const checks = [
     },
   })),
   {
+    // the card's name and effort (createChild): the child is named after the card, not the request, and the effort is
+    // set after the model it inherits from the parent
+    name: "child-name-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      await app.newSession();
+      await app.check(`(() => { const v = ${V}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`, "the parent to connect to the broker");
+      await app.ev(`api.onDelegationRequest((r) => { window.__request = r.requestId; })`);
+      await app.send("create_session kid Do-it");
+      await app.check(`!!window.__request && !!${V}.el.querySelector(".perm.delegation")`, "the delegation card");
+      const result = await app.ev(`api.answerDelegation(window.__request, true, "K", undefined, { name: "renamed", effort: "high" })`);
+      assert.deepEqual(result, { outcome: "created" });
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      await app.check(`!!${C}?.relayName`, "the child to connect to the broker");
+      assert.match(await app.ev(`${C}.relayName`), /^renamed-[0-9a-f]{6}$/);
+      const record = runtimeRecord(app, CHILD);
+      assert.equal(startsOf(app, CHILD)[0]?.options.name, "renamed", "named after the card at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-a", "the parent's model");
+      assert.equal(record.model.reasoningEffort, "high", "the card's effort");
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+    },
+  },
+  {
     // adopt_session and release_session through a real broker (the driver's: its own port and state files): the
     // agent calls the tool, main carries the card to the window and the answer back, the broker changes the link and
     // tells both sessions. The parent is the driver's session, the child a second one in <app.dir>/child.
@@ -4334,6 +4362,62 @@ export const checks = [
       assert.equal(await app.ev(`views.size`), shown, "no view");
     },
   },
+  {
+    // the start fields of a new session (sessions:new): named at its create and renamed to the relay's final name
+    // (with its suffix) once it registered, as a delegated child is; the model set, then the effort from that model's
+    // list. Called through the API: the dialog's fields are not built yet
+    name: "new-session-fields-start",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const res = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "fix-login", tier: "default", agent: "", model: "m-b", effort: "high", own: "", command: "" })`);
+      assert.equal(res.sessionId, "scripted-work");
+      const record = runtimeRecord(app, res.sessionId);
+      assert.match(record.name, /^fix-login-[0-9a-f]{6}$/, "the native name is the relay's final name");
+      assert.equal(startsOf(app, res.sessionId)[0]?.options.name, "fix-login", "named at its create");
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-b", "the session's model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
+      const shown = (id) => res.configOptions.find((o) => o.id === id)?.currentValue;
+      assert.deepEqual([shown("model"), shown("reasoning_effort")], ["m-b", "high"], "the options the window gets");
+    },
+  },
+  {
+    // an effort with no model on a fresh session, whose live model is not known yet (Copilot refuses an effort then:
+    // "send a prompt first"): the model is set explicitly first (the first one listed), then the effort applies
+    name: "new-session-effort-only",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const res = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "", tier: "", agent: "", model: "", effort: "high", own: "", command: "" }).then((r) => r, (e) => ({ error: e.message }))`);
+      assert.equal(res.error, undefined, res.error);
+      const record = runtimeRecord(app, res.sessionId);
+      assert.equal(record.configOptions.find((o) => o.id === "model").currentValue, "m-a", "the scripted default model");
+      assert.equal(record.model.reasoningEffort, "high", "the session's effort");
+      assert.deepEqual(record.switches.map((s) => [s.modelId, s.reasoningEffort ?? null]), [["m-a", null], ["m-a", "high"]], "the model first, then the effort");
+    },
+  },
+  withRuntimeLog({
+    // an effort the chosen model does not offer: the start fails with the reason and the new session goes, deleted
+    // as it never had a turn
+    name: "new-session-bad-effort",
+    modes: ["off"],
+    scenario: START_FIELDS_SCENARIO,
+    async run(app) {
+      const work = path.join(app.dir, "work");
+      const shown = await app.ev(`views.size`);
+      const error = await app.ev(`api.newSession({ cwd: ${J(work)}, name: "", tier: "", agent: "", model: "m-b", effort: "max", own: "", command: "" }).then(() => null, (e) => e.message)`);
+      assert.match(error ?? "", /Unknown reasoning effort "max" for this model\. Valid efforts: low, high\./);
+      assert.equal(await app.ev(`views.size`), shown, "no view");
+      // an unnamed session without a turn is deleted by its close already (design 4.6), then by the discard
+      await until(async () => runtimeCalls("session.delete").length > 0, "the discarded session's delete");
+      assert.deepEqual([...new Set(runtimeCalls("session.delete").map((p) => p.sessionId))], ["scripted-work"]);
+      assert.equal(existsSync(sessionFolder(app, "scripted-work")), false, "its folder is gone");
+    },
+  }),
   {
     // a command that runs and ends by itself with its own message (here a shell line; with Copilot, an argument it does
     // not take): the note carries that message and says to check the command, not to install Copilot

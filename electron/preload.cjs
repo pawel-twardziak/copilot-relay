@@ -16,9 +16,10 @@ contextBridge.exposeInMainWorld("api", {
   listSessions: () => call("sessions:list"),
   // { sessions, complete }: complete is false when Copilot had more pages than main fetches
   listSessionsChecked: () => call("sessions:listChecked"),
-  // own: the session's own part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot
-  // command, "" for the Settings command
-  newSession: (cwd, own = "", command = "") => call("sessions:new", cwd, own, command),
+  // fields: { cwd, name, tier, agent, model, effort, own, command } (see main's sessions:new). own: the session's own
+  // part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot command, "" for the
+  // Settings command; name, tier, agent, model, effort: "" for none (the Settings tier, the default model)
+  newSession: (fields) => call("sessions:new", fields),
   // restart: the user asked for this start (a Setup save, the reopen of a dead view), see main's sessions:open
   openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),
   // source: "app" (typed here), "human" (relay web GUI) or "relay" (another session) – see sessions:prompt
