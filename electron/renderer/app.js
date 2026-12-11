@@ -337,15 +337,17 @@ class SessionView {
     // ids of replies you discarded whose acknowledgement did not get through (a closed session): acknowledged when the broker delivers them again
     this.discarded = discarded ?? new Set();
     this.pendingNotes = pendingNotes ?? []; // non-waking notices, passed to the model with the next prompt
-    this.openCards = new Set(); // permission, delegation, reopen and link cards still waiting for an answer
+    this.openCards = new Set(); // permission, delegation, reopen, link and action cards still waiting for an answer
     // requestId -> previews element of its reopen card while it is open, null once answered (the broker re-emits a
     // request, with every queued message, until it is answered)
     this.reopenRequests = new Map();
-    // the cards open now that the Communication panel lists: [{ kind: "create" | "permission" | "link" | "reopen", id, name? }]
+    // the cards open now that the Communication panel lists: [{ kind: "create" | "permission" | "link" | "reopen" | "action", id, name? }]
     // (openCard/closeCard keep it; a card carries its entry as `_pending`)
     this.pendingCards = [];
     this.panelKind = null; // which panel holds the right-hand slot: "activity" | "comms" | null (updatePanelShown)
     this.linkRequests = new Set(); // requestIds of the link cards shown (main replays an unanswered one)
+    this.actionRequests = new Set(); // requestIds of the action cards shown (main sends an open one again)
+    this.idleWaiters = []; // whenIdle()'s resolvers
     this.busy = false;
     this.dead = false;
     // streamed blocks { type, messageId, el, body, text }: each chunk goes to its message's block (StreamRuns)
@@ -1510,7 +1512,25 @@ class SessionView {
     this.showQueueStatus();
     renderList();
     commsRefresh(); // the node's working / idle
-    if (!b) queueMicrotask(() => this.pump());
+    if (!b)
+      queueMicrotask(() => {
+        this.pump();
+        this.checkIdle(); // after the pump: a queued message starts the next turn at once
+      });
+  }
+
+  /** Resolves once no turn runs and nothing waits in the queue: an approved close or delete of this session itself
+   *  waits for that, so the session sees its tool's answer first (design 3.4). */
+  whenIdle() {
+    return new Promise((resolve) => {
+      this.idleWaiters.push(resolve);
+      this.checkIdle();
+    });
+  }
+
+  checkIdle() {
+    if (this.busy || this.queue.length || !this.idleWaiters.length) return;
+    for (const resolve of this.idleWaiters.splice(0)) resolve();
   }
 
   /** Send is off while busy, except where it queues (queue setting on) or holds your message (a turn runs, "user" switch on). */
@@ -1653,6 +1673,7 @@ class SessionView {
   /** Draws the queue strip above the input; called after every change of the queue. */
   renderQueue() {
     const q = this.queue;
+    queueMicrotask(() => this.checkIdle()); // later: the pump renders the queue before its prompt makes the view busy
     this.queueEl.hidden = q.length === 0;
     this.queueEl.replaceChildren();
     this.reportKeeperHeld();
@@ -1705,6 +1726,15 @@ class SessionView {
     this.updatePopup();
     this.input.focus();
     this.renderQueue();
+  }
+
+  /** insert_input: the text goes after what the box holds (ActionCard.insertText), the caret to its end. Nothing is
+   *  sent: your Enter is the approval (design 3.5). */
+  insertInput(text) {
+    if (this.recallEl) this.setRecalled(null); // the recalled text is now part of the draft
+    this.input.value = ActionCard.insertText(this.input.value, String(text ?? ""));
+    this.input.setSelectionRange(this.input.value.length, this.input.value.length);
+    this.autosize();
   }
 
   /** Your queued messages back into the box, in front of what is typed there; false when none is queued. */
@@ -3018,6 +3048,84 @@ class SessionView {
     this.openCard(card);
   }
 
+  /** This session asks to close, pin, unpin or delete itself or a direct child (close_session, set_pinned,
+   *  delete_session; design 3.4). Approve asks the broker to check it again; on "go" the window does it (runAction)
+   *  and tells the session what came of it (reportAction). The names are model-visible: plain text only. */
+  actionCard({ requestId, op, targetSessionId, targetName, self, callerName }) {
+    if (this.actionRequests.has(requestId)) return;
+    this.actionRequests.add(requestId);
+    // pins live only in this window: a session that already is so gets no card, the app answers at once
+    if ((op === "pin" || op === "unpin") && targetSessionId && ui.pinned.has(targetSessionId) === (op === "pin")) {
+      reportAction(this.sessionId, requestId, true, ActionCard.alreadyText(op, targetName));
+      return;
+    }
+    this.flush();
+    const ends = self && (op === "close" || op === "delete"); // the session goes with its own action
+    const { title, body } = ActionCard.actionText({ op, targetName, self, callerName });
+    // the delete-tree question on the card: no second dialog after Approve
+    const rows = op === "delete" && targetSessionId ? deleteRows(tree, targetSessionId, SessionTree.descendants(tree, targetSessionId)) : { rows: [], boxes: [] };
+    const finish = (text) => {
+      card.classList.add("done");
+      opts.replaceChildren(h("span", {}, text));
+    };
+    const answer = async (approved) => {
+      this.closeCard(card);
+      if (approved && !targetSessionId) {
+        // not a session of this app (no cli: key): nothing here could do it
+        const text = "This session cannot be found here.";
+        finish(text);
+        reportAction(this.sessionId, requestId, false, text);
+        return;
+      }
+      opts.replaceChildren(h("span", {}, approved ? "Approving…" : "Rejecting…"));
+      let answered;
+      try {
+        // false when the broker no longer has the request; a thrown answer did not arrive
+        answered = await actionCalls.answer(this.sessionId, requestId, approved);
+      } catch (e) {
+        // not answered: the buttons come back, so the user can try again
+        opts.replaceChildren(h("span", { class: "err" }, `Could not answer: ${e.message}`), ...buttons());
+        this.openCard(card);
+        return;
+      }
+      if (!answered) return finish("This request is no longer open.");
+      if (answered.result !== "go") return finish(answered.text || "→ Rejected"); // rejected, or refused by the broker's check
+      for (const [, box] of rows.boxes) box.disabled = true;
+      const checked = new Set(rows.boxes.filter(([, box]) => box.checked).map(([id]) => id));
+      if (ends) {
+        // the session must see its tool's answer before it goes: after its turn, and told first (its relay connection
+        // goes with it; the broker tells a session that ended itself nothing anyway)
+        opts.replaceChildren(h("span", {}, op === "close" ? "Closes when this turn has ended…" : "Is deleted when this turn has ended…"));
+        await this.whenIdle();
+        if (views.get(this.sessionId) !== this) return; // you closed it meanwhile
+        await reportAction(this.sessionId, requestId, true, ActionCard.doneText(op, targetName));
+      }
+      const out = await runAction(op, targetSessionId, targetName, checked);
+      if (!ends) reportAction(this.sessionId, requestId, out.ok, out.text);
+      finish(out.text);
+    };
+    const buttons = () => [h("button", { class: "primary", onclick: () => answer(true) }, "Approve"), h("button", { onclick: () => answer(false) }, "Reject")];
+    const opts = h("div", { class: "opts" }, buttons());
+    const note = {
+      close: self ? "It closes when its turn has ended." : "Its open sub-sessions close too; all stay resumable. If it is working, it is stopped.",
+      delete: (self ? "It is deleted when its turn has ended. " : "") + DELETE_WARNING,
+    }[op];
+    const card = h(
+      "div",
+      { class: "perm action" },
+      h("div", { class: "q" }, h("b", {}, title)),
+      h("div", { class: "q" }, body),
+      ...(rows.rows.length
+        ? [h("div", { class: "note" }, "Its sub-sessions: each one is deleted only if you check it. The ones you keep are closed if open and stay resumable."), h("div", { class: "del-list" }, rows.rows)]
+        : []),
+      ...(note ? [h("div", { class: "note" }, note)] : []),
+      opts,
+    );
+    card._pending = { kind: "action", id: requestId };
+    this.append(card);
+    this.openCard(card);
+  }
+
   /** The bar under the header: this session's parent and sub-sessions from the link tree. */
   renderRelations() {
     const rel = SessionTree.relation(tree, this.sessionId);
@@ -4286,6 +4394,12 @@ function closeQuestion(ids, question) {
 async function closeViews(ids, question) {
   const ask = closeQuestion(ids, question);
   if (ask && !confirm(ask)) return;
+  await closeViewsNow(ids);
+}
+
+/** Close these views in this order without a question (an approved action card was the question; a busy one is
+ *  stopped). */
+async function closeViewsNow(ids) {
   for (const id of ids) {
     const v = views.get(id);
     if (!v || v.deleting || deleting.has(id)) continue; // a running delete closes it, or restores it if the delete fails
@@ -4535,7 +4649,14 @@ async function deleteSessionFlow(s) {
     return;
   }
   const checked = await askDeleteTree(s, idx, below);
-  if (!checked) return;
+  if (checked) await deleteChosen(s, idx, checked);
+}
+
+/** Delete `s` and the sub-sessions in `checked` (the "Delete too" boxes of the delete-tree dialog or of an action
+ *  card), close the unchecked ones (kept, resumable) and say on the status line how it went. ask: false closes a kept
+ *  sub-session that is working without asking (the card was the question). Returns { deleted (ids, `s` first),
+ *  failed ({ t, r } of the first one not deleted, or null), warnings }. */
+async function deleteChosen(s, idx, checked, { ask = true } = {}) {
   // the chosen session first, then the checked sub-sessions deepest first; the first one not deleted stops the rest
   const order = [s, ...SessionTree.closeOrder(idx, s.sessionId, (c) => checked.has(c)).map(sessionById)];
   const deleted = [];
@@ -4555,7 +4676,7 @@ async function deleteSessionFlow(s) {
     const forgot = await forgetDeleted(idx, deleted);
     if (forgot) warnings.push(forgot);
     // kept sub-sessions close with their deleted parent (they stay resumable)
-    await closeViews(SessionTree.closeOrder(idx, s.sessionId, (c) => !checked.has(c) && views.has(c) && !views.get(c).deleting && !deleting.has(c)));
+    await (ask ? closeViews : closeViewsNow)(SessionTree.closeOrder(idx, s.sessionId, (c) => !checked.has(c) && views.has(c) && !views.get(c).deleting && !deleting.has(c)));
     const subs = deleted.length - 1;
     parts.push(`Session "${sessionName(s)}"${subs ? ` and ${subs} sub-session(s)` : ""} deleted`);
   }
@@ -4569,6 +4690,7 @@ async function deleteSessionFlow(s) {
   parts.push(...warnings);
   setStatus(parts.join("; "), !!failed || warnings.length > 0);
   if (!failed && !warnings.length) scheduleRefresh();
+  return { deleted, failed, warnings };
 }
 
 /** Why a session can't be deleted right now, or null. Main would refuse a session that is still resuming, and a
@@ -4579,6 +4701,49 @@ function deleteRefusal(id) {
   if (v?.resuming) return "This session is still opening. Delete it when it has loaded.";
   if (v?.historyOp) return "Wait until the fork or delete of a message has finished.";
   return null;
+}
+
+// the action cards' calls to main, in one place: the UI checks replace them (window.api is frozen)
+const actionCalls = {
+  answer: (sessionId, requestId, approved) => api.answerAction(sessionId, requestId, approved),
+  done: (sessionId, requestId, ok, text) => api.actionDone(sessionId, requestId, ok, text),
+};
+
+/** Tells the session that asked what came of its action card (the broker passes it on without waking it). false
+ *  (the broker no longer has the request) needs nothing; a failure is only logged: the action ran or not either way. */
+async function reportAction(sessionId, requestId, ok, text) {
+  try {
+    await actionCalls.done(sessionId, requestId, ok, text);
+  } catch (e) {
+    console.warn(`[actions] ${requestId}: the outcome did not reach the broker: ${e.message}`);
+  }
+}
+
+/** Does what an approved action card asked on session `id` (`name`: the name the session that asked knows it by),
+ *  without asking again: the card was the question. checked: the delete card's "Delete too" ids. Returns { ok, text }
+ *  for the session that asked. */
+async function runAction(op, id, name, checked) {
+  if (deletedIds.has(id) || (!views.has(id) && !sessions.some((s) => s.sessionId === id))) return { ok: false, text: ActionCard.goneText(name) };
+  if (op === "pin" || op === "unpin") {
+    if (ui.pinned.has(id) === (op === "pin")) return { ok: true, text: ActionCard.alreadyText(op, name) };
+    togglePin(id);
+    return { ok: true, text: ActionCard.doneText(op, name) };
+  }
+  if (op === "close") {
+    if (deleting.has(id)) return { ok: false, text: `Could not close "${name}": it is being deleted.` };
+    if (!views.has(id)) return { ok: true, text: `"${name}" is already closed.` };
+    await closeViewsNow([...openDescendants(id), id]);
+    return { ok: true, text: ActionCard.doneText(op, name) };
+  }
+  const refusal = deleteRefusal(id);
+  if (refusal) return { ok: false, text: `Could not delete "${name}": ${refusal}` };
+  const { deleted, failed, warnings } = await deleteChosen(sessionById(id), tree, checked, { ask: false });
+  const reason = (r) => r.text.replace(/^Could not delete the session: /, "");
+  if (!deleted.includes(id)) return { ok: false, text: `Could not delete "${name}": ${reason(failed.r)}` };
+  const subs = deleted.length - 1;
+  const problems = [...(failed ? [`"${sessionName(failed.t)}" and the checked sub-sessions after it were not deleted: ${reason(failed.r)}`] : []), ...warnings];
+  const head = subs ? `Deleted "${name}" and ${subs} sub-session(s).` : ActionCard.doneText("delete", name);
+  return { ok: true, text: problems.length ? `${head} Problems: ${problems.join("; ")}` : head };
 }
 
 /** Delete one session through main, closing its view; returns { deleted, clean, text, isError } for the status line
@@ -4644,6 +4809,29 @@ async function forgetDeleted(idx, ids) {
   }
 }
 
+/** The rows of the sub-sessions `below` rootId (SessionTree.descendants of idx), indented by depth, each with its own
+ *  unchecked "Delete too" box: the delete-tree dialog's and the delete action card's. Returns { rows, boxes: [[id, box]] }. */
+function deleteRows(idx, rootId, below) {
+  const depth = new Map([[rootId, 0]]);
+  const boxes = [];
+  const rows = below.map((id) => {
+    depth.set(id, (depth.get(idx.parentOf.get(id)) ?? 0) + 1); // descendants() lists a parent before its children
+    const cv = views.get(id);
+    const box = h("input", { type: "checkbox", disabled: deleting.has(id) });
+    const meta = [deleting.has(id) ? "being deleted" : cv && !cv.dead ? (cv.busy ? "working" : "open") : "closed", id.slice(0, 8)];
+    boxes.push([id, box]);
+    return h(
+      "div",
+      { class: "del-row", style: `--depth: ${depth.get(id)}`, title: id },
+      h("span", { class: "branch", "aria-hidden": "true" }, "└"),
+      h("span", { class: "del-name" }, parentLabel(id)),
+      h("span", { class: "del-meta" }, meta.join(" · ")),
+      h("label", {}, box, "Delete too"),
+    );
+  });
+  return { rows, boxes };
+}
+
 /** #delete-tree: the warning, then the sub-sessions indented by depth, each with its own unchecked "Delete too".
  *  Resolves to the set of checked ids, or null when cancelled (Cancel, Escape). */
 function askDeleteTree(s, idx, below) {
@@ -4652,24 +4840,8 @@ function askDeleteTree(s, idx, below) {
   $("#del-title").textContent = `Delete the session "${sessionName(s)}"?`;
   $("#del-where").textContent = `${s.cwd ?? ""}\n${s.sessionId}`;
   $("#del-warning").textContent = (v?.prompting && !v.dead ? "Copilot is still working in it and will be stopped.\n\n" : "") + DELETE_WARNING;
-  const depth = new Map([[s.sessionId, 0]]);
-  const boxes = below.map((id) => {
-    depth.set(id, (depth.get(idx.parentOf.get(id)) ?? 0) + 1); // descendants() lists a parent before its children
-    const cv = views.get(id);
-    const box = h("input", { type: "checkbox", disabled: deleting.has(id) });
-    const meta = [deleting.has(id) ? "being deleted" : cv && !cv.dead ? (cv.busy ? "working" : "open") : "closed", id.slice(0, 8)];
-    $("#del-list").append(
-      h(
-        "div",
-        { class: "del-row", style: `--depth: ${depth.get(id)}`, title: id },
-        h("span", { class: "branch", "aria-hidden": "true" }, "└"),
-        h("span", { class: "del-name" }, parentLabel(id)),
-        h("span", { class: "del-meta" }, meta.join(" · ")),
-        h("label", {}, box, "Delete too"),
-      ),
-    );
-    return [id, box];
-  });
+  const { rows, boxes } = deleteRows(idx, s.sessionId, below);
+  $("#del-list").append(...rows);
   dlg.returnValue = ""; // Escape keeps the previous value
   dlg.showModal();
   return new Promise((resolve) => {
@@ -5449,6 +5621,9 @@ api.onDelegationCreated(({ sessionId, cwd, configOptions, parentSessionId, title
 // a relative messaged a closed session: the card goes to the sender's view (which may not exist yet)
 api.onReopenRequest((r) => forView(r.sessionId, (v) => v.reopenCard(r)));
 api.onLinkRequest((r) => forView(r.sessionId, (v) => v.linkCard(r)));
+api.onActionRequest((r) => forView(r.sessionId, (v) => v.actionCard(r)));
+// main sends it only for a session open here; a view gone meanwhile drops it (forView would keep it for a later view)
+api.onInsertInput(({ sessionId, text }) => views.get(sessionId)?.insertInput(text));
 
 // the sub-session tree: the cached links at once, the broker's fresh ones (and every change) through onLinks
 let freshLinks = false;

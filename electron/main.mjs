@@ -1431,8 +1431,11 @@ handle("action:answer", async (sessionId, requestId, approved) => {
   }
 });
 
-// the window did what the user approved: the broker tells the session that asked. false: the broker dropped the request.
+// the window did what the user approved, or settled a request without a card (already pinned): the broker tells the
+// session that asked. false: the broker dropped the request.
 handle("action:done", async (sessionId, requestId, ok, text) => {
+  actionCards.delete(requestId); // a request settled without a card has no answer that would forget it
+  keeper.activity(sessionId);
   return actionRelay(sessionId).actionDone(String(requestId), ok === true, String(text));
 });
 

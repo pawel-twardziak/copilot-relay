@@ -793,3 +793,8 @@ test("a create_session for a local model that is not available is refused to the
 test("the keeper counts an open reopen, link or action card as waiting for the user", () => {
   assert.match(body("function keeperFacts("), /\[\.\.\.reopenCards\.values\(\), \.\.\.linkCards\.values\(\), \.\.\.actionCards\.values\(\)\]/);
 });
+
+test("an action the window settles without a card (already pinned) leaves no open card for the keeper or a reload", () => {
+  // action:done is the only answer such a request gets: main forgets its card there, as action:answer does
+  assert.match(body('handle("action:done"'), /actionCards\.delete\(requestId\);[^\n]*\n\s+keeper\.activity\(sessionId\);\n\s+return actionRelay\(sessionId\)\.actionDone\(/);
+});

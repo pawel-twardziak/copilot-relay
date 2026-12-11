@@ -2769,6 +2769,178 @@ export const checks = [
       assert.match(await app.ev(release), /becomes a top-level session and keeps its own sub-sessions\./);
     },
   },
+  {
+    // the action cards of close_session, set_pinned and delete_session, as main would send them (no broker request
+    // stands behind them): actionCalls, the cards' calls to main, are replaced (window.api is frozen), Approve is
+    // answered "go" and Reject "rejected"; a confirm() would fail the check (the card is the question)
+    name: "action-card",
+    modes: ["off"],
+    async run(app) {
+      const PARENT = "scripted-work";
+      const CHILD = "scripted-child";
+      const OTHER = "scripted-other";
+      const C = `views.get(${J(CHILD)})`;
+      await firstTurn(app);
+      for (const id of [CHILD, OTHER]) {
+        const dir = path.join(app.dir, id.replace("scripted-", ""));
+        mkdirSync(dir);
+        await app.startSession(dir);
+        await app.check(`!!views.get(${J(id)}) && !views.get(${J(id)}).busy`, `the session ${id}`);
+      }
+      await app.ev(`activate(${J(PARENT)})`);
+      // two children, the second with a grandchild that is not open here
+      await app.ev(`setLinks({ links: [
+        { key: "cli:${PARENT}", parent: null, name: "work", createdAt: 1 },
+        { key: "cli:${CHILD}", parent: "cli:${PARENT}", name: "child", createdAt: 2 },
+        { key: "cli:${OTHER}", parent: "cli:${PARENT}", name: "other", createdAt: 3 },
+        { key: "cli:scripted-grand", parent: "cli:${OTHER}", name: "grand", createdAt: 4 },
+      ] })`);
+      await app.ev(`(() => {
+        window.__answers = [];
+        window.__done = [];
+        actionCalls.answer = async (sessionId, requestId, approved) => (window.__answers.push([sessionId, requestId, approved]), approved ? { result: "go", text: "" } : { result: "rejected", text: "You rejected it." });
+        window.__openAtDone = []; // whether the session that asked was still open when it was told
+        actionCalls.done = async (...a) => (window.__done.push(a), window.__openAtDone.push(views.has(a[0])), true);
+        window.confirm = (q) => { throw new Error("confirm: " + q); };
+      })()`);
+      const card = (op, id, target, name, self = false) =>
+        app.ev(`${V}.actionCard({ sessionId: ${J(PARENT)}, requestId: ${J(id)}, op: ${J(op)}, targetSessionId: ${J(target)}, targetName: ${J(name)}, self: ${self}, callerName: "work" })`);
+      const cards = `${V}.el.querySelectorAll(".perm.action")`;
+      const last = `[...${cards}].at(-1)`;
+      const done = () => app.ev(`window.__done`);
+      const click = (approve) => app.ev(`${last}.querySelector(${J(approve ? ".opts button.primary" : ".opts button:not(.primary)")}).click()`);
+      const result = () => app.ev(`${last}.querySelector(".opts").textContent`);
+
+      // pin: Approve pins the child and tells the session that asked
+      await card("pin", "a-pin", CHILD, "child");
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /Pin a session/);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to pin "child"\./);
+      await card("pin", "a-pin", CHILD, "child"); // main sends an open card again (a view opened, a reload): one card
+      assert.equal(await app.ev(`${cards}.length`), 1, "one card for a request id");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the pin card to be done");
+      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
+      assert.deepEqual(await done(), [[PARENT, "a-pin", true, 'Pinned "child".']]);
+      assert.equal(await result(), 'Pinned "child".');
+
+      // a pin of a pinned session: no card, the app answers at once
+      await card("pin", "a-pin-2", CHILD, "child");
+      assert.equal(await app.ev(`${cards}.length`), 1, "no card for a session that is already pinned");
+      assert.deepEqual((await done())[1], [PARENT, "a-pin-2", true, '"child" is already pinned.']);
+
+      // delete: the card lists the sub-session with an unchecked "Delete too"; Reject deletes nothing
+      const delRows = () => app.ev(`[...${last}.querySelectorAll(".del-row")].map((r) => [r.querySelector(".del-name").textContent, r.querySelector("input[type=checkbox]").checked, r.querySelector("label").textContent])`);
+      await card("delete", "a-del", OTHER, "other");
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to delete "other" from disk\./);
+      assert.deepEqual(await delRows(), [["grand", false, "Delete too"]]);
+      await click(false);
+      await app.check(`${last}.classList.contains("done")`, "the delete card to be done");
+      assert.equal(await result(), "You rejected it.");
+      assert.equal(await app.ev(`views.has(${J(OTHER)})`), true, "nothing was deleted");
+      assert.equal((await done()).length, 2, "a rejected request runs nothing and reports nothing");
+
+      // a delete of a session that is no longer listed (and not open): nothing runs, the session that asked is told
+      await card("delete", "a-del-gone", "scripted-gone", "gone");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the missing session to be done");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-del-gone", false, '"gone" is no longer there.']);
+
+      // a target the window cannot name (not a cli: key): Approve is refused on the card, main is not asked
+      await card("close", "a-nokey", null, "web-peer");
+      await click(true);
+      await app.check(`${last}.classList.contains("done")`, "the card of the unknown session to be done");
+      assert.equal(await result(), "This session cannot be found here.");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-nokey", false, "This session cannot be found here."]);
+      assert.equal((await app.ev(`window.__answers`)).some(([, id]) => id === "a-nokey"), false);
+
+      // close: the child (with a paused queued message of yours, which closeViews would ask about) closes, no question
+      await app.ev(`(() => { const v = ${C}; v.paused = true; v.queue.push({ kind: "app", text: "left", prompt: "left" }); v.renderQueue(); })()`);
+      await card("close", "a-close", CHILD, "child");
+      await click(true);
+      await app.check(`!views.has(${J(CHILD)})`, "the child's view to close");
+      await app.check(`${last}.classList.contains("done")`, "the close card to be done");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-close", true, 'Closed "child".']);
+
+      // close itself during its own turn: approved, it waits for the turn's end, reports first, then closes
+      await app.send("Run both checks."); // its permission keeps the turn running
+      await app.check(`${V}.busy && !!${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary")`, "a running turn with a permission card");
+      await card("close", "a-self", PARENT, "work", true);
+      await frames(app);
+      assert.match(await app.ev(`${last}.textContent`), /work asks to close itself\./);
+      await click(true);
+      await app.check(`window.__answers.some(([, id]) => id === "a-self")`, "the self-close to be answered");
+      await keeperSleep(300);
+      assert.equal(await app.ev(`views.has(${J(PARENT)})`), true, "the view stays while its turn runs");
+      assert.equal((await done()).some(([, id]) => id === "a-self"), false, "nothing reported during the turn");
+      await app.ev(`${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary").click()`);
+      await app.check(`!views.has(${J(PARENT)})`, "the view to close after its turn");
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-self", true, 'Closed "work".']);
+      assert.equal(await app.ev(`window.__openAtDone.at(-1)`), true, "told before its view closed");
+    },
+  },
+  {
+    // an approved delete card (as in action-card): the target is deleted from disk, its sub-session (unchecked) is
+    // not, and no dialog asks again. The session that asks is the driver's, the target a second one in a folder named
+    // by a UUID, which the scripted runtime takes as its id (main deletes a UUID session only)
+    name: "action-card-delete",
+    modes: ["off"],
+    async run(app) {
+      const PARENT = "scripted-work";
+      const P = V;
+      await app.newSession();
+      const dir = path.join(app.dir, HISTORY_ID);
+      mkdirSync(dir);
+      await app.startSession(dir);
+      await app.check(`!!views.get(${J(HISTORY_ID)}) && !views.get(${J(HISTORY_ID)}).busy`, "the session to delete");
+      await app.ev(`activate(${J(PARENT)})`);
+      await app.ev(`setLinks({ links: [
+        { key: "cli:${PARENT}", parent: null, name: "parent", createdAt: 1 },
+        { key: "cli:${HISTORY_ID}", parent: "cli:${PARENT}", name: "target", createdAt: 2 },
+        { key: "cli:scripted-grand", parent: "cli:${HISTORY_ID}", name: "grand", createdAt: 3 },
+      ] })`);
+      await app.ev(`(() => {
+        window.__done = [];
+        actionCalls.answer = async () => ({ result: "go", text: "" });
+        actionCalls.done = async (...a) => (window.__done.push(a), true);
+        window.confirm = (q) => { throw new Error("confirm: " + q); };
+      })()`);
+      await app.ev(`${P}.actionCard({ sessionId: ${J(PARENT)}, requestId: "a-del", op: "delete", targetSessionId: ${J(HISTORY_ID)}, targetName: "target", self: false, callerName: "parent" })`);
+      const card = `${P}.el.querySelector(".perm.action")`;
+      assert.deepEqual(await app.ev(`[...${card}.querySelectorAll(".del-row input[type=checkbox]")].map((b) => b.checked)`), [false], "the sub-session's box, unchecked");
+      assert.equal(await shown(app, card), true, "the card shows");
+      await app.ev(`${card}.querySelector(".opts button.primary").click()`);
+      await app.check(`${card}.classList.contains("done")`, "the delete card to be done");
+      // the harness runs without a relay: the broker cannot forget the deleted session's links, a problem the card names
+      const TOLD = 'Deleted "target". Problems: the sub-session tree could not be updated: The relay is switched off in this app.';
+      assert.equal(await app.ev(`${card}.querySelector(".opts").textContent`), TOLD);
+      assert.equal(await app.ev(`views.has(${J(HISTORY_ID)})`), false, "the target's view is gone");
+      assert.deepEqual(await app.ev(`[...deletedIds]`), [HISTORY_ID], "only the target was deleted");
+      assert.equal(await app.ev(`document.querySelector("#delete-tree").open`), false, "no delete-tree dialog");
+      assert.deepEqual(await app.ev(`window.__done`), [[PARENT, "a-del", true, TOLD]]);
+    },
+  },
+  {
+    // insert_input (as main would send it): the text goes after what the box holds, nothing is sent
+    name: "insert-input",
+    modes: ["off"],
+    async run(app) {
+      await firstTurn(app);
+      const before = promptsOf(app, "scripted-work").length;
+      assert.ok(before > 0, "the runtime stores the session's prompts");
+      const mine = `${V}.log.querySelectorAll(":scope > .msg.user").length`;
+      const sent = await app.ev(mine);
+      await app.ev(`(() => { const v = ${V}; v.input.value = "abc"; })()`);
+      await app.ev(`${V}.insertInput("/rename x")`);
+      assert.equal(await app.ev(`${V}.input.value`), "abc /rename x");
+      assert.deepEqual(await app.ev(`[${V}.input.selectionStart, ${V}.input.selectionEnd]`), [13, 13], "the caret at the end");
+      await keeperSleep(500);
+      assert.equal(await app.ev(mine), sent, "no message sent");
+      assert.equal(promptsOf(app, "scripted-work").length, before, "no prompt reached Copilot");
+      assert.equal(await app.ev(`${V}.busy`), false);
+    },
+  },
   ...[
     ["child-prompt", {}, (own) => `D\n\n${CHILD_PART}\n\n${own}`],
     ["child-prompt-no-child-part", { promptChild: "" }, (own) => `D\n\n${own}`],
