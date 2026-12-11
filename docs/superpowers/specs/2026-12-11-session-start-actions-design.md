@@ -96,6 +96,27 @@ live effort switching (`reasoning_effort` config option, `sdk-config.mjs`). Noth
   again when the caller registers anew (`attached`), kept by main as open cards until the caller closes or exits
   (re-sent to a reloaded window). A target that went away meanwhile is caught by the re-validation on Approve.
 
+Rulings made during the implementation that changed behaviour (section 3 amended to match):
+
+- Claude's call (implementation): **Start** does not wait for the dialog's lists. They only fill the selects; main
+  checks every value at the start, so a Start before they come sends the default entries. A user's Start (and a
+  card's Approve) is a user-asked start: a runtime failure the lists fetch left held is tried again (`createSession`
+  `retry`, as the `sessions:open` restart does). Waiting made a stuck command cost the catalog's wait plus a held
+  failure with the wrong error text.
+- Claude's call (implementation): the effort select of a model with no efforts shows one entry "default" (not "—"),
+  disabled (`start-fields.js` `effortEntries`).
+- Claude's call (implementation): the dialog's Context select starts at "default (<Settings tier>)" and that entry
+  sends no tier: no override is stored, so a later Settings change still reaches the session. Only a tier the user
+  picks is stored.
+- Claude's call (implementation): the lists are asked for when the dialog opens, when the folder changes and on the
+  command field's `change` event (leaving the field), never per keystroke (one CLI per typed prefix otherwise). A
+  Ctrl+Enter inside the command field before it fires starts with the previous lists; main validates.
+- Claude's call (implementation): the dialog's Model select starts at "default", which has no efforts (no source
+  tells the account's default model), so the effort select stays disabled until a model is picked.
+- Claude's call (implementation): an effort with no model chosen sets a model explicitly first
+  (`delegation.mjs` `modelForEffort`); when the session's current value is "" (Default, its live model not known
+  yet) that is the first named model listed. Whether it is the account's real default is a corp-PC check.
+
 ## Approaches
 
 **Start parameters**
@@ -187,14 +208,14 @@ or approved and failed).
 3.1 **Shared start fields** — a new module `start-fields.js`: `createStartFields({ start, mode: "card" | "dialog",
 h, api })` returns `{ el, values(), setDisabled(on), focus(field) }`. It holds Name, Folder (FolderRow), Context,
 Agent, Model, Reasoning effort, with the card's from-marks and notes. The effort select is rebuilt on every model
-change; disabled with one entry "—" for a model with no efforts. The prompt editor (own part + command) stays the
+change; disabled with one entry "default" for a model with no efforts (amended: the code's word, see Decisions). The prompt editor (own part + command) stays the
 `PromptEditor` it is, placed after the fields by both callers.
 
 3.2 **The card** (`delegationCard`) uses it; Approve sends `fields.name` and `fields.effort` too.
 
 3.3 **The dialog** (`newSession`) uses it with the lists from `start:lists`; they are asked for again when the
 folder or the command changes (agents depend on the folder, models on the command). While they load, the selects
-show "loading…" and **Start** waits.
+show "loading…"; **Start** does not wait for them (amended, see Decisions).
 
 3.4 **Action cards** — one card per request in the caller's view (the link card's look): the action in words
 ("Delete session fix-login-3fa9c1 from disk?"), Approve / Reject. Approve runs the action:
