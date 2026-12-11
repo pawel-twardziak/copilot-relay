@@ -467,7 +467,7 @@ const waitsForUser = (handle) =>
 function keeperFacts(sessionId) {
   const e = open.get(sessionId);
   if (!e) return { busy: true, replaying: false, contextUsed: undefined, modelId: null, parent: false };
-  const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values()].some((c) => c.sessionId === sessionId);
+  const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values(), ...actionCards.values()].some((c) => c.sessionId === sessionId);
   return {
     // Autopilot goes on working by itself after a turn: a ping would start autonomous work nobody watches (V23)
     busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || autopilotOn(e.configOptions) || historyBusy.has(sessionId),

@@ -789,3 +789,7 @@ test("a create_session for a local model that is not available is refused to the
   assert.ok(refusal < req.indexOf('send("delegation:request"'), "before the card");
   assert.match(req, /if \(start\.refused\) \{\n    pendingRequests\.take\(req\.requestId\);\n    tellParent\(req, "rejected", start\.refused\);\n    return /);
 });
+
+test("the keeper counts an open reopen, link or action card as waiting for the user", () => {
+  assert.match(body("function keeperFacts("), /\[\.\.\.reopenCards\.values\(\), \.\.\.linkCards\.values\(\), \.\.\.actionCards\.values\(\)\]/);
+});
