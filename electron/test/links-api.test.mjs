@@ -300,3 +300,58 @@ test("action-answer and action-done answer 200 for a pending request and 404 aft
   assert.equal(again.status, 404);
   assert.match(again.json.error, /not pending/);
 });
+
+test("the client's answerAction and actionDone post to the broker; actionDone treats 404 as false", async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const b = JSON.parse(body);
+      seen.push([req.url, b]);
+      if (req.url === "/api/peer/action-answer") return res.writeHead(200, { "content-type": "application/json" }).end('{"result":"go","text":"t"}');
+      if (b.requestId === "r1") return res.writeHead(204).end();
+      res.writeHead(404, { "content-type": "application/json" }).end('{"error":"not pending"}');
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const client = new RelayClient({ url: `http://127.0.0.1:${server.address().port}`, key: "cli:me", cwd: "/", onMessage() {} });
+  try {
+    assert.deepEqual(await client.answerAction("r1", true), { result: "go", text: "t" });
+    assert.equal(await client.actionDone("r1", true, "done"), true);
+    assert.equal(await client.actionDone("r2", false, "gone"), false);
+    assert.deepEqual(seen[1], ["/api/peer/action-done", { key: "cli:me", requestId: "r1", ok: true, text: "done" }]);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test("the client calls onActionRequest and onInsertInput for their events", async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('event: registered\ndata: {"name":"me"}\n\n');
+    res.write('event: action_request\ndata: {"requestId":"r1","op":"close"}\n\n');
+    res.write('event: insert_input\ndata: {"targetKey":"cli:x","text":"hi"}\n\n');
+    res.end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const actions = [];
+  const inserts = [];
+  const client = new RelayClient({
+    url: `http://127.0.0.1:${server.address().port}`, key: "cli:me", cwd: "/", onMessage() {}, caps: ["links", "actions"],
+    onActionRequest: (p) => actions.push(p),
+    onInsertInput: (p) => inserts.push(p),
+  });
+  client.start();
+  try {
+    const until = Date.now() + 3000;
+    while ((!actions.length || !inserts.length) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    client.stop();
+    server.closeAllConnections();
+    await new Promise((r) => server.close(r));
+  }
+  assert.deepEqual(actions, [{ requestId: "r1", op: "close" }]);
+  assert.deepEqual(inserts, [{ targetKey: "cli:x", text: "hi" }]);
+});

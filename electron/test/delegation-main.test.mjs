@@ -14,6 +14,7 @@ import {
   folderState,
   isRelayTool,
   modelForEffort,
+  actionCardOf,
   linkCardOf,
   reloadWarning,
   resolveConfig,
@@ -148,6 +149,18 @@ test("linkCardOf turns the broker's request into the window's card", () => {
     linkCardOf("s1", { requestId: "r", kind: "release", childKey: "cli:abc", childName: "c", childCwd: "/w", parentName: "p", task: "t" }),
     { sessionId: "s1", requestId: "r", kind: "release", childSessionId: "abc", childName: "c", childCwd: "/w", parentName: "p", task: "t" },
   );
+});
+
+test("actionCardOf maps the target key to a session id", () => {
+  assert.deepEqual(
+    actionCardOf("s1", { requestId: "r", op: "close", targetKey: "cli:abc", targetName: "t", self: false, callerName: "c" }),
+    { sessionId: "s1", requestId: "r", op: "close", targetSessionId: "abc", targetName: "t", self: false, callerName: "c" },
+  );
+  assert.equal(actionCardOf("s1", { requestId: "r", op: "pin", targetKey: "web:x" }).targetSessionId, null);
+});
+
+test("actionCardOf keeps self", () => {
+  assert.equal(actionCardOf("s1", { requestId: "r", op: "delete", targetKey: "cli:s1", self: true }).self, true);
 });
 
 test("the reload warning names what it stops and discards", () => {

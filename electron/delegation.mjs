@@ -301,6 +301,13 @@ export function linkCardOf(sessionId, { requestId, kind, childKey, childName, ch
   return { sessionId, requestId, kind, childSessionId: String(childKey ?? "").replace(/^cli:/, ""), childName, childCwd, parentName, task };
 }
 
+/** The window's action card for the broker's action_request (close, pin, unpin, delete), shown in the view of
+ *  `sessionId` (the session that asked). `targetSessionId` is null for a key that is not a "cli:" one. */
+export function actionCardOf(sessionId, { requestId, op, targetKey, targetName, self, callerName }) {
+  const m = /^cli:(.+)$/.exec(String(targetKey ?? ""));
+  return { sessionId, requestId, op, targetSessionId: m ? m[1] : null, targetName, self, callerName };
+}
+
 export class PendingRequests {
   #byId = new Map();
 

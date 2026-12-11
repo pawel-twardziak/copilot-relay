@@ -39,6 +39,8 @@ export class RelayClient {
    * @param {()=>void} [o.onLinksChanged] the broker's link tree changed (refetch with fetchLinks)
    * @param {string[]} [o.caps] stream capabilities this client supports, e.g. ["links"] (sent on every connection)
    * @param {(req:object)=>void} [o.onLinkRequest] the user must approve linking or releasing a session
+   * @param {(req:object)=>void} [o.onActionRequest] the user must approve closing, pinning or deleting a session
+   * @param {(p:{targetKey:string,text:string})=>void} [o.onInsertInput] text for a session's input field
    * @param {(p:{parentKey:?string,adopted:boolean})=>void} [o.onParentChanged] this session's parent changed
    * @param {(event:object)=>void} [o.onComms] a new communication event (preview, no text) in the broker's log
    * @param {()=>void} [o.onReported] this delegated session's report was stored
@@ -179,6 +181,25 @@ export class RelayClient {
     throw Object.assign(new Error(error ?? `broker answered ${r.status}`), { status: r.status });
   }
 
+  /** The user's answer to an action_request. Resolves with the broker's `{ result, text }`. Throws when it did not
+   *  arrive; a refusal carries the HTTP `status` (404: the request is not pending any more). */
+  async answerAction(requestId, approved) {
+    const r = await this.#post("/api/peer/action-answer", { key: this.key, requestId, approved });
+    if (r.ok) return r.json();
+    const error = await r.json().then((j) => j?.error, () => null);
+    throw Object.assign(new Error(error ?? `broker answered ${r.status}`), { status: r.status });
+  }
+
+  /** What came of an approved action; `text` (never empty: the broker informs the caller only then) goes to the
+   *  session that asked. Resolves false on a 404: the broker dropped the request when the caller's stream re-attached. */
+  async actionDone(requestId, ok, text) {
+    const r = await this.#post("/api/peer/action-done", { key: this.key, requestId, ok, text });
+    if (r.ok) return true; // 204, no body
+    if (r.status === 404) return false;
+    const error = await r.json().then((j) => j?.error, () => null);
+    throw Object.assign(new Error(error ?? `broker answered ${r.status}`), { status: r.status });
+  }
+
   /** The communication log of `key`'s tree: { root, keys, events, peers }. Throws on a non-2xx answer (404: older broker). */
   async fetchComms(key = this.key) {
     const r = await this.#fetch(`/api/comms?${new URLSearchParams({ key })}`);
@@ -310,6 +331,10 @@ export class RelayClient {
           this.onReopenRequest?.(payload);
         } else if (event === "link_request") {
           this.onLinkRequest?.(payload);
+        } else if (event === "action_request") {
+          this.onActionRequest?.(payload);
+        } else if (event === "insert_input") {
+          this.onInsertInput?.(payload);
         } else if (event === "parent_changed") {
           this.onParentChanged?.(payload);
         } else if (event === "links_changed") {

@@ -25,7 +25,7 @@ import { TURN_CONTENT } from "./session-updates.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
-import { PendingRequests, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
+import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
 import { fallbackNote, listRelayTools, neededTool } from "./relay-tools.mjs";
@@ -73,6 +73,8 @@ const reopenCards = new Map();
 // link cards (adopt_session, release_session) shown and not answered yet (requestId -> the link:request payload),
 // kept like reopenCards: the broker asks again when the parent registers anew
 const linkCards = new Map();
+// action cards (close, pin, unpin, delete a session) shown and not answered yet (requestId -> the action:request payload)
+const actionCards = new Map();
 
 // relay-client.mjs is copied from ../extension by `npm start` / `npm run dist`; without it the relay is off
 const { RelayClient } = await import("./relay-client.mjs").catch(() => ({}));
@@ -220,7 +222,7 @@ function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
     parentKey,
     brokerScript: cfg.brokerScript,
     nodePath: cfg.nodePath,
-    caps: ["links"], // this app shows link cards (adopt_session, release_session)
+    caps: ["links", "actions"], // this app shows link cards (adopt_session, release_session) and action cards
     // `human` is set by the broker (true only for messages typed by a person in the relay GUI), not by the sender's name
     // human: true/false from this broker, undefined from an older one (the renderer then falls back to the sender name)
     onMessage: (m) => {
@@ -257,6 +259,8 @@ function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
     onRenamed: () => status(),
     onReopenRequest: (req) => reopenRequested(sessionId, req),
     onLinkRequest: (req) => linkRequested(sessionId, req),
+    onActionRequest: (req) => actionRequested(sessionId, req),
+    onInsertInput: (p) => insertInput(p),
     // the user linked or released this session (adopt_session, release_session): parentKey null when released
     onParentChanged: ({ parentKey, adopted } = {}) => {
       const entry = open.get(sessionId);
@@ -872,6 +876,7 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     // after a window reload the view is new: show the reopen and link cards it had again (a live view ignores known ids)
     for (const card of reopenCards.values()) if (card.sessionId === sessionId) send("reopen:request", card);
     for (const card of linkCards.values()) if (card.sessionId === sessionId) send("link:request", card);
+    for (const card of actionCards.values()) if (card.sessionId === sessionId) send("action:request", card);
     for (const m of heldCache.list(sessionId)) send("relay:message", { ...m, replayed: true });
     // a model switch question (task 4.1): the window opens a session it has no live view of, so the dialog is gone
     // with the old view; the handle's question is answered "cancel" (the model stays, the new view shows it)
@@ -1363,6 +1368,7 @@ function linkRequested(sessionId, req) {
 /** The session's relay connection is gone: the broker asks again when it registers anew. */
 function dropLinkCards(sessionId) {
   for (const [id, card] of linkCards) if (card.sessionId === sessionId) linkCards.delete(id);
+  for (const [id, card] of actionCards) if (card.sessionId === sessionId) actionCards.delete(id);
   keeper.replan(sessionId);
 }
 
@@ -1383,6 +1389,51 @@ handle("link:answer", async (sessionId, requestId, approved) => {
   linkCards.delete(requestId);
   keeper.activity(sessionId);
   return answer;
+});
+
+/** The broker asks the user (through the view of the session that asked) to approve closing, pinning or deleting a session. */
+function actionRequested(sessionId, req) {
+  const repeat = actionCards.has(req.requestId);
+  if (!repeat) notifyIfUnfocused("A session asks to change a session", req.callerName);
+  const card = actionCardOf(sessionId, req);
+  actionCards.set(card.requestId, card); // a repeated request comes with the same id: it replaces the card, the window is not told twice
+  if (!repeat) send("action:request", card);
+}
+
+/** Text for the input field of a session. Only a session open here has one: for any other the text is dropped. */
+function insertInput({ targetKey, text }) {
+  const targetSessionId = String(targetKey ?? "").replace(/^cli:/, "");
+  if (!open.has(targetSessionId)) return console.info(`[actions] input for ${targetSessionId}: that session is not open here, text dropped`);
+  send("input:insert", { sessionId: targetSessionId, text });
+}
+
+/** The relay client of the session that asked; a card of a session whose connection is gone cannot be answered. */
+function actionRelay(sessionId) {
+  const relay = open.get(sessionId)?.relay;
+  if (!relay) throw new Error("The session that asked is no longer connected to copilot-relay.");
+  return relay;
+}
+
+// reachable only from the window, like link:answer. Resolves { result, text } (go, rejected, refused), or false when
+// the broker has no such pending request.
+handle("action:answer", async (sessionId, requestId, approved) => {
+  const relay = actionRelay(sessionId);
+  try {
+    const answer = await relay.answerAction(String(requestId), approved === true);
+    actionCards.delete(requestId);
+    keeper.activity(sessionId);
+    return answer;
+  } catch (e) {
+    if (e.status !== 404) throw e; // not answered: the card stays answerable
+    actionCards.delete(requestId);
+    keeper.activity(sessionId);
+    return false;
+  }
+});
+
+// the window did what the user approved: the broker tells the session that asked. false: the broker dropped the request.
+handle("action:done", async (sessionId, requestId, ok, text) => {
+  return actionRelay(sessionId).actionDone(String(requestId), ok === true, String(text));
 });
 
 /** Resolves true once the relay client has registered, false after `ms`. */

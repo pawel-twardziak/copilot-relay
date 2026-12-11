@@ -99,6 +99,10 @@ contextBridge.exposeInMainWorld("api", {
   answerReopen: (sessionId, requestId, approved, reason) => call("reopen:answer", sessionId, requestId, approved, reason),
   // the user's answer to a link card (adopt_session, release_session): { result, text }, or false when no longer pending
   answerLink: (sessionId, requestId, approved) => call("link:answer", sessionId, requestId, approved),
+  // the user's answer to an action card (close, pin, unpin, delete): { result, text }, or false when no longer pending
+  answerAction: (sessionId, requestId, approved) => call("action:answer", sessionId, requestId, approved),
+  // what came of an approved action, for the session that asked (text is never empty); false when the broker dropped it
+  actionDone: (sessionId, requestId, ok, text) => call("action:done", sessionId, requestId, ok, text),
   pickDir: (title, defaultPath) => call("dialog:pickDir", title, defaultPath),
   // the Settings "Relay broker" section: status = the restart snapshot + working sessions + broker-web sessions
   brokerStatus: () => call("broker:status"),
@@ -194,4 +198,8 @@ contextBridge.exposeInMainWorld("api", {
   onReopenRequest: on("reopen:request"),
   // { sessionId (the parent that asked), requestId, kind ("adopt" | "release"), childSessionId, childName, childCwd, parentName, task }
   onLinkRequest: on("link:request"),
+  // { sessionId (the session that asked), requestId, op ("close" | "pin" | "unpin" | "delete"), targetSessionId, targetName, self, callerName }
+  onActionRequest: on("action:request"),
+  // { sessionId (the session whose input field gets the text), text }
+  onInsertInput: on("input:insert"),
 });
