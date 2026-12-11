@@ -291,9 +291,10 @@ export function unreportedChildren(entries) {
 }
 
 /** The relay's own tools, by the server-prefixed title of their tool call: they run without Copilot's prompt
- *  (adopt_session and release_session are approved on the app's link card instead). */
+ *  (adopt_session and release_session are approved on the app's link card instead, close_session, set_pinned and
+ *  delete_session on its action card; insert_input sends nothing, the user's Enter is its approval). */
 export function isRelayTool(title) {
-  return /^relay-(send_message|list_sessions|create_session|report_result|adopt_session|release_session)$/.test(title ?? "");
+  return /^relay-(send_message|list_sessions|create_session|report_result|adopt_session|release_session|insert_input|close_session|set_pinned|delete_session)$/.test(title ?? "");
 }
 
 /** The window's link card for the broker's link_request, shown in the view of `sessionId` (the parent that asked). */

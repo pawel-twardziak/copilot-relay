@@ -160,6 +160,7 @@ const LINK_SCENARIO = path.join(SCENARIOS, "link-scenario.mjs");
 const CHILD_PROMPT_SCENARIO = path.join(SCENARIOS, "child-prompt-scenario.mjs");
 const CHILD_PARAMS_SCENARIO = path.join(SCENARIOS, "child-params-scenario.mjs");
 const START_FIELDS_SCENARIO = path.join(SCENARIOS, "start-fields-scenario.mjs");
+const ACTION_SCENARIO = path.join(SCENARIOS, "action-scenario.mjs");
 const PERMISSION_WAIT_SCENARIO = path.join(SCENARIOS, "permission-wait-scenario.mjs");
 const PANEL_MODES = ["subagents", "all"];
 const savedMode = (app) => app.ev(`api.getSettings().then((s) => s.activityPanel)`);
@@ -3170,6 +3171,105 @@ export const checks = [
       await click(4, true);
       assert.equal(await answered(4), `Session "${childName}" is closed now. Open it and ask again.`);
       assert.equal(await linkedOnBroker(), false, "nothing linked after the refusal");
+    },
+  },
+  {
+    // set_pinned, insert_input and close_session through a real broker (as link-e2e; the child is delegated as in
+    // child-prompt): the agent calls the tool without Copilot's permission card, main carries the action card to the
+    // window and the answers back (actionCalls not replaced), the window does the action and the broker tells the
+    // session that asked without waking it; insert_input fills the child's box and sends nothing; a self-close
+    // approved during the turn waits for the turn's end
+    name: "action-e2e",
+    modes: ["off"],
+    scenario: ACTION_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const PARENT = "scripted-work";
+      const CHILD = "scripted-work-2";
+      const C = `views.get(${J(CHILD)})`;
+      const connected = (v) => `(() => { const v = ${v}; return !!v?.relayName && !v.relayChip.hidden && !v.relayChip.classList.contains("off"); })()`;
+      const online = async (id) => (await (await fetch(`${app.broker.url}/api/peer/list?key=none`)).json()).find((p) => p.key === `cli:${id}`)?.online;
+      await app.newSession();
+      await app.check(connected(V), "the parent to connect to the broker");
+      await app.send("create_session kid Do-it");
+      const delegation = `${V}.el.querySelector(".perm.delegation")`;
+      await app.check(`!!${delegation} && !${delegation}.querySelector(".opts button.primary").disabled`, "the delegation card");
+      await app.ev(`${delegation}.querySelector(".opts button.primary").click()`);
+      await app.check(`${delegation}.classList.contains("done")`, "the delegation card to be answered");
+      await app.check(connected(C), "the child to connect to the broker");
+      await app.ev(`activate(${J(PARENT)})`);
+      await app.check(`!${V}.busy && !${C}.busy`, "both sessions idle");
+      const parentName = await app.ev(`${V}.relayName`);
+      const childName = await app.ev(`${C}.relayName`);
+
+      const replies = ":scope > .msg.agent > .md"; // the body only: its Markdown is rendered after the element exists
+      const texts = (v, sel) => app.ev(`[...${v}.log.querySelectorAll(${J(sel)})].map((e) => e.textContent)`);
+      /** Sends the tool's prompt in the parent; the agent's reply is the tool's text. */
+      const call = async (tool, args, expected) => {
+        const before = (await texts(V, replies)).length;
+        await app.send(`relay_json ${tool} ${J(args)}`);
+        await app.check(`!!${V}.log.querySelectorAll(${J(replies)})[${before}]?.textContent.trim()`, `the reply to ${tool}`);
+        assert.equal((await texts(V, replies))[before].trim(), expected, `the reply to ${tool}`);
+      };
+      const asked = (op, name) => `The user was asked to approve: ${op} "${name}". The outcome arrives later as a message from relay. Do not wait for it.`;
+      const card = `[...${V}.el.querySelectorAll(".perm.action")].at(-1)`;
+      const openCard = async (what) => {
+        await app.check(`!!${card} && !${card}.classList.contains("done")`, what);
+        return app.ev(`${card}.textContent`);
+      };
+      const approve = () => app.ev(`${card}.querySelector(".opts button.primary").click()`);
+      const cardResult = () => app.ev(`${card}.querySelector(".opts").textContent`);
+      const parentPrompts = () => promptsOf(app, PARENT).length;
+
+      // 1. pin the child: no Copilot permission card, an action card; Approve pins it in the sidebar
+      await call("set_pinned", { pinned: true, name: childName }, asked("pin", childName));
+      await app.idle();
+      assert.equal(await app.ev(`${V}.el.querySelectorAll(".perm:not(.delegation):not(.action)").length`), 0, "no permission card for the relay tool");
+      const pin = await openCard("the pin card");
+      assert.match(pin, /Pin a session/);
+      assert.ok(pin.includes(`${parentName} asks to pin "${childName}".`), pin);
+      const before = parentPrompts();
+      await approve();
+      await app.check(`${card}.classList.contains("done")`, "the pin card to be done");
+      const OUTCOME = `Pinned "${childName}".`;
+      assert.equal(await cardResult(), OUTCOME);
+      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
+
+      // 2. the outcome reaches the parent without waking it: a line in its view, kept for its next prompt
+      await app.check(`[...${V}.log.querySelectorAll(":scope > .msg.system")].some((e) => e.textContent.includes(${J(OUTCOME)}))`, "the parent's line of the outcome");
+      await app.check(`${V}.pendingNotes.some((n) => n.startsWith(${J(`[from relay]\n${OUTCOME}`)}))`, "the outcome kept for the parent's next prompt");
+      await keeperSleep(500);
+      assert.equal(await app.ev(`${V}.busy`), false, "the outcome started no turn");
+      assert.equal(parentPrompts(), before, "no prompt reached Copilot for the outcome");
+
+      // 3. insert_input into the child (no card): its box holds the text, nothing is sent; the parent's prompt that
+      // called it carries the pin's outcome
+      const childBefore = promptsOf(app, CHILD).length;
+      await call("insert_input", { text: "/rename better", name: childName }, `Sent to the app for the input of "${childName}".`);
+      await app.idle();
+      assert.ok(promptsOf(app, PARENT).at(-1).startsWith(`[from relay]\n${OUTCOME}\n\n`), "the next prompt carries the outcome");
+      assert.equal(await app.ev(`${V}.pendingNotes.length`), 0, "the note went with that prompt");
+      await app.check(`${C}.input.value === "/rename better"`, "the text in the child's box");
+      await keeperSleep(300);
+      assert.equal(promptsOf(app, CHILD).length, childBefore, "nothing sent in the child");
+      assert.equal(await app.ev(`${C}.busy`), false, "the child started no turn");
+      assert.equal(await app.ev(`${V}.el.querySelectorAll(".perm:not(.delegation):not(.action)").length`), 0, "no permission card for insert_input");
+
+      // 4. the parent closes itself: approved while its turn still runs (a tool waits for its permission), it closes
+      // only after that turn, its open child with it
+      await call("close_session", {}, asked("close", parentName));
+      const close = await openCard("the close card");
+      assert.ok(close.includes(`${parentName} asks to close itself.`), close);
+      await app.check(`${V}.busy && !!${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary")`, "the turn running with a permission card");
+      await approve();
+      await app.check(`${card}.querySelector(".opts").textContent.includes("Closes when this turn has ended")`, "the close to wait for the turn");
+      await keeperSleep(300);
+      assert.equal(await app.ev(`views.has(${J(PARENT)})`), true, "the parent stays while its turn runs");
+      await app.ev(`${V}.el.querySelector(".perm:not(.done):not(.action) .opts button.primary").click()`);
+      await app.check(`!views.has(${J(PARENT)})`, "the parent to close after its turn");
+      await app.check(`!views.has(${J(CHILD)})`, "its open child to close with it");
+      await until(async () => (await online(PARENT)) === false, "the broker to see the parent offline");
     },
   },
   {

@@ -1695,6 +1695,18 @@ test("a relay step calls the relay tool the real way: an MCP tool start, its per
   assert.equal(relay.calls.length, 1);
 });
 
+test('a relay step on "relay_json <tool> <json>" calls that tool with the JSON object as its arguments', async (t) => {
+  const relay = await relayServer(t);
+  const rt = await startRuntime(t, { scenario: scenarioFile({ prompts: [[{ relay: "prompt" }, { end: "end_turn" }]] }) });
+  const { session, rec } = await newSession(await rt.connect(), freshDir(), { mcp: { servers: { relay: { type: "http", url: relay.url, headers: { "X-Relay-Session": "s1" }, tools: ["*"] } } } });
+  await session.send({ prompt: 'a note first\n\nrelay_json adopt_session {"name":"worker two"}' });
+  const i = await rec.waitFor(isType("permission.requested"));
+  assert.equal(rec.events[i].data.permissionRequest.toolName, "relay-adopt_session");
+  await session.rpc.permissions.handlePendingPermissionRequest({ requestId: rec.events[i].data.requestId, result: { kind: "approve-once" } });
+  await rec.waitFor(isType("session.idle"), i);
+  assert.deepEqual(relay.calls, [{ args: { name: "worker two" }, header: "s1" }]);
+});
+
 const isMcp = (e) => e.type.startsWith("session.mcp_");
 /** An MCP event as [type, server, status or tool count, its other data fields by name]. */
 const mcpBrief = (e) => {

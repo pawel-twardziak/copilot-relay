@@ -136,8 +136,10 @@ test("unreportedChildren counts adopted children", () => {
   assert.deepEqual(unreportedChildren(entries), [entries[0]]);
 });
 
-test("isRelayTool knows the relay's six tools by their prefixed title", () => {
-  for (const n of ["send_message", "list_sessions", "create_session", "report_result", "adopt_session", "release_session"])
+test("isRelayTool knows the relay's ten tools by their prefixed title", () => {
+  const tools = ["send_message", "list_sessions", "create_session", "report_result", "adopt_session", "release_session"];
+  // the action tools too: their card (or, for insert_input, the user's Enter) is the approval
+  for (const n of [...tools, "insert_input", "close_session", "set_pinned", "delete_session"])
     assert.equal(isRelayTool(`relay-${n}`), true);
   assert.equal(isRelayTool("relay-adopt_session-x"), false);
   assert.equal(isRelayTool("adopt_session"), false);
