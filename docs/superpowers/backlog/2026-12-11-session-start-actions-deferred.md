@@ -136,6 +136,10 @@ or age the buffer out.
 - `new-session-start-deadline` runs ~20.8 s against a 20 s margin (flaky risk).
 - Pre-existing UI failures on `main` too: `settings-page` (missing "Local models (Ollama)"), `log-keeps-place [all]`.
 - Process: Tasks 2 and 4 have no RED evidence in their reports.
+- `electron/renderer/app.js` ~3116 (the action card's catch): `${e.message}` prints "undefined" for a thrown value
+  that is not an Error (none today). The throw during a self close or delete has no check (same path as the tested
+  pin).
+- The spec's amended 3.1 line (~226) is wider than the file's wrap width.
 
 ## Could not verify
 
