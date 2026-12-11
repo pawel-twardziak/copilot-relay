@@ -42,6 +42,7 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
 import { isLocalModelId } from "./backend/sdk-local.mjs";
 
@@ -687,6 +688,42 @@ function handle(channel, fn) {
     }
   });
 }
+
+// The Copilot catalog of the New session dialog, per resolved command, kept 10 minutes (the runtime keeps none)
+const CATALOG_TTL_MS = 10 * 60_000;
+const catalogs = new Map(); // command -> { at, models }
+async function catalogFor(command) {
+  const hit = catalogs.get(command);
+  if (hit && Date.now() - hit.at < CATALOG_TTL_MS) return hit.models;
+  const models = await runtime.withClient({ command, deadlineMs: 10_000 }, (client) => client.listModels());
+  catalogs.set(command, { at: Date.now(), models });
+  return models;
+}
+
+// The dialog's lists for a folder and a command: models of the command's catalog, local ones, agents of an open
+// session in that folder. A failed catalog fetch leaves the local models and a warning.
+handle("start:lists", async (cwd, command) => {
+  const typed = normalizeCommand(typeof command === "string" ? command : "");
+  if (typed.refused) throw new Error(typed.refused);
+  const resolved = resolveCommand({ own: typed.command, ownSource: "session", settings: loadSettings().copilotCommand, envPath: process.env.COPILOT_PATH });
+  let catalog = null;
+  let warning;
+  try {
+    catalog = await catalogFor(resolved.command);
+  } catch (err) {
+    warning = `Copilot's model list could not be read: ${friendly(err)}`;
+  }
+  const folder = typeof cwd === "string" && cwd ? path.resolve(cwd) : null;
+  const match = folder ? [...open.values()].find((e) => e.cwd && path.resolve(e.cwd) === folder) : null;
+  const lists = startLists({
+    catalog,
+    discovery: discovery.get(),
+    localEnabled: normalizeLocalModels(loadSettings().localModels).enabled,
+    agentOption: (match?.configOptions ?? []).find((o) => o?.id === "agent") ?? null,
+    defaultModel: null,
+  });
+  return warning ? { ...lists, warning } : lists;
+});
 
 handle("quota:get", async (o) => quotaView(await quota.get({ force: o?.force === true })));
 

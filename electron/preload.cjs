@@ -175,6 +175,8 @@ contextBridge.exposeInMainWorld("api", {
   onExit: on("session:exit"),
   onUsage: on("usage:update"),
   onQuota: on("quota:update"),
+  // the New session dialog's lists for a folder and a command: { models, agents, defaultModel, warning? }
+  startLists: (cwd, command) => call("start:lists", cwd, command),
   quotaGet: (opts) => call("quota:get", opts),
   onNotice: on("session:notice"),
   // a session's turns wait for its local model, or run again { sessionId, held, modelId, name }
