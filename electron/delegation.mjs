@@ -106,9 +106,9 @@ export async function folderState(folder, { allow, isDir }) {
  *  touches the disk. A value the parent asked for that cannot be taken gets a note and the default; `from` says which
  *  values are the parent's, `addedArgs` the arguments it appended to the parent's command line. `refused` is set (the
  *  parent's answer, no card) when the asked model is a local one the parent does not offer. */
-export function cardStart(request, parent, { folderState = "missing" } = {}) {
+export function cardStart(request, parent, { folderState = "missing", efforts = {}, parentEffort = "" } = {}) {
   const notes = {};
-  const from = { cwd: false, tier: false, agent: false, model: false, own: false, command: false };
+  const from = { cwd: false, tier: false, agent: false, model: false, effort: false, own: false, command: false };
   const str = (v) => (typeof v === "string" ? v : "");
 
   let cwd = parent.cwd;
@@ -187,16 +187,37 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
     }
   }
 
+  // The effort is read against the model the card starts with: the asked one, else the parent's current model (shown
+  // as "inherited"). A missing key in `efforts` means that model has none.
+  const effortModel = model || modelOption?.currentValue || "";
+  const effortsOf = (value) => efforts[value] ?? [];
+  const listed = effortsOf(effortModel);
+  let effort = "";
+  const askedEffort = str(request.reasoning_effort);
+  if (askedEffort) {
+    if (listed.includes(askedEffort)) {
+      effort = askedEffort;
+      from.effort = true;
+    } else {
+      notes.effort = `Asked for the effort "${echo(askedEffort)}", which ${echo(effortModel || "the model")} does not offer. Valid efforts: ${listed.length ? list(listed) : "none"}.`;
+    }
+  } else if (model === "" && parentEffort && listed.includes(parentEffort)) {
+    // the owner's decision: a child that keeps the parent's model keeps its live effort too
+    effort = parentEffort;
+  }
+
   return {
     cwd,
     tier,
     agent,
     model,
+    effort,
+    name: request.name,
     own,
     command,
     addedArgs,
     agents,
-    models,
+    models: models.map((m) => ({ ...m, efforts: effortsOf(m.value) })),
     currentModel: modelOption?.currentValue ?? null,
     parentName: parent.name || "the session",
     from,
@@ -205,7 +226,8 @@ export function cardStart(request, parent, { folderState = "missing" } = {}) {
   };
 }
 
-/** The card's answer as main uses it: an absolute folder, a valid tier, agent and model as text. */
+/** The card's answer as main uses it: an absolute folder, a valid tier, agent, model, effort and name as text (a
+ *  blank name means the request's own). */
 export function answerFields(fields, { parentCwd, parentTier }) {
   const f = fields && typeof fields === "object" ? fields : {};
   return {
@@ -213,6 +235,8 @@ export function answerFields(fields, { parentCwd, parentTier }) {
     tier: normalizeTier(f.tier) ?? parentTier,
     agent: typeof f.agent === "string" ? f.agent : "",
     model: typeof f.model === "string" ? f.model : "",
+    name: typeof f.name === "string" ? f.name.trim() : "",
+    effort: typeof f.effort === "string" ? f.effort : "",
   };
 }
 

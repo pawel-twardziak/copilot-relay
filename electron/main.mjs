@@ -1214,6 +1214,9 @@ const isDirectoryAsync = async (p) => {
   }
 };
 
+/** The live value of one of a session's config options (e.g. its reasoning effort), "" when it has none. */
+const parentOptionValue = (options, id) => (options ?? []).find((o) => o?.id === id)?.currentValue ?? "";
+
 async function sessionRequested(parentSessionId, request) {
   const parent = open.get(parentSessionId);
   const id = request?.requestId;
@@ -1232,7 +1235,7 @@ async function sessionRequested(parentSessionId, request) {
   const start = cardStart(
     req,
     { cwd: parent.cwd, tier: sessionTier(parentSessionId), storedCommand, command: shellLine(commandFor(parentSessionId).command, []), configOptions: parent.configOptions, name: parent.relay?.name },
-    { folderState: folder },
+    { folderState: folder, efforts: typeof parent.handle?.modelEfforts === "function" ? parent.handle.modelEfforts() : {}, parentEffort: parentOptionValue(parent.configOptions, "reasoning_effort") },
   );
   // a local helper that is not available now: the parent hears why and does the work itself, no card
   if (start.refused) {

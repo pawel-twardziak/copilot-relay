@@ -24,8 +24,8 @@ const PROMPT_MAX = 20000;
 const NAME_MAX = 200; // an agent or a model name
 
 /** Builds the session request from create_session's input, or refuses it (the model sees the reason). */
-export function createSessionInput({ name, task, agent, model, folder, prompt, context, command }) {
-  const limits = [["agent", agent, NAME_MAX], ["model", model, NAME_MAX], ["folder", folder, FOLDER_MAX], ["prompt", prompt, PROMPT_MAX]];
+export function createSessionInput({ name, task, agent, model, reasoning_effort, folder, prompt, context, command }) {
+  const limits = [["agent", agent, NAME_MAX], ["model", model, NAME_MAX], ["reasoning_effort", reasoning_effort, NAME_MAX], ["folder", folder, FOLDER_MAX], ["prompt", prompt, PROMPT_MAX]];
   for (const [field, value, max] of limits)
     if (typeof value === "string" && value.length > max) return { refused: `Not sent: "${field}" is longer than ${max} characters.` };
   let cmd = "";
@@ -35,7 +35,7 @@ export function createSessionInput({ name, task, agent, model, folder, prompt, c
     cmd = command.trim();
   }
   return {
-    request: { name, task, agent: agent ?? "", model: model ?? "", folder: folder ?? "", prompt: prompt ?? "", context: context ?? "", command: cmd },
+    request: { name, task, agent: agent ?? "", model: model ?? "", reasoning_effort: reasoning_effort ?? "", folder: folder ?? "", prompt: prompt ?? "", context: context ?? "", command: cmd },
   };
 }
 
@@ -116,6 +116,12 @@ function buildServer(registry, getKey, { mailbox, delegation = null, fixedKey = 
           task: z.string().describe("The task the new session should work on"),
           agent: z.string().optional().describe("Optional agent to use. The user can change it before approving."),
           model: z.string().optional().describe("Optional model to use. The user can change it before approving."),
+          reasoning_effort: z
+            .string()
+            .optional()
+            .describe(
+              "Optional reasoning effort for the new session's model (see its list in the model's options). Default: yours when it keeps your model. The user can change it before approving.",
+            ),
           folder: z
             .string()
             .optional()

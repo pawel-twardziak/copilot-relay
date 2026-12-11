@@ -217,7 +217,7 @@ const req = (extra = {}) => ({ requestId: "r", name: "kid", task: "t", agent: ""
 // main's verdict on the asked folder (folderState); cardStart itself never touches the disk
 const atDir = { folderState: "dir" };
 const missing = { folderState: "missing" };
-const noFrom = { cwd: false, tier: false, agent: false, model: false, own: false, command: false };
+const noFrom = { cwd: false, tier: false, agent: false, model: false, effort: false, own: false, command: false };
 
 test("cardStart takes valid parent values", () => {
   const s = cardStart(
@@ -231,7 +231,7 @@ test("cardStart takes valid parent values", () => {
   assert.equal(s.model, "gpt-b");
   assert.equal(s.own, "be brief");
   assert.equal(s.command, "copilot --resolved --foo");
-  assert.deepEqual(s.from, { cwd: true, tier: true, agent: true, model: true, own: true, command: true });
+  assert.deepEqual(s.from, { cwd: true, tier: true, agent: true, model: true, effort: false, own: true, command: true });
   assert.deepEqual(s.notes, {});
   assert.equal(s.parentName, "Boss");
   assert.equal(s.currentModel, "gpt-a");
@@ -293,17 +293,64 @@ test("cardStart refuses a local model the parent does not offer; an unknown Copi
 
 test("cardStart deduplicates the lists", () => {
   const s = cardStart(req(), parentOf(), missing);
-  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a" }, { value: "gpt-b", name: "gpt-b" }]);
+  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a", efforts: [] }, { value: "gpt-b", name: "gpt-b", efforts: [] }]);
   assert.deepEqual(s.agents, [{ value: "", name: "Default" }, { value: "reviewer", name: "Reviewer" }]);
 });
 
 test("answerFields normalises the card's values", () => {
   const ctx = { parentCwd: "/work/parent", parentTier: "long_context" };
-  assert.deepEqual(answerFields({ cwd: "/a/b/../c", tier: "default", agent: "x", model: "y" }, ctx), { cwd: path.resolve("/a/c"), tier: "default", agent: "x", model: "y" });
-  assert.deepEqual(answerFields({ cwd: "rel", tier: "huge", agent: 1, model: null }, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
-  assert.deepEqual(answerFields({}, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
-  assert.deepEqual(answerFields(undefined, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "" });
+  assert.deepEqual(answerFields({ cwd: "/a/b/../c", tier: "default", agent: "x", model: "y" }, ctx), { cwd: path.resolve("/a/c"), tier: "default", agent: "x", model: "y", name: "", effort: "" });
+  assert.deepEqual(answerFields({ cwd: "rel", tier: "huge", agent: 1, model: null }, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
+  assert.deepEqual(answerFields({}, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
+  assert.deepEqual(answerFields(undefined, ctx), { cwd: "/work/parent", tier: "long_context", agent: "", model: "", name: "", effort: "" });
   assert.deepEqual(answerFields("x", ctx).cwd, "/work/parent");
+});
+
+test("answerFields passes name and effort", () => {
+  const ctx = { parentCwd: "/work/parent", parentTier: "default" };
+  const a = answerFields({ name: "  kid2  ", effort: "high" }, ctx);
+  assert.equal(a.name, "kid2");
+  assert.equal(a.effort, "high");
+  const b = answerFields({ name: 5, effort: null }, ctx);
+  assert.equal(b.name, "");
+  assert.equal(b.effort, "");
+});
+
+// ---- effort ----
+const effortOpts = [opt("model", "gpt-a", ["gpt-a", "gpt-b"]), opt("agent", "", [""])];
+const effortParent = parentOf({ configOptions: effortOpts });
+const efforts = { "gpt-a": ["low", "high"], "gpt-b": ["medium"] };
+
+test("cardStart takes a listed effort and marks it from the parent", () => {
+  const s = cardStart(req({ reasoning_effort: "medium", model: "gpt-b" }), effortParent, { ...missing, efforts });
+  assert.equal(s.effort, "medium");
+  assert.equal(s.from.effort, true);
+  assert.deepEqual(s.notes, {});
+  assert.equal(cardStart(req({ reasoning_effort: "high" }), effortParent, { ...missing, efforts }).effort, "high");
+});
+
+test("cardStart notes an effort the model does not offer", () => {
+  const s = cardStart(req({ reasoning_effort: "xhigh", model: "gpt-b" }), effortParent, { ...missing, efforts, parentEffort: "low" });
+  assert.equal(s.effort, "");
+  assert.equal(s.from.effort, false);
+  assert.equal(s.notes.effort, 'Asked for the effort "xhigh", which gpt-b does not offer. Valid efforts: medium.');
+});
+
+test("cardStart inherits the parent's live effort with the inherited model", () => {
+  const s = cardStart(req(), effortParent, { ...missing, efforts, parentEffort: "high" });
+  assert.equal(s.effort, "high");
+  assert.equal(s.from.effort, false);
+  assert.equal(cardStart(req(), effortParent, { ...missing, efforts, parentEffort: "none" }).effort, "");
+});
+
+test("cardStart does not inherit the effort with another model", () => {
+  const s = cardStart(req({ model: "gpt-b" }), effortParent, { ...missing, efforts, parentEffort: "high" });
+  assert.equal(s.effort, "");
+});
+
+test("cardStart model entries carry their efforts", () => {
+  const s = cardStart(req(), effortParent, { ...missing, efforts: { "gpt-a": ["low"] } });
+  assert.deepEqual(s.models, [{ value: "gpt-a", name: "gpt-a", efforts: ["low"] }, { value: "gpt-b", name: "gpt-b", efforts: [] }]);
 });
 
 test("createdText names another folder only", () => {

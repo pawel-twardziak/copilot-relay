@@ -88,6 +88,17 @@ test("create_session forwards the new fields in session_request", () => {
   assert.equal(sent.command, "copilot --foo bar");
 });
 
+test("create_session forwards reasoning_effort", () => {
+  const { d, parentControl } = setup();
+  d.requestCreate("cli:parent", { ...req, reasoning_effort: "high" });
+  assert.equal(parentControl[0][1].reasoning_effort, "high");
+});
+
+test("createSessionInput refuses an over-long reasoning_effort", () => {
+  assert.deepEqual(createSessionInput({ name: "a", task: "b", reasoning_effort: "x".repeat(201) }), { refused: 'Not sent: "reasoning_effort" is longer than 200 characters.' });
+  assert.equal(createSessionInput({ name: "a", task: "b", reasoning_effort: "high" }).request.reasoning_effort, "high");
+});
+
 test("createSessionInput refuses a bad command", () => {
   const r = createSessionInput({ name: "a", task: "b", command: "node x" });
   assert.deepEqual(r, { refused: 'Not sent: Only the copilot command is allowed, not "node".' });
@@ -108,9 +119,9 @@ test("createSessionInput refuses an over-long field", () => {
 
 test("createSessionInput passes the fields", () => {
   const all = createSessionInput({ name: "a", task: "b", agent: "g", model: "m", folder: "/f", prompt: "p", context: "default", command: " copilot --foo " });
-  assert.deepEqual(all.request, { name: "a", task: "b", agent: "g", model: "m", folder: "/f", prompt: "p", context: "default", command: "copilot --foo" });
+  assert.deepEqual(all.request, { name: "a", task: "b", agent: "g", model: "m", reasoning_effort: "", folder: "/f", prompt: "p", context: "default", command: "copilot --foo" });
   const none = createSessionInput({ name: "a", task: "b", command: "  " });
-  assert.deepEqual(none.request, { name: "a", task: "b", agent: "", model: "", folder: "", prompt: "", context: "", command: "" });
+  assert.deepEqual(none.request, { name: "a", task: "b", agent: "", model: "", reasoning_effort: "", folder: "", prompt: "", context: "", command: "" });
 });
 
 test("a report reaches the parent and stays on disk until acked", () => {
