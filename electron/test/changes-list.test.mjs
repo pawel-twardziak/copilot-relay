@@ -76,3 +76,34 @@ test("opened files: a block of its own, absent when empty; a row selects, its bu
   assert.equal(stopped, true);
   assert.deepEqual(calls, [["select", ChangesModel.key(null, "/w/docs/b.md")], ["forget", "/else/c.txt"]]);
 });
+
+test("filtering: groups are open and have no fold, and nothing left is not the empty state", () => {
+  const root = draw({ filtering: true, isShut: () => true });
+  assert.deepEqual(all(root, "fp-row").length, 3);
+  assert.deepEqual(all(root, "fp-fold"), []);
+  assert.equal(all(root, "fp-group-head")[0].props.onclick, null);
+  const none = { tag: "root", props: {}, kids: ChangesList.render({ repos: [], loose: [] }, { h, sel: null, filtering: true, isShut: () => false, isUnfolded: () => false, commitsOf: () => undefined, on: {} }) };
+  assert.deepEqual(none.kids, []);
+});
+
+test("hits: the heading counts, a file's name, its snippets and what is left, each opening the file", () => {
+  const calls = [];
+  const on = { hit: (key, hit) => calls.push([key, hit && [hit.k, hit.line, hit.count]]) };
+  const hit = { k: 0, line: 3, snippet: { before: "a ", match: "needle", after: " b" } };
+  const state = { result: { matches: 5, total: 1, files: [{ key: KA, path: "src/a.txt", title: "/r/src/a.txt", count: 5, hits: [hit] }] } };
+  const root = { tag: "root", props: {}, kids: [ChangesList.renderHits(state, { h, on })] };
+  assert.equal(text(all(root, "fp-hits-title")[0]), "In files (5 matches in 1 file)");
+  assert.equal(text(all(root, "content-title")[0]), "src/a.txt5");
+  assert.equal(all(root, "content-title")[0].props.title, "/r/src/a.txt");
+  assert.equal(text(all(root, "content-hit")[0]), "3a needle b");
+  assert.equal(text(all(root, "content-more")[0]), "+4 more");
+  for (const c of ["content-title", "content-hit", "content-more"]) all(root, c)[0].props.onclick();
+  assert.deepEqual(calls, [[KA, null], [KA, [0, 3, 5]], [KA, null]]);
+  const say = (s) => text({ kids: [ChangesList.renderHits(s, { h, on })] });
+  const capped = { result: { ...state.result, matches: 5, more: true, files: [{ ...state.result.files[0], more: true }] } };
+  assert.match(say(capped), /^In files \(5\+ matches in 1 file\)src\/a\.txt5\+.*\+4 or more$/);
+  assert.equal(say(null), "Searching files…");
+  assert.equal(say({ error: "boom" }), "File search failed: boom");
+  assert.equal(ChangesList.renderHits({ result: { matches: 0, total: 0, files: [] } }, { h, on }), null);
+  assert.match(say({ result: { ...state.result, total: 60, matches: 70 } }), /^In files \(70 matches in 60 files\).*Only the first 1 files are shown\.$/);
+});

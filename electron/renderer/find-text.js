@@ -95,7 +95,23 @@
     return { index: Math.max(0, Math.min(wanted.k, n - 1)), exact: false };
   }
 
-  const FindText = { findMatches, foldText, makeSnippet, pickTarget };
+  /** The most matches of one text that findInText gives unless told otherwise (a one-letter query in 20 MB). */
+  const MATCH_LIMIT = 20000;
+
+  /** Offsets in text of the non-overlapping matches of query, as findMatches, for the text of a file or a diff (up to
+   *  20 MB): a whitespace run matches a whitespace run of the same line (acrossLines: of any), so a match stays in its
+   *  line, and at most `limit` matches are given. One regular expression over the text: findMatches copies the text. */
+  function findInText(text, query, { acrossLines = false, limit = MATCH_LIMIT } = {}) {
+    const words = String(query ?? "").trim().split(/\s+/u).map((w) => w.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&"));
+    if (!words[0]) return [];
+    const re = new RegExp(words.join(acrossLines ? "\\s+" : "[^\\S\\r\\n]+"), "giu");
+    const src = String(text ?? "");
+    const out = [];
+    for (let m = re.exec(src); m && out.length < limit; m = re.exec(src)) out.push({ start: m.index, end: re.lastIndex });
+    return out;
+  }
+
+  const FindText = { findMatches, findInText, foldText, makeSnippet, pickTarget, MATCH_LIMIT };
   globalThis.FindText = FindText;
   if (typeof module !== "undefined") module.exports = FindText;
 })();

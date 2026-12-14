@@ -145,3 +145,27 @@ test("pick: the selection follows a file that moves between the two lists", () =
   assert.equal(ChangesModel.pick(up, k("/r", "gone.txt"), "linux"), k("/r", "z.txt"));
   assert.equal(ChangesModel.pick(up, k(null, "/nowhere"), "linux"), k("/r", "z.txt"));
 });
+
+test("filterData: files by their path, case-insensitive, either separator; empty groups go", () => {
+  const f = (p) => ({ path: p });
+  const data = {
+    repos: [
+      { root: "/r", name: "r", files: [f("src/App.js"), f("docs/a.md")] },
+      { root: "/q", name: "q", files: [f("x.txt")] },
+    ],
+    loose: ["/tmp/app.log", "/tmp/z"],
+  };
+  const r = ChangesModel.filterData(data, "SRC\\app");
+  assert.deepEqual(r.repos.map((x) => [x.root, x.files.map((y) => y.path)]), [["/r", ["src/App.js"]]]);
+  assert.deepEqual(r.loose, []);
+  assert.deepEqual(ChangesModel.filterData(data, "app").loose, ["/tmp/app.log"]);
+  assert.equal(ChangesModel.filterData(data, "  "), data);
+  assert.equal(ChangesModel.filterData(null, "a"), null);
+  assert.equal(data.repos[0].files.length, 2, "the list itself is not changed");
+});
+
+test("viewFor: a search hit shows the file, next to the diff when Both is stored", () => {
+  assert.equal(ChangesModel.viewFor("diff", "hit"), "file");
+  assert.equal(ChangesModel.viewFor("file", "hit"), "file");
+  assert.equal(ChangesModel.viewFor("both", "hit"), "both");
+});

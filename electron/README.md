@@ -238,7 +238,9 @@ A click opens a full-screen preview instead of the system app: the changes brows
 - `+` adds a repository through a folder dialog; its start point is where `HEAD` was when the session was created.
   `✕` on a group removes the repository from the list; one recorded automatically comes back, with a new start
   point, at the agent's next edit there.
-- `Esc` closes the browser, `Ctrl/Cmd+A` selects the text of the pane that has the focus.
+- The field above the list filters it by path and, from 2 characters, finds text in the listed files as they are on
+  disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
+- `Esc` closes the browser (an open find bar first), `Ctrl/Cmd+A` selects the text of the pane that has the focus.
 - Limits: a diff up to 2 MB (a larger one says so; **File** still works) and at most 20000 lines shown, 2000
   files per repository. Git is only read: nothing is written to a repository (not even `index.lock`), and a
   repository's config cannot make the app run an fsmonitor hook, an external diff, a textconv driver or a signature
@@ -566,6 +568,18 @@ the history and not in the view. Keep-alive prompts and their replies are not se
 
 In a session, `Ctrl+F` (`Cmd+F` on macOS) opens a find bar over its messages. `Enter` goes to the next match,
 `Shift+Enter` to the previous one, `Esc` closes the bar.
+
+The changes browser has the same two searches. The field above its list keeps the files whose path contains the text,
+and lists under them, as **In files**, the matches in the text of all listed files: up to 3 snippets with their line
+numbers per file, for the first 50 files. Click one to open the file there, with the find bar on the match (a Markdown
+file opens as source). Only the files of the list are searched, not the whole repository, and only as they are on disk
+now: removed lines and older commits are not found, and binary files and files over 20 MB are skipped. Paths on a
+network location are not read, nor is a file whose path leads through a link to a file outside its repository (for a
+file outside any repository: to any other file).
+
+`Ctrl+F` (`Cmd+F`) there opens a find bar over the diff or the file on show; in **Both**, over the pane you clicked
+last (the diff at first). It searches what is shown: a rendered Markdown file as rendered, a long diff only in the
+20000 lines shown. A match does not span lines, except in rendered Markdown. It counts up to 20000 matches.
 
 ## Run
 

@@ -227,6 +227,7 @@
           <button data-act="refresh" title="Read the repositories again">⟳</button>
           <button data-act="add" title="Add a repository">+</button>
         </div>
+        <input class="fp-filter" type="search" placeholder="Filter by path or text in files…" spellcheck="false" aria-label="Filter the files by path or text" />
         <div class="fp-loading" hidden>Reading changes…</div>
         <div class="fp-items"></div>
       </aside>
@@ -296,6 +297,7 @@
     <script src="diff-view.js"></script>
     <script src="changes-model.js"></script>
     <script src="changes-list.js"></script>
+    <script src="pane-find.js"></script>
     <script src="file-preview.js"></script>
     <script src="broker-restart.js"></script>
     <script src="cache-keeper.js"></script>

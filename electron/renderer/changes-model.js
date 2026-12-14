@@ -8,8 +8,10 @@
 /** A file's key in the list: root null for a loose file (rel is then its absolute path). */
 const key = (root, rel) => JSON.stringify([root, rel]);
 
-/** The view for a kind of row: "change" the stored view, "commit" the stored view but the diff for "file", "nodiff" (no diff exists) the file. */
+/** The view for a kind of row: "change" the stored view, "commit" the stored view but the diff for "file", "nodiff" (no
+ *  diff exists) the file, "hit" (a search hit, a place in the file) the file, beside the diff for "both". */
 function viewFor(prefView, kind) {
+  if (kind === "hit") return prefView === "both" ? "both" : "file";
   if (kind === "nodiff") return "file";
   if (kind === "commit" && prefView === "file") return "diff";
   return prefView;
@@ -33,6 +35,20 @@ function openedShown(data, platform, limit = 20) {
     if (out.length >= limit) break;
   }
   return out;
+}
+
+/** Does path contain the filter's text (no case; "/" and "\\" are the same)? An empty filter matches all. */
+function pathMatches(path, query) {
+  const n = (s) => String(s ?? "").replace(/\\/g, "/").toLowerCase();
+  return n(path).includes(n(query).trim());
+}
+
+/** data with only the repository and loose files whose path matches the filter, without the repositories that have none;
+ *  data itself for an empty filter. The opened files stay: their filter is on the label the list shows. */
+function filterData(data, query) {
+  if (!data || !query.trim()) return data;
+  const repos = data.repos.map((r) => ({ ...r, files: r.files.filter((f) => pathMatches(f.path, query)) })).filter((r) => r.files.length);
+  return { ...data, repos, loose: data.loose.filter((p) => pathMatches(p, query)) };
 }
 
 /** An opened file's label: relative to cwd when inside it, else absolute; dir ends with its separator. */
@@ -142,7 +158,7 @@ function parsePrefs(text) {
   return { view, ratio: clampRatio(raw.ratio) };
 }
 
-const ChangesModel = { key, pick, viewFor, samePath, openedShown, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
+const ChangesModel = { key, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
 globalThis.ChangesModel = ChangesModel;
 if (typeof module !== "undefined") module.exports = ChangesModel;
 })();

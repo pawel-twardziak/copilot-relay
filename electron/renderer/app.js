@@ -5842,7 +5842,7 @@ document.addEventListener("keydown", (e) => {
   }
 });
 // Ctrl+F (Cmd+F on macOS, where Ctrl+F moves the caret): the active view's find bar. Not over a modal page or dialog,
-// the image viewer (it takes its own keys) or the file preview.
+// the image viewer (it takes its own keys) or the file preview (it has its own find bar).
 const IS_MAC = /Mac/.test(navigator.platform);
 document.addEventListener("keydown", (e) => {
   if (!(IS_MAC ? e.metaKey : e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f") return;
