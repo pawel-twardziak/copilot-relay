@@ -628,6 +628,8 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-panes { flex: 1; min-height: 0; display: flex; }
 .fp-panes > * { flex: 1; min-width: 0; }
 .fp-diff { overflow: auto; outline: none; }
+/* text size of the changes browser (Left Ctrl + wheel / + / - / 0): on what scrolls, so its scroll offsets stay in unzoomed px */
+.fp-diff, .fp-content > * { zoom: var(--fp-scale, 1); }
 .fp-diff[hidden], .fp-content[hidden], .fp-split[hidden] { display: none; }
 .fp-panes > .fp-split { flex: none; width: 1px; background: var(--border); position: relative; cursor: col-resize; }
 .fp-split::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px; z-index: 1; } /* what you grab */

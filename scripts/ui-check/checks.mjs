@@ -619,6 +619,21 @@ async function fpSelect(app, rel) {
   await app.check(`${fpRow(rel)}.classList.contains("active") && !!${FP}.querySelector(".fp-diff .dv, .fp-diff .fp-msg")`, `the diff of ${rel}`);
 }
 
+/** A text-size gesture as the keyboard and the wheel send it, on what has the focus: Ctrl down, the wheel ("in", "out")
+ *  or a key ("+", "-", "0"), Ctrl up. Resolves whether the app took the event (the window must not zoom). */
+const sizeGesture = (app, how, { ctrl = "ControlLeft" } = {}) => app.ev(`(() => {
+  const t = document.activeElement ?? document.body;
+  const how = ${JSON.stringify(how)}, code = ${JSON.stringify(ctrl)};
+  const init = { bubbles: true, cancelable: true, ctrlKey: true };
+  t.dispatchEvent(new KeyboardEvent("keydown", { ...init, key: "Control", code }));
+  const e = how === "in" || how === "out"
+    ? new WheelEvent("wheel", { ...init, deltaY: how === "in" ? -100 : 100 })
+    : new KeyboardEvent("keydown", { ...init, key: how, code: { "+": "Equal", "-": "Minus", 0: "Digit0" }[how] });
+  t.dispatchEvent(e);
+  t.dispatchEvent(new KeyboardEvent("keyup", { ...init, ctrlKey: false, key: "Control", code }));
+  return e.defaultPrevented;
+})()`);
+
 /** held-typed: your own messages typed during a turn wait in the "Your messages" list (the switch on); the same run with
  *  the queue setting off and on, as Send works during a turn in both. Every prompt of the scenario waits on a permission. */
 function heldTypedCheck(queue) {
@@ -4256,7 +4271,7 @@ export const checks = [
       const dragged = await panes();
       assert.ok(Math.abs(split.diff - 200 - dragged.diff) <= 2, `dragged 200 px left: ${split.diff} → ${dragged.diff}`);
       const afterDrag = await stored();
-      assert.deepStrictEqual(afterDrag, { view: "both", ratio: afterDrag.ratio }, "stored: the view and the ratio");
+      assert.deepStrictEqual(afterDrag, { view: "both", ratio: afterDrag.ratio, scale: 1 }, "stored: the view, the ratio and the text size");
       assert.ok(Math.abs(afterDrag.ratio - dragged.ratio) <= 0.01, `stored ratio ${afterDrag.ratio}, dragged ${dragged.ratio}`);
 
       await closeBrowser();
@@ -4382,6 +4397,146 @@ export const checks = [
         assert.ok(Math.abs(old.ratio - 0.7) <= 0.01, `the old ratio: ${JSON.stringify(old)}`);
       } finally {
         await relaunched.close();
+      }
+    },
+  },
+  {
+    // Left Ctrl + wheel / + / - / 0 in the changes browser: the text of its panes, not the list, the header or the chat;
+    // the line at the top stays, the header's button shows the size and resets it, and the size is kept
+    name: "changes-zoom",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), Array.from({ length: 300 }, (_, i) => `para ${i}\n`).join("\n"));
+      writeFileSync(path.join(work, "code.js"), Array.from({ length: 400 }, (_, i) => `const v${i} = ${i};`).join("\n") + "\n");
+      writeFileSync(path.join(work, "big.txt"), Array.from({ length: 200000 }, (_, i) => `plain line ${i + 1}`).join("\n") + "\n"); // over 2 MB: windowed
+      writeFileSync(path.join(app.dir, "outside.txt"), "outside\n");
+
+      const openBrowser = async (a = app) => {
+        await a.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
+        await fpListed(a);
+      };
+      const setView = (v) => app.ev(`${FP}.querySelector('.fp-view button[data-view="${v}"]').click()`);
+      const stored = () => app.ev(`JSON.parse(localStorage.getItem("copilot-sessions.changes.v1"))?.scale`);
+      const zoomOf = (sel) => app.ev(`Math.round(${FP}.querySelector("${sel}").currentCSSZoom * 1000) / 1000`);
+      /** The header's button: its text, null while it is hidden. */
+      const button = (a = app) => a.ev(`(() => { const b = ${FP}.querySelector('[data-act="scale"]'); return b && !b.hidden ? b.textContent : null; })()`);
+      const times = async (n, how) => {
+        for (let i = 0; i < n; i++) await sizeGesture(app, how);
+        await frames(app);
+      };
+      const rects = (...sels) => app.ev(`${JSON.stringify(sels)}.map((s) => { const r = ${FP}.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round); })`);
+      /** The diff line at the top of its pane, and how far its top is from the pane's. */
+      const topLine = () => app.ev(`(() => {
+        const top = ${FP}.querySelector(".fp-diff").getBoundingClientRect().top;
+        const r = [...${FP}.querySelectorAll(".dv-line")].find((l) => l.getBoundingClientRect().bottom > top + 2);
+        return { text: r.querySelector(".dv-text").textContent, off: Math.abs(r.getBoundingClientRect().top - top) };
+      })()`);
+
+      await openBrowser();
+      await fpSelect(app, "README.md");
+      await app.check(`${FP}.querySelector(".fp-diff").textContent.includes("para 299")`, "README.md's diff");
+      assert.equal(await button(), null, "no button at 100 %");
+
+      // one step, and what it must not touch; Ctrl went down with the browser open
+      assert.equal(await sizeGesture(app, "in"), true, "the app takes the wheel");
+      await frames(app);
+      assert.deepEqual([await zoomOf(".fp-diff"), await button(), await stored(), await app.ev("ui.chatScale")], [1.1, "110 %", 1.1, 1], "one step up");
+      assert.equal(await sizeGesture(app, "in", { ctrl: "ControlRight" }), true, "the window does not zoom with the right Ctrl");
+      assert.equal(await stored(), 1.1, "the right Ctrl changes nothing");
+      await times(1, "out");
+      assert.equal(await stored(), 1, "one step down");
+      await times(20, "+");
+      assert.deepEqual([await button(), await stored()], ["200 %", 2], "the largest");
+      await times(20, "-");
+      assert.deepEqual([await button(), await stored()], ["70 %", 0.7], "the smallest");
+      await times(1, "0");
+      assert.deepEqual([await button(), await stored(), await zoomOf(".fp-diff")], [null, 1, 1], "back to 100 %");
+
+      // only the text of the pane grows, around the line at its top
+      const FIXED = [".fp-list", ".fp-head", ".fp-row", ".fp-diff"];
+      const before = await rects(...FIXED);
+      await app.ev(`(() => { const d = ${FP}.querySelector(".fp-diff"), dv = d.querySelector(".dv"); d.scrollTop = dv.children[100].offsetTop - dv.offsetTop; })()`);
+      await frames(app);
+      const top = await topLine();
+      await times(10, "in");
+      assert.equal(await button(), "200 %");
+      assert.deepEqual(await rects(...FIXED), before, "the list, the header and the pane itself keep their size");
+      const row = await app.ev(`${FP}.querySelectorAll(".dv-line")[100].getBoundingClientRect().height`);
+      assert.ok(Math.abs(row - 36) <= 0.5, `a diff line at 200 %: ${row} px`);
+      const topNow = await topLine();
+      assert.ok(topNow.text === top.text && topNow.off <= 2, `the line at the top: ${JSON.stringify([top, topNow])}`);
+
+      // Both: one size for the two panes, the split where it was
+      await times(1, "0");
+      await setView("both");
+      await app.check(`!!${FP}.querySelector(".fp-md")`, "the file beside its diff");
+      const split = await rects(".fp-diff", ".fp-content");
+      await times(5, "+");
+      assert.deepEqual([await zoomOf(".fp-diff"), await zoomOf(".fp-md")], [1.5, 1.5], "both panes");
+      assert.deepEqual(await rects(".fp-diff", ".fp-content"), split, "the panes keep their widths");
+
+      // a large file, rendered in parts: smaller text leaves no blank part
+      await setView("file");
+      await app.ev(`${fpRow("big.txt")}.click()`);
+      await app.check(`!!${FP}.querySelector(".fp-win")`, "big.txt, windowed");
+      await times(10, "+");
+      await app.ev(`(${FP}.querySelector(".fp-scroll").scrollTop = 100000 * 18, true)`);
+      await frames(app);
+      await times(13, "-");
+      const win = await app.ev(`(() => {
+        const s = ${FP}.querySelector(".fp-scroll"), p = s.getBoundingClientRect(), w = ${FP}.querySelector(".fp-win").getBoundingClientRect();
+        return { at: s.scrollTop / 18, covered: w.top <= p.top && w.bottom >= p.bottom, win: [w.top, w.bottom], pane: [p.top, p.bottom] };
+      })()`);
+      assert.ok(win.covered && Math.abs(win.at - 100000) <= 1, `the windowed file at 70 %: ${JSON.stringify(win)}`);
+
+      // a link to a line at 200 %; the file then changes on disk
+      await times(13, "+");
+      assert.equal(await app.ev(`filePreview.open(${V}, "code.js:300")`), true);
+      await app.check(`!!${FP}.querySelector(".fp-mark:not([hidden])")`, "the marked line");
+      await frames(app);
+      const mark = await app.ev(`(() => { const m = ${FP}.querySelector(".fp-mark").getBoundingClientRect(), p = ${FP}.querySelector(".fp-scroll").getBoundingClientRect(); return { height: m.height, inside: m.top >= p.top && m.bottom <= p.bottom }; })()`);
+      assert.ok(mark.inside && Math.abs(mark.height - 36) <= 0.5, `the marked line: ${JSON.stringify(mark)}`);
+      const codeTop = () => app.ev(`${FP}.querySelector(".fp-scroll").scrollTop`);
+      const at = await codeTop();
+      assert.ok(at > 1000, `scrolled to the line: ${at}`);
+      appendFileSync(path.join(work, "code.js"), "// appended on disk\n");
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("appended on disk")`, "the change on disk");
+      assert.deepEqual([await codeTop(), await zoomOf(".fp-scroll")], [at, 2], "the place and the size after a change on disk");
+      await times(3, "out");
+      const atNow = await codeTop(); // snapped to a screen pixel at each size
+      assert.ok(Math.abs(atNow - at) <= 1, `the line at the top of the code: ${at} → ${atNow}`);
+
+      // the button
+      await app.ev(`(() => { const b = ${FP}.querySelector('[data-act="scale"]'); b.focus(); b.click(); })()`);
+      assert.deepEqual([await button(), await stored(), await zoomOf(".fp-scroll")], [null, 1, 1], "reset by the button");
+      assert.equal(await app.ev(`document.activeElement !== ${FP} && ${FP}.contains(document.activeElement)`), true, "the focus goes to the pane");
+
+      // not under the question about a file outside the folder, and the chat's own size once the browser is closed
+      await app.ev(`(filePreview.open(${V}, ${JSON.stringify(path.join(app.dir, "outside.txt"))}), true)`);
+      await app.check(`!${FP}.querySelector(".fp-confirm").hidden`, "the question");
+      await times(1, "+");
+      assert.deepEqual([await stored(), await app.ev("ui.chatScale")], [1, 1], "nothing changes under the question");
+      await app.ev(`${FP}.querySelector('[data-act="deny"]').click()`);
+      await times(5, "+");
+      assert.equal(await stored(), 1.5);
+      await app.ev("(filePreview.close(), true)");
+      await times(1, "+");
+      assert.deepEqual([await stored(), await app.ev("ui.chatScale")], [1.5, 1.1], "the chat's own size with the browser closed");
+
+      await app.close({ keep: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir });
+      try {
+        await again.ev(`openSession({ sessionId: "scripted-work", cwd: ${JSON.stringify(work)} })`, "the session to reopen");
+        await again.check(`(() => { const v = ${V}; return v && !v.busy && !v.resuming; })()`, "the reopened session");
+        await openBrowser(again);
+        assert.equal(await button(again), "150 %", "the size after a relaunch");
+        await again.ev(`${fpRow("README.md")}.click()`); // File is the stored view
+        await again.check(`${FP}.querySelector(".fp-md")?.currentCSSZoom === 1.5`, "the file at the kept size");
+      } finally {
+        await again.close();
       }
     },
   },

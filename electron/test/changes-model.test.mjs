@@ -71,16 +71,17 @@ test("clampRatio: a finite number clamped to 0.2–0.8, anything else 0.5", () =
   assert.equal(ChangesModel.clampRatio("0.3"), 0.5);
 });
 
-test("parsePrefs: the view and the ratio, old and broken values", () => {
+test("parsePrefs: the view, the ratio and the text size, old and broken values", () => {
   const p = (v) => ChangesModel.parsePrefs(JSON.stringify(v));
-  assert.deepEqual(ChangesModel.parsePrefs(null), { view: "diff", ratio: 0.5 });
-  assert.deepEqual(ChangesModel.parsePrefs("{"), { view: "diff", ratio: 0.5 });
-  assert.deepEqual(p({ view: "both", ratio: 0.3 }), { view: "both", ratio: 0.3 });
-  assert.deepEqual(p({ view: "file" }), { view: "file", ratio: 0.5 });
-  assert.deepEqual(p({ showFile: true, ratio: 9 }), { view: "both", ratio: 0.8 });
-  assert.deepEqual(p({ showFile: false }), { view: "diff", ratio: 0.5 });
-  assert.deepEqual(p({ view: "sideways", showFile: true }), { view: "both", ratio: 0.5 });
-  assert.deepEqual(p({ view: "sideways" }), { view: "diff", ratio: 0.5 });
+  assert.deepEqual(ChangesModel.parsePrefs(null), { view: "diff", ratio: 0.5, scale: 1 });
+  assert.deepEqual(ChangesModel.parsePrefs("{"), { view: "diff", ratio: 0.5, scale: 1 });
+  assert.deepEqual(p({ view: "both", ratio: 0.3 }), { view: "both", ratio: 0.3, scale: 1 });
+  assert.deepEqual(p({ view: "file" }), { view: "file", ratio: 0.5, scale: 1 });
+  assert.deepEqual(p({ showFile: true, ratio: 9 }), { view: "both", ratio: 0.8, scale: 1 });
+  assert.deepEqual(p({ showFile: false }), { view: "diff", ratio: 0.5, scale: 1 });
+  assert.deepEqual(p({ view: "sideways", showFile: true }), { view: "both", ratio: 0.5, scale: 1 });
+  assert.deepEqual(p({ view: "sideways" }), { view: "diff", ratio: 0.5, scale: 1 });
+  assert.deepEqual(p({ view: "file", ratio: 0.3, scale: 1.4 }), { view: "file", ratio: 0.3, scale: 1.4 });
 });
 
 test("viewFor: the stored view, the diff for a commit, the file where there is no diff", () => {

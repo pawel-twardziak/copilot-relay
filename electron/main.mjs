@@ -2682,7 +2682,7 @@ function createWindow() {
   if (UI_CHECK) win.showInactive();
   // The renderer handles link clicks (it knows the session folder) through open:link. These are the fallback for
   // anything that still tries to navigate: web links use the same allowlist, everything else is blocked.
-  // no zoom of the whole window (pinch, Ctrl+wheel): the renderer scales only the chat text
+  // no zoom of the whole window (pinch, Ctrl+wheel): the renderer scales only the text of the chat and the changes browser
   // set once the page has loaded (and again after a reload): before that it rejects ("Render frame was disposed")
   win.webContents.on("did-finish-load", () => win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {}));
   win.webContents.on("did-start-navigation", (details) => {
@@ -2849,7 +2849,7 @@ if (!app.requestSingleInstanceLock()) {
     console.warn(`[session-prompts] could not clear ${promptRoot}: ${e.message}`);
   }
   app.whenReady().then(() => {
-    // the default menu without its zoom items: Ctrl + +/-/0 belong to the chat text size (see the renderer)
+    // the default menu without its zoom items: Ctrl + +/-/0 belong to the text size (see the renderer)
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),

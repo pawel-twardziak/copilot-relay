@@ -77,7 +77,8 @@ It runs on Windows, macOS and Linux.
   in Markdown in an answer is never loaded by the app: it shows as a chip that opens it in your browser. An HTML
   `<img>` in an answer is removed.
 - **Text size**: **Left Ctrl + mouse wheel** or **Left Ctrl + `+` / `-`** makes the chat text bigger or smaller
-  (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered.
+  (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered. The changes browser has its
+  own size, see [File links and preview](#file-links-and-preview).
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
   new file content. **Copy thread** copies the whole conversation as Markdown. Right-click shows Copy / Select All.
 - **Rename** a session: click its title in the header, type a name, press Enter (Esc cancels). The app sets the name in
@@ -229,6 +230,9 @@ A click opens a full-screen preview instead of the system app: the changes brows
   The choice and the divider's place are kept for all sessions. A file without a diff (an opened file or a
   **No repository** file) opens in **File**; **Diff** or **Both** can still be chosen there, and the diff pane then
   says `No changes.`.
+- **Text size**: **Left Ctrl + mouse wheel**, **Left Ctrl + `+` / `-`** and **Left Ctrl + `0`** work here as in the chat
+  (70–200 %), on the text of the diff and the file; the list keeps its size. The size is separate from the chat's, the
+  same for all sessions, and remembered. When it is not 100 % the header shows it on a button; a click resets it.
 - **Opened files** is a second list below the repositories: the files you opened from links in the chat that the
   session has not changed. It keeps the 200 newest per session and lists the newest 20; **✕** on a row takes it
   off. A row whose file now leads outside the session folder says so instead of showing it.
