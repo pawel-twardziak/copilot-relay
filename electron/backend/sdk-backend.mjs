@@ -169,7 +169,8 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * summary, planContent, actions, recommendedAction, toolCall }: a plan-mode exit request, design 5.2), `planExitDone`
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
- * the app did not start began or ended, design 3.5), `local` ({ modelId }: the session's model became a local
+ * the app did not start began or ended, design 3.5), `agents` ({ agentId, toolCallId, status } for a live sub-agent
+ * change, { status: "idle" } when session.idle cleared the remaining agents), `local` ({ modelId }: the session's model became a local
  * Ollama one; null only for the owner's choice of a non-local model in the Model select, never for a move the
  * runtime made by itself or a switch of the effort or the tier; design 2026-12-05-ollama-local-models, 5.2), `hold`
  * ({ held, modelId, name }: the turns wait for the session's local model, or no longer; #holdOn) and `exit`
@@ -549,6 +550,11 @@ class SdkSession extends EventEmitter {
   /** The plan-mode exit requests made and not answered (design 5.2); main reads it with pendingQuestions. */
   get pendingPlanExits() {
     return this.#pending("planExit");
+  }
+
+  /** Live sub-agents can outlast their prompt. A stored history never contributes to this snapshot. */
+  get runningAgents() {
+    return [...this.#agents];
   }
 
   /** A turn runs, or Copilot compacts the conversation for a model switch (confirmModelSwitch; also after a Stop
@@ -2181,9 +2187,23 @@ class SdkSession extends EventEmitter {
   /** The running sub-agents (#agents), from the live events; a `checkpoint: true` record is not news (#track). */
   #trackAgents(event) {
     if (!event || event.checkpoint === true) return;
-    if (event.type === "subagent.started" && event.agentId) this.#agents.add(event.agentId);
-    else if ((event.type === "subagent.completed" || event.type === "subagent.failed") && event.agentId) this.#agents.delete(event.agentId);
-    else if (event.type === "session.idle" && !event.agentId) this.#agents.clear();
+    const { type, agentId } = event;
+    if (type === "session.idle" && !agentId && this.#agents.size) {
+      this.#agents.clear();
+      this.#emit("agents", { status: "idle" });
+      return;
+    }
+    if (!agentId) return;
+    let status;
+    if (type === "subagent.started") {
+      if (this.#agents.has(agentId)) return;
+      this.#agents.add(agentId);
+      status = "running";
+    } else if (type === "subagent.completed" || type === "subagent.failed") {
+      if (!this.#agents.delete(agentId)) return;
+      status = type === "subagent.completed" ? "completed" : "failed";
+    } else return;
+    this.#emit("agents", { agentId, toolCallId: event.data?.toolCallId, status });
   }
 
   /**
@@ -2254,6 +2274,7 @@ class SdkSession extends EventEmitter {
     this.#stopRetry();
     this.#wakeHeld(); // the turns held for the pin end: their prompts are settled below
     this.#turns.closed(error);
+    this.#agents.clear();
     this.#perms.clear();
     // a question still asked, a plan exit still requested, is answered as cancelled (design 5.1, 5.2): its handler
     // must not wait for ever

@@ -270,12 +270,13 @@ const STEER_UNREAD = "sent during the turn · still waiting when the turn was st
  */
 const canSteer = (s) => !!(s.enabled && s.prompting && !s.blocked && !s.command && !s.edit && !s.historyOp && !s.deleting && !s.dead);
 
-function statusText({ busy, dead, deleting, queued = 0, paused, held = 0 }) {
+function statusText({ busy, dead, deleting, queued = 0, paused, held = 0, agents = 0 }) {
   if (deleting) return "Deleting session…";
   if (busy) return `Working…${queued > 0 ? ` (${queued} queued)` : ""}${paused ? " (queue paused)" : ""}`;
   if (dead) return "Copilot process ended";
   if (queued > 0) return paused ? `Queue paused (${queued})` : `${queued} message(s) waiting`;
   if (held > 0) return held === 1 ? "1 message waiting for approval" : `${held} messages waiting for approval`;
+  if (agents > 0) return "Waiting for subagents…";
   return "";
 }
 

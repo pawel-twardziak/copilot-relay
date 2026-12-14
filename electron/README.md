@@ -33,6 +33,9 @@ It runs on Windows, macOS and Linux.
   and no one confirmed it finished, or a tool never ended or was interrupted) and ⊘ means the main turn was stopped
   while a subagent ran: it may still be working, and what it sends later is still shown in its group.
   Press **Stop** (or `Esc`) to cancel a turn.
+- The session's dot and the Communication panel show work while Copilot runs a turn or any of its subagents
+  are running. Between turns, **Waiting for subagents…** and the live count stay visible. You can send another
+  message while they work. The count includes nested subagents even before they send their first update.
 - **⚙ Settings → Tool and subagent details** puts the content of the groups in an Activity panel beside the chat:
   **In the chat** (the default) keeps every group inline, **Subagents in a side panel** moves the subagent groups,
   **Everything in a side panel** the tool and thinking groups too. Saving applies it to the open sessions, also while
