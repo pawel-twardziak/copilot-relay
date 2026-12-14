@@ -13,9 +13,10 @@ const LOOSE = "\0loose"; // the fold id of the "No repository" group (never a ro
  * folded group (foldId: a repository's root, or LOOSE), `isUnfolded(key)` a file that shows its commits, and
  * `commitsOf(key)` gives them: undefined or "loading" while they are read, { error }, or [{ sha, subject, author, date }].
  * `opened` ([{ path, dir, name }], newest first) are the opened files to list; key(null, path) is a row's key.
+ * `filtering`: data and opened hold only what the filter field left: every group is open, and no empty state shows.
  * on: { select(key), commit(key, sha), unfold(key), toggle(foldId), remove(root), add(), forget(path) }.
  */
-function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], on }) {
+function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], filtering = false, on }) {
   const flag = (text, title) => h("span", { class: "fp-flag", title }, text);
   const note = (text, cls = "") => h("div", { class: `fp-note${cls}` }, text);
 
@@ -58,7 +59,7 @@ function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], on }
 
   /** A collapsible group; `root` (a repository's) adds the button that removes it from the list. */
   function group(foldId, name, title, root, body) {
-    const shut = isShut(foldId);
+    const shut = !filtering && isShut(foldId);
     const remove = (e) => {
       e.stopPropagation();
       on.remove(root);
@@ -68,8 +69,8 @@ function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], on }
       { class: "fp-group" },
       h(
         "div",
-        { class: "fp-group-head", title, onclick: () => on.toggle(foldId) },
-        h("span", { class: "fp-fold" }, shut ? "▸" : "▾"),
+        { class: "fp-group-head", title, onclick: filtering ? null : () => on.toggle(foldId) },
+        !filtering && h("span", { class: "fp-fold" }, shut ? "▸" : "▾"),
         h("span", { class: "fp-group-name" }, name),
         root != null && h("button", { title: "Remove from the list", onclick: remove }, "✕"),
       ),
@@ -107,7 +108,7 @@ function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], on }
     const rows = data.loose.map((p) => row(ChangesModel.key(null, p), p, [flag("●", "Edited by the agent")], "", baseName(p), ""));
     groups.push(group(LOOSE, "No repository", "Files the agent edited outside any repository", null, rows));
   }
-  if (!groups.length) {
+  if (!groups.length && !filtering) {
     groups.push(h("div", { class: "fp-empty" }, h("p", {}, "No repository is recorded for this session yet."), h("button", { onclick: () => on.add() }, "+ Add repository")));
   }
   if (opened.length) {
@@ -124,7 +125,41 @@ function render(data, { h, sel, isShut, isUnfolded, commitsOf, opened = [], on }
   return groups;
 }
 
-const ChangesList = { render, LOOSE };
+/**
+ * The "In files" section below the filtered list: what the filter's text was found in. state: null while searching,
+ * { error }, or { result: { files: [{ key, path, count, hits: [{ k, line, snippet }] }], total, matches } } with the
+ * first files of `total`. null with nothing found. on.hit(key, hit) opens a file at a hit (null: at the first match).
+ */
+function renderHits(state, { h, on }) {
+  const section = (...kids) => h("div", { class: "fp-hits" }, ...kids);
+  const note = (text) => h("div", { class: "content-note" }, text);
+  if (!state) return section(note("Searching files…"));
+  if (state.error) return section(note(`File search failed: ${state.error}`));
+  const { files, total, matches } = state.result;
+  if (!files.length) return null;
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  // Enter and Space reach these through the browser's own key handler (file-preview.js), which clicks them
+  const link = (cls, title, onclick, ...kids) => h("div", { class: cls, role: "button", tabindex: "0", title, onclick }, ...kids);
+  const rows = files.map(({ key, path, count: n, hits }) => {
+    const first = () => on.hit(key, null);
+    return h(
+      "div",
+      { class: "content-session" },
+      link("content-title", path, first, h("span", { class: "name" }, path), h("span", { class: "count" }, String(n))),
+      hits.map((hit) =>
+        link("content-hit", null, () => on.hit(key, hit), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
+      ),
+      n > hits.length && link("content-more", null, first, `+${n - hits.length} more`),
+    );
+  });
+  return section(
+    h("div", { class: "fp-opened-title fp-hits-title" }, `In files (${count(matches, "match", "matches")} in ${count(total, "file", "files")})`),
+    rows,
+    total > files.length && note(`Only the first ${files.length} files are shown.`),
+  );
+}
+
+const ChangesList = { render, renderHits, LOOSE };
 globalThis.ChangesList = ChangesList;
 if (typeof module !== "undefined") module.exports = ChangesList;
 })();

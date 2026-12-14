@@ -4047,6 +4047,120 @@ export const checks = [
     },
   },
   {
+    // the field above the changes list filters it by path and finds text in its files: a hit opens the file at it with
+    // the find bar on its match; Ctrl+F finds text in the pane on show (the diff, the file, a windowed large file),
+    // follows the pane you work in and a change on disk; Esc closes the bar, then the browser
+    name: "changes-search",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      mkdirSync(path.join(work, "src"));
+      writeFileSync(path.join(work, "README.md"), "# changed\n\nsome **needle** text\n");
+      const code = Array.from({ length: 400 }, (_, i) => (i === 299 ? `const x = "${"y".repeat(400)} Needle";` : `const v${i} = ${i};`));
+      writeFileSync(path.join(work, "src", "code.js"), code.join("\n") + "\n");
+      // over 2 MB: shown windowed
+      const big = Array.from({ length: 200000 }, (_, i) => (i % 50000 === 49999 ? `needle ${i + 1}` : `plain line ${i + 1}`));
+      writeFileSync(path.join(work, "big.txt"), big.join("\n") + "\n");
+
+      const bar = `${FP}.querySelector(".find-bar")`;
+      const type = (sel, text) => app.ev(`(() => { const i = ${FP}.querySelector(${JSON.stringify(sel)}); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      const key = (k, mods = {}) => app.ev(`(document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, bubbles: true, cancelable: true, ...${JSON.stringify(mods)} })), true)`);
+      const counter = (text, what) => app.check(`!${bar}.hidden && ${bar}.querySelector(".find-count").textContent === ${JSON.stringify(text)}`, `the counter ${text} (${what})`);
+      const paths = () => app.ev(`[...${FP}.querySelectorAll(".fp-row-path")].map((p) => p.textContent)`);
+      /** The current match: its text, and whether it is inside its pane's visible part. */
+      const current = (pane) => app.ev(`(() => {
+        const r = [...(CSS.highlights.get("pane-find-current") ?? [])][0];
+        if (!r) return null;
+        const p = ${FP}.querySelector(${JSON.stringify(pane)});
+        const a = r.getBoundingClientRect(), b = p.getBoundingClientRect();
+        return { text: r.toString(), line: r.startContainer.data.slice(r.startContainer.data.lastIndexOf("\\n", r.startOffset) + 1).split("\\n")[0], inView: a.width > 0 && a.top >= b.top && a.bottom <= b.bottom && a.left >= b.left && a.right <= b.right };
+      })()`);
+
+      await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
+      await fpListed(app);
+      assert.deepEqual(await paths(), ["README.md", "big.txt", "notes.txt", "src/code.js"]);
+
+      // by path
+      await type(".fp-filter", "SRC/");
+      assert.deepEqual(await paths(), ["src/code.js"], "the list filtered by path");
+      await type(".fp-filter", "zzzz");
+      await app.check(`${FP}.querySelector(".fp-items").textContent === "No matches"`, "No matches");
+
+      // by text
+      await type(".fp-filter", "needle");
+      await app.check(`!!${FP}.querySelector(".content-hit")`, "the hits");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-hits-title").textContent`), "In files (6 matches in 3 files)");
+      assert.deepEqual(await app.ev(`[...${FP}.querySelectorAll(".content-title")].map((e) => e.textContent)`), ["README.md1", "big.txt4", "src/code.js1"]);
+
+      assert.equal(await app.ev(`(() => { const hit = [...${FP}.querySelectorAll(".content-hit")].at(-1); return hit.querySelector("mark").getBoundingClientRect().bottom <= hit.getBoundingClientRect().bottom + 1; })()`), true, "the match of a long line is in the part of the snippet shown");
+
+      // a hit in a Markdown file: the file pane with its source
+      await app.ev(`${FP}.querySelector(".content-hit").click()`);
+      await counter("1/1", "README.md's hit");
+      assert.deepEqual(await app.ev(`[${FP}.querySelector(".fp-diff").hidden, ${FP}.querySelector(".fp-content").hidden, !!${FP}.querySelector(".fp-md")]`), [true, false, false], "File, as source");
+      assert.equal((await current(".fp-scroll"))?.text, "needle");
+      // far to the right and down in a highlighted file
+      await app.ev(`[...${FP}.querySelectorAll(".content-hit")].at(-1).click()`);
+      await app.check(`${FP}.querySelector(".fp-name").textContent === "code.js"`, "code.js");
+      await counter("1/1", "code.js's hit");
+      const far = await current(".fp-scroll");
+      assert.deepEqual([far?.text, far?.inView], ["Needle", true], JSON.stringify(far));
+      // the third hit of the windowed file
+      await app.ev(`[...${FP}.querySelectorAll(".content-session")][1].querySelectorAll(".content-hit")[2].click()`);
+      await counter("3/4", "big.txt's third hit");
+      const third = await current(".fp-scroll");
+      assert.deepEqual([third?.line, third?.inView], ["needle 150000", true], JSON.stringify(third));
+      await key("Enter");
+      await counter("4/4", "the next match");
+      assert.equal((await current(".fp-scroll"))?.line, "needle 200000");
+      await key("Enter");
+      await counter("1/4", "around the end");
+      // scrolled away by hand: no mark, and back
+      await app.ev(`(${FP}.querySelector(".fp-scroll").scrollTop = 0, true)`);
+      await app.check(`CSS.highlights.get("pane-find-current").size === 0`, "no mark out of view");
+      await app.ev(`(${FP}.querySelector(".fp-scroll").scrollTop = 50000 * 18, true)`);
+      await app.check(`CSS.highlights.get("pane-find-current").size === 1`, "the mark back in view");
+
+      // Esc: the bar, then the filter's text while its field has the focus, then the browser
+      await key("Escape");
+      await app.check(`${bar}.hidden && !${FP}.hidden && !CSS.highlights.has("pane-find-match")`, "the bar to close");
+      await app.ev(`${FP}.querySelector(".fp-filter").focus()`);
+      await key("Escape");
+      assert.equal((await paths()).length, 4, "the whole list after Esc in the field");
+
+      // Ctrl+F in a diff; in Both the bar follows the pane you work in
+      await fpSelect(app, "README.md");
+      await key("f", { ctrlKey: true });
+      assert.equal(await app.ev(`document.activeElement === ${bar}.querySelector("input") && document.activeElement.placeholder`), "Find in diff");
+      assert.equal(await app.ev(`${V}.findBar.el.hidden`), true, "the session's own bar stays closed");
+      await type(".find-bar input", "#");
+      await counter("1/2", "the removed and the added heading");
+      await type(".find-bar input", "work");
+      await counter("1/1", "the removed line");
+      await app.ev(`${FP}.querySelector('[data-view="both"]').click()`);
+      await app.check(`!!${FP}.querySelector(".fp-md")`, "the file beside the diff");
+      await counter("1/1", "still the diff");
+      assert.equal(await app.ev(`${bar}.querySelector("input").placeholder`), "Find in diff");
+      await app.ev(`${FP}.querySelector(".fp-md").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`);
+      await app.check(`${bar}.querySelector("input").placeholder === "Find in file"`, "the bar to follow into the file");
+      await counter("0/0", "no such word in the file");
+      await type(".find-bar input", "ed");
+      await counter("1/2", "changed, needle");
+      // a change on disk keeps the current match
+      await key("Enter");
+      await counter("2/2", "the second match in the rendered file");
+      writeFileSync(path.join(work, "README.md"), "# changed\n\nsome **needle** text\n\nadded\n");
+      await counter("2/3", "read again after the change on disk");
+
+      await key("Escape");
+      await app.check(`${bar}.hidden && !${FP}.hidden`, "the bar to close again");
+      await key("Escape");
+      await app.check(`${FP}.hidden`, "the browser to close");
+    },
+  },
+  {
     // Diff, File and Both choose the panes, kept with the divider's ratio for the next opening; a commit shows its
     // diff and a file without a diff (a link) the file, for that showing only; a change on disk reads the file and its
     // uncommitted diff again in place, without reading the list again

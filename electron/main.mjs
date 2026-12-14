@@ -42,6 +42,7 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
 import { isLocalModelId } from "./backend/sdk-local.mjs";
@@ -2459,6 +2460,12 @@ handle("changes:add", async (sessionId) => {
   const r = await dialog.showOpenDialog(win, { title: "Repository to add", properties: ["openDirectory"] });
   return r.canceled ? null : changes.add(sessionId, r.filePaths[0]);
 });
+// the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
+const changesSearch = createChangesSearch({ session: (id) => records.session(id), allowRule: automaticCheckRule });
+handle("changes:search", async (sessionId, query, items) => {
+  if (typeof query !== "string") throw new Error("Bad search request");
+  return changesSearch.search(knownSession(sessionId), query, items);
+});
 handle("changes:remove", async (sessionId, root) => {
   await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success
   tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
@@ -2888,6 +2895,7 @@ if (!app.requestSingleInstanceLock()) {
     runtimeStopping.then(() => app.quit());
   });
   app.on("quit", () => void contentSearch.close());
+  app.on("quit", () => void changesSearch.close());
   app.on("before-quit", (e) => {
     if (confirmLeavingChildren()) {
       killAll();

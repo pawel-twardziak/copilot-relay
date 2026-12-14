@@ -1,7 +1,8 @@
 // Full-screen changes browser: the files changed in the session's repositories (main's changes:* records), their
 // commits and the git diff of the selected one; a file link from the chat opens that file alone. This file holds
 // the state; changes-list.js draws the list. Diff, File and Both choose the panes: the diff, the file on disk, or the
-// two side by side; the file on show is watched. Loaded before app.js; app.js calls createFilePreview once. File and
+// two side by side; the file on show is watched. The field above the list filters it by path and finds text in its files;
+// Ctrl+F finds text in the diff or the file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once. File and
 // diff text reach the DOM only as textContent, as escaped highlight.js output, or through md() (marked + DOMPurify).
 "use strict";
 
@@ -14,6 +15,7 @@ const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio } of the right
 function createFilePreview({ api, h, md, onStatus }) {
   const el = document.querySelector("#file-preview");
   const itemsEl = el.querySelector(".fp-items");
+  const filterEl = el.querySelector(".fp-filter");
   const loadingEl = el.querySelector(".fp-loading");
   const nameEl = el.querySelector(".fp-name");
   const pathEl = el.querySelector(".fp-path");
@@ -31,7 +33,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   let view = null; // the SessionView the overlay belongs to
   let data = null; // the last list of dataOf's session: { repos, loose, opened }; kept while closed, for the next show
   let dataOf = null;
-  // the selection: key (a ChangesModel.key; find(sel.key) gives its file) and version ("uncommitted" or a commit's sha)
+  // the selection: key (a ChangesModel.key; findRow(sel.key) gives its file) and version ("uncommitted" or a commit's sha)
   let sel = null;
   // "change": a repository file's row is on show (cur is its file); "file": a file without a diff (a loose row, an
   // opened row, a link; a link's row may be selected); null: nothing
@@ -54,6 +56,12 @@ function createFilePreview({ api, h, md, onStatus }) {
   // a newer list request, a close or another session makes an older list, and the commits read for it, stale
   let listSeq = 0;
   let refreshSeq = 0; // a newer refresh makes older refreshes stale
+  // the search for the filter's text in the listed files: its query ("": none), and its state (ChangesList.renderHits)
+  let hitsQuery = "";
+  let hitsState = null;
+  let hitsSeq = 0; // a newer text, a new list, a close or another session makes older answers stale
+  let hitsTimer = null;
+  let findPane = "diff"; // what Ctrl+F searches when both panes show: the one you last worked in since the selection
   let prefs = { view: "diff", ratio: 0.5 };
   try {
     prefs = ChangesModel.parsePrefs(localStorage.getItem(PREFS_KEY));
@@ -111,6 +119,7 @@ function createFilePreview({ api, h, md, onStatus }) {
     for (const b of viewEl.querySelectorAll("button")) b.classList.toggle("active", b.dataset.view === shown);
     syncMd();
     if (diff && diffOf !== sel) loadDiff(sel?.version);
+    find.sync();
   }
   /** A click on the control: this showing's view, and the stored one for the next showings. */
   function setView(v) {
@@ -138,8 +147,8 @@ function createFilePreview({ api, h, md, onStatus }) {
 
   /** Code with a line-number gutter that is not part of the selectable text. `windowed` renders only the lines
    *  near the viewport (fixed line height, one text node per side), which keeps 20 MB of plain text responsive;
-   *  otherwise all lines are rendered, the gutter as one joined text. */
-  function codeView(text, language, line, windowed) {
+   *  otherwise all lines are rendered, the gutter as one joined text. `id` names the content for the find bar. */
+  function codeView(text, language, line, windowed, id) {
     const lines = linesOf(text);
     const n = lines.length;
     const gutter = h("pre", { class: "fp-gutter", "aria-hidden": "true" });
@@ -156,15 +165,23 @@ function createFilePreview({ api, h, md, onStatus }) {
       box.style.height = `${n * LINE_H}px`;
       box.append(win, mark);
       let shown = "";
+      let range = [0, 0];
       render = () => {
         const first = Math.max(0, Math.floor(scroll.scrollTop / LINE_H) - OVERSCAN);
         const last = Math.min(n, Math.ceil((scroll.scrollTop + scroll.clientHeight) / LINE_H) + OVERSCAN);
         if (shown === `${first}:${last}`) return;
         shown = `${first}:${last}`;
+        range = [first, last];
         gutter.textContent = numbers(first, last);
         code.textContent = lines.slice(first, last).join("\n");
         win.style.top = `${first * LINE_H}px`;
+        scroll._find.onRender?.();
       };
+      const bringLine = (i) => {
+        scroll.scrollTop = i * LINE_H - scroll.clientHeight / 2;
+        render();
+      };
+      scroll._find = PaneFind.windowedSource(id, lines, code, scroll, gutter, { rendered: () => range, bringLine });
       let queued = false;
       scroll.addEventListener("scroll", () => {
         if (queued) return;
@@ -182,6 +199,7 @@ function createFilePreview({ api, h, md, onStatus }) {
         code.innerHTML = hljs.highlight(source, { language, ignoreIllegals: true }).value;
       } else code.textContent = source;
       box.append(h("div", { class: "fp-flat" }, gutter, h("pre", { class: "fp-text" }, code)), mark);
+      scroll._find = PaneFind.codeSource(id, code, scroll, gutter, LINE_H);
     }
 
     scroll.append(box);
@@ -240,12 +258,13 @@ function createFilePreview({ api, h, md, onStatus }) {
     }
     if (isMd(result) && !mdSource) {
       const box = markdownView(result.text);
+      box._find = PaneFind.markdownSource(`rendered\n${result.path}`, box);
       content.replaceChildren(box);
       if (top != null) box.scrollTop = top;
       return refocus();
     }
     const language = result.tier === "highlight" ? FileLinks.previewLanguage(result.name) : null;
-    const { scroll, reveal } = codeView(result.text, language, line, result.tier === "plain");
+    const { scroll, reveal } = codeView(result.text, language, line, result.tier === "plain", `file\n${result.path}`);
     content.replaceChildren(scroll);
     reveal(top);
     refocus();
@@ -404,7 +423,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   // --- the list -----------------------------------------------------------------------------------------
 
   /** { root, rel, file, opened } of a key that is in the list, else null; root null for a loose or an opened file. */
-  function find(key) {
+  function findRow(key) {
     if (key == null || !data) return null;
     for (const r of data.repos) for (const f of r.files) if (ChangesModel.key(r.root, f.path) === key) return { root: r.root, rel: f.path, file: f, opened: false };
     for (const p of data.loose) if (ChangesModel.key(null, p) === key) return { root: null, rel: p, file: null, opened: false };
@@ -434,14 +453,85 @@ function createFilePreview({ api, h, md, onStatus }) {
     };
     const isShut = (foldId) => collapsed.has(fold(foldId));
     const isUnfolded = (key) => unfolded.has(fold(key));
-    const opened = ChangesModel.openedShown(data, PLATFORM).map((p) => ({ path: p, ...ChangesModel.openedLabel(p, view?.cwd, PLATFORM) }));
-    itemsEl.replaceChildren(...ChangesList.render(data, { h, sel, isShut, isUnfolded, commitsOf: (key) => commitCache.get(key), opened, on }));
+    const query = filterEl.value.trim();
+    const opened = ChangesModel.openedShown(data, PLATFORM)
+      .map((p) => ({ path: p, ...ChangesModel.openedLabel(p, view?.cwd, PLATFORM) }))
+      .filter((o) => ChangesModel.pathMatches(o.dir + o.name, query));
+    const rows = ChangesList.render(ChangesModel.filterData(data, query), { h, sel, isShut, isUnfolded, commitsOf: (key) => commitCache.get(key), opened, filtering: query !== "", on });
+    const hits = data && hitsQuery ? ChangesList.renderHits(hitsState, { h, on: { hit: (key, hit) => openHit(key, hit) } }) : null;
+    if (hits) rows.push(hits);
+    else if (data && query && !rows.length) rows.push(h("div", { class: "fp-empty" }, "No matches"));
+    itemsEl.replaceChildren(...rows);
+  }
+
+  // --- the filter field -----------------------------------------------------------------------------------
+
+  const HITS_MIN = 2; // characters, as the message search above the sessions
+  const HITS_DEBOUNCE_MS = 250;
+
+  /** Looks for the filter's text in the files of the list, after a pause in the typing (`delay`). The caller redraws. */
+  function scheduleHits(delay = HITS_DEBOUNCE_MS) {
+    clearTimeout(hitsTimer);
+    const my = ++hitsSeq;
+    const query = filterEl.value.trim();
+    if (query !== hitsQuery) hitsState = null; // the same text in a new list: the old hits stay until the answer
+    hitsQuery = query.length >= HITS_MIN ? query : "";
+    if (!hitsQuery || !data) return;
+    hitsTimer = setTimeout(async () => {
+      const files = [];
+      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: f.path, item: [r.root, f.path] });
+      for (const p of data.loose) files.push({ key: ChangesModel.key(null, p), path: p, item: [null, p] });
+      for (const p of ChangesModel.openedShown(data, PLATFORM)) {
+        const { dir, name } = ChangesModel.openedLabel(p, view?.cwd, PLATFORM);
+        files.push({ key: ChangesModel.key(null, p), path: dir + name, item: [null, p] });
+      }
+      let state;
+      try {
+        const r = await api.changesSearch(dataOf, query, files.map((f) => f.item));
+        if (r.cancelled) return;
+        state = { result: { ...r, files: r.files.map((f) => ({ ...f, key: files[f.id].key, path: files[f.id].path })) } };
+      } catch (e) {
+        state = { error: e.message };
+      }
+      if (my !== hitsSeq) return;
+      hitsState = state;
+      renderList();
+    }, delay);
+  }
+
+  function filterChanged() {
+    scheduleHits();
+    renderList();
+    itemsEl.scrollTop = 0;
+  }
+  filterEl.addEventListener("input", filterChanged);
+
+  /** Empties the field, without a redraw. */
+  function clearFilter() {
+    filterEl.value = "";
+    scheduleHits();
+  }
+
+  /** A hit of the filter's text: its file in the file pane, a Markdown file as source (the hit is a place in the text),
+   *  and the find bar with the text at the hit (null: at the first match). */
+  async function openHit(key, hit) {
+    const query = hitsQuery;
+    const shows = select(key, "uncommitted", true, true, "hit");
+    const my = seq;
+    await shows;
+    if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden || !cur?.result) return;
+    if (isMd(cur.result) && !mdSource) {
+      mdSource = true;
+      paintFile();
+    }
+    findPane = "file";
+    find.openAt(query, hit);
   }
 
   /** Read a listed file's commits into commitCache and redraw. Resolves to them ({ error } when the read failed), or to
    *  undefined when the answer came for an older list or another session and was dropped. */
   async function readCommits(key) {
-    const found = find(key);
+    const found = findRow(key);
     if (found?.root == null) return undefined;
     const my = listSeq;
     const d = data;
@@ -479,10 +569,11 @@ function createFilePreview({ api, h, md, onStatus }) {
     dataOf = v.sessionId;
     commitCache.clear();
     diskNewer.clear();
+    scheduleHits(0);
     const reads = new Map();
     for (const id of unfolded) {
       const key = id.startsWith(`${dataOf}\n`) ? id.slice(dataOf.length + 1) : null;
-      if (key != null && find(key)?.file?.committed) reads.set(key, readCommits(key));
+      if (key != null && findRow(key)?.file?.committed) reads.set(key, readCommits(key));
     }
     after(reads);
   }
@@ -544,13 +635,15 @@ function createFilePreview({ api, h, md, onStatus }) {
   /** Select a version of a row; with showDiff its diff and its file, in the view the stored one gives for it. A loose
    *  or an opened file shows its content. Without showDiff only the row is marked (its diff read if the diff pane
    *  shows), and a content read in flight is left alone. `byClick`: a click on the row, the only selection that may ask
-   *  the confirmation (an opened file whose path now leads outside the session folder). */
-  function select(key, version = "uncommitted", showDiff = true, byClick = false) {
+   *  the confirmation (an opened file whose path now leads outside the session folder). `kind` (ChangesModel.viewFor)
+   *  is the row's own unless given. With showDiff it resolves once the file is read (or a newer selection came). */
+  function select(key, version = "uncommitted", showDiff = true, byClick = false, kind = version === "uncommitted" ? "change" : "commit") {
     const my = showDiff ? ++seq : seq;
-    const found = find(key);
+    const found = findRow(key);
     sel = found ? { key, version } : null;
     renderList();
     if (!showDiff) return setPanes();
+    if (!find.isOpen) findPane = "diff"; // an open bar stays with its pane from file to file
     if (!found) {
       setMode(null);
       setHeader("", "");
@@ -559,8 +652,8 @@ function createFilePreview({ api, h, md, onStatus }) {
     if (found.root == null) return found.opened ? loadOpened(my, found.rel, byClick) : loadContent(my, found.rel);
     errEl.hidden = true;
     setHeader(ChangesModel.splitName(found.rel).name, absPath(found.root, found.rel));
-    setMode("change", version === "uncommitted" ? "change" : "commit"); // reads the diff if its pane shows
-    loadPaneFile(my, found.root, found.rel);
+    setMode("change", kind); // reads the diff if its pane shows
+    return loadPaneFile(my, found.root, found.rel);
   }
 
   /** A commit row: of the file whose diff is on show only the diff changes (the file pane keeps its file). */
@@ -576,9 +669,9 @@ function createFilePreview({ api, h, md, onStatus }) {
   function locateCur() {
     const found = cur && ChangesModel.locate(data, cur.path, PLATFORM);
     let key = found ? ChangesModel.key(found.root, found.rel) : null;
-    if (!find(key)) key = cur && data.loose.includes(cur.path) ? ChangesModel.key(null, cur.path) : null;
+    if (!findRow(key)) key = cur && data.loose.includes(cur.path) ? ChangesModel.key(null, cur.path) : null;
     // a loose or opened row on show (its path may not be the real one)
-    if (key == null && find(sel?.key)?.root === null) key = sel.key;
+    if (key == null && findRow(sel?.key)?.root === null) key = sel.key;
     if (key == null && cur) {
       const p = ChangesModel.openedShown(data, PLATFORM).find((o) => ChangesModel.samePath(o, cur.path, PLATFORM));
       if (p !== undefined) key = ChangesModel.key(null, p);
@@ -593,7 +686,7 @@ function createFilePreview({ api, h, md, onStatus }) {
    *  that is not listed) has no changes. `keep` (the file changed on disk): the diff is replaced in place, at the same
    *  scroll position. */
   async function loadDiff(id, keep = false) {
-    const found = find(sel?.key);
+    const found = findRow(sel?.key);
     const my = seq;
     const mine = ++diffSeq;
     const stale = () => my !== seq || mine !== diffSeq;
@@ -604,6 +697,11 @@ function createFilePreview({ api, h, md, onStatus }) {
       diffEl.replaceChildren();
     }
     const { scrollTop, scrollLeft } = diffEl;
+    const showDiff = (parsed) => {
+      const dv = DiffView.render(parsed, h);
+      dv._find = PaneFind.diffSource(`diff\n${sel.key}\n${id}`, dv, diffEl);
+      show(dv);
+    };
     const show = (node) => {
       diffEl.replaceChildren(node);
       diffEl.scrollTop = scrollTop;
@@ -620,18 +718,18 @@ function createFilePreview({ api, h, md, onStatus }) {
       const r = id === "uncommitted" && file.state === "?" ? { added: true } : await api.changesDiff(v.sessionId, root, rel, id);
       if (stale()) return;
       if (r.tooLarge) return say("This diff is larger than 2 MB. Use File.");
-      if (r.added) return await showAdded(stale, v, root, rel, show, say);
+      if (r.added) return await showAdded(stale, v, root, rel, showDiff, say);
       const parsed = DiffView.parse(r.text);
       if (parsed.binary) say("Binary file.");
       else if (!parsed.lines.length) say("No changes."); // a mode change, a pure rename, a submodule
-      else show(DiffView.render(parsed, h));
+      else showDiff(parsed);
     } catch (e) {
       if (!stale()) say(e.message);
     }
   }
 
   /** A new file's diff: its whole content as added lines. */
-  async function showAdded(stale, v, root, rel, show, say) {
+  async function showAdded(stale, v, root, rel, showDiff, say) {
     const abs = absPath(root, rel);
     const r = await api.readFile(root, abs, { viewingCwd: v.cwd, confirmed: true });
     if (stale()) return;
@@ -639,7 +737,7 @@ function createFilePreview({ api, h, md, onStatus }) {
     else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use "Open in system app".`);
     else {
       const parsed = DiffView.added(r.text);
-      if (parsed.lines.length) show(DiffView.render(parsed, h));
+      if (parsed.lines.length) showDiff(parsed);
       else say("Empty file.");
     }
   }
@@ -654,6 +752,7 @@ function createFilePreview({ api, h, md, onStatus }) {
       dataOf = v.sessionId;
       sel = null;
       commitCache.clear();
+      clearFilter();
       renderList();
     }
     view = v;
@@ -724,7 +823,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   async function refresh(changed) {
     if (el.hidden || !view || !mode || cur?.path !== changed) return;
     // a selected repository row is cur's file (in "file" mode the link's own row)
-    if (find(sel?.key)?.root != null) {
+    if (findRow(sel?.key)?.root != null) {
       diskNewer.add(sel.key);
       if (sel.version === "uncommitted") {
         if (diffEl.hidden) diffOf = undefined;
@@ -764,10 +863,13 @@ function createFilePreview({ api, h, md, onStatus }) {
   }
   api.onFileChanged(refresh);
 
-  /** The list and the selection stay for the next show of the same session. */
+  /** The list and the selection stay for the next show of the same session; the filter and the find bar do not. */
   function close() {
     seq++;
     listSeq++;
+    find.close();
+    clearFilter();
+    renderList();
     setMode(null);
     errEl.hidden = true;
     pending = null;
@@ -777,6 +879,26 @@ function createFilePreview({ api, h, md, onStatus }) {
     setHeader("", "");
     el.hidden = true;
     view = null;
+  }
+
+  // --- the find bar ---------------------------------------------------------------------------------------
+
+  const searchedPane = () => (content.hidden ? "diff" : diffEl.hidden ? "file" : findPane);
+  const find = new PaneFind([diffEl, content], {
+    source: () => (searchedPane() === "diff" ? diffEl.querySelector(".dv") : content.querySelector(".fp-scroll, .fp-md"))?._find ?? null,
+    label: () => (searchedPane() === "diff" ? "Find in diff" : "Find in file"),
+    onClose: () => (searchedPane() === "diff" ? diffEl : content.querySelector(".fp-scroll, .fp-md") ?? el).focus({ preventScroll: true }),
+  });
+  panesEl.before(find.el);
+  /** Both panes show and you click or tab into the other one: the bar goes with you. */
+  const workIn = (pane) => {
+    if (findPane === pane) return;
+    findPane = pane;
+    find.sync();
+  };
+  for (const type of ["pointerdown", "focusin"]) {
+    diffEl.addEventListener(type, () => workIn("diff"));
+    content.addEventListener(type, () => workIn("file"));
   }
 
   // --- events -------------------------------------------------------------------------------------------
@@ -807,15 +929,37 @@ function createFilePreview({ api, h, md, onStatus }) {
     } else if (act === "deny") cancelConfirm();
   });
 
+  const MAC = /Mac/.test(navigator.platform); // there Ctrl+F moves the caret
   const ZOOM_KEY = /^(\+|=|-|_|0)$/;
   // while open the preview has the keyboard: no chat shortcuts underneath. Default actions (copy, select all,
-  // scrolling) are left alone; only Esc and Tab are handled here.
+  // scrolling) are left alone; only Ctrl+F, Esc, Tab, the find bar's keys and Enter or Space on a search hit are
+  // handled here (no listener further in gets a key).
   document.addEventListener(
     "keydown",
     (e) => {
       if (el.hidden) return;
       if ((e.ctrlKey || e.metaKey) && ZOOM_KEY.test(e.key)) return; // the app's zoom guard swallows these
       e.stopImmediatePropagation();
+      if (e.isComposing) return;
+      const typing = e.target === filterEl || e.target === find.input;
+      if ((MAC ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        allSelected = false;
+        if (!confirmEl.hidden) return;
+        if (shown) find.open();
+        else filterEl.focus(); // nothing to search in yet
+        return;
+      }
+      if (typing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        allSelected = false; // the field's own text
+        return;
+      }
+      if (e.target === find.input && e.key !== "Tab") return find.key(e);
+      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]')) {
+        e.preventDefault();
+        e.target.click();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a") {
         e.preventDefault(); // select the pane that has the focus (else the diff, if it shows), not the whole window
         const inFile = !content.hidden && (diffEl.hidden || content.contains(document.activeElement));
@@ -829,11 +973,15 @@ function createFilePreview({ api, h, md, onStatus }) {
       if (e.key === "Escape") {
         e.preventDefault();
         if (!confirmEl.hidden) cancelConfirm();
+        else if (e.target === filterEl && filterEl.value) {
+          clearFilter();
+          renderList();
+        } else if (find.isOpen) find.dismiss();
         else close();
       } else if (e.key === "Tab") {
         e.preventDefault(); // focus stays in the preview
         const scope = confirmEl.hidden ? el : confirmEl;
-        const items = [...scope.querySelectorAll("button:not([hidden]), .fp-scroll, .fp-md, .fp-diff")].filter((x) => x.offsetParent !== null);
+        const items = [...scope.querySelectorAll("button:not([hidden]), input, [role='button'], .fp-scroll, .fp-md, .fp-diff")].filter((x) => x.offsetParent !== null);
         if (!items.length) return;
         const i = items.indexOf(document.activeElement);
         items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
@@ -870,6 +1018,7 @@ function createFilePreview({ api, h, md, onStatus }) {
       if (dataOf === sessionId) {
         data = dataOf = sel = null;
         commitCache.clear();
+        clearFilter();
         renderList();
       }
       for (const fold of collapsed) if (fold.startsWith(`${sessionId}\n`)) collapsed.delete(fold);

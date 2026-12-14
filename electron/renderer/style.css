@@ -182,8 +182,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .find-bar .find-note { flex: 1 1 auto; color: var(--muted); text-align: right; }
 .find-bar .find-note[hidden] { display: none; }
 .find-bar button { padding: 2px 8px; }
-::highlight(find-match) { background-color: var(--find-match); }
-::highlight(find-current) { background-color: var(--find-current); color: var(--bg); }
+::highlight(find-match), ::highlight(pane-find-match) { background-color: var(--find-match); }
+::highlight(find-current), ::highlight(pane-find-current) { background-color: var(--find-current); color: var(--bg); }
 .log { flex: 1; overflow-y: auto; padding: 16px 18px 24px; display: flex; flex-direction: column; gap: 10px; }
 .msg { max-width: 920px; line-height: 1.5; overflow-wrap: anywhere; }
 .msg.user { align-self: flex-end; background: var(--user); border: 1px solid #2d4466; padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; }
@@ -583,6 +583,7 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-list-title span { flex: 1; text-transform: uppercase; }
 .fp-list-title button, .fp-group-head button { padding: 0 6px; border: none; background: none; color: var(--muted); }
 .fp-list-title button:hover, .fp-group-head button:hover { color: var(--text); }
+.fp-filter { margin: 0 8px 6px; min-width: 0; }
 .fp-loading { padding: 4px 12px; color: var(--muted); font-size: 12px; }
 .fp-loading[hidden] { display: none; }
 .fp-items { overflow-y: auto; flex: 1; }
@@ -618,6 +619,10 @@ span.img-chip.off { border: 1px dashed var(--border); }
 /* the files opened from links that the list above does not hold */
 .fp-opened { margin-top: 6px; border-top: 1px solid var(--border); }
 .fp-opened-title { padding: 6px 8px 3px 12px; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; cursor: default; }
+.fp-hits { margin-top: 6px; padding: 0 4px; border-top: 1px solid var(--border); }
+.fp-hits .fp-hits-title { padding-left: 8px; }
+.fp-hits .content-hit { word-break: break-all; } /* a long code line without spaces: the match stays in the two lines shown */
+.fp-hit-line { margin-right: 8px; color: var(--muted); font-variant-numeric: tabular-nums; opacity: .7; }
 .fp-forget { flex: none; padding: 0 4px; border: none; background: none; color: var(--muted); }
 .fp-forget:hover { color: var(--text); }
 .fp-panes { flex: 1; min-height: 0; display: flex; }

@@ -90,3 +90,24 @@ test("pickTarget compares raw Markdown with its rendered text", () => {
   const c = diff.indexOf("needle");
   assert.equal(pickTarget([makeSnippet(diff, c, c + 6)], { k: 0, ...makeSnippet(rawList, a, a + 6) }).exact, false);
 });
+
+// --- findInText: the matcher of files and diffs ---
+
+const { findInText } = createRequire(import.meta.url)("../renderer/find-text.js");
+const found = (text, query, opts) => findInText(text, query, opts).map((m) => text.slice(m.start, m.end));
+
+test("findInText: case-insensitive, literal, whitespace runs within one line only", () => {
+  assert.deepEqual(findInText("Foo foo", "FOO"), [{ start: 0, end: 3 }, { start: 4, end: 7 }]);
+  assert.deepEqual(found("a (b)* [c] a.b a-b {1}", "(b)* [c] a.b"), ["(b)* [c] a.b"]);
+  assert.deepEqual(found("a-b/c|d", "a-b/c|d"), ["a-b/c|d"]);
+  assert.deepEqual(found("a \t b", "a b"), ["a \t b"]);
+  assert.deepEqual(found("a\nb a\r\nb", "a b"), []);
+  assert.deepEqual(found("a\n b", "a b", { acrossLines: true }), ["a\n b"]);
+  assert.deepEqual(found("Łódź 🚀 x", "łÓDŹ 🚀"), ["Łódź 🚀"]);
+  assert.deepEqual(findInText("abc", "  "), []);
+  assert.deepEqual(findInText(null, "a"), []);
+});
+
+test("findInText: at most limit matches", () => {
+  assert.equal(findInText("e".repeat(50), "e", { limit: 10 }).length, 10);
+});

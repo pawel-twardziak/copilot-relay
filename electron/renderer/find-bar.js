@@ -41,9 +41,11 @@
   }
 
   class FindBar {
-    /** onClose: called when you close the bar (Esc, ✕), e.g. to give the message box the focus back. */
-    constructor(log, { onClose } = {}) {
+    /** onClose: called when you close the bar (Esc, ✕), e.g. to give the message box the focus back. names: the CSS
+     *  highlights of the matches and of the current one. */
+    constructor(log, { onClose, names = ["find-match", "find-current"] } = {}) {
       this.log = log;
+      this.names = names;
       this.onClose = onClose;
       this.isOpen = false;
       this.matches = []; // { el, text, start, end, range }: start/end in text (the bubble's searchable text)
@@ -103,11 +105,20 @@
       if (query != null) this.input.value = query;
       this.isOpen = true;
       this.el.hidden = false;
-      this.observer.observe(this.log, { childList: true, subtree: true, characterData: true });
+      this.observe();
       this.show();
       this.input.focus();
       this.input.select();
       if (reopened || query != null) this.run(false);
+    }
+
+    /** Watches what is searched for changes, while the bar is open. */
+    observe() {
+      this.observer.observe(this.log, { childList: true, subtree: true, characterData: true });
+    }
+
+    unobserve() {
+      this.observer.disconnect();
     }
 
     /** Hides the bar and drops its matches and highlights; the query stays for the next open. */
@@ -115,7 +126,7 @@
       clearTimeout(this.typeTimer);
       clearTimeout(this.liveTimer);
       this.typeTimer = this.liveTimer = null;
-      this.observer.disconnect();
+      this.unobserve();
       this.isOpen = false;
       this.el.hidden = true;
       this.setNote(null);
@@ -151,14 +162,14 @@
     /** Shows this bar's highlights (its view became the active one). */
     show() {
       if (!this.isOpen) return;
-      CSS.highlights.set("find-match", this.all);
-      CSS.highlights.set("find-current", this.cur);
+      CSS.highlights.set(this.names[0], this.all);
+      CSS.highlights.set(this.names[1], this.cur);
     }
 
     /** Removes this bar's highlights, unless another bar's are shown. */
     hide() {
-      if (CSS.highlights.get("find-match") === this.all) CSS.highlights.delete("find-match");
-      if (CSS.highlights.get("find-current") === this.cur) CSS.highlights.delete("find-current");
+      if (CSS.highlights.get(this.names[0]) === this.all) CSS.highlights.delete(this.names[0]);
+      if (CSS.highlights.get(this.names[1]) === this.cur) CSS.highlights.delete(this.names[1]);
     }
 
     key(e) {
@@ -236,13 +247,21 @@
 
     /** The highlights and the counter for the matches and the current one. */
     paint() {
+      this.mark();
+      this.count.textContent = this.countText();
+    }
+
+    countText() {
+      const n = this.matches.length;
+      return !this.isOpen || !this.input.value.trim() ? "" : n ? `${this.current + 1}/${n}` : "0/0";
+    }
+
+    mark() {
       this.all.clear();
       this.cur.clear();
       for (const m of this.matches) this.all.add(m.range);
       const m = this.matches[this.current];
       if (m) this.cur.add(m.range);
-      const n = this.matches.length;
-      this.count.textContent = !this.isOpen || !this.input.value.trim() ? "" : n ? `${this.current + 1}/${n}` : "0/0";
     }
 
     /** Opens the closed <details> the current match is in and centres it in the log. */
@@ -259,6 +278,7 @@
     }
   }
 
+  FindBar.locate = locate; // pane-find.js reads its text nodes the same way
   globalThis.FindBar = FindBar;
   if (typeof module !== "undefined") module.exports = FindBar;
 })();

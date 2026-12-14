@@ -40,6 +40,8 @@
       "history.mjs",
       "content-search.mjs",
       "search-worker.mjs",
+      "changes-search.mjs",
+      "files-search-worker.mjs",
       "cache-keeper.mjs",
       "session-updates.mjs",
       "cache-keeper-runner.mjs",
