@@ -319,17 +319,20 @@
       if (!range) return;
       const { scroller } = this.src;
       for (let p = range.startContainer.parentElement; p && p !== scroller; p = p.parentElement) if (p.tagName === "DETAILS") p.open = true;
+      // rects are in screen px, scroll offsets and client widths in the element's own px: the text size (CSS zoom) between
       const r = range.getBoundingClientRect();
       const box = scroller.getBoundingClientRect();
-      scroller.scrollTop += r.top + r.height / 2 - (box.top + box.height / 2);
+      scroller.scrollTop += (r.top + r.height / 2 - (box.top + box.height / 2)) / scroller.currentCSSZoom;
       const GAP = 24;
       for (let p = range.startContainer.parentElement; p; p = p === scroller ? null : p.parentElement) {
         if (p.scrollWidth <= p.clientWidth) continue;
+        const zoom = p.currentCSSZoom;
         const at = range.getBoundingClientRect();
-        const left = p.getBoundingClientRect().left + (p === scroller ? this.src.inset?.() ?? 0 : 0);
-        const right = p.getBoundingClientRect().left + p.clientWidth;
-        if (at.left < left) p.scrollLeft -= left - at.left + GAP;
-        else if (at.right > right) p.scrollLeft += Math.min(at.right - right + GAP, at.left - left - GAP); // the start stays in view
+        const edge = p.getBoundingClientRect().left;
+        const left = edge + (p === scroller ? this.src.inset?.() ?? 0 : 0) * zoom;
+        const right = edge + p.clientWidth * zoom;
+        if (at.left < left) p.scrollLeft -= (left - at.left + GAP) / zoom;
+        else if (at.right > right) p.scrollLeft += Math.min(at.right - right + GAP, at.left - left - GAP) / zoom; // the start stays in view
       }
       this.mark();
     }

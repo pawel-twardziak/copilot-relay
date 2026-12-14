@@ -5777,7 +5777,7 @@ document.addEventListener("keydown", trackShift, true);
 document.addEventListener("keyup", trackShift, true);
 window.addEventListener("blur", () => (leftShift.down = false));
 
-// Left Ctrl for the chat text size, tracked like Left Shift (a wheel event doesn't say which Ctrl is down)
+// Left Ctrl for the text size, tracked like Left Shift (a wheel event doesn't say which Ctrl is down)
 const leftCtrl = { down: false };
 const trackCtrl = (e) => {
   if (e.code === "ControlLeft") leftCtrl.down = e.type === "keydown";
@@ -5811,14 +5811,20 @@ function changeChatScale(dir) {
 }
 applyChatScale();
 
-// Ctrl+wheel and Ctrl + +/-/0 never zoom the whole window; with Left Ctrl they change the chat text size.
-// (The image viewer handles its own wheel and keys while it is open.)
+/** A text-size step (1, -1, or 0 for 100 %) goes to what is on show: the changes browser while it is open, else the
+ *  chat. (The image viewer handles its own wheel and keys while it is open.) */
+function changeTextScale(dir) {
+  if (viewer.isOpen) return;
+  if (filePreview.isOpen) filePreview.changeScale(dir);
+  else changeChatScale(dir);
+}
+// Ctrl+wheel and Ctrl + +/-/0 never zoom the whole window; with Left Ctrl they change the text size.
 document.addEventListener(
   "wheel",
   (e) => {
     if (!e.ctrlKey) return;
     e.preventDefault();
-    if (leftCtrl.down && !viewer.isOpen && !filePreview.isOpen && e.deltaY) changeChatScale(e.deltaY < 0 ? 1 : -1);
+    if (leftCtrl.down && e.deltaY) changeTextScale(e.deltaY < 0 ? 1 : -1);
   },
   { passive: false, capture: true },
 );
@@ -5830,7 +5836,7 @@ document.addEventListener(
     const dir = ZOOM_KEYS[e.code] ?? ZOOM_KEYS[e.key];
     if (dir === undefined) return;
     e.preventDefault();
-    if (leftCtrl.down && !viewer.isOpen && !filePreview.isOpen) changeChatScale(dir);
+    if (leftCtrl.down) changeTextScale(dir);
   },
   true,
 );

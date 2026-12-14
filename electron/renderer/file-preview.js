@@ -10,7 +10,7 @@ const LINE_H = 18; // px, must match .fp-code line-height in style.css
 const OVERSCAN = 40; // extra lines rendered above and below the viewport in the windowed view
 // ChangesModel.locate compares paths as the main process's platform does (the renderer has no process.platform)
 const PLATFORM = /^win/i.test(navigator.platform) ? "win32" : "other";
-const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio } of the right side, for all sessions
+const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio, scale } of the right side, for all sessions
 
 function createFilePreview({ api, h, md, onStatus }) {
   const el = document.querySelector("#file-preview");
@@ -24,6 +24,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   const splitEl = el.querySelector(".fp-split");
   const content = el.querySelector(".fp-content");
   const mdBtn = el.querySelector('[data-act="md"]');
+  const scaleBtn = el.querySelector('[data-act="scale"]');
   const viewEl = el.querySelector(".fp-view");
   const confirmEl = el.querySelector(".fp-confirm");
   const errEl = h("div", { class: "fp-error", hidden: true });
@@ -62,7 +63,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   let hitsSeq = 0; // a newer text, a new list, a close or another session makes older answers stale
   let hitsTimer = null;
   let findPane = "diff"; // what Ctrl+F searches when both panes show: the one you last worked in since the selection
-  let prefs = { view: "diff", ratio: 0.5 };
+  let prefs = { view: "diff", ratio: 0.5, scale: 1 };
   try {
     prefs = ChangesModel.parsePrefs(localStorage.getItem(PREFS_KEY));
   } catch {}
@@ -135,6 +136,27 @@ function createFilePreview({ api, h, md, onStatus }) {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {}
   };
+  /** The panes' text size (CSS zoom) and its button, which shows only when the size is not 100 %. */
+  function applyScale() {
+    el.style.setProperty("--fp-scale", String(prefs.scale));
+    scaleBtn.textContent = `${Math.round(prefs.scale * 100)} %`;
+    scaleBtn.hidden = prefs.scale === 1;
+    // more or fewer lines fit now: the windowed view and the find bar follow a scroll
+    for (const p of [diffEl, content.querySelector(".fp-scroll")]) p?.dispatchEvent(new Event("scroll"));
+  }
+  /** dir: 1 bigger, -1 smaller, 0 back to 100 %. */
+  function changeScale(dir) {
+    if (el.hidden || !confirmEl.hidden) return;
+    prefs.scale = UiState.stepScale(prefs.scale, dir);
+    savePrefs();
+    // a line is not exactly LINE_H at every size (Chromium rounds the zoomed line height), which adds up in a long
+    // text: the line at the top stays by its share of the height. (The windowed view places its lines by LINE_H.)
+    const texts = [diffEl.querySelector(".dv"), content.querySelector(".fp-flat")].filter((t) => t?.offsetHeight > 0);
+    const places = texts.map((t) => t.closest(".fp-diff, .fp-scroll").scrollTop / t.offsetHeight);
+    applyScale();
+    texts.forEach((t, i) => (t.closest(".fp-diff, .fp-scroll").scrollTop = places[i] * t.offsetHeight));
+    content.querySelector(".fp-scroll")?._placeMark();
+  }
 
   // --- one file's content -------------------------------------------------------------------------------
 
@@ -204,11 +226,24 @@ function createFilePreview({ api, h, md, onStatus }) {
 
     scroll.append(box);
     mark.hidden = !(line >= 1 && line <= n);
-    if (!mark.hidden) mark.style.top = `${(line - 1) * LINE_H}px`;
+    /** The top of the marked line. With all lines rendered it is measured at its number (see changeScale). */
+    const markTop = () => {
+      if (windowed) return (line - 1) * LINE_H;
+      const at = line === 1 ? 0 : numbers(0, line - 1).length + 1;
+      const number = document.createRange();
+      number.setStart(gutter.firstChild, at);
+      number.setEnd(gutter.firstChild, at + 1);
+      const r = number.getBoundingClientRect();
+      return (r.top + r.height / 2 - box.getBoundingClientRect().top) / scroll.currentCSSZoom - LINE_H / 2;
+    };
+    scroll._placeMark = () => {
+      if (!mark.hidden) mark.style.top = `${markTop()}px`;
+    };
     // the caller attaches `scroll`, then calls reveal once it has a height; `keepTop` (a refresh) replaces the jump to the mark
     const reveal = (keepTop) => {
+      scroll._placeMark();
       if (keepTop != null) scroll.scrollTop = keepTop;
-      else if (!mark.hidden) scroll.scrollTop = Math.max(0, (line - 1) * LINE_H - scroll.clientHeight / 3);
+      else if (!mark.hidden) scroll.scrollTop = Math.max(0, markTop() - scroll.clientHeight / 3);
       render();
     };
     return { scroll, reveal };
@@ -884,10 +919,11 @@ function createFilePreview({ api, h, md, onStatus }) {
   // --- the find bar ---------------------------------------------------------------------------------------
 
   const searchedPane = () => (content.hidden ? "diff" : diffEl.hidden ? "file" : findPane);
+  const focusPane = () => (searchedPane() === "diff" ? diffEl : content.querySelector(".fp-scroll, .fp-md") ?? el).focus({ preventScroll: true });
   const find = new PaneFind([diffEl, content], {
     source: () => (searchedPane() === "diff" ? diffEl.querySelector(".dv") : content.querySelector(".fp-scroll, .fp-md"))?._find ?? null,
     label: () => (searchedPane() === "diff" ? "Find in diff" : "Find in file"),
-    onClose: () => (searchedPane() === "diff" ? diffEl : content.querySelector(".fp-scroll, .fp-md") ?? el).focus({ preventScroll: true }),
+    onClose: () => focusPane(),
   });
   panesEl.before(find.el);
   /** Both panes show and you click or tab into the other one: the bar goes with you. */
@@ -912,6 +948,9 @@ function createFilePreview({ api, h, md, onStatus }) {
     else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
       if (cur?.path) api.openLink(view.cwd, cur.path).catch((err) => fail(err.message));
+    } else if (act === "scale") {
+      changeScale(0);
+      focusPane(); // the button is gone
     } else if (act === "md" && !content.hidden && cur?.result) {
       mdSource = !mdSource;
       renderFile(cur.result, cur.line);
@@ -931,6 +970,7 @@ function createFilePreview({ api, h, md, onStatus }) {
 
   const MAC = /Mac/.test(navigator.platform); // there Ctrl+F moves the caret
   const ZOOM_KEY = /^(\+|=|-|_|0)$/;
+  const ZOOM_CODE = /^Numpad(Add|Subtract|0)$/;
   // while open the preview has the keyboard: no chat shortcuts underneath. Default actions (copy, select all,
   // scrolling) are left alone; only Ctrl+F, Esc, Tab, the find bar's keys and Enter or Space on a search hit are
   // handled here (no listener further in gets a key).
@@ -938,7 +978,8 @@ function createFilePreview({ api, h, md, onStatus }) {
     "keydown",
     (e) => {
       if (el.hidden) return;
-      if ((e.ctrlKey || e.metaKey) && ZOOM_KEY.test(e.key)) return; // the app's zoom guard swallows these
+      if (e.key === "Control") return; // the app tracks which Ctrl is down
+      if ((e.ctrlKey || e.metaKey) && (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code))) return; // the app's: they come back as changeScale
       e.stopImmediatePropagation();
       if (e.isComposing) return;
       const typing = e.target === filterEl || e.target === find.input;
@@ -999,6 +1040,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   });
 
   setMode(null);
+  applyScale();
 
   return {
     /** Resolves false when the target is not a text file; the caller then opens it with the system. */
@@ -1012,6 +1054,7 @@ function createFilePreview({ api, h, md, onStatus }) {
       reloadList();
     },
     close,
+    changeScale,
     /** The session is deleted: the browser closes if it shows it, and its list goes. */
     forget(sessionId) {
       if (view?.sessionId === sessionId) close();

@@ -130,7 +130,7 @@ function foldMarks(states) {
   return out;
 }
 
-// Chat text scale: Left Ctrl + wheel / + / - / 0
+// Text scale of the chat, and of the changes browser: Left Ctrl + wheel / + / - / 0
 const CHAT_SCALE = { min: 0.7, max: 2, step: 0.1 };
 /** dir: 1 bigger, -1 smaller, 0 back to 100 %. Rounded to one decimal so repeated steps don't drift. */
 function stepScale(current, dir) {
@@ -139,6 +139,8 @@ function stepScale(current, dir) {
   const next = Math.round((base + dir * CHAT_SCALE.step) * 10) / 10;
   return Math.min(CHAT_SCALE.max, Math.max(CHAT_SCALE.min, next));
 }
+/** A stored scale: a finite number clamped to the limits, anything else 100 %. */
+const readScale = (value) => (Number.isFinite(value) ? Math.min(CHAT_SCALE.max, Math.max(CHAT_SCALE.min, value)) : 1);
 
 // `@path` / `@"path with spaces"` mentions, the same syntax main.mjs attaches images from (MENTION_RE there)
 const MENTION_RE = /(?:^|\s)@(?:"([^"]+)"|(\S+))/g;
@@ -246,6 +248,6 @@ function clampSplit(ratio, total, min = 120) {
   return Math.max(min / total, Math.min(1 - min / total, ratio));
 }
 
-const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

@@ -274,7 +274,8 @@
       // the match itself, not its element: a long paragraph can be taller than the log
       const r = m.range.getBoundingClientRect();
       const box = this.log.getBoundingClientRect();
-      this.log.scrollTop += r.top + r.height / 2 - (box.top + box.height / 2);
+      // rects are in screen px, scrollTop in the log's own: the chat text size (CSS zoom) between them
+      this.log.scrollTop += (r.top + r.height / 2 - (box.top + box.height / 2)) / this.log.currentCSSZoom;
     }
   }
 

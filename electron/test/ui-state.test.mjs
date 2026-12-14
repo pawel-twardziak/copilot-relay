@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const UiState = createRequire(import.meta.url)("../renderer/ui-state.js");
-const { listModel, foldMarks, stepScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
+const { listModel, foldMarks, stepScale, readScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
 
 const SessionTree = createRequire(import.meta.url)("../renderer/session-tree.js");
 
@@ -299,6 +299,13 @@ test("stepScale steps by 10 % and clamps to 70-200 %", () => {
   assert.equal(stepScale(1.3, 0), 1);
   assert.equal(stepScale(0.8999999, 1), 1);
   assert.equal(stepScale(Number.NaN, 1), 1.1); // a broken stored value starts from 100 %
+});
+
+test("readScale: a stored scale within 70-200 %, anything else 100 %", () => {
+  assert.equal(readScale(1.3), 1.3);
+  assert.equal(readScale(9), 2);
+  assert.equal(readScale(0.1), 0.7);
+  for (const v of [undefined, null, "1.3", Number.NaN, Infinity]) assert.equal(readScale(v), 1);
 });
 
 test("imageSource: a raster data: URL is shown as it is, a web URL is never loaded (a click opens the browser), anything else is main's", () => {

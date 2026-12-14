@@ -4,6 +4,7 @@
 // Loaded as a classic <script> (sets globalThis.ChangesModel) and via require() in tests.
 "use strict";
 (function () {
+const State = globalThis.UiState ?? require("./ui-state.js");
 
 /** A file's key in the list: root null for a loose file (rel is then its absolute path). */
 const key = (root, rel) => JSON.stringify([root, rel]);
@@ -147,7 +148,7 @@ function abs(root, rel, platform) {
 /** The diff pane's share of the split: a finite number clamped to 0.2–0.8, anything else 0.5. */
 const clampRatio = (value) => (typeof value === "number" && Number.isFinite(value) ? Math.min(0.8, Math.max(0.2, value)) : 0.5);
 
-/** The stored view and split (localStorage text): { view, ratio }; an old { showFile: true } is "both". */
+/** The stored view, split and text size (localStorage text): { view, ratio, scale }; an old { showFile: true } is "both". */
 function parsePrefs(text) {
   let raw = null;
   try {
@@ -155,7 +156,7 @@ function parsePrefs(text) {
   } catch {}
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) raw = {};
   const view = ["diff", "file", "both"].includes(raw.view) ? raw.view : raw.showFile === true ? "both" : "diff";
-  return { view, ratio: clampRatio(raw.ratio) };
+  return { view, ratio: clampRatio(raw.ratio), scale: State.readScale(raw.scale) };
 }
 
 const ChangesModel = { key, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
