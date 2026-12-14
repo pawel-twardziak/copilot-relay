@@ -166,9 +166,9 @@ Per-session state, kept by main: `{ expiresAt, pingsSent, skipped, phase }`. `ph
 
 `facts` is what main knows:
 - `enabled`: the setting and the per-session switch;
-- `busy`: `entry.prompting`, open permissions, the keeper's own action in flight, an open card of this session (a
-  new-session request it made in `pendingRequests`, a reopen or link card in `reopenCards` or `linkCards`). Held relay
-  messages do not make a session busy: they can wait for hours, and the cache would only expire meanwhile.
+- `busy` includes `entry.prompting`, autonomous turns, running subagents, open permissions, the keeper's own
+  action in flight and open requests or cards. Main replans when the last subagent finishes, including when
+  `session.idle` clears the remaining agents. Held relay messages can wait for hours without blocking the keeper.
 - `held`: the window reported a non-empty queue or draft;
 - `contextUsed`: the last `usage_update.used`;
 - `replaying`: the session is replaying its history;

@@ -119,6 +119,14 @@ test("statusText", () => {
   assert.equal(statusText({}), "");
 });
 
+test("statusText distinguishes background work from a turn and preserves notices", () => {
+  assert.equal(statusText({ agents: 2 }), "Waiting for subagents…");
+  assert.equal(statusText({ busy: true, agents: 2 }), "Working…");
+  assert.equal(statusText({ dead: true, agents: 2 }), "Copilot process ended");
+  assert.equal(statusText({ queued: 1, paused: true, agents: 1 }), "Queue paused (1)");
+  assert.equal(statusText({ held: 1, agents: 1 }), "1 message waiting for approval");
+});
+
 test("statusText shows held replies only when idle with an empty queue", () => {
   assert.equal(statusText({ held: 1 }), "1 message waiting for approval");
   assert.equal(statusText({ held: 2 }), "2 messages waiting for approval");

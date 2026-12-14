@@ -55,7 +55,7 @@ function messagesOf(events) {
 
 /**
  * input = { comms: {root, keys, events, peers} | null, links, heldByKind, current, live, now, filter };
- *   live[id] = { online?, busy?, busySince?, ctx?, keeper?, cards?, name? } (online/busy from a view open in this app override
+ *   live[id] = { online?, busy?, turnSince?, ctx?, keeper?, cards?, name? } (online/busy from a view open in this app override
  *   links/peers; name: its relay name or title, used when the broker's peers and links have none)
  * -> { nodes, edges, rows, stats, unsupported }  (see the Communication panel design, section 6)
  *   node.held = { child, parent, other }: the node's unacknowledged held messages by kind (heldByKind is per
@@ -221,8 +221,10 @@ function build(input = {}) {
   const DELIVERED = new Set(["delivered", "taken"]);
   const TURN_SLACK = 5000; // a message starts the turn it is read in, or is taken when it starts
   const inTurn = (id, at) => {
-    const since = live[id]?.busySince;
-    return typeof since !== "number" || at >= since - TURN_SLACK;
+    // A local view reports null between turns, even when its background agents keep the node working.
+    // For a remote peer the turn is unknown and the broker's busy flag is all we have.
+    const since = live[id]?.turnSince;
+    return since === undefined || (since !== null && at >= since - TURN_SLACK);
   };
   for (const [k, edge] of edges) {
     const back = pairKey(edge.to, edge.from);

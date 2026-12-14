@@ -1856,6 +1856,34 @@ test("after a cut the session goes on: the next prompt is sent on the same SDK s
   assert.equal(s.rt.leases[0].released, 0, "the handle keeps its lease");
 });
 
+test("live sub-agents remain visible between root turns and disappear on completion, failure or root idle", async (t) => {
+  const { handle, session } = await created(t, setup(t));
+  const changes = [];
+  handle.on("agents", () => changes.push(handle.runningAgents));
+  const agent = (type, agentId, extra) => session.emit({ id: `e${++ids}`, type, agentId, data: { toolCallId: `t-${agentId}` }, ...extra });
+  agent("subagent.started", "old", { checkpoint: true });
+  agent("subagent.started", "A");
+  agent("subagent.started", "A");
+  agent("subagent.started", "B");
+  session.emit(idle());
+  session.emit({ ...sessionIdle(), agentId: "B" });
+  assert.equal(handle.busy, false, "background work alone does not occupy a prompt");
+  assert.deepEqual(changes, [["A"], ["A", "B"]]);
+  agent("subagent.completed", "A");
+  agent("subagent.failed", "B");
+  agent("subagent.started", "C");
+  session.emit(sessionIdle());
+  assert.deepEqual(changes.slice(2), [["B"], [], ["C"], []]);
+});
+
+test("the runtime exiting leaves no agents in the activity snapshot", async (t) => {
+  const { handle, session, lease } = await created(t, setup(t));
+  session.emit({ id: "agent", type: "subagent.started", agentId: "A", data: { toolCallId: "task" } });
+  assert.deepEqual(handle.runningAgents, ["A"]);
+  lease.exit();
+  assert.deepEqual(handle.runningAgents, []);
+});
+
 test("a cut is refused while a sub-agent runs, also after the turn that started it ended; its end, or a root session.idle, lets it through", async (t) => {
   const s = setup(t);
   storedAll(s);

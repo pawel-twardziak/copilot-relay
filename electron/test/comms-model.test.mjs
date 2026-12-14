@@ -135,10 +135,21 @@ test("queued only for a closed app session: other peers drain or flush without a
 test("reading only in the turn that read it: an old message is not read again by a later turn", () => {
   const links = [link("a", "r", { reported: true })];
   const events = [ev("task", "r", "a", 1000), ev("report", "a", "r", 20_000)];
-  const at = (busySince) => edge(build({ comms: comms("r", events, rootPeer), links, live: { r: { online: true, busy: true, busySince } } }), "a", "r");
+  const at = (turnSince) => edge(build({ comms: comms("r", events, rootPeer), links, live: { r: { online: true, busy: true, turnSince } } }), "a", "r");
   assert.deepEqual([at(19_000).live, at(19_000).since], ["reading", 20_000], "the report started this turn");
   assert.equal(at(24_000).live, "reading", "within the 5 s slack (taken as the turn starts)");
   assert.equal(at(60_000).live, null, "a later turn: the report was processed before");
+});
+
+test("background work keeps the node working between turns without keeping a delivered report reading", () => {
+  const links = [link("a", "r", { reported: true })];
+  const events = [ev("report", "a", "r", 20_000)];
+  const during = (turnSince) => build({ comms: comms("r", events, rootPeer), links, live: { r: { online: true, busy: true, turnSince } } });
+  assert.equal(edge(during(19_000), "a", "r").live, "reading");
+  const waiting = during(null);
+  assert.equal(node(waiting, "r").state, "working");
+  assert.equal(edge(waiting, "a", "r").live, null);
+  assert.equal(edge(during(60_000), "a", "r").live, null);
 });
 
 test("after delivery: discarded/dropped get no clock; delivered after reopen to a busy recipient reads; a task in progress outranks reading", () => {

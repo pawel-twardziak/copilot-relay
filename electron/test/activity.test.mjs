@@ -134,6 +134,43 @@ test("settle: a sync group still running (stopped, no task update) becomes inter
   assert.deepEqual(statuses(a.route(update("t1", { status: "completed" }))), [["g1", "completed"]]);
 });
 
+test("Stop interrupts a sync group even when the SDK still lists its agent alongside a background task", () => {
+  const a = Activity.create();
+  const B = "22222222-2222-4222-8222-222222222222";
+  a.route(syncTask("t1"));
+  a.agentChanged({ agentId: A, toolCallId: "t1", status: "running" });
+  a.route(chunk("agent_message_chunk", "s1", "halfway", A));
+  bgTaskLinked(a, "t2", B);
+  a.settle(new Set([A, B])); // the prompt ended before the SDK reported the cancellation
+  a.agentChanged({ agentId: A, toolCallId: "t1", status: "completed" });
+  assert.equal(a.group("g1").status, "interrupted");
+  assert.deepEqual(a.running(), ["g2"]);
+});
+
+test("the SDK start links a silent background task even before its result names the agent", () => {
+  const a = Activity.create();
+  bgTask(a);
+  a.agentChanged({ agentId: A, toolCallId: "task1", status: "running" });
+  a.settle(new Set([A]));
+  assert.deepEqual(a.running(), ["g1"]);
+  assert.equal(a.route(chunk("agent_message_chunk", "s1", "later", A)).groupId, "g1");
+});
+
+test("the end of the main prompt leaves live background groups running until their SDK end events", () => {
+  const a = Activity.create();
+  const B = "22222222-2222-4222-8222-222222222222";
+  bgTaskLinked(a, "t1", A);
+  bgTaskLinked(a, "t2", B);
+  a.settle(new Set([A, B]));
+  assert.deepEqual(a.running(), ["g1", "g2"]);
+  a.agentChanged({ agentId: B, status: "completed" });
+  assert.deepEqual(a.running(), ["g1"]);
+  assert.equal(a.group("g2").status, "completed");
+  a.agentChanged({ agentId: A, status: "failed" });
+  assert.deepEqual(a.running(), []);
+  assert.equal(a.group("g1").status, "failed");
+});
+
 test("background: quiet after settle without evidence, running on a new update, completed by read_agent", () => {
   const a = Activity.create();
   bgTaskLinked(a, "t1", A);
