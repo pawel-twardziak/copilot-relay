@@ -4064,6 +4064,8 @@ export const checks = [
       const big = Array.from({ length: 200000 }, (_, i) => (i % 50000 === 49999 ? `needle ${i + 1}` : `plain line ${i + 1}`));
       writeFileSync(path.join(work, "big.txt"), big.join("\n") + "\n");
 
+      writeFileSync(path.join(work, "cr.js"), "let crumb = 1;\rlet b = crumb;\rlet c = crumb;\r"); // lone CRs
+
       const bar = `${FP}.querySelector(".find-bar")`;
       const type = (sel, text) => app.ev(`(() => { const i = ${FP}.querySelector(${JSON.stringify(sel)}); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       const key = (k, mods = {}) => app.ev(`(document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, bubbles: true, cancelable: true, ...${JSON.stringify(mods)} })), true)`);
@@ -4080,7 +4082,7 @@ export const checks = [
 
       await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
       await fpListed(app);
-      assert.deepEqual(await paths(), ["README.md", "big.txt", "notes.txt", "src/code.js"]);
+      assert.deepEqual(await paths(), ["README.md", "big.txt", "cr.js", "notes.txt", "src/code.js"]);
 
       // by path
       await type(".fp-filter", "SRC/");
@@ -4123,12 +4125,18 @@ export const checks = [
       await app.ev(`(${FP}.querySelector(".fp-scroll").scrollTop = 50000 * 18, true)`);
       await app.check(`CSS.highlights.get("pane-find-current").size === 1`, "the mark back in view");
 
+      // lines that end with a CR alone: the pane counts them, the search does not
+      await type(".fp-filter", "crumb");
+      await app.check(`${FP}.querySelectorAll(".content-hit").length === 3`, "cr.js's hits");
+      await app.ev(`${FP}.querySelectorAll(".content-hit")[1].click()`);
+      await counter("2/3", "cr.js's second hit");
+
       // Esc: the bar, then the filter's text while its field has the focus, then the browser
       await key("Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden && !CSS.highlights.has("pane-find-match")`, "the bar to close");
       await app.ev(`${FP}.querySelector(".fp-filter").focus()`);
       await key("Escape");
-      assert.equal((await paths()).length, 4, "the whole list after Esc in the field");
+      assert.equal((await paths()).length, 5, "the whole list after Esc in the field");
 
       // Ctrl+F in a diff; in Both the bar follows the pane you work in
       await fpSelect(app, "README.md");
@@ -4153,6 +4161,25 @@ export const checks = [
       await counter("2/2", "the second match in the rendered file");
       writeFileSync(path.join(work, "README.md"), "# changed\n\nsome **needle** text\n\nadded\n");
       await counter("2/3", "read again after the change on disk");
+
+      // going to the other pane does not scroll it: its first match from the visible part on is current
+      writeFileSync(path.join(work, "README.md"), Array.from({ length: 300 }, (_, i) => `para ${i}\n`).join("\n"));
+      await type(".find-bar input", "para");
+      await counter("1/300", "the long file");
+      for (const [pane, scroller] of [["diff", ".fp-diff"], ["file", ".fp-md"]]) {
+        // the other pane is scrolled by hand, then clicked
+        const at = await app.ev(`(() => {
+          const s = ${FP}.querySelector("${scroller}");
+          s.scrollTop = 2000;
+          const before = s.scrollTop;
+          s.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          return { before, after: s.scrollTop, placeholder: ${bar}.querySelector("input").placeholder, count: ${bar}.querySelector(".find-count").textContent };
+        })()`);
+        assert.equal(at.placeholder, `Find in ${pane}`);
+        assert.ok(at.before > 1000 && at.after === at.before, `${pane}: not scrolled: ${JSON.stringify(at)}`);
+        assert.match(at.count, /^\d{2,3}\/300$/, `${pane}: a match further on`);
+        assert.equal((await current(scroller))?.inView, true, `${pane}: the current match is in view`);
+      }
 
       await key("Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden`, "the bar to close again");

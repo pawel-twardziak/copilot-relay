@@ -574,7 +574,8 @@ and lists under them, as **In files**, the matches in the text of all listed fil
 numbers per file, for the first 50 files. Click one to open the file there, with the find bar on the match (a Markdown
 file opens as source). Only the files of the list are searched, not the whole repository, and only as they are on disk
 now: removed lines and older commits are not found, and binary files and files over 20 MB are skipped. Paths on a
-network location are not read.
+network location are not read, nor is a file whose path leads through a link to a file outside its repository (for a
+file outside any repository: to any other file).
 
 `Ctrl+F` (`Cmd+F`) there opens a find bar over the diff or the file on show; in **Both**, over the pane you clicked
 last (the diff at first). It searches what is shown: a rendered Markdown file as rendered, a long diff only in the

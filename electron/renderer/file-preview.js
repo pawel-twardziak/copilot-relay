@@ -479,7 +479,7 @@ function createFilePreview({ api, h, md, onStatus }) {
     if (!hitsQuery || !data) return;
     hitsTimer = setTimeout(async () => {
       const files = [];
-      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: f.path, item: [r.root, f.path] });
+      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, item: [r.root, f.path] });
       for (const p of data.loose) files.push({ key: ChangesModel.key(null, p), path: p, item: [null, p] });
       for (const p of ChangesModel.openedShown(data, PLATFORM)) {
         const { dir, name } = ChangesModel.openedLabel(p, view?.cwd, PLATFORM);
@@ -894,7 +894,7 @@ function createFilePreview({ api, h, md, onStatus }) {
   const workIn = (pane) => {
     if (findPane === pane) return;
     findPane = pane;
-    find.sync();
+    find.follow();
   };
   for (const type of ["pointerdown", "focusin"]) {
     diffEl.addEventListener(type, () => workIn("diff"));
@@ -955,7 +955,7 @@ function createFilePreview({ api, h, md, onStatus }) {
         return;
       }
       if (e.target === find.input && e.key !== "Tab") return find.key(e);
-      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]')) {
+      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]') && el.contains(e.target)) {
         e.preventDefault();
         e.target.click();
         return;

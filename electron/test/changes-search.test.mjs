@@ -17,14 +17,15 @@ test("searchItems keeps only files the session's records allow", () => {
   const record = { repos: [{ root: "/r" }], loose: ["/tmp/l.txt"], opened: ["/o/x.md"] };
   const items = [["/r", "a/b.txt"], ["/other", "a.txt"], ["/r", "../out.txt"], [null, "/tmp/l.txt"], [null, "/o/x.md"], [null, "/etc/passwd"], "junk", ["/r", 5], null];
   assert.deepEqual(searchItems(record, items), [
-    { id: 0, path: path.join("/r", "a/b.txt"), same: false },
-    { id: 3, path: "/tmp/l.txt", same: false },
-    { id: 4, path: "/o/x.md", same: true },
+    { id: 0, path: path.join("/r", "a/b.txt"), root: "/r" },
+    { id: 3, path: "/tmp/l.txt", root: null },
+    { id: 4, path: "/o/x.md", root: null },
   ]);
 });
 
 function setup(t, { allow = () => true } = {}) {
-  const root = tempDir(t);
+  const root = path.join(tempDir(t), "repo");
+  mkdirSync(root);
   const record = { repos: [{ root }], loose: [], opened: [] };
   const search = createChangesSearch({ session: () => record, allowRule: async () => allow });
   t.after(() => search.close());
@@ -71,6 +72,40 @@ test("a refused path is not read; an opened file is read only while it is the fi
   record.opened = [path.join(root, "moved.txt"), path.join(root, "ok.txt")];
   const r = await run("needle", [[root, "blocked/a.txt"], [null, record.opened[0]], [null, record.opened[1]]]);
   assert.deepEqual(r.files.map((f) => f.id), [2]);
+});
+
+test("a link that leads out of its repository, and a loose file's path that leads elsewhere, are not read", { skip: process.platform === "win32" }, async (t) => {
+  const { root, record, write, run } = setup(t);
+  const outside = path.join(root, "..", "outside");
+  mkdirSync(outside);
+  writeFileSync(path.join(outside, "secret.txt"), "needle");
+  writeFileSync(path.join(outside, "plain.txt"), "needle");
+  write("real.txt", "needle");
+  symlinkSync(path.join(outside, "secret.txt"), path.join(root, "notes.txt"));
+  symlinkSync(outside, path.join(root, "dir"));
+  symlinkSync("real.txt", path.join(root, "inside.txt"));
+  symlinkSync(path.join(outside, "secret.txt"), path.join(outside, "loose.txt"));
+  record.loose = [path.join(outside, "loose.txt"), path.join(outside, "plain.txt")];
+  const r = await run("needle", [[root, "notes.txt"], [root, "dir/secret.txt"], [root, "inside.txt"], ...record.loose.map((p) => [null, p])]);
+  assert.deepEqual(r.files.map((f) => f.id), [2, 4]);
+});
+
+test("a repository recorded through a link is searched", { skip: process.platform === "win32" }, async (t) => {
+  const { root, record, write, run } = setup(t);
+  write("a.txt", "needle");
+  const link = path.join(root, "..", "link");
+  symlinkSync(root, link);
+  record.repos = [{ root: link }];
+  assert.deepEqual((await run("needle", [[link, "a.txt"]])).files.map((f) => f.id), [0]);
+});
+
+test("more: the matches of a file are counted up to the find bar's limit", async (t) => {
+  const { root, write, run } = setup(t);
+  write("a.txt", "ab ".repeat(20001));
+  write("b.txt", "ab");
+  const r = await run("ab", [[root, "a.txt"], [root, "b.txt"]]);
+  assert.deepEqual(r.files.map((f) => [f.count, f.more]), [[20000, true], [1, false]]);
+  assert.deepEqual([r.matches, r.more], [20001, true]);
 });
 
 test("a newer query cancels the older one", async (t) => {

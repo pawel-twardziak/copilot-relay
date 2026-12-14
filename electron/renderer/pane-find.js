@@ -10,6 +10,7 @@
 //   bring(pos)  optional: puts the line of a position into the DOM
 //   inset()     optional: the width at the scroller's left that stays over the text (the line numbers)
 //   acrossLines optional: a space in the query matches a line break too (rendered Markdown)
+//   whole       optional: visible() is always all of text, so a scroll changes no mark
 //   onRender    set by the bar, called by a source that replaced its DOM
 // Loaded as a classic <script> (sets globalThis.PaneFind) after find-bar.js.
 (() => {
@@ -140,6 +141,7 @@
       id,
       scroller: box,
       acrossLines: true,
+      whole: true,
       get text() {
         return read().text;
       },
@@ -160,7 +162,7 @@
       this.srcId = null;
       let queued = false;
       const later = () => {
-        if (queued || !this.isOpen) return;
+        if (queued || !this.isOpen || this.src?.whole) return;
         queued = true;
         requestAnimationFrame(() => {
           queued = false;
@@ -191,15 +193,17 @@
       super.open(query);
     }
 
-    /** Opens the bar with a file-search query at its hit { k, line } (null: the first match). The file may have changed
-     *  since: when its k-th match is on another line, the match nearest to the line is current. */
+    /** Opens the bar with a file-search query at its hit { k, line, count } (null: the first match). The file may have
+     *  changed since: with another count of matches and its k-th one on another line, the match nearest to the line is
+     *  current. (With the same count the line says nothing: the pane may break lines where the search does not, at a
+     *  lone CR.) */
     openAt(query, hit) {
       this.open(query);
       if (!hit || !this.matches.length) return;
       const starts = lineStarts(this.src.text);
       const line = (i) => lineOf(starts, this.matches[i].start) + 1;
       let best = Math.min(hit.k, this.matches.length - 1);
-      if (line(best) !== hit.line) {
+      if (this.matches.length !== hit.count && line(best) !== hit.line) {
         for (let i = 0; i < this.matches.length; i++) if (Math.abs(line(i) - hit.line) < Math.abs(line(best) - hit.line)) best = i;
       }
       this.select(best);
@@ -213,6 +217,35 @@
       if (this.typeTimer) return; // the search about to run reads the source itself
       const src = this.source();
       if (src !== this.src) this.run(src != null && src.id === this.srcId);
+    }
+
+    /** You went to the other pane: it is searched, and stays where it is scrolled. The first match from its visible part
+     *  on is current. */
+    follow() {
+      if (!this.isOpen) return;
+      this.input.placeholder = this.label();
+      if (this.typeTimer || this.source() === this.src) return;
+      this.setNote(null);
+      this.matches = this.search(this.input.value);
+      this.current = this.firstInView();
+      this.paint();
+    }
+
+    /** The first match that is not above the visible part of its pane; the first of all when none is, -1 for no match. */
+    firstInView() {
+      const n = this.matches.length;
+      if (!n) return -1;
+      const [from, to] = this.src.visible();
+      const { top } = this.src.scroller.getBoundingClientRect();
+      const above = (m) => m.end <= from || (m.start < to && this.rangeOf(m)?.getBoundingClientRect().bottom <= top);
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (above(this.matches[mid])) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo % n;
     }
 
     search(query) {

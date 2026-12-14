@@ -135,25 +135,25 @@ function renderHits(state, { h, on }) {
   const note = (text) => h("div", { class: "content-note" }, text);
   if (!state) return section(note("Searching files…"));
   if (state.error) return section(note(`File search failed: ${state.error}`));
-  const { files, total, matches } = state.result;
+  const { files, total, matches, more } = state.result;
   if (!files.length) return null;
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   // Enter and Space reach these through the browser's own key handler (file-preview.js), which clicks them
   const link = (cls, title, onclick, ...kids) => h("div", { class: cls, role: "button", tabindex: "0", title, onclick }, ...kids);
-  const rows = files.map(({ key, path, count: n, hits }) => {
+  const rows = files.map(({ key, path, count: n, more: capped, hits }) => {
     const first = () => on.hit(key, null);
     return h(
       "div",
       { class: "content-session" },
-      link("content-title", path, first, h("span", { class: "name" }, path), h("span", { class: "count" }, String(n))),
+      link("content-title", path, first, h("span", { class: "name" }, path), h("span", { class: "count" }, n + (capped ? "+" : ""))),
       hits.map((hit) =>
-        link("content-hit", null, () => on.hit(key, hit), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
+        link("content-hit", null, () => on.hit(key, { ...hit, count: n }), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
       ),
-      n > hits.length && link("content-more", null, first, `+${n - hits.length} more`),
+      n > hits.length && link("content-more", null, first, `+${n - hits.length} ${capped ? "or more" : "more"}`),
     );
   });
   return section(
-    h("div", { class: "fp-opened-title fp-hits-title" }, `In files (${count(matches, "match", "matches")} in ${count(total, "file", "files")})`),
+    h("div", { class: "fp-opened-title fp-hits-title" }, `In files (${more ? `${matches}+ matches` : count(matches, "match", "matches")} in ${count(total, "file", "files")})`),
     rows,
     total > files.length && note(`Only the first ${files.length} files are shown.`),
   );
