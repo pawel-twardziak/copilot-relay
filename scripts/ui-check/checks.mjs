@@ -6648,6 +6648,36 @@ export const checks = [
     },
   },
   {
+    // the current match ends in the middle of the log at any chat text size
+    name: "find-bar-scale",
+    modes: ["off"],
+    async run(app) {
+      await firstTurn(app);
+      await app.ev(`(() => {
+        for (let i = 1; i <= 200; i++) {
+          const m = document.createElement("div");
+          m.className = "msg agent";
+          m.innerHTML = '<div class="md"><p>match ' + i + '</p></div>';
+          ${V}.log.append(m);
+        }
+      })()`);
+      for (const scale of [1, 0.7, 2]) {
+        await app.ev(`(() => { ui.chatScale = ${scale}; applyChatScale(); })()`);
+        await openFind(app, V);
+        await typeFind(app, V, "match 150");
+        await app.check(`${findState(V)}.counter === "1/1"`, "the match");
+        await frames(app);
+        const off = await app.ev(`(() => {
+          const r = [...CSS.highlights.get("find-current")][0].getBoundingClientRect(), b = ${V}.log.getBoundingClientRect();
+          return (r.top + r.bottom - b.top - b.bottom) / 2;
+        })()`);
+        assert.ok(Math.abs(off) <= 40, `at chat scale ${scale} the match is ${off} px from the log's middle`);
+        await findKey(app, V, "Escape");
+        await scrollTo(app, `${V}.log`, 0);
+      }
+    },
+  },
+  {
     // only the active view's bar highlights; a closed view leaves no ranges and throws nothing
     name: "find-bar-switch",
     modes: ["off"],
