@@ -179,7 +179,9 @@ function createActivity() {
     settle(activeAgents) {
       const changes = [];
       for (const g of groups.values()) {
-        if (g.mergedInto || g.status !== "running" || activeAgents?.has(g.agentId)) continue;
+        if (g.mergedInto || g.status !== "running") continue;
+        // Only background work outlives its prompt. Stop can end a sync task before its SDK end event.
+        if (g.mode !== "sync" && activeAgents?.has(g.agentId)) continue;
         setStatus(g, g.mode === "sync" ? "interrupted" : "quiet", changes); // a sync task that never ended was stopped
       }
       return changes;

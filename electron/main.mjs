@@ -470,7 +470,8 @@ function keeperFacts(sessionId) {
   const card = pendingRequests.hasParent(sessionId) || [...reopenCards.values(), ...linkCards.values(), ...actionCards.values()].some((c) => c.sessionId === sessionId);
   return {
     // Autopilot goes on working by itself after a turn: a ping would start autonomous work nobody watches (V23)
-    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || card || autopilotOn(e.configOptions) || historyBusy.has(sessionId),
+    // A background agent's tool call during a ping would abort the whole session (stopKeeperTurn).
+    busy: Boolean(e.prompting) || Boolean(e.handle.busy) || waitsForUser(e.handle) || e.handle.runningAgents.length > 0 || card || autopilotOn(e.configOptions) || historyBusy.has(sessionId),
     replaying: Boolean(e.replaying),
     contextUsed: e.contextUsed,
     modelId: findModelOption(e.configOptions)?.currentValue ?? null,
@@ -541,7 +542,8 @@ const keeper = createKeeperRunner({
 });
 
 /** The window and the relay show work until the last prompt, autonomous turn and sub-agent have all ended.
- *  Keep the keeper's own prompt out of the window as with its content. A replaced handle cannot update a new one. */
+ *  session:activity follows the SDK turn rules (design 3.5) and hides the keeper's own prompt from the window.
+ *  A replaced handle cannot update a new one. */
 function reportActivity(sessionId, entry, change) {
   if (open.get(sessionId) !== entry) return;
   const agents = entry.handle.runningAgents;
@@ -551,7 +553,11 @@ function reportActivity(sessionId, entry, change) {
     entry.working = working;
     entry.relay?.state(working);
   }
-  send("session:activity", { sessionId, turn, agents, change });
+  // The turn clock survives window reloads. Background agents can keep the session working between turns.
+  entry.turnSince = turn ? entry.turnSince ?? Date.now() : null;
+  send("session:activity", { sessionId, turnSince: entry.turnSince, agents, change });
+  // The last agent's end (including a session.idle cleanup) lets the keeper schedule its next action.
+  if (change && !agents.length) keeper.replan(sessionId);
 }
 
 /** Wire a session's handle to the window. The caller calls handle.start() after this. */

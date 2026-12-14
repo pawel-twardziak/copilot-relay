@@ -32,7 +32,8 @@ It runs on Windows, macOS and Linux.
   (`✓ 25 · ✗ 1`). In a group's header, ○ means no news (a background subagent sent nothing more
   and no one confirmed it finished, or a tool never ended or was interrupted) and ⊘ means the main turn was stopped
   while a subagent ran: it may still be working, and what it sends later is still shown in its group.
-  Press **Stop** (or `Esc`) to cancel a turn.
+  Press **Stop** (or `Esc`) to cancel a turn you started. These controls are disabled when only background
+  subagents or an autonomous Copilot turn are running.
 - The session's dot and the Communication panel show work while Copilot runs a turn or any of its subagents
   are running. Between turns, **Waiting for subagents…** and the live count stay visible. You can send another
   message while they work. The count includes nested subagents even before they send their first update.
@@ -149,7 +150,8 @@ Copilot's permission prompt (the ones that change something are approved on the 
   of keep-alive prompts and the minimum context in k tokens). While a session is idle the app sends a few cheap
   keep-alive prompts to keep its prompt cache warm, then compacts it. The header chip shows "♻ Keeping the cache warm (n/N)"
   or "⏳ Compacting in m:ss" with **Not now**; the status-bar switch **Keep cache** opts one session out; the list shows
-  ⏳ next to a session about to be compacted. Queued messages or text in the message box hold the keeper back.
+  ⏳ next to a session about to be compacted. Queued messages, text in the message box and running subagents
+  hold the keeper back. When the last subagent finishes, the keeper checks whether there is still time to act.
 - Local models (Ollama): **⚙ Settings → Local models (Ollama)**, on by default. When Ollama runs on this computer, each
   session looks for it as it opens and adds its tool-capable models to the model select as "<name> (local, free)": they
   cost no premium requests but are slower and weaker. The card shows what the last look found. The **helper model** is

@@ -151,6 +151,17 @@ async function playScenario(app) {
   await app.idle();
 }
 
+/** A renderer reload keeps the session open in main. app.reload() closes the session and replays its history. */
+async function reloadWindow(app, sessionId) {
+  const id = JSON.stringify(sessionId);
+  const view = `views.get(${id})`;
+  const cwd = await app.ev(`${view}.cwd`);
+  await app.ev(`(setTimeout(() => location.reload(), 0), true)`);
+  await app.check(`typeof views !== "undefined" && !views.has(${id}) && document.readyState === "complete"`, "the reloaded window");
+  await app.ev(`(openSession({ sessionId: ${id}, cwd: ${JSON.stringify(cwd)} }), true)`);
+  await app.check(`${view} && !${view}.resuming`, "the reopened view");
+}
+
 const V = `views.get("scripted-work")`; // the view of the scenario's session (driver.mjs: newSession)
 const HISTORY_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"; // a session Copilot's history files can belong to (a UUID)
 const WAIT_SCENARIO = path.join(SCENARIOS, "panel-wait-scenario.mjs");
@@ -781,14 +792,14 @@ const CHAT_ROWS = `(() => {
 })()`;
 const chatRows = (app) => app.ev(CHAT_ROWS);
 
-/** A keeper check: the keeper on with one ping, its leads and retries short (main's test hooks). */
-const keeperCheck = (name, run, env = {}) =>
+/** A keeper check: the keeper on with one ping by default, its leads and retries short (main's test hooks). */
+const keeperCheck = (name, run, env = {}, pings = 1) =>
   withRuntimeLog({
     name,
     modes: ["off"],
     scenario: KEEPER_SCENARIO,
     sessionId: HISTORY_ID, // main reads the cache expiry of a UUID session only
-    settings: { cacheKeeper: { enabled: true, pings: 1, minContext: 50000 } },
+    settings: { cacheKeeper: { enabled: true, pings, minContext: 50000 } },
     env: { COPILOT_RELAY_KEEPER_LEADS_MS: "6000,5000,3000,1000", COPILOT_RELAY_KEEPER_RETRY_MS: "200", ...env },
     run,
   });
@@ -802,6 +813,28 @@ async function keeperStart(app) {
 }
 
 const keeperChecks = [
+  // The ping (2 s) or the countdown and compaction (3 s and 3.5 s) would fall between the two completions.
+  // Check the actual order in the session log, including a positive check that the keeper replanned.
+  ...["ping", "compact"].map((action) => keeperCheck(
+    `keeper-subagents-${action}`,
+    async (app) => {
+      await app.newSession();
+      await app.send("Run background tasks.");
+      await app.check(`${KV}.statusEl.textContent === "Waiting for subagents…"`, "the prompt to leave work in the background");
+      const actions = () => storedEvents(app, HISTORY_ID).flatMap((e) => {
+        if (e.type === "subagent.completed") return ["done"];
+        if (e.type === "tool.execution_start" && e.agentId) return ["tool"];
+        if (e.type === "user.message" && e.data.content.startsWith(KEEPALIVE_MARKER)) return ["ping"];
+        if (e.type === "session.compaction_start") return ["compact"];
+        return [];
+      });
+      await until(async () => actions().includes(action), `the ${action} after the last subagent`, 8000);
+      assert.deepEqual(actions(), ["done", "tool", "done", action]);
+      assert.deepEqual(runtimeCalls("session.abort"), []);
+    },
+    { COPILOT_RELAY_KEEPER_LEADS_MS: "7000,6000,5500,1000", SCRIPTED_KEEPER_PING_WAIT_MS: "1500" },
+    action === "ping" ? 1 : 0,
+  )),
   // the ping is sent and stays out of the chat; the countdown follows, and Not now ends it without a compaction
   keeperCheck("keeper-ping-not-now", async (app) => {
     await keeperStart(app);
@@ -2124,11 +2157,7 @@ export const checks = [
       // held again; a window reload shows the line again (the session stays open in main)
       await restartWith(down);
       await held();
-      const cwd = await app.ev(`${V}.cwd`);
-      await app.ev(`(setTimeout(() => location.reload(), 0), true)`);
-      await app.check(`typeof views !== "undefined" && !views.has(${id}) && document.readyState === "complete"`, "the reloaded window");
-      await app.ev(`(openSession({ sessionId: ${id}, cwd: ${JSON.stringify(cwd)} }), true)`);
-      await app.check(`${V} && !${V}.resuming`, "the reopened view");
+      await reloadWindow(app, HISTORY_ID);
       await app.check(`!${V}.holdLine.hidden`, "the hold line after the reload");
       assert.match(await app.ev(`${V}.holdLine.textContent`), /gemma4:12b/);
       // a prompt waits
@@ -2444,7 +2473,16 @@ export const checks = [
       })()`);
       await app.send("Check the build.");
       await app.idle();
-      assert.deepEqual(await read(), { dot: true, comms: true, line: "Waiting for subagents…", agents: "2 subagents running", send: true });
+      const waiting = { dot: true, comms: true, line: "Waiting for subagents…", agents: "2 subagents running", send: true };
+      assert.deepEqual(await read(), waiting);
+      await reloadWindow(app, id);
+      assert.deepEqual(await read(), waiting, "the fresh window picks up both still-running subagents");
+      const delivery = () => app.ev(`(() => {
+        const root = "cli:" + ${V}.sessionId;
+        const event = { id: "m", ts: Date.now(), kind: "message", fromKey: "cli:sender", toKey: root, status: "delivered" };
+        return CommsModel.build({ comms: { root, events: [event] }, live: commsLive() }).edges[0].live;
+      })()`);
+      assert.equal(await delivery(), null, "only subagents are running");
       assert.equal(await brokerBusy(), true);
       await app.check(`${V}.bgEl.textContent === "1 subagent running"`, "the nested agent to finish");
       assert.deepEqual(await read(), { dot: true, comms: true, line: "Waiting for subagents…", agents: "1 subagent running", send: true });
@@ -2452,6 +2490,7 @@ export const checks = [
       await app.check(`${V}.log.textContent.includes("Checking the result.")`, "Copilot to start its own turn");
       await app.idle();
       assert.deepEqual(await read(), { dot: true, comms: true, line: "Working…", agents: "", send: true });
+      assert.equal(await delivery(), "reading", "the autonomous turn can read a new message");
       assert.equal(await brokerBusy(), true);
       await app.check(`${V}.statusEl.textContent === ""`, "the autonomous turn to end");
       assert.deepEqual(await read(), { dot: false, comms: false, line: "", agents: "", send: true });
@@ -3724,6 +3763,7 @@ export const checks = [
       await untilHalfway(app);
       await app.ev(`${V}.stopBtn.click()`);
       await app.idle();
+      assert.equal(await app.ev(`${V}.bgEl.hidden`), true, "no running subagent after Stop");
       const marks = await groupMarks(app);
       assert.deepStrictEqual(marks.map(({ kind, chat }) => ({ kind, chat })), STOP_MARKS, "the marks in the chat");
       for (const m of marks) if (m.entry !== null) assert.equal(m.entry, m.chat, `the ${m.kind} entry's mark`);

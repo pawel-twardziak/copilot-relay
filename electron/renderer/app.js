@@ -349,7 +349,7 @@ class SessionView {
     this.actionRequests = new Set(); // requestIds of the action cards shown (main sends an open one again)
     this.idleWaiters = []; // whenIdle()'s resolvers
     this.busy = false;
-    this.runtimeTurn = false;
+    this.turnSince = null;
     this.runningAgents = new Set();
     this.dead = false;
     // streamed blocks { type, messageId, el, body, text }: each chunk goes to its message's block (StreamRuns)
@@ -496,6 +496,7 @@ class SessionView {
     this.stopBtn = h("button", { onclick: () => this.cancel(), disabled: true }, "Stop");
     this.statusEl = h("div", { class: "status-line" });
     this.holdLine = h("div", { class: "status-line hold-line", hidden: true }); // setHeld
+    // refreshBg counts live SDK agents, falling back to activity groups during replay and before an SDK start.
     this.bgEl = h("button", { type: "button", class: "bg-running", hidden: true, title: "Show the first running subagent" });
     this.closeChildrenBtn = h(
       "button",
@@ -1498,27 +1499,30 @@ class SessionView {
     return this.chain.active();
   }
 
+  get runtimeTurn() {
+    return this.turnSince !== null;
+  }
+
   /** Work can continue between prompts. Only this view's own busy state gates Send and the queue. */
   get working() {
     return !this.dead && (this.busy || this.runtimeTurn || this.runningAgents.size > 0);
   }
 
-  setActivity({ turn, agents, change }) {
+  setActivity({ turnSince, agents, change }) {
     const wasWorking = this.working;
-    const ended = this.runtimeTurn && !turn;
-    const turnChanged = this.runtimeTurn !== turn;
-    this.runtimeTurn = turn;
+    const turnChanged = this.turnSince !== turnSince;
+    this.turnSince = turnSince;
     this.runningAgents = new Set(agents);
     if (change?.agentId) this.applyChanges(this.activity.agentChanged(change));
-    else if (change?.status === "idle" || (ended && !this.busy)) this.settleGroups();
+    else if (change?.status === "idle" || (turnChanged && !this.runtimeTurn && !this.busy)) this.settleGroups();
     else this.refreshBg();
     // Keep a pending question's instructions and any temporary status unrelated to this activity.
     if (!this.busy && (turnChanged || wasWorking !== this.working) && !this.pendingCards.some((c) => ["permission", "question", "planExit"].includes(c.kind))) this.showQueueStatus();
     if (wasWorking !== this.working) this.refreshWorking();
+    else if (turnChanged) commsRefresh(); // the reading edge can change while the node stays working
   }
 
   refreshWorking() {
-    this.busySince = this.working ? this.busySince ?? Date.now() : null;
     renderList();
     commsRefresh();
   }
@@ -2124,7 +2128,7 @@ class SessionView {
     this.stream(type, text, u.messageId, container);
   }
 
-  /** At turn or replay end, keep the subagents the runtime still reports. An interrupted sync task becomes ⊘
+  /** At turn or replay end, keep the background agents the runtime still reports. An interrupted sync task becomes ⊘
    *  and a background one with no news becomes ○. Tools left pending in work groups stop counting as running. */
   settleGroups() {
     this.applyChanges(this.activity.settle(this.dead ? undefined : this.runningAgents));
@@ -4143,7 +4147,7 @@ class SessionView {
   goDead(text) {
     this.flush();
     this.dead = true;
-    this.runtimeTurn = false;
+    this.turnSince = null;
     this.runningAgents.clear();
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
@@ -5106,7 +5110,7 @@ function commsLive() {
   for (const [id, v] of views) {
     const k = v.keeperState;
     live[id] = {
-      online: !v.dead, busy: v.working, busySince: v.working ? v.busySince ?? undefined : undefined, ctx: lastUsage.get(id)?.context ?? undefined,
+      online: !v.dead, busy: v.working, turnSince: v.turnSince, ctx: lastUsage.get(id)?.context ?? undefined,
       keeper: k && ["pinging", "countdown", "compacting"].includes(k.phase) ? k : undefined, cards: v.pendingCards,
       name: v.relayName || (v.title ? shortTitle(v.title) : undefined), // for a node the broker names nowhere (an older one)
     };

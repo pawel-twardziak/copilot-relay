@@ -12,7 +12,7 @@ export default {
     { e: { type: "tool.execution_start", agentId, data: { toolCallId: "inner", toolName: "task", arguments: { ...task, mode: "sync" } } } },
     { e: { type: "subagent.started", agentId: nested, data: { toolCallId: "inner", executionMode: "sync" } } },
     { end: "end_turn" },
-    { wait: 2200 },
+    { wait: 4000 }, // time for a window reload before either agent ends
     { e: { type: "subagent.completed", agentId: nested, data: { toolCallId: "inner" } } },
     { e: { type: "tool.execution_complete", agentId, data: { toolCallId: "inner", success: true, result: { content: "Done." } } } },
     { wait: 2200 },

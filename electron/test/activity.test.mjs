@@ -134,6 +134,19 @@ test("settle: a sync group still running (stopped, no task update) becomes inter
   assert.deepEqual(statuses(a.route(update("t1", { status: "completed" }))), [["g1", "completed"]]);
 });
 
+test("Stop interrupts a sync group even when the SDK still lists its agent alongside a background task", () => {
+  const a = Activity.create();
+  const B = "22222222-2222-4222-8222-222222222222";
+  a.route(syncTask("t1"));
+  a.agentChanged({ agentId: A, toolCallId: "t1", status: "running" });
+  a.route(chunk("agent_message_chunk", "s1", "halfway", A));
+  bgTaskLinked(a, "t2", B);
+  a.settle(new Set([A, B])); // the prompt ended before the SDK reported the cancellation
+  a.agentChanged({ agentId: A, toolCallId: "t1", status: "completed" });
+  assert.equal(a.group("g1").status, "interrupted");
+  assert.deepEqual(a.running(), ["g2"]);
+});
+
 test("the SDK start links a silent background task even before its result names the agent", () => {
   const a = Activity.create();
   bgTask(a);

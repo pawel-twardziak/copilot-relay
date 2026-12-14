@@ -170,9 +170,10 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * ({ reqId, reason }: as questionDone), `notice` ({ text }),
  * `tier` ({ tier }: Copilot changed the context tier by itself, design 4.5), `busy` ({ busy }: `busy` changed, a turn
  * the app did not start began or ended, design 3.5), `agents` ({ agentId, toolCallId, status } for a live sub-agent
- * change, { status: "idle" } when session.idle cleared the remaining agents), `local` ({ modelId }: the session's model became a local
- * Ollama one; null only for the owner's choice of a non-local model in the Model select, never for a move the
- * runtime made by itself or a switch of the effort or the tier; design 2026-12-05-ollama-local-models, 5.2), `hold`
+ * change, { status: "idle" } when session.idle cleared the remaining agents, design 3.5),
+ * `local` ({ modelId }: the session's model became a local Ollama one. Null only for the owner's choice of a
+ * non-local model in the Model select, never for a move the runtime made by itself or a switch
+ * of the effort or the tier, design 2026-12-05-ollama-local-models, 5.2), `hold`
  * ({ held, modelId, name }: the turns wait for the session's local model, or no longer; #holdOn) and `exit`
  * ({ code, signal, stderr }: only for an end the app did not ask for), nothing before start().
  *

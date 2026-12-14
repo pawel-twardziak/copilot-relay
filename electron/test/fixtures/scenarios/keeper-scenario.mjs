@@ -12,6 +12,25 @@ const pingWaitMs = Number(process.env.SCRIPTED_KEEPER_PING_WAIT_MS ?? 0);
 
 const chunk = (n, text) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: `a${n}`, content: { type: "text", text } } });
 
+// Both tasks outlast the prompt. The second runs past the ping and compaction deadlines in keeper-subagents-*.
+const agent = (n) => `${n}2222222-2222-4222-8222-222222222222`;
+const background = (type, n) => ({
+  e: { type: "subagent." + type, agentId: agent(n), data: { toolCallId: "task" + n, executionMode: "background" } },
+});
+const backgroundTasks = [
+  background("started", 1),
+  background("started", 2),
+  { end: "end_turn" },
+  { wait: 1500 },
+  background("completed", 1),
+  { wait: 1300 },
+  // This tool call would abort the session if it overlapped a slow ping.
+  { e: { type: "tool.execution_start", agentId: agent(2), data: { toolCallId: "read", toolName: "view", arguments: { path: "a.txt" } } } },
+  { e: { type: "tool.execution_complete", agentId: agent(2), data: { toolCallId: "read", success: true, result: { content: "ok" } } } },
+  { wait: 1600 },
+  background("completed", 2),
+];
+
 export default {
   messagesRemoved: 4,
   configOptions: [
@@ -31,7 +50,7 @@ export default {
       { u: { sessionUpdate: "usage_update", used: 160000, size: 200000 } },
       { checkpoint: { ttlMs: TTL_MS, model: MODEL } },
       chunk(n, answer),
-      { end: "end_turn" },
+      ...(text === "Run background tasks." ? backgroundTasks : [{ end: "end_turn" }]),
     ];
   },
 };
