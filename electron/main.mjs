@@ -250,7 +250,7 @@ function relayStart(sessionId, cwd, relay, { name, parentKey } = {}) {
         entry.parentSessionId = payload?.parentKey?.replace(/^cli:/, "");
         entry.reported = Boolean(payload?.reported);
         entry.adopted = Boolean(payload?.adopted);
-        client.state(Boolean(entry.prompting)); // a restarted broker knows nothing of a turn in progress
+        client.state(entry.working); // restore activity after a broker restart, also between root turns
       }
       status();
       markRegistered();
@@ -499,7 +499,7 @@ async function keeperRun(sessionId, text, kind) {
   // work Copilot does by itself after this turn (the handle's `busy`) is nobody's turn: it starts no new pause
   // (see attach) until a prompt of the window or the relay runs
   entry.afterKeeper = true;
-  if (beginPrompt(entry)) entry.relay?.state(true);
+  if (beginPrompt(entry)) reportActivity(sessionId, entry);
   let error = null;
   let compacted = null;
   try {
@@ -510,7 +510,7 @@ async function keeperRun(sessionId, text, kind) {
   } finally {
     if (entry.keeping === turn) entry.keeping = null;
     if (endPrompt(entry)) {
-      entry.relay?.state(false);
+      reportActivity(sessionId, entry);
       if (open.get(sessionId) === entry) usage.refresh(sessionId);
     }
   }
@@ -540,12 +540,28 @@ const keeper = createKeeperRunner({
   ...keeperTestTimes(),
 });
 
+/** The window and the relay show work until the last prompt, autonomous turn and sub-agent have all ended.
+ *  Keep the keeper's own prompt out of the window as with its content. A replaced handle cannot update a new one. */
+function reportActivity(sessionId, entry, change) {
+  if (open.get(sessionId) !== entry) return;
+  const agents = entry.handle.runningAgents;
+  const turn = entry.autonomous || Boolean(entry.prompting && !entry.keeping);
+  const working = Boolean(entry.prompting || entry.autonomous || agents.length);
+  if (working !== entry.working) {
+    entry.working = working;
+    entry.relay?.state(working);
+  }
+  send("session:activity", { sessionId, turn, agents, change });
+}
+
 /** Wire a session's handle to the window. The caller calls handle.start() after this. */
 function attach(sessionId, handle, cwd, relay, link) {
   if (cwd) knownFolders.add(cwd);
   const entry = {
     handle,
     cwd,
+    working: false,
+    autonomous: false,
     relay: relayStart(sessionId, cwd, relay, link),
     chain: createChainState(),
     get configOptions() {
@@ -583,11 +599,15 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
+  reportActivity(sessionId, entry); // clear the previous handle's activity on an in-place restart
+  handle.on("agents", (change) => reportActivity(sessionId, entry, change));
   // a turn the app did not start (the handle's `busy`): as for a prompt of the
   // window, the keeper's pause ends and the turn's end starts a new one with the checkpoint it wrote, and the meter
   // reads the session's figures again
   handle.on("busy", ({ busy }) => {
     if (open.get(sessionId) !== entry) return;
+    entry.autonomous = busy;
+    reportActivity(sessionId, entry);
     // except work that follows a keeper turn by itself (Autopilot going on after a ping): its end starts no new
     // pause, or ping, autonomous work and ping again would repeat while the session is open (V23)
     if (busy) {
@@ -888,6 +908,7 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     if (mcp) send("session:update", { sessionId, update: mcp });
     // the hold comes only when it changes: the new view gets the line of a session still waiting for its local model
     if (handle.localHold) send("session:hold", { sessionId, held: true, ...handle.localHold });
+    reportActivity(sessionId, open.get(sessionId));
     // and the header as it is (the options come only when they change): a held session's owner can pick another model
     return { sessionId, cwd, configOptions: viewConfig(sessionId, open.get(sessionId).configOptions), alreadyOpen: true };
   }
@@ -1162,7 +1183,7 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   const chainN = chainPrompt(entry, meta);
   entry.afterKeeper = false; // a turn of the window or the relay: the keeper follows the turns after it again
   // fork/truncate refuse while a turn is running: the agent is still writing the history
-  if (beginPrompt(entry)) entry.relay?.state(true);
+  if (beginPrompt(entry)) reportActivity(sessionId, entry);
   try {
     let unread = false;
     const onUnread = () => {
@@ -1176,7 +1197,7 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
     throw e;
   } finally {
     if (endPrompt(entry)) {
-      entry.relay?.state(false);
+      reportActivity(sessionId, entry);
       // not after a close/truncate mid-turn. Every end (done, cancelled, failed) starts the keeper's pause.
       if (open.get(sessionId) === entry) {
         usage.refresh(sessionId);
@@ -1215,14 +1236,14 @@ handle("sessions:rename", async (sessionId, name) => {
 // session is free again (a timer that fired meanwhile found it busy).
 async function slashRename(sessionId, entry, name) {
   await keeper.whenIdle(sessionId);
-  if (beginPrompt(entry)) entry.relay?.state(true);
+  if (beginPrompt(entry)) reportActivity(sessionId, entry);
   try {
     // the name as set comes back (the SDK handle cuts a long one)
     const set = await entry.handle.rename(name);
     return typeof set === "string" && set ? set : name;
   } finally {
     if (endPrompt(entry)) {
-      entry.relay?.state(false);
+      reportActivity(sessionId, entry);
       if (open.get(sessionId) === entry) keeper.replan(sessionId);
     }
   }
@@ -2076,12 +2097,12 @@ handle("sessions:confirmModelSwitch", async (sessionId, confirmId, decision) => 
     }
   }
   if (decision !== "compact") return viewSet(sessionId, await ask(decision));
-  if (beginPrompt(entry)) entry.relay?.state(true);
+  if (beginPrompt(entry)) reportActivity(sessionId, entry);
   try {
     return viewSet(sessionId, await ask(decision));
   } finally {
     if (endPrompt(entry)) {
-      entry.relay?.state(false);
+      reportActivity(sessionId, entry);
       if (open.get(sessionId) === entry) {
         usage.refresh(sessionId); // the conversation is smaller now: the meter reads it again
         keeper.replan(sessionId);
@@ -2293,7 +2314,7 @@ const defaultBrokerRepo = () => {
 };
 
 handle("broker:status", async () => {
-  const working = [...open.values()].filter((e) => e.prompting || waitsForUser(e.handle)).length;
+  const working = [...open.values()].filter((e) => e.working || waitsForUser(e.handle)).length;
   let brokerSessions = 0;
   try {
     const health = await (await fetch(`${relayConfig().url}/health`, { signal: AbortSignal.timeout(2000) })).json();

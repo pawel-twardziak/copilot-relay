@@ -165,10 +165,21 @@ function createActivity() {
       if (type === "agent_thought_chunk") return { to: "work", changes };
       return { to: "main", changes };
     },
-    settle() {
+    /** A live SDK task can start and finish without sending text or being polled by read_agent. Sync tasks
+     *  still take their result from their tool call, including the merge of parallel groups. */
+    agentChanged({ agentId, toolCallId, status }) {
+      const changes = [];
+      const dest = tools.get(toolCallId);
+      const task = dest?.task && groups.get(dest.groupId);
+      if (status === "running" && task && task.mode !== "sync" && !task.agentId) link(task, agentId);
+      const group = groups.get(byAgent.get(agentId));
+      if (group && group.mode !== "sync") setStatus(group, status, changes);
+      return changes;
+    },
+    settle(activeAgents) {
       const changes = [];
       for (const g of groups.values()) {
-        if (g.mergedInto || g.status !== "running") continue;
+        if (g.mergedInto || g.status !== "running" || activeAgents?.has(g.agentId)) continue;
         setStatus(g, g.mode === "sync" ? "interrupted" : "quiet", changes); // a sync task that never ended was stopped
       }
       return changes;

@@ -166,6 +166,7 @@ contextBridge.exposeInMainWorld("api", {
   onJobRunFinished: on("jobs:runFinished"),
   onJobOpenRun: on("jobs:openRun"),
   onUpdate: on("session:update"),
+  onActivity: on("session:activity"),
   onReplayed: on("session:replayed"),
   onPermission: on("session:permission"),
   // a question of the agent { sessionId, reqId, question, choices, allowFreeform, toolCall }, and its end

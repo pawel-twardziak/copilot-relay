@@ -387,7 +387,7 @@ function assertWaitsForUser() {
   );
   assert.match(body("function keeperFacts("), /busy: Boolean\(e\.prompting\) \|\| Boolean\(e\.handle\.busy\) \|\| waitsForUser\(e\.handle\) \|\|/);
   assert.match(body('handle("sessions:delete"'), /if \(turnRunning\(e\) \|\| waitsForUser\(e\?\.handle\)\) \{/);
-  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.prompting \|\| waitsForUser\(e\.handle\)\)/);
+  assert.match(body('handle("broker:status"'), /filter\(\(e\) => e\.working \|\| waitsForUser\(e\.handle\)\)/);
 }
 
 test("a plan-mode exit request (design 5.2): the plan kept at once in a keeper turn and the turn stopped, else a card; the decision goes to the handle", () => {
@@ -644,7 +644,7 @@ test("a model switch Copilot asks to confirm (task 4.1): the window's set asks w
   // keeper's plan after it, as after the keeper's own compaction
   assert.match(
     answer,
-    /if \(beginPrompt\(entry\)\) entry\.relay\?\.state\(true\);\n\s+try \{\n\s+return viewSet\(sessionId, await ask\(decision\)\);\n\s+\} finally \{\n\s+if \(endPrompt\(entry\)\) \{\n\s+entry\.relay\?\.state\(false\);\n\s+if \(open\.get\(sessionId\) === entry\) \{\n\s+usage\.refresh\(sessionId\);[^\n]*\n\s+keeper\.replan\(sessionId\);/,
+    /if \(beginPrompt\(entry\)\) reportActivity\(sessionId, entry\);\n\s+try \{\n\s+return viewSet\(sessionId, await ask\(decision\)\);\n\s+\} finally \{\n\s+if \(endPrompt\(entry\)\) \{\n\s+reportActivity\(sessionId, entry\);\n\s+if \(open\.get\(sessionId\) === entry\) \{\n\s+usage\.refresh\(sessionId\);[^\n]*\n\s+keeper\.replan\(sessionId\);/,
   );
   assert.ok(answer.indexOf('if (decision !== "compact") return viewSet(sessionId, await ask(decision));') < answer.indexOf("beginPrompt(entry)"), "a cancel is no prompt");
   // a Stop reaches the handle's cancel(), which ends the wait for the compaction

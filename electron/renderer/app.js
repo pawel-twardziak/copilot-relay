@@ -349,6 +349,8 @@ class SessionView {
     this.actionRequests = new Set(); // requestIds of the action cards shown (main sends an open one again)
     this.idleWaiters = []; // whenIdle()'s resolvers
     this.busy = false;
+    this.runtimeTurn = false;
+    this.runningAgents = new Set();
     this.dead = false;
     // streamed blocks { type, messageId, el, body, text }: each chunk goes to its message's block (StreamRuns)
     this.runs = StreamRuns.create();
@@ -494,7 +496,7 @@ class SessionView {
     this.stopBtn = h("button", { onclick: () => this.cancel(), disabled: true }, "Stop");
     this.statusEl = h("div", { class: "status-line" });
     this.holdLine = h("div", { class: "status-line hold-line", hidden: true }); // setHeld
-    this.bgEl = h("button", { type: "button", class: "bg-running", hidden: true, title: "Show the first running subagent" }); // "N subagents running": only the log's groups, never busy
+    this.bgEl = h("button", { type: "button", class: "bg-running", hidden: true, title: "Show the first running subagent" });
     this.closeChildrenBtn = h(
       "button",
       { class: "danger", hidden: true, title: "Close every sub-session of this one (they stay resumable)", onclick: () => closeViews(openDescendants(this.sessionId)) },
@@ -1496,9 +1498,32 @@ class SessionView {
     return this.chain.active();
   }
 
+  /** Work can continue between prompts. Only this view's own busy state gates Send and the queue. */
+  get working() {
+    return !this.dead && (this.busy || this.runtimeTurn || this.runningAgents.size > 0);
+  }
+
+  setActivity({ turn, agents, change }) {
+    const wasWorking = this.working;
+    const ended = this.runtimeTurn && !turn;
+    const turnChanged = this.runtimeTurn !== turn;
+    this.runtimeTurn = turn;
+    this.runningAgents = new Set(agents);
+    if (change?.agentId) this.applyChanges(this.activity.agentChanged(change));
+    else if (change?.status === "idle" || (ended && !this.busy)) this.settleGroups();
+    else this.refreshBg();
+    // Keep a pending question's instructions and any temporary status unrelated to this activity.
+    if (!this.busy && (turnChanged || wasWorking !== this.working) && !this.pendingCards.some((c) => ["permission", "question", "planExit"].includes(c.kind))) this.showQueueStatus();
+    if (wasWorking !== this.working) this.refreshWorking();
+  }
+
+  refreshWorking() {
+    this.busySince = this.working ? this.busySince ?? Date.now() : null;
+    renderList();
+    commsRefresh();
+  }
+
   setBusy(b) {
-    if (b && this.busy !== true) this.busySince = Date.now(); // the turn's start (the panel's "reading" clock)
-    if (!b) this.busySince = null;
     this.busy = b;
     const off = b || this.dead || this.deleting; // this.deleting: the whole session is being deleted
     this.el.classList.toggle("busy", off); // disables the fork/delete actions
@@ -1510,8 +1535,7 @@ class SessionView {
     // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
-    renderList();
-    commsRefresh(); // the node's working / idle
+    this.refreshWorking();
     if (!b)
       queueMicrotask(() => {
         this.pump();
@@ -1554,8 +1578,9 @@ class SessionView {
   }
 
   showQueueStatus() {
-    const { busy, dead, deleting, paused } = this;
-    this.statusEl.textContent = MessageQueue.statusText({ busy, dead, deleting, queued: this.queue.length, paused, held: this.held.length });
+    const { dead, deleting, paused } = this;
+    const busy = this.busy || (!dead && this.runtimeTurn);
+    this.statusEl.textContent = MessageQueue.statusText({ busy, dead, deleting, queued: this.queue.length, paused, held: this.held.length, agents: this.runningAgents.size });
   }
 
   /** Draws the lists of held messages (parent, other, user, child) above the queue; called after every change of `held`. */
@@ -2099,11 +2124,10 @@ class SessionView {
     this.stream(type, text, u.messageId, container);
   }
 
-  /** The turn is over (chain end, replay end, the process gone): Activity.settle turns a sync subagent still running
-   *  into ⊘ (stopped, no task update came) and a background one with no news into ○; the tools left pending in work
-   *  groups (killed, stopped, replayed without an end) no longer count as running. */
+  /** At turn or replay end, keep the subagents the runtime still reports. An interrupted sync task becomes ⊘
+   *  and a background one with no news becomes ○. Tools left pending in work groups stop counting as running. */
   settleGroups() {
-    this.applyChanges(this.activity.settle());
+    this.applyChanges(this.activity.settle(this.dead ? undefined : this.runningAgents));
     for (const g of this.log.querySelectorAll(":scope > .group.work")) {
       if (!g._info.running.size) continue;
       for (const id of g._info.running.keys()) g._info.leftover.add(id); // ○ until they end
@@ -2115,7 +2139,8 @@ class SessionView {
 
   /** "N subagent(s) running" after the status line; a click shows the first one. */
   refreshBg() {
-    const n = this.activity.running().length;
+    // The SDK also counts nested agents, including ones whose first output has yet to reach the log.
+    const n = this.dead ? 0 : this.runningAgents.size || this.activity.running().length;
     this.bgEl.hidden = !n;
     this.bgEl.textContent = n ? `${n} subagent${n === 1 ? "" : "s"} running` : "";
   }
@@ -3126,7 +3151,7 @@ class SessionView {
         ? "It closes when its turn has ended; its open sub-sessions close too (a working one is stopped). All stay resumable."
         : "Its open sub-sessions close too; all stay resumable. If it is working, it is stopped.",
       delete:
-        (self ? "It is deleted when its turn has ended. " : target?.prompting && !target.dead ? "Copilot is still working in it and will be stopped. " : "") +
+        (self ? "It is deleted when its turn has ended. " : target?.working ? "Copilot is still working in it and will be stopped. " : "") +
         DELETE_WARNING,
     }[op];
     const card = h(
@@ -4118,6 +4143,8 @@ class SessionView {
   goDead(text) {
     this.flush();
     this.dead = true;
+    this.runtimeTurn = false;
+    this.runningAgents.clear();
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
@@ -4398,7 +4425,7 @@ const openDescendants = (id) => SessionTree.closeOrder(tree, id, (c) => views.ha
  *  be lost), or null when there is nothing to ask. question: the text for a single busy session instead of the count. */
 function closeQuestion(ids, question) {
   const list = ids.map((id) => views.get(id)).filter(Boolean);
-  const isBusy = (v) => v.busy && !v.dead;
+  const isBusy = (v) => v.working;
   const busy = list.filter(isBusy).length;
   const queued = list.filter((v) => !isBusy(v) && (v.queue.some((item) => item.kind === "app") || v.held.some((item) => item.typed))).length;
   if (!busy && !queued) return null;
@@ -4533,7 +4560,7 @@ function relationChip(id, { child = false, grandchildren = 0 } = {}) {
   return h(
     "button",
     { class: "rel-chip", title: `${state}${reported ? ", reported its result" : ""}\n${id}`, onclick: () => openRelative(id) },
-    h("span", { class: "dot" + (v?.dead ? " dead" : !open ? " off" : v.busy ? " busy" : "") }),
+    h("span", { class: "dot" + (v?.dead ? " dead" : !open ? " off" : v.working ? " busy" : "") }),
     h("span", { class: "name" }, parentLabel(id)),
     reported && h("span", { class: "rel-done" }, "✓"),
     grandchildren > 0 && h("span", { class: "count", title: `${grandchildren} sub-session(s)` }, `+${grandchildren}`),
@@ -4576,7 +4603,7 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
         { class: "t" },
         depth > 0 && h("span", { class: "branch", "aria-hidden": "true" }, "└"),
         h("span", { class: "fold-slot", "aria-hidden": "true" }), // the toggle sits over it (a button can't hold one)
-        v && h("span", v.dead ? { class: "dot dead", title: "Its Copilot process ended" } : { class: "dot" + (v.busy ? " busy" : "") }),
+        v && h("span", v.dead ? { class: "dot dead", title: "Its Copilot process ended" } : { class: "dot" + (v.working ? " busy" : "") }),
         h("b", {}, shortTitle(v?.title || s.title)),
         v?.needsAttention && h("span", { class: "attention", title: "Waiting for your answer" }, "!"),
         v?.keeperState?.phase === "countdown" && h("span", { class: "keeper-mark", title: "Compacting soon" }, "⏳"),
@@ -4612,7 +4639,7 @@ function foldMarksEl(hidden) {
       const v = views.get(id);
       return {
         attention: v?.needsAttention,
-        busy: v && !v.dead && v.busy,
+        busy: v?.working,
         dead: v?.dead,
         keeper: v?.keeperState?.phase === "countdown",
         held: HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: id }),
@@ -4657,7 +4684,7 @@ async function deleteSessionFlow(s) {
     const ok = confirm(
       `Delete the session "${sessionName(s)}"?\n\n` +
         `${s.cwd ?? ""}\n${s.sessionId}\n\n` +
-        (v?.prompting && !v.dead ? "Copilot is still working in it and will be stopped.\n\n" : "") +
+        (v?.working ? "Copilot is still working in it and will be stopped.\n\n" : "") +
         DELETE_WARNING,
     );
     if (!ok) return;
@@ -4837,7 +4864,7 @@ function deleteRows(idx, rootId, below) {
     depth.set(id, (depth.get(idx.parentOf.get(id)) ?? 0) + 1); // descendants() lists a parent before its children
     const cv = views.get(id);
     const box = h("input", { type: "checkbox", disabled: deleting.has(id) });
-    const meta = [deleting.has(id) ? "being deleted" : cv && !cv.dead ? (cv.busy ? "working" : "open") : "closed", id.slice(0, 8)];
+    const meta = [deleting.has(id) ? "being deleted" : cv && !cv.dead ? (cv.working ? "working" : "open") : "closed", id.slice(0, 8)];
     boxes.push([id, box]);
     return h(
       "div",
@@ -4858,7 +4885,7 @@ function askDeleteTree(s, idx, below) {
   const v = views.get(s.sessionId);
   $("#del-title").textContent = `Delete the session "${sessionName(s)}"?`;
   $("#del-where").textContent = `${s.cwd ?? ""}\n${s.sessionId}`;
-  $("#del-warning").textContent = (v?.prompting && !v.dead ? "Copilot is still working in it and will be stopped.\n\n" : "") + DELETE_WARNING;
+  $("#del-warning").textContent = (v?.working ? "Copilot is still working in it and will be stopped.\n\n" : "") + DELETE_WARNING;
   const { rows, boxes } = deleteRows(idx, s.sessionId, below);
   $("#del-list").append(...rows);
   dlg.returnValue = ""; // Escape keeps the previous value
@@ -5079,7 +5106,7 @@ function commsLive() {
   for (const [id, v] of views) {
     const k = v.keeperState;
     live[id] = {
-      online: !v.dead, busy: !v.dead && v.busy === true, busySince: v.busy === true ? v.busySince ?? undefined : undefined, ctx: lastUsage.get(id)?.context ?? undefined,
+      online: !v.dead, busy: v.working, busySince: v.working ? v.busySince ?? undefined : undefined, ctx: lastUsage.get(id)?.context ?? undefined,
       keeper: k && ["pinging", "countdown", "compacting"].includes(k.phase) ? k : undefined, cards: v.pendingCards,
       name: v.relayName || (v.title ? shortTitle(v.title) : undefined), // for a node the broker names nowhere (an older one)
     };
@@ -5585,6 +5612,9 @@ api.onExit((e) => views.get(e.sessionId)?.markDead(e));
 // (main sends held: false for every new handle); one for a view closed in this run is dropped
 api.onHold((e) => {
   if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setHeld(e));
+});
+api.onActivity((e) => {
+  if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setActivity(e));
 });
 // a notice can come before a new session's view (the relay's MCP failure, read while the session starts): kept for it;
 // one for a view closed in this run is dropped

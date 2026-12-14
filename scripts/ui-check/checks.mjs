@@ -2428,6 +2428,39 @@ export const checks = [
     },
   },
   {
+    name: "session-activity",
+    modes: ["off", "subagents"],
+    scenario: path.join(SCENARIOS, "session-activity-scenario.mjs"),
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const id = await app.newSession();
+      await app.check(`!!${V}.relayName`, "the session to register");
+      const brokerBusy = async () => (await (await fetch(`${app.broker.url}/api/comms?key=cli:${id}`)).json()).peers[`cli:${id}`]?.busy;
+      const read = () => app.ev(`(() => {
+        const v = ${V};
+        return { dot: !!document.querySelector(".item.active .dot.busy"), comms: commsLive()[v.sessionId].busy,
+          line: v.statusEl.textContent, agents: v.bgEl.hidden ? "" : v.bgEl.textContent, send: !v.sendBtn.disabled };
+      })()`);
+      await app.send("Check the build.");
+      await app.idle();
+      assert.deepEqual(await read(), { dot: true, comms: true, line: "Waiting for subagents…", agents: "2 subagents running", send: true });
+      assert.equal(await brokerBusy(), true);
+      await app.check(`${V}.bgEl.textContent === "1 subagent running"`, "the nested agent to finish");
+      assert.deepEqual(await read(), { dot: true, comms: true, line: "Waiting for subagents…", agents: "1 subagent running", send: true });
+      assert.equal(await brokerBusy(), true);
+      await app.check(`${V}.log.textContent.includes("Checking the result.")`, "Copilot to start its own turn");
+      await app.idle();
+      assert.deepEqual(await read(), { dot: true, comms: true, line: "Working…", agents: "", send: true });
+      assert.equal(await brokerBusy(), true);
+      await app.check(`${V}.statusEl.textContent === ""`, "the autonomous turn to end");
+      assert.deepEqual(await read(), { dot: false, comms: false, line: "", agents: "", send: true });
+      await until(async () => (await brokerBusy()) === false, "the broker to see the end");
+      await app.reload();
+      assert.deepEqual(await read(), { dot: false, comms: false, line: "", agents: "", send: true });
+    },
+  },
+  {
     // "N subagents running" shows the first running subagent's entry
     name: "running-button",
     modes: ["subagents"],
