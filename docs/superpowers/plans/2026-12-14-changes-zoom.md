@@ -187,12 +187,27 @@ Expected: `ok` for both, all unit tests pass
 
 `git commit -m "fix(desktop): scroll to a match in the changes browser at any text size"`
 
+### Task 3: The chat's Ctrl+F reaches its match at any scale
+
+Added at the plan's approval (2026-12-14): the chat's find bar has the same mixed pixels. Outside the spec's scope.
+
+**Files:**
+- Modify: `electron/renderer/find-bar.js` (`FindBar.reveal`)
+- Test: `scripts/ui-check/checks.mjs` (new check `find-bar-scale`, after `find-bar`)
+
+- [ ] **Step 1: Write the failing check**: a view whose log holds 200 extra agent bubbles of text, `match 1` … `match 200`;
+  for `ui.chatScale` 1, 0.7 and 2, from the top of the log, the match `match 150` ends with its middle within 40 px of the
+  log's middle.
+- [ ] **Step 2: Run it**: `node scripts/ui-check/run.mjs find-bar-scale`. Expected: FAIL at 0.7, not at 1.
+- [ ] **Step 3: Divide the delta in `reveal()` by `this.log.currentCSSZoom`.**
+- [ ] **Step 4: Run** `node scripts/ui-check/run.mjs find-bar-scale find-bar find-bar-switch changes-search`. Expected: `ok`
+  for each.
+- [ ] **Step 5: Commit**: `git commit -m "fix(desktop): Ctrl+F in the chat scrolls to its match at any text size"`
+
 ## After the tasks
 
 - The full UI suite once (`node scripts/ui-check/run.mjs`), then the final review.
 - `docs/superpowers/backlog/2026-12-14-changes-zoom-deferred.md`, in the layout of the files there: what the review leaves
-  open, and these two, known now:
-  - `find-bar.js` `reveal()` (the chat's Ctrl+F) has the same mixed pixels as `pane-find.js` had: at a chat scale other
-    than 100 % it scrolls past or short of the match. Not part of this spec.
+  open, and this one, known now:
   - Chromium limits an element's height (about 33.5 million px): at 200 % the end of a file of more than about 930000
     lines may be out of reach (at 100 %: about 1.86 million). Not measured.
