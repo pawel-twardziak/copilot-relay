@@ -4417,6 +4417,7 @@ export const checks = [
       writeFileSync(path.join(work, "code.js"), Array.from({ length: 400 }, (_, i) => (i === 299 ? `const x = "${"y".repeat(400)} Needle";` : `const v${i} = ${i};`)).join("\n") + "\n");
       writeFileSync(path.join(work, "big.txt"), Array.from({ length: 200000 }, (_, i) => (i % 50000 === 49999 ? `needle ${i + 1}` : `plain line ${i + 1}`)).join("\n") + "\n"); // over 2 MB: windowed
       writeFileSync(path.join(app.dir, "outside.txt"), "outside\n");
+      writeFileSync(path.join(work, "long.js"), Array.from({ length: 6000 }, (_, i) => `let w${i + 1};`).join("\n") + "\n"); // not windowed
 
       const openBrowser = async (a = app) => {
         await a.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
@@ -4496,8 +4497,61 @@ export const checks = [
       })()`);
       assert.ok(win.covered && Math.abs(win.at - 100000) <= 1, `the windowed file at 70 %: ${JSON.stringify(win)}`);
 
+      // deep in a long file that is not windowed: the sizes whose line is not a whole number of screen pixels
+      const scroller = `${FP}.querySelector(".fp-panes > :not([hidden]) .fp-scroll, .fp-panes > .fp-diff:not([hidden])")`;
+      /** How many lines the line with this text is from the top of its pane, and from the mark. */
+      const lineAt = (text) => app.ev(`(() => {
+        const s = ${scroller}, w = document.createTreeWalker(s, NodeFilter.SHOW_TEXT);
+        const want = ${JSON.stringify(text)};
+        for (let n = w.nextNode(); n; n = w.nextNode()) {
+          const i = n.data.indexOf(want);
+          if (i < 0) continue;
+          const r = document.createRange();
+          r.setStart(n, i);
+          r.setEnd(n, i + want.length);
+          const line = 18 * s.currentCSSZoom, mid = (b) => (b.top + b.bottom) / 2, b = r.getBoundingClientRect();
+          const mark = s.querySelector(".fp-mark:not([hidden])")?.getBoundingClientRect();
+          return { top: (mid(b) - s.getBoundingClientRect().top) / line - 0.5, mark: mark ? (mid(mark) - mid(b)) / line : null };
+        }
+        return null;
+      })()`);
+      const near = (n) => typeof n === "number" && Math.abs(n) <= 0.2;
+      await times(1, "0");
+      await times(2, "-");
+      assert.equal(await button(), "80 %");
+      assert.equal(await app.ev(`filePreview.open(${V}, "long.js:5000")`), true);
+      await app.check(`!!${FP}.querySelector(".fp-mark:not([hidden])")`, "the marked line of long.js");
+      await frames(app);
+      for (const [steps, how, size] of [[0, "-", "80 %"], [1, "-", "70 %"], [5, "+", "120 %"]]) {
+        await times(steps, how);
+        assert.equal(await button(), size);
+        const at = await lineAt("w5000");
+        assert.ok(near(at?.mark), `the mark on line 5000 at ${size}: ${JSON.stringify(at)}`);
+      }
+      const deep = async (what) => {
+        await times(1, "0");
+        // line 5000 at the top: its middle half a line below the pane's top
+        await app.ev(`(() => { const s = ${scroller}; s.scrollTop += ${(await lineAt("w5000")).top} * 18; })()`);
+        await frames(app);
+        assert.ok(near((await lineAt("w5000")).top), `${what}: line 5000 at the top`);
+        for (const [steps, how, size] of [[3, "-", "70 %"], [5, "+", "120 %"]]) {
+          await times(steps, how);
+          const at = await lineAt("w5000");
+          assert.ok(near(at?.top), `${what}: line 5000 stays at the top at ${size}: ${JSON.stringify(at)}`);
+        }
+      };
+      await deep("the file");
+      await app.ev("(filePreview.close(), true)");
+      await openBrowser();
+      await app.ev(`${fpRow("long.js")}.click()`);
+      await setView("diff");
+      await app.check(`${FP}.querySelector(".fp-diff").textContent.includes("w6000")`, "long.js's diff");
+      await deep("the diff");
+      await setView("file");
+      await times(1, "0");
+      await times(10, "+");
+
       // a link to a line at 200 %; the file then changes on disk
-      await times(13, "+");
       assert.equal(await app.ev(`filePreview.open(${V}, "code.js:300")`), true);
       await app.check(`!!${FP}.querySelector(".fp-mark:not([hidden])")`, "the marked line");
       await frames(app);
@@ -4509,9 +4563,10 @@ export const checks = [
       appendFileSync(path.join(work, "code.js"), "// appended on disk\n");
       await app.check(`${FP}.querySelector(".fp-content").textContent.includes("appended on disk")`, "the change on disk");
       assert.deepEqual([await codeTop(), await zoomOf(".fp-scroll")], [at, 2], "the place and the size after a change on disk");
+      const line = (await lineAt("v300")).top;
       await times(3, "out");
-      const atNow = await codeTop(); // snapped to a screen pixel at each size
-      assert.ok(Math.abs(atNow - at) <= 1, `the line at the top of the code: ${at} → ${atNow}`);
+      const lineNow = (await lineAt("v300")).top;
+      assert.ok(near(lineNow - line), `the lines keep their place in the pane: ${line} → ${lineNow}`);
 
       // Ctrl+F brings its match into view at any size: down, sideways in a long line, and in the windowed file
       const bar = `${FP}.querySelector(".find-bar")`;

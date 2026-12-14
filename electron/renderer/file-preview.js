@@ -149,7 +149,13 @@ function createFilePreview({ api, h, md, onStatus }) {
     if (el.hidden || !confirmEl.hidden) return;
     prefs.scale = UiState.stepScale(prefs.scale, dir);
     savePrefs();
+    // a line is not exactly LINE_H at every size (Chromium rounds the zoomed line height), which adds up in a long
+    // text: the line at the top stays by its share of the height. (The windowed view places its lines by LINE_H.)
+    const texts = [diffEl.querySelector(".dv"), content.querySelector(".fp-flat")].filter((t) => t?.offsetHeight > 0);
+    const places = texts.map((t) => t.closest(".fp-diff, .fp-scroll").scrollTop / t.offsetHeight);
     applyScale();
+    texts.forEach((t, i) => (t.closest(".fp-diff, .fp-scroll").scrollTop = places[i] * t.offsetHeight));
+    content.querySelector(".fp-scroll")?._placeMark();
   }
 
   // --- one file's content -------------------------------------------------------------------------------
@@ -220,11 +226,24 @@ function createFilePreview({ api, h, md, onStatus }) {
 
     scroll.append(box);
     mark.hidden = !(line >= 1 && line <= n);
-    if (!mark.hidden) mark.style.top = `${(line - 1) * LINE_H}px`;
+    /** The top of the marked line. With all lines rendered it is measured at its number (see changeScale). */
+    const markTop = () => {
+      if (windowed) return (line - 1) * LINE_H;
+      const at = line === 1 ? 0 : numbers(0, line - 1).length + 1;
+      const number = document.createRange();
+      number.setStart(gutter.firstChild, at);
+      number.setEnd(gutter.firstChild, at + 1);
+      const r = number.getBoundingClientRect();
+      return (r.top + r.height / 2 - box.getBoundingClientRect().top) / scroll.currentCSSZoom - LINE_H / 2;
+    };
+    scroll._placeMark = () => {
+      if (!mark.hidden) mark.style.top = `${markTop()}px`;
+    };
     // the caller attaches `scroll`, then calls reveal once it has a height; `keepTop` (a refresh) replaces the jump to the mark
     const reveal = (keepTop) => {
+      scroll._placeMark();
       if (keepTop != null) scroll.scrollTop = keepTop;
-      else if (!mark.hidden) scroll.scrollTop = Math.max(0, (line - 1) * LINE_H - scroll.clientHeight / 3);
+      else if (!mark.hidden) scroll.scrollTop = Math.max(0, markTop() - scroll.clientHeight / 3);
       render();
     };
     return { scroll, reveal };
