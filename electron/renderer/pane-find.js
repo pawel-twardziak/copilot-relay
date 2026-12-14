@@ -160,6 +160,7 @@
       this.label = label;
       this.src = null;
       this.srcId = null;
+      this.followed = false; // the current match is follow()'s: it may be out of view, not shown yet
       let queued = false;
       const later = () => {
         if (queued || !this.isOpen || this.src?.whole) return;
@@ -228,7 +229,23 @@
       this.setNote(null);
       this.matches = this.search(this.input.value);
       this.current = this.firstInView();
+      this.followed = true;
       this.paint();
+    }
+
+    /** The first step down after follow() goes to its match when that is out of view, not past it. */
+    step(dir) {
+      const unseen = this.followed && dir > 0 && this.matches.length > 0 && !this.inView();
+      this.followed = false;
+      if (unseen) this.reveal();
+      else super.step(dir);
+    }
+
+    /** Whether the current match is in the visible part of its pane, top to bottom. */
+    inView() {
+      const r = this.rangeOf(this.matches[this.current])?.getBoundingClientRect();
+      const box = this.src.scroller.getBoundingClientRect();
+      return r != null && r.height > 0 && r.top >= box.top && r.bottom <= box.bottom;
     }
 
     /** The first match that is not above the visible part of its pane; the first of all when none is, -1 for no match. */
@@ -249,6 +266,7 @@
     }
 
     search(query) {
+      this.followed = false;
       const src = this.source();
       if (src !== this.src) {
         if (this.src) this.src.onRender = null;

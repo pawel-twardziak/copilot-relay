@@ -13,7 +13,7 @@ export function isInside(child, parent, platform = process.platform) {
   // an unresolved ".." is refused rather than normalised away: the caller should never pass one
   if (/(^|[\\/])\.\.([\\/]|$)/.test(child)) return false;
   const rel = p.relative(norm(parent), norm(child));
-  return rel === "" || (!rel.startsWith("..") && !p.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel));
 }
 
 /**

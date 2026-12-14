@@ -90,10 +90,11 @@ test("hits: the heading counts, a file's name, its snippets and what is left, ea
   const calls = [];
   const on = { hit: (key, hit) => calls.push([key, hit && [hit.k, hit.line, hit.count]]) };
   const hit = { k: 0, line: 3, snippet: { before: "a ", match: "needle", after: " b" } };
-  const state = { result: { matches: 5, total: 1, files: [{ key: KA, path: "src/a.txt", count: 5, hits: [hit] }] } };
+  const state = { result: { matches: 5, total: 1, files: [{ key: KA, path: "src/a.txt", title: "/r/src/a.txt", count: 5, hits: [hit] }] } };
   const root = { tag: "root", props: {}, kids: [ChangesList.renderHits(state, { h, on })] };
   assert.equal(text(all(root, "fp-hits-title")[0]), "In files (5 matches in 1 file)");
   assert.equal(text(all(root, "content-title")[0]), "src/a.txt5");
+  assert.equal(all(root, "content-title")[0].props.title, "/r/src/a.txt");
   assert.equal(text(all(root, "content-hit")[0]), "3a needle b");
   assert.equal(text(all(root, "content-more")[0]), "+4 more");
   for (const c of ["content-title", "content-hit", "content-more"]) all(root, c)[0].props.onclick();

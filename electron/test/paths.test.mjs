@@ -13,10 +13,13 @@ test("sibling prefix is not inside", () => {
   assert.equal(isInside("/p/ab/x.png", "/p/a", "linux"), false);
   assert.equal(isInside("/p/a/../b.png", "/p/a", "linux"), false);
   assert.equal(isInside("/p/b.png", "/p/a", "linux"), false);
+  assert.equal(isInside("/p", "/p/a", "linux"), false);
+  assert.equal(isInside("/p/a/..b.png", "/p/a", "linux"), true); // a name, not a step up
 });
 
 test("win32 compare is case-insensitive", () => {
   assert.equal(isInside("C:\\users\\a b\\x.png", "C:\\Users\\A B", "win32"), true);
+  assert.equal(isInside("C:\\Users\\x.png", "C:\\Users\\A B", "win32"), false);
   assert.equal(isInside("D:\\Users\\A B\\x.png", "C:\\Users\\A B", "win32"), false);
   assert.equal(isInside("/P/A/x.png", "/p/a", "linux"), false); // case matters elsewhere
 });

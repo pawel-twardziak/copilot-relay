@@ -140,12 +140,12 @@ function renderHits(state, { h, on }) {
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   // Enter and Space reach these through the browser's own key handler (file-preview.js), which clicks them
   const link = (cls, title, onclick, ...kids) => h("div", { class: cls, role: "button", tabindex: "0", title, onclick }, ...kids);
-  const rows = files.map(({ key, path, count: n, more: capped, hits }) => {
+  const rows = files.map(({ key, path, title, count: n, more: capped, hits }) => {
     const first = () => on.hit(key, null);
     return h(
       "div",
       { class: "content-session" },
-      link("content-title", path, first, h("span", { class: "name" }, path), h("span", { class: "count" }, n + (capped ? "+" : ""))),
+      link("content-title", title, first, h("span", { class: "name" }, path), h("span", { class: "count" }, n + (capped ? "+" : ""))),
       hits.map((hit) =>
         link("content-hit", null, () => on.hit(key, { ...hit, count: n }), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
       ),

@@ -479,17 +479,17 @@ function createFilePreview({ api, h, md, onStatus }) {
     if (!hitsQuery || !data) return;
     hitsTimer = setTimeout(async () => {
       const files = [];
-      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, item: [r.root, f.path] });
-      for (const p of data.loose) files.push({ key: ChangesModel.key(null, p), path: p, item: [null, p] });
+      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, title: absPath(r.root, f.path), item: [r.root, f.path] });
+      for (const p of data.loose) files.push({ key: ChangesModel.key(null, p), path: p, title: p, item: [null, p] });
       for (const p of ChangesModel.openedShown(data, PLATFORM)) {
         const { dir, name } = ChangesModel.openedLabel(p, view?.cwd, PLATFORM);
-        files.push({ key: ChangesModel.key(null, p), path: dir + name, item: [null, p] });
+        files.push({ key: ChangesModel.key(null, p), path: dir + name, title: p, item: [null, p] });
       }
       let state;
       try {
         const r = await api.changesSearch(dataOf, query, files.map((f) => f.item));
         if (r.cancelled) return;
-        state = { result: { ...r, files: r.files.map((f) => ({ ...f, key: files[f.id].key, path: files[f.id].path })) } };
+        state = { result: { ...r, files: r.files.map((f) => ({ ...f, key: files[f.id].key, path: files[f.id].path, title: files[f.id].title })) } };
       } catch (e) {
         state = { error: e.message };
       }

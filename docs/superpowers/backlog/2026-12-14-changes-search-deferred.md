@@ -2,7 +2,8 @@
 
 Findings of the final review of `feat/changes-search` that are not fixed. Fixed on the branch: links that lead out of
 a repository, hits in files with lone CRs, the scroll of the other pane in Both, rebuilt marks in rendered Markdown,
-capped counts, a file that fails in the worker, equal paths in two repositories.
+capped counts, a file that fails in the worker, Enter and Space outside the window, equal paths in two repositories.
+The re-review of those fixes found four more, all fixed.
 
 ## A. Worth doing first
 
@@ -38,6 +39,9 @@ note such as "3 files were not searched".
 
 - `electron/renderer/pane-find.js` has no unit test; only the UI check `changes-search` covers it.
 - The UI check has no loose and no opened file with a hit.
+- Three UI checks fail on `main` too, without this feature: `settings-page` (the section `Local models (Ollama)` is not
+  in its list), `action-card` (the text of the delete card while Copilot works) and, at random (6 of 8 runs on `main`),
+  `log-keeps-place` (`follow` is still true when it is read right after the scroll to the top).
 
 ## Not verified
 

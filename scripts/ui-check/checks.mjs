@@ -4166,6 +4166,7 @@ export const checks = [
       writeFileSync(path.join(work, "README.md"), Array.from({ length: 300 }, (_, i) => `para ${i}\n`).join("\n"));
       await type(".find-bar input", "para");
       await counter("1/300", "the long file");
+      await app.check(`${FP}.querySelector(".fp-diff").textContent.includes("para 299")`, "the diff read again too");
       for (const [pane, scroller] of [["diff", ".fp-diff"], ["file", ".fp-md"]]) {
         // the other pane is scrolled by hand, then clicked
         const at = await app.ev(`(() => {
@@ -4180,6 +4181,17 @@ export const checks = [
         assert.match(at.count, /^\d{2,3}\/300$/, `${pane}: a match further on`);
         assert.equal((await current(scroller))?.inView, true, `${pane}: the current match is in view`);
       }
+      // its match is out of view (far below, or above when none follows): the next step goes to it, not past it
+      await type(".find-bar input", "para 2");
+      await app.check(`${bar}.querySelector(".find-count").textContent.startsWith("1/")`, "the first match in the file");
+      const total = (await app.ev(`${bar}.querySelector(".find-count").textContent`)).split("/")[1];
+      await app.ev(`(() => { const s = ${FP}.querySelector(".fp-diff"); s.scrollTop = s.scrollHeight; s.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); })()`);
+      await app.ev(`(() => { const s = ${FP}.querySelector(".fp-md"); s.scrollTop = 4000; s.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); })()`);
+      const before = await app.ev(`${bar}.querySelector(".find-count").textContent`);
+      assert.equal((await current(".fp-md"))?.inView, false, `the match is out of view: ${before} of ${total}`);
+      await app.ev(`${bar}.querySelector('[title^="Next"]').click()`);
+      assert.equal(await app.ev(`${bar}.querySelector(".find-count").textContent`), before, "the same match");
+      assert.equal((await current(".fp-md"))?.inView, true, "shown by the step");
 
       await key("Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden`, "the bar to close again");
