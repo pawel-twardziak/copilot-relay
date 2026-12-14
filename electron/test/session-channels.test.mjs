@@ -9,8 +9,9 @@ import { fileURLToPath } from "node:url";
 const ELECTRON = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO = path.join(ELECTRON, "..");
 const CHANNELS = ["update", "permission", "exit", "replayed", "notice"];
-// folders that hold no source of the app: packages, tests, documents, results of runs, the user's own workspace
-const SKIPPED = new Set(["node_modules", "test", "dist", "docs", "research_notes", "reports", "results", "workspace", ".git"]);
+// folders that hold no source of the app: packages, tests, documents, results of runs, the user's own workspace, other
+// branches checked out (.claude/worktrees)
+const SKIPPED = new Set(["node_modules", "test", "dist", "docs", "research_notes", "reports", "results", "workspace", ".git", "worktrees"]);
 
 /** Every script under dir, as absolute paths. */
 function sources(dir) {
