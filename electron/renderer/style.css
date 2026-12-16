@@ -56,6 +56,13 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
   padding: 10px 8px 4px; display: flex; justify-content: space-between; gap: 6px;
 }
 .group-title.section-group { padding-left: 16px; text-transform: none; letter-spacing: 0; font-size: 12px; }
+.group-items.section-group > div { padding-left: 16px; } /* rows sit under their folder header */
+/* Open / Closed subgroup header inside a section group, indented like a row at its depth */
+.sub-title { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; padding: 6px 8px 2px calc(8px + var(--depth, 0) * 14px); }
+.sub-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.sub-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.sub-toggle .chev { display: inline-block; width: 10px; transform: rotate(90deg); transition: transform .18s ease-out; }
+.sub-toggle.collapsed .chev { transform: none; }
 .group-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* message hits under the list */
 .content-session { padding: 2px 0 6px; }

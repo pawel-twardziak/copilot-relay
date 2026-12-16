@@ -6232,7 +6232,8 @@ export const checks = [
         const read = () => [...document.querySelectorAll("#session-list > *")].flatMap((el) =>
           el.classList.contains("group-title")
             ? [el.querySelector(".name") ? \`#\${el.classList.contains("section-group") ? "#" : ""} \${el.querySelector(".name").textContent} (\${el.querySelector(".count").textContent})\${el.querySelector(".new-here") ? " +" : ""}\` : "# " + el.querySelector("span").textContent]
-          : [...(el.classList.contains("item-row") ? [el] : el.querySelectorAll(".item-row"))].map((r) => {
+          : [...(el.classList.contains("item-row") ? [el] : el.querySelectorAll(".item-row, .sub-title"))].map((r) => {
+              if (r.classList.contains("sub-title")) return "~" + (r.querySelector(".sub-toggle span:last-child")?.textContent ?? r.textContent.trim());
               const id = r.querySelector(".item").title.split("\\n")[2];
               const depth = r.style.getPropertyValue("--depth") || "0";
               return id + ":" + depth + (id === "C" ? " | " + r.querySelector(".m").textContent : "");
@@ -6261,13 +6262,13 @@ export const checks = [
         }
       })()`);
       const strip = (rows) => rows.map((r) => r.split(" | ")[0]);
-      assert.deepEqual(strip(out.first), ["# 📌 Pinned", "## a (1) +", "Q:0", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (3) +", "P:0", "C:1", "R:0", "# b (0) +"]);
-      assert.equal(new Set(strip(out.first).filter((r) => !r.startsWith("#")).map((r) => r.split(":")[0])).size, 5, "no session twice");
+      assert.deepEqual(strip(out.first), ["# 📌 Pinned", "## a (1) +", "~Closed · 1", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (3) +", "P:0", "C:1", "R:0", "# b (0) +"]);
+      assert.equal(new Set(strip(out.first).filter((r) => !/^[#~]/.test(r)).map((r) => r.split(":")[0])).size, 4, "no session twice (Q sits in the collapsed Closed)");
       const meta = out.first.find((r) => r.startsWith("C:")).split(" | ")[1];
       assert.match(meta, /^b · /, "the child shows its own folder");
       assert.doesNotMatch(meta, /child of/);
-      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "## a (3) +", "P:0", "C:1", "Q:0", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
-      assert.deepEqual(strip(out.third).slice(0, 7), ["# 📌 Pinned", "## a (3) +", "P:0", "C:1", "Q:0", "## work (1) +", "scripted-work:0"]);
+      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
+      assert.deepEqual(strip(out.third).slice(0, 5), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "## work (1) +", "scripted-work:0"]);
     },
   },
   {
@@ -6374,6 +6375,74 @@ export const checks = [
       assert.deepEqual(out.marks, ["attention|! 1", "fold-dot|1|dot busy", "held-mark|⏸ 2", "count|3"], "the hidden sessions' markers (none for 0), then how many are hidden");
       assert.match(out.mText, /^\S.* · P$/, "time and id stay on the left");
       assert.equal(out.listed, 1, "P alone is listed");
+    },
+  },
+  {
+    // Pinned and Open in app split a folder's trees into Open and Closed: Closed is collapsed until clicked (stored),
+    // the same under an open session; a filter shows it expanded and refuses the toggle
+    name: "sidebar-closed",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(() => {
+        const sv = views.get("scripted-work");
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), stored: localStorage.getItem(UI_KEY) };
+        const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
+        const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
+        const read = () => [...document.querySelectorAll("#session-list .sub-title, #session-list .item-row")]
+          .map((el) => el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : idOf(el))
+          .filter((x) => x.startsWith("~") || ["P", "Q", "D", "scripted-work"].includes(x));
+        const clickClosed = (n) => document.querySelectorAll("#session-list .sub-toggle")[n].click();
+        const r = {};
+        try {
+          sessions = [S("P"), S("Q"), S("D"), { ...S("scripted-work"), cwd: sv.cwd }];
+          ui.pinned.clear();
+          ui.pinned.add("P");
+          ui.pinned.add("Q");
+          ui.shown.clear();
+          setLinks([{ key: "cli:scripted-work", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:D", parent: "cli:P", createdAt: 2, parentDeleted: false }]);
+          r.first = read();
+          clickClosed(1); // the folder's Closed (the one under P comes first)
+          r.afterTop = read();
+          const cwd = "/x/a";
+          r.stored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedTop(cwd));
+          r.loaded = loadUi().shown.has(UiState.keys.closedTop(cwd));
+          r.expanded = document.querySelectorAll("#session-list .sub-toggle")[1].getAttribute("aria-expanded");
+          clickClosed(0);
+          r.afterChild = read();
+          r.childStored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P"));
+          ui.shown.clear();
+          renderList();
+          $("#search").value = "x/a";
+          renderList();
+          r.search = read();
+          const before = [...ui.shown];
+          clickClosed(0);
+          r.status = $("#side-status").textContent;
+          r.unchanged = before.length === ui.shown.size;
+          return r;
+        } finally {
+          $("#search").value = "";
+          sessions = keep.sessions;
+          ui.pinned.clear();
+          for (const id of keep.pinned) ui.pinned.add(id);
+          ui.shown.clear();
+          for (const k of keep.shown) ui.shown.add(k);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+        }
+      })()`);
+      assert.deepEqual(out.first, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1"], "Q and D stay out of the list until their Closed is opened");
+      assert.deepEqual(out.afterTop, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1", "Q"]);
+      assert.equal(out.stored, true, "the expanded Closed is stored");
+      assert.equal(out.loaded, true, "and read back after a restart");
+      assert.equal(out.expanded, "true");
+      assert.deepEqual(out.afterChild, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "D", "~Closed · 1", "Q"]);
+      assert.equal(out.childStored, true);
+      assert.ok(out.search.includes("Q") && out.search.includes("D"), "a filter shows every Closed expanded");
+      assert.equal(out.status, "Clear the filter to collapse or expand Closed.");
+      assert.equal(out.unchanged, true, "the stored state is untouched while filtering");
     },
   },
   {

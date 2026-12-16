@@ -19,6 +19,9 @@ const keys = {
 /** A folder's name: the last segment of its path (/ or \ separators, trailing ones ignored), the path itself when none. */
 const folderName = (cwd) => String(cwd ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? String(cwd ?? "");
 
+/** Names compare case-insensitively and numerically (x9 before x10). */
+const nameCmp = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+
 const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
 
 /**
@@ -32,15 +35,17 @@ const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
  * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group and
  * every tree is shown expanded (the stored state is untouched).
  * folded: ids of sessions whose descendants are hidden (not while filtering); the folded row lists them in `hidden`.
+ * shown: stored keys of the Closed subgroups the user expanded (collapsed otherwise, expanded while filtering).
  * Returns { pinned: SectionGroup[], open: SectionGroup[], groups: Group[], sectionKey },
  * SectionGroup = { key: keys.group(section, cwd), cwd, rows, count, collapsed }: the trees of one root folder in a
  * section, folders by name; Group = { key: cwd, cwd, rows, count, collapsed }; sectionKey: session id -> the key of
- * its section group; Row = { kind: "session", s, depth, showProject, hasChildren, folded, hidden }
+ * its section group; Row = { kind: "session", s, depth, showProject, hasChildren, folded, hidden } or, in section groups, a subgroup
+ * header { kind: "sub", which: "open" | "closed", key (null for open), depth, count, collapsed, hidden }
  * (showProject: its folder is shown, when it differs from its root's;
  * hasChildren: it has child rows; hidden: the ids of its hidden descendants, depth-first, [] unless folded).
  * A group's count includes its hidden sessions.
  */
-function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), query = "", tree = NO_TREE, nameOf = (s) => firstLine(s.title) } = {}) {
+function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), shown = new Set(), query = "", tree = NO_TREE, nameOf = (s) => firstLine(s.title) } = {}) {
   const match = (s) => `${s.title ?? ""} ${s.cwd ?? ""} ${s.sessionId}`.toLowerCase().includes(query);
   const byId = new Map(rows.map((s) => [s.sessionId, s]));
   const done = new Set();
@@ -77,7 +82,7 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
   }
   const byLatest = (a, b) => (b.latest > a.latest) - (b.latest < a.latest); // stable for equal (and both Infinity)
   // members are depth-first, so a member's descendants are the members right after it with a greater depth
-  const treeRows = (t, allFolders) => {
+  const treeRows = (t) => {
     const out = [];
     const m = t.members;
     for (let i = 0; i < m.length; ) {
@@ -87,30 +92,69 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
       let end = i + 1;
       if (isFolded) while (end < m.length && m[end].depth > depth) end++;
       const hidden = m.slice(i + 1, end).map((x) => x.s.sessionId);
-      out.push({ kind: "session", s, depth, showProject: allFolders || s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
+      out.push({ kind: "session", s, depth, showProject: s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
       i = end;
     }
     return out;
   };
-  const flatten = (list, allFolders = false) => list.flatMap((t) => treeRows(t, allFolders));
-  const byName = (a, b) =>
-    nameOf(a).localeCompare(nameOf(b), undefined, { sensitivity: "base", numeric: true }) || (a.sessionId > b.sessionId) - (a.sessionId < b.sessionId);
-  // the same members, emitted again from the root with each session's children by name (inTree also stops a cycle)
-  const alphabetical = (list) =>
-    list
-      .map((t) => {
-        const inTree = new Set(t.members.map(({ s }) => s.sessionId));
-        const members = [];
-        const emit = (s, depth) => {
-          inTree.delete(s.sessionId);
-          members.push({ s, depth });
-          const kids = (tree.childrenOf.get(s.sessionId) ?? []).filter((c) => inTree.has(c)).map((c) => byId.get(c));
-          for (const c of kids.sort(byName)) if (inTree.has(c.sessionId)) emit(c, depth + 1);
-        };
-        emit(t.root, 0);
-        return { ...t, members };
-      })
-      .sort((a, b) => byName(a.root, b.root));
+  const flatten = (list) => list.flatMap((t) => treeRows(t));
+  const byName = (a, b) => nameCmp(nameOf(a), nameOf(b)) || (a.sessionId > b.sessionId) - (a.sessionId < b.sessionId);
+  // a tree as nodes, each session's children by name (inTree also stops a cycle); ids: the descendants, depth-first;
+  // isOpen: the node or any descendant is open; size: the sessions in its subtree
+  const nodeTree = (t) => {
+    const inTree = new Set(t.members.map(({ s }) => s.sessionId));
+    const make = (s) => {
+      inTree.delete(s.sessionId);
+      const kids = (tree.childrenOf.get(s.sessionId) ?? []).filter((c) => inTree.has(c)).map((c) => byId.get(c));
+      const nodes = [];
+      for (const c of kids.sort(byName)) if (inTree.has(c.sessionId)) nodes.push(make(c));
+      return {
+        s,
+        kids: nodes,
+        ids: nodes.flatMap((n) => [n.s.sessionId, ...n.ids]),
+        isOpen: open.has(s.sessionId) || nodes.some((n) => n.isOpen),
+        size: 1 + nodes.reduce((n, k) => n + k.size, 0),
+      };
+    };
+    return make(t.root);
+  };
+  // The rows of a section group's trees: open nodes first, then closed ones under a Closed header (collapsed unless
+  // its key is shown; an Open header only when there is a Closed). Inside an open node the children split the same
+  // way; a closed node's subtree is plain.
+  const sectionRows = (cwd, list) => {
+    const out = [];
+    const sub = (which, key, depth, nodes, hidden) => ({
+      kind: "sub",
+      which,
+      key,
+      depth,
+      count: nodes.reduce((n, x) => n + x.size, 0),
+      collapsed: key !== null && !shown.has(key) && !query,
+      hidden,
+    });
+    const emitNode = (n, depth, split) => {
+      const isFolded = n.kids.length > 0 && !query && folded.has(n.s.sessionId);
+      out.push({ kind: "session", s: n.s, depth, showProject: n.s.cwd !== cwd, hasChildren: n.kids.length > 0, folded: isFolded, hidden: isFolded ? n.ids : [] });
+      if (isFolded) return;
+      if (split && n.isOpen) emitList(n.kids, depth + 1, keys.closedChildren(n.s.sessionId));
+      else for (const k of n.kids) emitNode(k, depth + 1, false);
+    };
+    const emitList = (nodes, depth, closedKey) => {
+      const opened = nodes.filter((n) => n.isOpen);
+      const closed = nodes.filter((n) => !n.isOpen);
+      if (!closed.length) return nodes.forEach((n) => emitNode(n, depth, true));
+      if (opened.length) {
+        out.push(sub("open", null, depth, opened, []));
+        for (const n of opened) emitNode(n, depth, true);
+      }
+      const head = sub("closed", closedKey, depth, closed, closed.flatMap((n) => [n.s.sessionId, ...n.ids]));
+      out.push(head);
+      if (!head.collapsed) for (const n of closed) emitNode(n, depth, false);
+    };
+    const roots = list.map(nodeTree).sort((a, b) => byName(a.s, b.s));
+    emitList(roots, 0, keys.closedTop(cwd));
+    return out;
+  };
   // every folder keeps its group (its header and "+"), empty when all its sessions are in Pinned or Open in app,
   // in the place of its newest session; a search shows only the groups with matches
   const folderLatest = new Map();
@@ -123,8 +167,7 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
       if (!byCwd.has(t.root.cwd)) byCwd.set(t.root.cwd, []);
       byCwd.get(t.root.cwd).push(t);
     }
-    const cmp = (a, b) =>
-      folderName(a).localeCompare(folderName(b), undefined, { sensitivity: "base", numeric: true }) || (a > b) - (a < b);
+    const cmp = (a, b) => nameCmp(folderName(a), folderName(b)) || (a > b) - (a < b);
     return [...byCwd.keys()].sort(cmp).map((cwd) => {
       const trees = byCwd.get(cwd);
       const key = keys.group(section, cwd);
@@ -132,7 +175,7 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
       return {
         key,
         cwd,
-        rows: flatten(alphabetical(trees)),
+        rows: sectionRows(cwd, trees),
         count: trees.reduce((n, t) => n + t.members.length, 0),
         collapsed: collapsed.has(key) && !query,
       };

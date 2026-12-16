@@ -4847,7 +4847,7 @@ async function deleteOne(s) {
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
     }
     deletedIds.add(s.sessionId);
-    if (ui.pinned.delete(s.sessionId) | ui.folded.delete(s.sessionId)) saveUi(); // both run
+    if (ui.pinned.delete(s.sessionId) | ui.folded.delete(s.sessionId) | ui.shown.delete(UiState.keys.closedChildren(s.sessionId))) saveUi(); // all run
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
@@ -4946,6 +4946,7 @@ function loadUi() {
     pinned: set(raw.pinned),
     collapsed: set(raw.collapsed),
     folded: set(raw.folded),
+    shown: set(raw.shown), // expanded Closed subgroups (UiState.keys)
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
     panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
@@ -5102,8 +5103,8 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, shown, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
   } catch {}
 }
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
@@ -5296,7 +5297,7 @@ function groupBlock(g, { section = false } = {}) {
       },
     },
     h("span", { class: "chev" }, "▸"),
-    h("span", { class: "name" }, baseName(g.cwd)),
+    h("span", { class: "name" }, UiState.folderName(g.cwd)),
     h("span", { class: "count" }, String(g.count)),
     h(
       "button",
@@ -5316,7 +5317,36 @@ function groupBlock(g, { section = false } = {}) {
 
 /** The model's rows (UiState.listModel) as sidebar items. */
 function rowItems(rows) {
-  return rows.map(({ s, depth, showProject, hasChildren, folded, hidden }) => item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden }));
+  return rows.map((r) => {
+    if (r.kind === "sub") return subHeader(r);
+    const { s, depth, showProject, hasChildren, folded, hidden } = r;
+    return item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden });
+  });
+}
+
+/** An Open / Closed subgroup header (Row kind "sub"): Closed is a toggle, with the markers of its hidden sessions while collapsed. */
+function subHeader(r) {
+  const style = r.depth > 0 ? `--depth: ${r.depth}` : null;
+  if (r.which === "open") return h("div", { class: "sub-title", style }, "Open");
+  return h(
+    "div",
+    { class: "sub-title", style },
+    h(
+      "button",
+      { class: "sub-toggle" + (r.collapsed ? " collapsed" : ""), "aria-expanded": String(!r.collapsed), onclick: () => toggleClosed(r.key) },
+      h("span", { class: "chev" }, "▸"),
+      h("span", {}, `Closed · ${r.count}`),
+    ),
+    r.collapsed ? foldMarksEl(r.hidden) : null,
+  );
+}
+
+/** Expand / collapse one Closed subgroup (not while filtering: the filter shows them all). */
+function toggleClosed(key) {
+  if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand Closed.");
+  if (!ui.shown.delete(key)) ui.shown.add(key);
+  saveUi();
+  renderList();
 }
 
 /** The sessions the sidebar lists: Copilot's list plus the open views it does not list (a child just created, say). */
@@ -5417,7 +5447,7 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
+  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, shown: ui.shown, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
   if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...model.pinned.flatMap((g) => groupBlock(g, { section: true })));
   if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...model.open.flatMap((g) => groupBlock(g, { section: true })));
   for (const g of model.groups) out.push(...groupBlock(g));
