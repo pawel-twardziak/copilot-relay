@@ -381,6 +381,10 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   card off for that session, and the reply then goes at once; the default for all
   sessions is **Approve forwarded replies of sessions without relay tools** in Settings → Sessions (on). It needs the
   broker of this version. Sessions with the default agent, or an agent that lists the relay tools, are unchanged.
+  The list marks such a session with a dim `↪`, and `↪ N` (in the warning colour) while N forwards wait. The
+  Communication panel shows `↪ app` on a row the app forwarded and a `↪` pill on the node of such a session. Which
+  sessions have no relay tools is kept in `fallback-state.json` in the app's data folder; with the relay off in
+  Settings no session is marked.
 - **No isolation.** By default a child works in **the parent's folder and on its branch**; the parent can propose
   another folder and you can change it on the card. There is still no worktree or sandbox. Children that edit files can get in each other's way or in the
   parent's.

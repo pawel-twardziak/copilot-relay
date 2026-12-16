@@ -55,8 +55,8 @@ function messagesOf(events) {
 
 /**
  * input = { comms: {root, keys, events, peers} | null, links, heldByKind, current, live, now, filter };
- *   live[id] = { online?, busy?, turnSince?, ctx?, keeper?, cards?, name? } (online/busy from a view open in this app override
- *   links/peers; name: its relay name or title, used when the broker's peers and links have none)
+ *   live[id] = { online?, busy?, turnSince?, ctx?, keeper?, cards?, name?, noRelay? } (online/busy from a view open in this app override
+ *   links/peers; noRelay: the session's agent has no relay tools, it may be the only key; name: its relay name or title, used when the broker's peers and links have none)
  * -> { nodes, edges, rows, stats, unsupported }  (see the Communication panel design, section 6)
  *   node.held = { child, parent, other }: the node's unacknowledged held messages by kind (heldByKind is per
  *   recipient, not per sender); edge.held = the target's `parent` count on a parent->child edge, else 0.
@@ -149,6 +149,7 @@ function build(input = {}) {
     if (node.state === "waiting-task" && lastReport.has(id)) node.waitingSince = lastReport.get(id);
     if (live[id]?.ctx) node.ctx = live[id].ctx;
     if (live[id]?.keeper) node.keeper = live[id].keeper;
+    if (live[id]?.noRelay) node.noRelay = true;
     Object.assign(node, {
       cards: [...(live[id]?.cards ?? [])], badges: { relay: c.relay, user: c.user }, sent: c.sent, received: c.received,
       held: heldOfNode(id), current: id === input.current,
@@ -249,7 +250,7 @@ function build(input = {}) {
       ? (m) => m.src === filter.node || m.dst === filter.node
       : (m) => m.src === filter.from && m.dst === filter.to;
   const shown = msgs.filter(match);
-  const rows = shown.map(({ e, status }) => ({ id: e.id, ts: e.ts, kind: e.kind, from: e.from, to: e.to, size: e.size, preview: e.preview, status }));
+  const rows = shown.map(({ e, status }) => ({ id: e.id, ts: e.ts, kind: e.kind, from: e.from, to: e.to, size: e.size, preview: e.preview, status, ...(e.fallback ? { fallback: true } : {}) }));
 
   const spans = [];
   for (const id of treeIds) {

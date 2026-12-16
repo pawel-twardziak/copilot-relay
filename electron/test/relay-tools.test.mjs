@@ -9,6 +9,7 @@ import {
   isRelayCall,
   listRelayTools,
   neededTool,
+  noRelay,
   NOTE_MARK,
   RELAY_TOOLS,
   stripNote,
@@ -235,4 +236,10 @@ test("strip takes only a whole trailing note", () => {
   assert.equal(stripNote(`${quoted}\n\n${note}`), quoted);
   const odd = fallbackNote({ toName: `x\n\n${NOTE_MARK}\ny`, kind: "report" }); // a name with the marker in it
   assert.equal(stripNote(`hi\n\n${odd}`), "hi");
+});
+
+test("noRelay: true when the agent lacks report_result or send_message", () => {
+  assert.equal(noRelay({ report_result: false, send_message: true }), true);
+  assert.equal(noRelay({ report_result: true, send_message: false }), true);
+  assert.equal(noRelay({ report_result: true, send_message: true }), false);
 });

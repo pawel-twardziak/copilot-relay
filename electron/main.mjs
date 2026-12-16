@@ -26,9 +26,10 @@ import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mj
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
 import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
-import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
+import { agentChanged, createChainState, createPending, decideForward, fallbackSummary, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
-import { fallbackNote, listRelayTools, neededTool } from "./relay-tools.mjs";
+import { fallbackNote, listRelayTools, neededTool, noRelay } from "./relay-tools.mjs";
+import { createFallbackState } from "./fallback-state.mjs";
 import { createHeldCache, createHoldStore, HELD_KINDS, heldKind } from "./held-replies.mjs";
 import { readLinksCache, writeLinksCache } from "./links-cache.mjs";
 import { beginPrompt, endPrompt } from "./prompt-count.mjs";
@@ -128,7 +129,12 @@ const fallbackApproval = (sessionId) => fallbackSwitches.get(sessionId) ?? loadS
 // lose them (see fallback.mjs). Kept while the session is closed (its view reopened, a restart, a process that ended):
 // the reopened view shows them again. A cut of the history (delete from a message, an edit), a delete of the session
 // and a session no longer in Copilot's state (fallback:list) drop them.
-const pendingForwards = createPending({ file: path.join(app.getPath("userData"), "fallback-pending.json") });
+const pendingForwards = createPending({
+  file: path.join(app.getPath("userData"), "fallback-pending.json"),
+  onChange: (sessionId, count) => send("fallback:pending", { sessionId, count }),
+});
+// which sessions' current agent has no relay tools (the sidebar and the communication panel mark them)
+const fallbackState = createFallbackState(path.join(app.getPath("userData"), "fallback-state.json"));
 const heldCache = createHeldCache();
 const HELD_NOTICE = { child: "A sub-session replied", parent: "Your parent session sent a message", other: "Another session sent a message" };
 const sessionTier = (sessionId) => effectiveTier(tiers.get(sessionId), loadSettings().contextTier);
@@ -587,6 +593,7 @@ function attach(sessionId, handle, cwd, relay, link) {
       if (open.get(sessionId) === entry) usage.context(sessionId, { used: u.used, size: u.size });
     }
     // the handle has stored the options already (and told a change of Copilot's own context option as `tier`)
+    if (u?.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) checkAgent(sessionId, entry, u.configOptions);
     if (u?.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) u = { ...u, configOptions: viewConfig(sessionId, u.configOptions) };
     // a keeper turn leaves no trace: its turn content stays out of the window, nothing reaches the changes tracker,
     // and a tool call stops it. Session state (config, commands, title) still reaches the window.
@@ -808,6 +815,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     const entry = attach(handle.sessionId, handle, cwd, relay, link);
     // the agent may send updates (available_commands_update…) before the create answers: start() plays them
     await handle.start();
+    checkAgent(handle.sessionId, entry);
     usage.refresh(handle.sessionId);
     return { sessionId: handle.sessionId, cwd, configOptions: entry.configOptions, entry };
   } catch (e) {
@@ -955,7 +963,10 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
   entry.replayFilter = inPlace ? STATE_ONLY : createReplayFilter(); // one per replay, used only while it runs
   try {
     const res = await handle.start().finally(() => (entry.replaying = false));
-    if (open.get(sessionId) === entry) usage.refresh(sessionId);
+    if (open.get(sessionId) === entry) {
+      usage.refresh(sessionId);
+      checkAgent(sessionId, entry);
+    }
     return { sessionId, cwd, configOptions: viewConfig(sessionId, res.configOptions) };
   } catch (e) {
     dropFailedStart(sessionId, handle);
@@ -1483,10 +1494,21 @@ function waitRegistered(client, ms) {
  *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1);
  *  the other callers pass none. */
 async function setConfigFollowing(sessionId, entry, configId, value, opts = undefined) {
-  const updated = await entry.handle.setConfigOption(configId, value, opts);
-  // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note waits for it
-  if (configId === "agent") entry.agentSetAt = { value, at: Date.now() };
-  return updated;
+  // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note and the relay
+  // state wait for it. agentSetAt is set before the set: the handle's config_option_update (checkAgent) arrives
+  // before the set resolves, and its tracking must already see it.
+  const prevSetAt = entry.agentSetAt;
+  let mine = null;
+  if (configId === "agent") entry.agentSetAt = mine = { value, at: Date.now() };
+  try {
+    const updated = await entry.handle.setConfigOption(configId, value, opts);
+    // the wait for subagent.selected counts from when Copilot answered, not from the start of the RPC
+    if (mine && entry.agentSetAt === mine) entry.agentSetAt = { value, at: Date.now() };
+    return updated;
+  } catch (e) {
+    if (mine && entry.agentSetAt === mine) entry.agentSetAt = prevSetAt; // the set failed: nothing was selected
+    throw e;
+  }
 }
 
 const DISCARD_DELETE_WAIT_MS = 10_000;
@@ -1736,6 +1758,44 @@ function relayToolsOf(sessionId, entry) {
   return handleRelayTools(entry, agent) ?? relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
 }
 
+/** What the window was last told per session: noRelay true or false. It follows main's decision, not the file (an
+ *  unwritable store must not leave a mark the window cannot clear). */
+const fallbackSent = new Map();
+
+/** Stores whether the session's agent has no relay tools and tells the window when that changed. Not for a session
+ *  without the relay or an entry that was replaced. */
+function recordRelayState(sessionId, entry, tools) {
+  if (!entry.relay || open.get(sessionId) !== entry) return;
+  const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue ?? "";
+  const off = noRelay(tools);
+  const before = fallbackSent.get(sessionId) ?? Boolean(fallbackState.get(sessionId)); // what the window shows
+  fallbackState.set(sessionId, { noRelay: off, agent });
+  fallbackSent.set(sessionId, off);
+  if (before !== off) send("fallback:state", { sessionId, noRelay: off });
+}
+
+/** Works out the tools of the entry's current agent and records them. Never throws. */
+async function trackRelayState(sessionId, entry) {
+  try {
+    const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue;
+    if (!agent) return recordRelayState(sessionId, entry, { report_result: true, send_message: true });
+    const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
+    if (entry.fbAgent !== agent) return; // the agent changed while waiting: a newer track records
+    recordRelayState(sessionId, entry, tools);
+  } catch (e) {
+    console.warn("[fallback] relay state of", sessionId, "not recorded:", e?.message ?? e);
+  }
+}
+
+/** The one check of the two places the agent can change (an update, which also carries the app's own set, and a
+ *  start): tracks the relay state when the agent differs from the last one looked at. */
+function checkAgent(sessionId, entry, configOptions = entry.configOptions) {
+  const a = agentChanged(entry.fbAgent, configOptions);
+  if (!a.changed) return;
+  entry.fbAgent = a.agent;
+  void trackRelayState(sessionId, entry);
+}
+
 /** The relay tools of `agent` as the SDK handle knows them (its currentAgent: agent.select's answer, agent.getCurrent()),
  *  null when it cannot say (another agent than the one shown) and the history is read instead.
  *  Copilot stores nothing of a session before its first turn (design 4.6), so a delegated child's history has no
@@ -1787,6 +1847,7 @@ handle("fallback:note", async (sessionId, origin) => {
   if (!tool) return null;
   const agent = entry.configOptions?.find((c) => c.id === "agent")?.currentValue;
   const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
+  recordRelayState(sessionId, entry, tools);
   if (tools[tool] !== false) return null;
   return fallbackNote({ toName: recipientName(entry, o), kind: tool === "report_result" ? "report" : "message" });
 });
@@ -1799,7 +1860,9 @@ handle("fallback:chainEnded", async (sessionId, seq) => {
   if (snapshot.seq !== seq) return;
   entry.chain.start(); // ended: a second call for the same chain finds nothing
   // the agent is read again now: it can change between the prompt and a queued continue
-  const forward = decideForward({ snapshot, tools: relayToolsOf(sessionId, entry), parentKey: parentKeyOf(entry), reported: snapshot.reported });
+  const tools = relayToolsOf(sessionId, entry);
+  recordRelayState(sessionId, entry, tools);
+  const forward = decideForward({ snapshot, tools, parentKey: parentKeyOf(entry), reported: snapshot.reported });
   if (!forward) return;
   const f = { ...forward, toName: recipientName(entry, snapshot.origin), text: snapshot.text.trim() };
   if (fallbackApproval(sessionId)) return offerForward(sessionId, f);
@@ -1836,6 +1899,10 @@ handle("fallback:answer", async (sessionId, id, approved) => {
   pendingForwards.settle(sessionId, id);
   return { result: r.result };
 });
+// every session's mark for the window: { [sessionId]: { noRelay, pending } }
+handle("fallback:summary", () =>
+  fallbackSummary({ stored: fallbackState.all(), sent: fallbackSent, counts: pendingForwards.counts(), relayOn: relayConfig().enabled }),
+);
 // the session's pending forwards, for its view when it opens again
 handle("fallback:list", (sessionId) => {
   checkedSessionId(sessionId);
@@ -1925,6 +1992,11 @@ handle("sessions:fork", async (sessionId, target) => {
   const res = await backend.fork(sessionId, target, { cwd: source?.cwd ?? null, name: source?.title ?? null, command: commandFor(sessionId) });
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
+  fallbackState.copy(sessionId, res.sessionId);
+  if (fallbackState.get(res.sessionId)?.noRelay) {
+    fallbackSent.set(res.sessionId, true);
+    send("fallback:state", { sessionId: res.sessionId, noRelay: true }); // the fork's sidebar mark
+  }
   keeperOptOut.copy(sessionId, res.sessionId);
   tiers.copy(sessionId, res.sessionId); // a long history must not land in a smaller window
   prompts.copy(sessionId, res.sessionId);
@@ -2039,6 +2111,9 @@ handle("sessions:delete", async (sessionId) => {
     await backend.delete(sessionId, { command: commandFor(sessionId) });
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
+    fallbackState.delete(sessionId);
+    fallbackSent.delete(sessionId);
+    send("fallback:state", { sessionId, noRelay: false });
     pendingForwards.drop(sessionId);
     keeperOptOut.delete(sessionId);
     tiers.delete(sessionId);

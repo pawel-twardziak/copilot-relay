@@ -75,3 +75,12 @@ test("timers: a model with a timed live edge or a running keeper ticks", () => {
   assert.equal(T.hasTimer({ nodes: [node("c", "idle", { keeper: { phase: "countdown" } })], edges: [] }), true);
   assert.equal(T.hasTimer({ nodes: [node("c")], edges: [edge("c", "p", "ended-no-report")] }), false);
 });
+
+test("cornerOf: a fallback pill for a session without relay tools, after held and asks", () => {
+  const fb = { kind: "fallback", text: "↪", title: "This session's agent has no relay tools: the app forwards its replies" };
+  assert.deepEqual(T.cornerOf({ held: {}, cards: [], noRelay: true }), [fb]);
+  const pills = T.cornerOf({ held: { child: 1 }, cards: [{ kind: "permission" }], noRelay: true });
+  assert.deepEqual(pills.map((p) => p.kind), ["held", "asks", "fallback"]);
+  assert.deepEqual(T.cornerOf({ held: {}, cards: [] }), []);
+  assert.deepEqual(T.FORWARDED, { text: "↪ app", title: "Forwarded by the app: the sender's agent has no relay tools" });
+});

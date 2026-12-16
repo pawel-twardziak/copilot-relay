@@ -287,9 +287,12 @@ test("foldMarks counts each state; busy only when not dead; held sums", () => {
     dead: 1,
     keeper: 1,
     held: 3,
+    noRelay: 0,
+    forwards: 0,
     hidden: 5,
   });
-  assert.deepEqual(foldMarks([]), { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, hidden: 0 });
+  assert.deepEqual(foldMarks([]), { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, noRelay: 0, forwards: 0, hidden: 0 });
+  assert.deepEqual(foldMarks([{ noRelay: true }, { noRelay: true, forwards: 2 }, {}]), { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, noRelay: 2, forwards: 2, hidden: 3 });
 });
 
 test("stepScale steps by 10 % and clamps to 70-200 %", () => {

@@ -204,3 +204,13 @@ test("flush with nothing pending does not rewrite the file", () => {
   assert.equal(log.flush(), true);
   assert.notEqual(statSync(file).ino, ino);
 });
+
+test("fallback: true survives a reload of the file by a new log", () => {
+  const { log, make } = setup();
+  const sent = log.append(msg({ fallback: true }));
+  const plain = log.append(msg());
+  log.flush();
+  const byId = new Map(make().eventsOf(["a"]).map((e) => [e.id, e]));
+  assert.equal(byId.get(sent.id).fallback, true);
+  assert.equal("fallback" in byId.get(plain.id), false);
+});

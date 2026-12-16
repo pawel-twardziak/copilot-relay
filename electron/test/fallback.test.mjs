@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "../fallback.mjs";
+import { agentChanged, createChainState, fallbackSummary, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "../fallback.mjs";
 import { readEvents } from "../history.mjs";
 
 const chunk = (text, agentId) => ({
@@ -455,4 +455,75 @@ test("file-backed pending: a garbled file is logged once", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("pending counts excludes claimed forwards", () => {
+  const p = createPending();
+  const a = p.add("s", fwd("one"));
+  p.add("s", fwd("two"));
+  assert.deepEqual(p.counts(), { s: 2 });
+  p.claim("s", a);
+  assert.deepEqual(p.counts(), { s: 1 });
+  p.release("s", a);
+  assert.deepEqual(p.counts(), { s: 2 });
+  p.drop("s");
+  assert.deepEqual(p.counts(), {});
+});
+
+test("pending onChange reports every count change, including drop and settle", () => {
+  const calls = [];
+  const p = createPending({ onChange: (sessionId, count) => calls.push([sessionId, count]) });
+  const a = p.add("s", fwd("one"));
+  const b = p.add("s", fwd("two"));
+  p.claim("s", a);
+  p.settle("s", a);
+  assert.deepEqual(calls, [["s", 1], ["s", 2], ["s", 1]]);
+  p.take("s", b);
+  assert.deepEqual(calls.at(-1), ["s", 0]);
+  p.add("s", fwd("three"));
+  p.drop("s");
+  assert.deepEqual(calls.slice(-2), [["s", 1], ["s", 0]]);
+});
+
+test("pending onChange is not called when the count did not change", () => {
+  const calls = [];
+  const p = createPending({ onChange: (sessionId, count) => calls.push([sessionId, count]) });
+  const a = p.add("s", fwd("one"));
+  calls.length = 0;
+  p.take("s", "nope");
+  p.take("nope", a);
+  p.release("s", a, { text: "patched" });
+  p.drop("nope");
+  assert.deepEqual(calls, []);
+});
+
+test("agentChanged reports the first look and every change of the agent option", () => {
+  const opts = (v) => [{ id: "model", currentValue: "m" }, { id: "agent", currentValue: v }];
+  assert.deepEqual(agentChanged(undefined, opts("A")), { changed: true, agent: "A" });
+  assert.deepEqual(agentChanged("A", opts("A")), { changed: false, agent: "A" });
+  assert.deepEqual(agentChanged("A", opts("")), { changed: true, agent: "" });
+  assert.deepEqual(agentChanged(undefined, [{ id: "model", currentValue: "m" }]), { changed: true, agent: "" });
+  assert.deepEqual(agentChanged("", []), { changed: false, agent: "" });
+});
+
+test("fallbackSummary: union of keys; a session neither noRelay nor pending is absent", () => {
+  const out = fallbackSummary({
+    stored: { a: { noRelay: true, agent: "X", at: 1 } },
+    sent: new Map([["b", true], ["z", false]]),
+    counts: { c: 2, a: 1 },
+    relayOn: true,
+  });
+  assert.deepEqual(out, { a: { noRelay: true, pending: 1 }, b: { noRelay: true, pending: 0 }, c: { noRelay: false, pending: 2 } });
+});
+
+test("fallbackSummary: sent overrides stored", () => {
+  const out = fallbackSummary({ stored: { a: { noRelay: true } }, sent: new Map([["a", false]]), counts: {}, relayOn: true });
+  assert.deepEqual(out, {});
+  const on = fallbackSummary({ stored: {}, sent: new Map([["a", true]]), counts: {}, relayOn: true });
+  assert.deepEqual(on, { a: { noRelay: true, pending: 0 } });
+});
+
+test("fallbackSummary: relay off gives noRelay false everywhere, pending kept", () => {
+  const out = fallbackSummary({ stored: { a: { noRelay: true } }, sent: new Map([["b", true]]), counts: { a: 2 }, relayOn: false });
+  assert.deepEqual(out, { a: { noRelay: false, pending: 2 } });
 });
