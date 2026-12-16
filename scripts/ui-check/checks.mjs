@@ -6402,6 +6402,10 @@ export const checks = [
           ui.shown.clear();
           setLinks([{ key: "cli:scripted-work", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:D", parent: "cli:P", createdAt: 2, parentDeleted: false }]);
           r.first = read();
+          setLinks({ links, held: { "cli:Q": 2 } });
+          const marks = document.querySelectorAll("#session-list .sub-title .fold-marks")[1];
+          r.marks = marks ? { display: getComputedStyle(marks).display, count: getComputedStyle(marks.querySelector(".count")).display, text: marks.textContent } : null;
+          setLinks(links);
           clickClosed(1); // the folder's Closed (the one under P comes first)
           r.afterTop = read();
           const cwd = "/x/a";
@@ -6435,6 +6439,10 @@ export const checks = [
       })()`);
       assert.deepEqual(out.first, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1"], "Q and D stay out of the list until their Closed is opened");
       assert.deepEqual(out.afterTop, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1", "Q"]);
+      assert.ok(out.marks, "the collapsed Closed shows its hidden sessions' markers");
+      assert.match(out.marks.display, /flex$/, "markers laid out as in a folded row (inline-flex, blockified as a flex item)");
+      assert.equal(out.marks.count, "none", "no count pill: N is in the label");
+      assert.match(out.marks.text, /2/, "the held message is marked");
       assert.equal(out.stored, true, "the expanded Closed is stored");
       assert.equal(out.loaded, true, "and read back after a restart");
       assert.equal(out.expanded, "true");
