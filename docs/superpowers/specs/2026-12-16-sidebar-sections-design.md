@@ -31,6 +31,8 @@ wants to widen it.
    follow with no header. An empty subgroup is never drawn.
 6. **Resizable sidebar**: a drag handle on its right edge, width 300 px (today's width, the minimum) to 600 px,
    stored across restarts.
+7. **Quieter rows** (owner's request): a session's title in normal weight, and the line under it (relation, folder,
+   time, id) dimmer so it does not distract but stays readable. Every sidebar row, every section.
 
 ## Non-goals
 
@@ -145,6 +147,12 @@ Empty section folder groups are never drawn (unlike lower groups, which keep an 
   from `ui.sidebarWidth` at start and on drag. Keep `min-width: 220px` / flex shrinking as today for windows too
   narrow for the chosen width (behaviour in a narrow window unchanged). Double-click on the handle resets to 300 px
   (design's call). The sidebar's existing `border-right` becomes the handle's line (no double border).
+
+- Quieter rows (`style.css`): `.item .t b` gets `font-weight: 400` (was 500). A new variable `--faint: #6e7681`
+  (the same value as `--edge`, kept separate so text and graph lines can change apart) colours `.item .m .m-text`
+  (was `--muted` `#8b949e`): contrast on `--panel` drops from about 5.9:1 to about 3.6:1. The folded row's markers
+  (`.fold-marks`: dots, counts, `⏸`, `↪`) keep their colours. The subgroup headers (`Open`, `Closed · N`) use
+  `--muted`, like `.group-title`.
 
 ### Tests
 
