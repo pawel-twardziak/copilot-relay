@@ -1498,12 +1498,15 @@ async function setConfigFollowing(sessionId, entry, configId, value, opts = unde
   // state wait for it. agentSetAt is set before the set: the handle's config_option_update (checkAgent) arrives
   // before the set resolves, and its tracking must already see it.
   const prevSetAt = entry.agentSetAt;
-  if (configId === "agent") entry.agentSetAt = { value, at: Date.now() };
+  let mine = null;
+  if (configId === "agent") entry.agentSetAt = mine = { value, at: Date.now() };
   try {
     const updated = await entry.handle.setConfigOption(configId, value, opts);
+    // the wait for subagent.selected counts from when Copilot answered, not from the start of the RPC
+    if (mine && entry.agentSetAt === mine) entry.agentSetAt = { value, at: Date.now() };
     return updated;
   } catch (e) {
-    if (configId === "agent") entry.agentSetAt = prevSetAt; // the set failed: nothing was selected
+    if (mine && entry.agentSetAt === mine) entry.agentSetAt = prevSetAt; // the set failed: nothing was selected
     throw e;
   }
 }
@@ -1770,7 +1773,7 @@ async function trackRelayState(sessionId, entry) {
     const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue;
     if (!agent) return recordRelayState(sessionId, entry, { report_result: true, send_message: true });
     const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
-    if (entry.fbAgent !== (agent ?? "")) return; // the agent changed while waiting: a newer track records
+    if (entry.fbAgent !== agent) return; // the agent changed while waiting: a newer track records
     recordRelayState(sessionId, entry, tools);
   } catch (e) {
     console.warn("[fallback] relay state of", sessionId, "not recorded:", e?.message ?? e);
