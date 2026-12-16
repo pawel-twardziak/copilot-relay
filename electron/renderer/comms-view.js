@@ -306,7 +306,8 @@ function create({ h, el, on }) {
       "div",
       { class: `cl-row k-${r.kind}`, tabindex: "0", title: "Click to show the whole message" },
       h("div", { class: "cl-head" }, h("span", { class: "cl-time" }, hms(r.ts)), h("span", { class: "cl-route", title: `${from} → ${r.to ?? "?"}` }, `${from} → ${r.to ?? "?"}`),
-        h("span", { class: "cl-kind" }, r.kind), h("span", { class: "cl-size", title: plural(Number(r.size) || 0, "character") }, chars(r.size)), it.status),
+        h("span", { class: "cl-kind" }, r.kind), r.fallback && h("span", { class: "cl-fb", title: CommsText.FORWARDED.title }, CommsText.FORWARDED.text),
+        h("span", { class: "cl-size", title: plural(Number(r.size) || 0, "character") }, chars(r.size)), it.status),
       it.text,
     );
     const toggle = () => {

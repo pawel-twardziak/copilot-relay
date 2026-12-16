@@ -75,7 +75,7 @@ function hasTimer(model) {
   return (model?.edges ?? []).some((e) => TIMED.has(e.live) && e.since != null) || (model?.nodes ?? []).some((n) => keeperOf(n));
 }
 
-/** The badges on a node's top right corner: what waits for you. [{ kind: "held" | "asks", text, title }] */
+/** The badges on a node's top right corner: what waits for you, then the fallback mark. [{ kind: "held" | "asks" | "fallback", text, title }] */
 function cornerOf(n) {
   const out = [];
   const held = sum(n.held);
@@ -88,6 +88,7 @@ function cornerOf(n) {
     const title = `Waits for your answer: ${asks.map((c) => CARD_WORDS[c.kind] ?? c.kind).join(", ")}`;
     out.push({ kind: "asks", text: asks.length > 1 ? `?${asks.length}` : "?", title });
   }
+  if (n.noRelay) out.push({ kind: "fallback", text: "↪", title: "This session's agent has no relay tools: the app forwards its replies" });
   return out;
 }
 
@@ -140,7 +141,10 @@ function edgeTitle(e, names, now) {
   return lines.join("\n");
 }
 
-const CommsText = { clock, hms, chars, plural, keeperOf, liveText, statusOf, hasTimer, cornerOf, nodeWidths, nodeWidth, nodeTitle, edgeTitle };
+/** The log row mark of a message the app forwarded for a sender without relay tools. */
+const FORWARDED = { text: "↪ app", title: "Forwarded by the app: the sender's agent has no relay tools" };
+
+const CommsText = { FORWARDED, clock, hms, chars, plural, keeperOf, liveText, statusOf, hasTimer, cornerOf, nodeWidths, nodeWidth, nodeTitle, edgeTitle };
 globalThis.CommsText = CommsText;
 if (typeof module !== "undefined") module.exports = CommsText;
 })();

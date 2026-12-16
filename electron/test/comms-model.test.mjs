@@ -362,3 +362,21 @@ test("inTree: a session with a parent or children", () => {
   assert.equal(CommsModel.inTree(tree, "o"), false, "an orphan is cut off");
   assert.equal(CommsModel.inTree(tree, "zzz"), false);
 });
+
+test("a row carries fallback: true only for a forwarded event", () => {
+  const links = [link("a", "r")];
+  const events = [ev("message", "r", "a", 10, { fallback: true }), ev("message", "a", "r", 20)];
+  const m = build({ comms: comms("r", events, rootPeer), links });
+  assert.equal(m.rows.find((r) => r.ts === 10).fallback, true);
+  assert.equal("fallback" in m.rows.find((r) => r.ts === 20), false);
+});
+
+test("noRelay alone in live does not change online/busy", () => {
+  const links = [link("a", "r", { online: false })];
+  const without = build({ comms: comms("r", [], rootPeer), links });
+  const m = build({ comms: comms("r", [], rootPeer), links, live: { a: { noRelay: true } } });
+  assert.equal(node(m, "a").state, node(without, "a").state);
+  assert.equal(node(m, "a").state, "closed");
+  assert.equal(node(m, "a").noRelay, true);
+  assert.equal("noRelay" in node(without, "a"), false);
+});

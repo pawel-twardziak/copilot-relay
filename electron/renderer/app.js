@@ -5142,6 +5142,7 @@ function commsLive() {
       name: v.relayName || (v.title ? shortTitle(v.title) : undefined), // for a node the broker names nowhere (an older one)
     };
   }
+  for (const id of fbMarks.keys()) if (fbMarkOf(id).noRelay) live[id] = { ...live[id], noRelay: true }; // also with no open view
   return live;
 }
 function drawComms() {
