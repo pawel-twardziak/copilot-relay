@@ -268,11 +268,11 @@ let tree = SessionTree.index(links); // parent/child index over `links` (bare se
 /** Sessions the reply fallback marks in the sidebar (main is the source of truth): { noRelay, pending } of a session whose
  *  agent has no relay tools or that has forwards waiting. A session with neither has no entry. */
 const fbMarks = new Map();
-/** A session's fallback mark state: noRelay from main's map; an open view's own waiting cards replace main's count. */
+/** A session's fallback mark state: noRelay from main's map; an open view's own waiting cards replace main's count once its list has loaded. */
 function fbMarkOf(sessionId) {
   const m = fbMarks.get(sessionId);
   const v = views.get(sessionId);
-  return { noRelay: !!m?.noRelay, pending: v ? v.forwards.length : (m?.pending ?? 0) };
+  return { noRelay: !!m?.noRelay, pending: v?.fbListed ? v.forwards.length : (m?.pending ?? 0) };
 }
 function setFbMark(sessionId, patch) {
   const next = { ...(fbMarks.get(sessionId) ?? { noRelay: false, pending: 0 }), ...patch };
@@ -389,6 +389,7 @@ class SessionView {
     this.forwards = [];
     this.fbCannot = false;
     this.fbApproval = true; // on until api.getFallbackApproval answers
+    this.fbListed = false; // the list of waiting forwards has loaded (until then the sidebar uses main's count)
     this.fbTouched = false; // you used the switch: the stored answer does not overwrite it
     // prompts of this view pending: a mid-turn delivery overlaps the running one, one turn for the app (its tools,
     // switch point, interrupted prompts and your Stop: MessageQueue.createChain)
@@ -4061,6 +4062,8 @@ class SessionView {
       .fallbackList(this.sessionId)
       .then((list) => {
         for (const f of list ?? []) this.offerForward(f);
+        this.fbListed = true; // from now on the view's own cards are the count
+        renderList();
       })
       .catch(() => {});
   }
@@ -4660,17 +4663,19 @@ function foldMarksEl(hidden) {
   const m = UiState.foldMarks(
     hidden.map((id) => {
       const v = views.get(id);
+      const fbm = fbMarkOf(id);
       return {
         attention: v?.needsAttention,
         busy: v?.working,
         dead: v?.dead,
         keeper: v?.keeperState?.phase === "countdown",
         held: HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: id }),
-        noRelay: fbMarkOf(id).noRelay,
-        forwards: fbMarkOf(id).pending,
+        noRelay: fbm.noRelay,
+        forwards: fbm.pending,
       };
     }),
   );
+  const fbFold = m.forwards > 0 ? Fallback.sidebarMark({ noRelay: false, pending: m.forwards }) : m.noRelay > 0 ? Fallback.foldMark(m.noRelay) : null;
   const dot = (cls, n, title) => n > 0 && h("span", { class: "fold-dot", title }, h("span", { class: "dot " + cls }), String(n));
   return h(
     "span",
@@ -4680,9 +4685,7 @@ function foldMarksEl(hidden) {
     dot("dead", m.dead, `${m.dead}: its Copilot process ended`),
     m.keeper > 0 && h("span", { class: "keeper-mark", title: `${m.keeper} compacting soon` }, `⏳ ${m.keeper}`),
     m.held > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(m.held) }, `⏸ ${m.held}`),
-    m.forwards > 0
-      ? h("span", { class: "fb-mark waiting", title: Fallback.sidebarMark({ noRelay: true, pending: m.forwards }).title }, `↪ ${m.forwards}`)
-      : m.noRelay > 0 && h("span", { class: "fb-mark", title: Fallback.FOLD_TITLE(m.noRelay) }, `↪ ${m.noRelay}`),
+    fbFold && h("span", { class: fbFold.cls, title: fbFold.title }, fbFold.text),
     h("span", { class: "count", title: `${m.hidden} hidden sub-sessions` }, String(m.hidden)),
   );
 }

@@ -175,3 +175,7 @@ test("sidebarMark: nothing, dim, or waiting with a count", () => {
   assert.equal(Fallback.sidebarMark({ noRelay: false, pending: 1 }).cls, "fb-mark waiting");
   assert.equal(Fallback.FOLD_TITLE(3), "3 without relay tools");
 });
+
+test("foldMark: dim count with its title", () => {
+  assert.deepEqual(Fallback.foldMark(2), { cls: "fb-mark", text: "↪ 2", title: "2 without relay tools" });
+});

@@ -100,7 +100,10 @@
   /** The title of a folded row's dim mark: how many hidden sessions have no relay tools. */
   const FOLD_TITLE = (n) => `${n} without relay tools`;
 
-  const Fallback = { sidebarMark, FOLD_TITLE, NOTE_MARK, stripNote, originOf, customAgent, promptMeta, chainEnds, cardText, sentLine, droppedLine, OLD_BROKER, notSentLine, SWITCH_LABEL, SWITCH_TITLE, showSwitch };
+  /** A folded row's dim mark: n hidden sessions without relay tools. */
+  const foldMark = (n) => ({ cls: "fb-mark", text: `↪ ${n}`, title: FOLD_TITLE(n) });
+
+  const Fallback = { sidebarMark, foldMark, FOLD_TITLE, NOTE_MARK, stripNote, originOf, customAgent, promptMeta, chainEnds, cardText, sentLine, droppedLine, OLD_BROKER, notSentLine, SWITCH_LABEL, SWITCH_TITLE, showSwitch };
   globalThis.Fallback = Fallback;
   if (typeof module !== "undefined") module.exports = Fallback;
 })();

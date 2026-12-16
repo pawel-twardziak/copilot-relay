@@ -1989,6 +1989,7 @@ handle("sessions:fork", async (sessionId, target) => {
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   fallbackState.copy(sessionId, res.sessionId);
+  if (fallbackState.get(res.sessionId)?.noRelay) send("fallback:state", { sessionId: res.sessionId, noRelay: true }); // the fork's sidebar mark
   keeperOptOut.copy(sessionId, res.sessionId);
   tiers.copy(sessionId, res.sessionId); // a long history must not land in a smaller window
   prompts.copy(sessionId, res.sessionId);
