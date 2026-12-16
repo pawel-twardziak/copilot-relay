@@ -1,5 +1,6 @@
 :root {
   --chat-scale: 1;
+  --faint: #6e7681;
   --bg: #0d1117;
   --panel: #161b22;
   --panel-2: #1c2129;
@@ -40,9 +41,12 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 
 /* ---------- sidebar ---------- */
 #sidebar {
-  width: 300px; min-width: 220px; display: flex; flex-direction: column; gap: 8px;
-  padding: 10px; background: var(--panel); border-right: 1px solid var(--border);
+  min-width: 220px; display: flex; flex-direction: column; gap: 8px;
+  padding: 10px; background: var(--panel);
 }
+.side-handle { flex: none; width: 1px; margin-left: -1px; /* sits over the sidebar's last pixel, as its border did */ background: var(--border); position: relative; cursor: col-resize; }
+.side-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px; z-index: 2; } /* what you grab */
+.side-handle:hover, body.panel-resizing .side-handle { background: var(--accent); }
 .side-actions { display: flex; gap: 6px; }
 .side-actions .primary { flex: 1; }
 #search { width: 100%; }
@@ -103,10 +107,10 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .item .t .fold-slot { flex: none; width: 12px; height: 16px; }
 .item.active { background: #1f6feb33; border-color: #1f6feb66; }
 .item .t { display: flex; align-items: center; gap: 6px; }
-.item .t b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.item .t b { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .item .m { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 /* time and id: the part an ellipsis cuts; a folded row's markers keep their place on the right */
-.item .m .m-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.item .m .m-text { color: var(--faint); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .item .m .fold-marks, .sub-title .fold-marks { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .item .m .fold-marks > *, .sub-title .fold-marks > * { margin: 0; }
 .item .m .fold-dot, .sub-title .fold-dot { display: inline-flex; align-items: center; gap: 3px; }

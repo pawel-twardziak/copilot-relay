@@ -326,6 +326,15 @@ function clampSplit(ratio, total, min = 120) {
   return Math.max(min / total, Math.min(1 - min / total, ratio));
 }
 
-const UiState = { keys, folderName, slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+/** The sidebar's width range in px; the default is the minimum. */
+const SIDEBAR = { min: 300, max: 600, def: 300 };
+
+/** A stored or dragged sidebar width kept within [min, max]; anything that is not a finite number gives the default. */
+function sidebarWidth(stored) {
+  if (typeof stored !== "number" || !Number.isFinite(stored)) return SIDEBAR.def;
+  return Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, stored));
+}
+
+const UiState = { SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

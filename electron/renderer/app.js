@@ -4961,6 +4961,7 @@ function loadUi() {
     shown: set(raw.shown), // expanded Closed subgroups (UiState.keys)
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
+    sidebarWidth: UiState.sidebarWidth(raw.sidebarWidth),
     panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
     rightPanel: raw.rightPanel === "comms" ? "comms" : "activity", // which panel holds the right-hand slot
     commsSplit: Number.isFinite(raw.commsSplit) && raw.commsSplit >= 0 && raw.commsSplit <= 1 ? raw.commsSplit : 0.5, // the graph's share of the Communication panel
@@ -4968,6 +4969,14 @@ function loadUi() {
   };
 }
 const ui = loadUi();
+applySidebarWidth();
+document.getElementById("side-handle").addEventListener("pointerdown", dragSidebar);
+document.getElementById("side-handle").addEventListener("dblclick", () => {
+  ui.sidebarWidth = UiState.SIDEBAR.def;
+  applySidebarWidth();
+  saveUi();
+  layoutPanels();
+});
 // The image viewer, opened from a thumbnail: wheel zooms around the cursor, drag pans, double-click toggles fit / 100 %.
 const viewer = (() => {
   const el = $("#viewer");
@@ -5115,9 +5124,37 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, shown, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, shown, chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
   } catch {}
+}
+/** The sidebar takes its stored width. */
+function applySidebarWidth() {
+  document.getElementById("sidebar").style.width = `${ui.sidebarWidth}px`;
+}
+/** The sidebar's handle dragged: the width follows the pointer within the limits; stored and every view's panel laid
+ *  out again when the drag ends. */
+function dragSidebar(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); // no text selection while dragging
+  const startX = e.clientX;
+  const start = document.getElementById("sidebar").getBoundingClientRect().width;
+  const move = (m) => {
+    ui.sidebarWidth = UiState.sidebarWidth(start + m.clientX - startX);
+    applySidebarWidth();
+  };
+  const end = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", end);
+    removeEventListener("pointercancel", end);
+    document.body.classList.remove("panel-resizing");
+    saveUi();
+    layoutPanels();
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", end);
+  addEventListener("pointercancel", end);
+  document.body.classList.add("panel-resizing");
 }
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
 function layoutPanels() {

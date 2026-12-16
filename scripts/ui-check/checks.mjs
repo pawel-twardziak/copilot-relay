@@ -6509,6 +6509,50 @@ export const checks = [
     },
   },
   {
+    // the sidebar's width: 300 px by default, dragged by its handle within 300-600 px, stored, reset by a double click;
+    // the rows' meta line is quieter and the titles regular
+    name: "sidebar-width",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const keep = await app.ev(`localStorage.getItem(UI_KEY)`);
+      const width = () => app.ev(`document.getElementById("sidebar").getBoundingClientRect().width`);
+      const stored = () => app.ev(`JSON.parse(localStorage.getItem(UI_KEY)).sidebarWidth`);
+      const drag = (dx) => app.ev(`(() => {
+        const h = document.getElementById("side-handle");
+        const x = h.getBoundingClientRect().left;
+        const ev = (type, cx) => new PointerEvent(type, { clientX: cx, clientY: 50, button: 0, bubbles: true, cancelable: true });
+        h.dispatchEvent(ev("pointerdown", x));
+        window.dispatchEvent(ev("pointermove", x + ${dx}));
+        window.dispatchEvent(ev("pointerup", x + ${dx}));
+      })()`);
+      const near = (a, b, msg) => assert.ok(Math.abs(a - b) <= 1, `${msg}: ${a} vs ${b}`);
+      try {
+        near(await width(), 300, "starts at 300");
+        await drag(200);
+        near(await width(), 500, "dragged +200");
+        near(await stored(), 500, "stored");
+        near(await app.ev(`loadUi().sidebarWidth`), 500, "loadUi");
+        await drag(1000);
+        near(await width(), 600, "capped at 600");
+        await drag(-1000);
+        near(await width(), 300, "floored at 300");
+        await drag(150);
+        await app.ev(`document.getElementById("side-handle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`);
+        near(await width(), 300, "double click resets");
+        near(await stored(), 300, "stored after reset");
+        const css = await app.ev(`(() => {
+          const m = document.querySelector("#session-list .item .m .m-text"), b = document.querySelector("#session-list .item .t b");
+          return { meta: m && getComputedStyle(m).color, weight: b && getComputedStyle(b).fontWeight };
+        })()`);
+        assert.equal(css.meta, "rgb(110, 118, 129)", "meta line colour");
+        assert.equal(css.weight, "400", "title weight");
+      } finally {
+        await app.ev(`(() => { const k = ${JSON.stringify(keep)}; if (k === null) localStorage.removeItem(UI_KEY); else localStorage.setItem(UI_KEY, k); ui.sidebarWidth = loadUi().sidebarWidth; applySidebarWidth(); layoutPanels(); })()`);
+      }
+    },
+  },
+  {
     // one context select: Copilot's own option is hidden; a switch goes through it live (no reopen, the same Copilot)
     // and is stored as the session's override for the next start
     name: "header-one-context",

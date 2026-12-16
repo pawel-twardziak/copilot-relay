@@ -611,3 +611,12 @@ test("section folders sort case-insensitively and numerically", () => {
   const m = listModel(rows, { open: new Set(rows.map((r) => r.sessionId)) });
   assert.deepEqual(m.open.map((g) => folderName(g.cwd)), ["a", "B", "x9", "x10"]);
 });
+
+test("sidebarWidth clamps", () => {
+  const { sidebarWidth } = UiState;
+  assert.deepEqual(UiState.SIDEBAR, { min: 300, max: 600, def: 300 });
+  assert.equal(sidebarWidth(450), 450);
+  assert.equal(sidebarWidth(299), 300);
+  assert.equal(sidebarWidth(9999), 600);
+  for (const bad of [-1, NaN, "abc", undefined, null, Infinity]) assert.equal(sidebarWidth(bad), 300);
+});
