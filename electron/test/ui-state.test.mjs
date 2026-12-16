@@ -636,3 +636,7 @@ test("slotPanel: changes when chosen, never as a fallback", () => {
   assert.equal(slotPanel("comms", false, false), null);
   assert.equal(slotPanel("activity", false, true), "comms");
 });
+
+test("CHANGES: the changes tenant's geometry", () => {
+  assert.deepEqual(UiState.CHANGES, { min: 360, def: 0.55, listFoldAt: 640, bothMin: 720, list: 260 });
+});
