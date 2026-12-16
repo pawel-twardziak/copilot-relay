@@ -144,8 +144,9 @@ Empty section folder groups are never drawn (unlike lower groups, which keep an 
   border line, wider invisible grab area, accent on hover and while dragging, `col-resize`); pointer drag as in
   `dragPanel`: width follows the pointer clamped live, stored and saved on pointerup / pointercancel, then
   `layoutPanels()` so the views' right panels re-lay out. `#sidebar` loses the CSS `width: 300px`; the width is set
-  from `ui.sidebarWidth` at start and on drag. Keep `min-width: 220px` / flex shrinking as today for windows too
-  narrow for the chosen width (behaviour in a narrow window unchanged). Double-click on the handle resets to 300 px
+  from `ui.sidebarWidth` at start and on drag. In a window too narrow for the chosen width the
+  rendered sidebar is capped (`max-width: calc(100vw - 460px)`, 300 px at the 760 px minimum window) and the stored
+  width is kept (amended after the final review: flex shrinking did not work, `#main` shrank first). Double-click on the handle resets to 300 px
   (design's call). The sidebar's existing `border-right` becomes the handle's line (no double border).
 
 - Quieter rows (`style.css`): `.item .t b` gets `font-weight: 400` (was 500). A new variable `--faint: #6e7681`
