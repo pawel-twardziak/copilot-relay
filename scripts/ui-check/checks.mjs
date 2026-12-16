@@ -6454,6 +6454,61 @@ export const checks = [
     },
   },
   {
+    // opening a session expands only its own section group (and a links change that moves it into another one)
+    name: "sidebar-reveal",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(() => {
+        const sv = views.get("scripted-work");
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), collapsed: new Set(ui.collapsed), stored: localStorage.getItem(UI_KEY) };
+        const open = UiState.keys.group("open", sv.cwd);
+        const pinB = UiState.keys.group("pinned", "/x/b");
+        const closedB = UiState.keys.closedTop("/x/b");
+        const headers = () => [...document.querySelectorAll("#session-list .group-title.section-group")];
+        const state = () => ({ open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB), closed: ui.shown.has(closedB) });
+        const r = {};
+        try {
+          sessions = [{ sessionId: "PB", cwd: "/x/b", title: "PB", updatedAt: "2026-11-20T10:00:00Z" }, { sessionId: "scripted-work", cwd: sv.cwd, title: "w", updatedAt: "2026-11-20T10:00:00Z" }];
+          ui.pinned.clear();
+          ui.pinned.add("PB");
+          ui.shown.clear();
+          ui.shown.add(closedB);
+          ui.collapsed.clear();
+          setLinks([]);
+          headers().forEach((hd) => hd.click());
+          r.collapsedBoth = state();
+          activate("scripted-work");
+          r.afterActivate = state();
+          headers()[1].click(); // the user collapses the open group again
+          r.recollapsed = state();
+          setLinks([]); // a broadcast with no change
+          r.afterBroadcast = state();
+          setLinks([{ key: "cli:scripted-work", parent: "cli:PB", createdAt: 1, parentDeleted: false }]);
+          r.afterMove = state();
+          return r;
+        } finally {
+          sessions = keep.sessions;
+          ui.pinned.clear();
+          for (const id of keep.pinned) ui.pinned.add(id);
+          ui.shown.clear();
+          for (const k of keep.shown) ui.shown.add(k);
+          ui.collapsed.clear();
+          for (const k of keep.collapsed) ui.collapsed.add(k);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+        }
+      })()`);
+      assert.deepEqual(out.collapsedBoth, { open: true, pinB: true, closed: true });
+      assert.deepEqual(out.afterActivate, { open: false, pinB: true, closed: true }, "only the opened session's group expands; Closed keeps its state");
+      assert.deepEqual(out.recollapsed, { open: true, pinB: true, closed: true });
+      assert.deepEqual(out.afterBroadcast, { open: true, pinB: true, closed: true }, "a links broadcast with no change leaves it collapsed");
+      assert.equal(out.afterMove.pinB, false, "a link moving the session under a pinned tree expands that group");
+      assert.equal(out.afterMove.closed, true);
+    },
+  },
+  {
     // one context select: Copilot's own option is hidden; a switch goes through it live (no reopen, the same Copilot)
     // and is stored as the session's override for the next start
     name: "header-one-context",

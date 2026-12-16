@@ -4237,6 +4237,7 @@ function activate(id, { keepSchedules = false } = {}) {
   }
   $("#empty").style.display = id ? "none" : "";
   unfoldAncestors(id);
+  revealSection(id);
   renderList();
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
@@ -4565,6 +4566,17 @@ function unfoldAncestors(id, known = []) {
   let unfolded = false;
   for (const p of ancestorsOf(id)) if (!known.includes(p)) unfolded = ui.folded.delete(p) || unfolded;
   if (unfolded) saveUi();
+}
+
+/** The key of the Pinned / Open in app folder group that lists the session (undefined: it is in a lower group). */
+function sectionKeyOf(id) {
+  return id ? UiState.listModel(listedSessions(), listOptions("")).sectionKey.get(id) : undefined;
+}
+
+/** Opening a session expands the section group it is listed in; only that one, nothing else on the way. */
+function revealSection(id) {
+  const key = sectionKeyOf(id);
+  if (key !== undefined && ui.collapsed.delete(key)) saveUi();
 }
 
 /** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
@@ -5440,6 +5452,11 @@ function renderContentResults() {
   return h("div", { class: "content-results" }, h("div", { class: "group-title" }, h("span", {}, `In messages (${total} in ${more ? "50+" : found.length} sessions)`)), ...rows);
 }
 
+/** What UiState.listModel needs of the app's state. */
+function listOptions(query) {
+  return { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, shown: ui.shown, query, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) };
+}
+
 /** Also redraws every view's relation bar: its dots and the Close all sub-sessions button follow the open views. */
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
@@ -5447,7 +5464,7 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, shown: ui.shown, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
+  const model = UiState.listModel(listedSessions(), listOptions(q));
   if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...model.pinned.flatMap((g) => groupBlock(g, { section: true })));
   if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...model.open.flatMap((g) => groupBlock(g, { section: true })));
   for (const g of model.groups) out.push(...groupBlock(g));
@@ -5755,8 +5772,10 @@ function setLinks(next) {
   heldByKey = (!Array.isArray(next) && next?.held) || {};
   heldByKindKey = (!Array.isArray(next) && next?.heldByKind) || {};
   const above = ancestorsOf(activeId);
+  const keyBefore = sectionKeyOf(activeId);
   tree = SessionTree.index(links);
   unfoldAncestors(activeId, above); // a new link must not hide the shown session
+  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // moved into another group; an unchanged one keeps the user's collapse
   for (const v of views.values()) v.updatePanelShown(); // a session may have joined or left a tree
   commsLinksChanged();
   renderList(); // redraws the relation bars too
