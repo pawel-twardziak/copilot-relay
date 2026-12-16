@@ -4237,6 +4237,7 @@ function activate(id, { keepSchedules = false } = {}) {
   }
   $("#empty").style.display = id ? "none" : "";
   unfoldAncestors(id);
+  revealSection(id);
   renderList();
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
@@ -4533,10 +4534,17 @@ function scheduleRefresh() {
 }
 
 function togglePin(id) {
+  const keyBefore = activeId && sectionKeyOf(activeId);
   if (ui.pinned.has(id)) ui.pinned.delete(id);
   else ui.pinned.add(id);
+  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // the pin moved the shown session's tree to another group
   saveUi();
   renderList();
+}
+
+/** A deleted session leaves the stored pins, folds and its Closed-children state. */
+function forgetSessionUi(id) {
+  if (ui.pinned.delete(id) | ui.folded.delete(id) | ui.shown.delete(UiState.keys.closedChildren(id))) saveUi(); // all run
 }
 
 /** Fold / unfold a session's sub-sessions. While filtering every tree is shown unfolded and the stored folds stay as
@@ -4565,6 +4573,17 @@ function unfoldAncestors(id, known = []) {
   let unfolded = false;
   for (const p of ancestorsOf(id)) if (!known.includes(p)) unfolded = ui.folded.delete(p) || unfolded;
   if (unfolded) saveUi();
+}
+
+/** The key of the Pinned / Open in app folder group that lists the session (undefined: it is in a lower group). */
+function sectionKeyOf(id) {
+  return id ? UiState.listModel(listedSessions(), listOptions("")).sectionKey.get(id) : undefined;
+}
+
+/** Opening a session expands the section group it is listed in; only that one, nothing else on the way. */
+function revealSection(id) {
+  const key = sectionKeyOf(id);
+  if (key !== undefined && ui.collapsed.delete(key)) saveUi();
 }
 
 /** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
@@ -4601,7 +4620,7 @@ function openRelative(id) {
   return openSession(s, { restart: Boolean(v?.dead) }); // a promise: a caller that needs the opened view awaits it
 }
 
-/** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
+/** showProject: its folder goes into the meta line (only when it differs from the tree root's folder).
  *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed).
  *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel); a
  *  folded row shows the markers of the sessions it hides (hidden: their ids). */
@@ -4847,7 +4866,7 @@ async function deleteOne(s) {
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
     }
     deletedIds.add(s.sessionId);
-    if (ui.pinned.delete(s.sessionId) | ui.folded.delete(s.sessionId)) saveUi(); // both run
+    forgetSessionUi(s.sessionId);
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
@@ -4946,8 +4965,10 @@ function loadUi() {
     pinned: set(raw.pinned),
     collapsed: set(raw.collapsed),
     folded: set(raw.folded),
+    shown: set(raw.shown), // expanded Closed subgroups (UiState.keys)
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
+    sidebarWidth: UiState.sidebarWidth(raw.sidebarWidth),
     panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
     rightPanel: raw.rightPanel === "comms" ? "comms" : "activity", // which panel holds the right-hand slot
     commsSplit: Number.isFinite(raw.commsSplit) && raw.commsSplit >= 0 && raw.commsSplit <= 1 ? raw.commsSplit : 0.5, // the graph's share of the Communication panel
@@ -4955,6 +4976,14 @@ function loadUi() {
   };
 }
 const ui = loadUi();
+applySidebarWidth();
+document.getElementById("side-handle").addEventListener("pointerdown", dragSidebar);
+document.getElementById("side-handle").addEventListener("dblclick", () => {
+  ui.sidebarWidth = UiState.SIDEBAR.def;
+  applySidebarWidth();
+  saveUi();
+  layoutPanels();
+});
 // The image viewer, opened from a thumbnail: wheel zooms around the cursor, drag pans, double-click toggles fit / 100 %.
 const viewer = (() => {
   const el = $("#viewer");
@@ -5102,9 +5131,37 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], chatScale, panelWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, shown, chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
   } catch {}
+}
+/** The sidebar takes its stored width. */
+function applySidebarWidth() {
+  document.getElementById("sidebar").style.width = `${ui.sidebarWidth}px`;
+}
+/** The sidebar's handle dragged: the width follows the pointer within the limits; stored and every view's panel laid
+ *  out again when the drag ends. */
+function dragSidebar(e) {
+  if (e.button !== 0) return;
+  e.preventDefault(); // no text selection while dragging
+  const startX = e.clientX;
+  const start = document.getElementById("sidebar").getBoundingClientRect().width;
+  const move = (m) => {
+    ui.sidebarWidth = UiState.sidebarWidth(start + m.clientX - startX);
+    applySidebarWidth();
+  };
+  const end = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", end);
+    removeEventListener("pointercancel", end);
+    document.body.classList.remove("panel-resizing");
+    saveUi();
+    layoutPanels();
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", end);
+  addEventListener("pointercancel", end);
+  document.body.classList.add("panel-resizing");
 }
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
 function layoutPanels() {
@@ -5263,13 +5320,13 @@ function setPanelCollapsed(collapsed) {
 }
 
 /** Collapse / expand one project in place (no re-render, so the transition runs). */
-function toggleGroup(cwd, header, items) {
+function toggleGroup(key, header, items) {
   // while filtering every folder is shown expanded and the stored state stays as it was (a toggle you can't see
   // would surprise you when the filter is cleared)
   if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand folders.");
-  const collapsed = !ui.collapsed.has(cwd);
-  if (collapsed) ui.collapsed.add(cwd);
-  else ui.collapsed.delete(cwd);
+  const collapsed = !ui.collapsed.has(key);
+  if (collapsed) ui.collapsed.add(key);
+  else ui.collapsed.delete(key);
   saveUi();
   header.classList.toggle("collapsed", collapsed);
   header.setAttribute("aria-expanded", String(!collapsed));
@@ -5277,26 +5334,26 @@ function toggleGroup(cwd, header, items) {
   items.inert = collapsed;
 }
 
-function groupBlock(g) {
-  const items = h("div", { class: "group-items" + (g.collapsed ? " collapsed" : "") }, h("div", {}, ...rowItems(g.rows)));
+function groupBlock(g, { section = false } = {}) {
+  const items = h("div", { class: "group-items" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : "") }, h("div", {}, ...rowItems(g.rows)));
   items.inert = g.collapsed;
   const header = h(
     "div",
     {
-      class: "group-title toggle" + (g.collapsed ? " collapsed" : ""),
+      class: "group-title toggle" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : ""),
       title: g.cwd,
       role: "button",
       tabindex: "0",
       "aria-expanded": String(!g.collapsed),
-      onclick: () => toggleGroup(g.cwd, header, items),
+      onclick: () => toggleGroup(g.key, header, items),
       onkeydown: (e) => {
         if (e.target !== header || (e.key !== "Enter" && e.key !== " ")) return;
         e.preventDefault();
-        toggleGroup(g.cwd, header, items);
+        toggleGroup(g.key, header, items);
       },
     },
     h("span", { class: "chev" }, "▸"),
-    h("span", { class: "name" }, baseName(g.cwd)),
+    h("span", { class: "name" }, UiState.folderName(g.cwd)),
     h("span", { class: "count" }, String(g.count)),
     h(
       "button",
@@ -5316,7 +5373,36 @@ function groupBlock(g) {
 
 /** The model's rows (UiState.listModel) as sidebar items. */
 function rowItems(rows) {
-  return rows.map(({ s, depth, showProject, hasChildren, folded, hidden }) => item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden }));
+  return rows.map((r) => {
+    if (r.kind === "sub") return subHeader(r);
+    const { s, depth, showProject, hasChildren, folded, hidden } = r;
+    return item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden });
+  });
+}
+
+/** An Open / Closed subgroup header (Row kind "sub"): Closed is a toggle, with the markers of its hidden sessions while collapsed. */
+function subHeader(r) {
+  const style = r.depth > 0 ? `--depth: ${r.depth}` : null;
+  if (r.which === "open") return h("div", { class: "sub-title", style }, "Open");
+  return h(
+    "div",
+    { class: "sub-title", style },
+    h(
+      "button",
+      { class: "sub-toggle" + (r.collapsed ? " collapsed" : ""), "aria-expanded": String(!r.collapsed), onclick: () => toggleClosed(r.key) },
+      h("span", { class: "chev" }, "▸"),
+      h("span", {}, `Closed · ${r.count}`),
+    ),
+    r.collapsed ? foldMarksEl(r.hidden) : null,
+  );
+}
+
+/** Expand / collapse one Closed subgroup (not while filtering: the filter shows them all). */
+function toggleClosed(key) {
+  if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand Closed.");
+  if (!ui.shown.delete(key)) ui.shown.add(key);
+  saveUi();
+  renderList();
 }
 
 /** The sessions the sidebar lists: Copilot's list plus the open views it does not list (a child just created, say). */
@@ -5410,6 +5496,11 @@ function renderContentResults() {
   return h("div", { class: "content-results" }, h("div", { class: "group-title" }, h("span", {}, `In messages (${total} in ${more ? "50+" : found.length} sessions)`)), ...rows);
 }
 
+/** What UiState.listModel needs of the app's state. */
+function listOptions(query) {
+  return { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, shown: ui.shown, query, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) };
+}
+
 /** Also redraws every view's relation bar: its dots and the Close all sub-sessions button follow the open views. */
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
@@ -5417,9 +5508,9 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
-  if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...rowItems(model.pinned));
-  if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...rowItems(model.open));
+  const model = UiState.listModel(listedSessions(), listOptions(q));
+  if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...model.pinned.flatMap((g) => groupBlock(g, { section: true })));
+  if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...model.open.flatMap((g) => groupBlock(g, { section: true })));
   for (const g of model.groups) out.push(...groupBlock(g));
   const content = renderContentResults();
   if (content) out.push(content);
@@ -5725,8 +5816,10 @@ function setLinks(next) {
   heldByKey = (!Array.isArray(next) && next?.held) || {};
   heldByKindKey = (!Array.isArray(next) && next?.heldByKind) || {};
   const above = ancestorsOf(activeId);
+  const keyBefore = sectionKeyOf(activeId);
   tree = SessionTree.index(links);
   unfoldAncestors(activeId, above); // a new link must not hide the shown session
+  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // moved into another group; an unchanged one keeps the user's collapse
   for (const v of views.values()) v.updatePanelShown(); // a session may have joined or left a tree
   commsLinksChanged();
   renderList(); // redraws the relation bars too

@@ -1,5 +1,6 @@
 :root {
   --chat-scale: 1;
+  --faint: #6e7681;
   --bg: #0d1117;
   --panel: #161b22;
   --panel-2: #1c2129;
@@ -40,9 +41,12 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 
 /* ---------- sidebar ---------- */
 #sidebar {
-  width: 300px; min-width: 220px; display: flex; flex-direction: column; gap: 8px;
-  padding: 10px; background: var(--panel); border-right: 1px solid var(--border);
+  min-width: 220px; max-width: calc(100vw - 460px); /* a wide stored width yields: the chat keeps room */ display: flex; flex-direction: column; gap: 8px;
+  padding: 10px; background: var(--panel);
 }
+.side-handle { flex: none; width: 1px; margin-left: -1px; /* sits over the sidebar's last pixel, as its border did */ background: var(--border); position: relative; cursor: col-resize; }
+.side-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px; z-index: 2; } /* what you grab */
+.side-handle:hover, body.panel-resizing .side-handle { background: var(--accent); }
 .side-actions { display: flex; gap: 6px; }
 .side-actions .primary { flex: 1; }
 #search { width: 100%; }
@@ -55,6 +59,14 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
   color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
   padding: 10px 8px 4px; display: flex; justify-content: space-between; gap: 6px;
 }
+.group-title.section-group { padding-left: 16px; text-transform: none; letter-spacing: 0; font-size: 12px; }
+.group-items.section-group > div { padding-left: 16px; } /* rows sit under their folder header */
+/* Open / Closed subgroup header inside a section group, indented like a row at its depth */
+.sub-title { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; padding: 6px 8px 2px calc(8px + var(--depth, 0) * 14px); }
+.sub-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.sub-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.sub-toggle .chev { display: inline-block; width: 10px; transform: rotate(90deg); transition: transform .18s ease-out; }
+.sub-toggle.collapsed .chev { transform: none; }
 .group-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* message hits under the list */
 .content-session { padding: 2px 0 6px; }
@@ -95,13 +107,14 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .item .t .fold-slot { flex: none; width: 12px; height: 16px; }
 .item.active { background: #1f6feb33; border-color: #1f6feb66; }
 .item .t { display: flex; align-items: center; gap: 6px; }
-.item .t b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.item .t b { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .item .m { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 /* time and id: the part an ellipsis cuts; a folded row's markers keep their place on the right */
-.item .m .m-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.item .m .fold-marks { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-.item .m .fold-marks > * { margin: 0; }
-.item .m .fold-dot { display: inline-flex; align-items: center; gap: 3px; }
+.item .m .m-text { color: var(--faint); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.item .m .fold-marks, .sub-title .fold-marks { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.item .m .fold-marks > *, .sub-title .fold-marks > * { margin: 0; }
+.item .m .fold-dot, .sub-title .fold-dot { display: inline-flex; align-items: center; gap: 3px; }
+.sub-title .fold-marks .count { display: none; } /* N is in the Closed · N label */
 .item .m .fold-marks .count { padding: 0 6px; border-radius: 8px; background: var(--border); line-height: 15px; } /* visible on a hovered row too */
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
 .dot.busy { background: var(--warn); animation: pulse 1s infinite alternate; }

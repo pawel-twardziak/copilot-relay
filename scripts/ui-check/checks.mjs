@@ -6231,8 +6231,9 @@ export const checks = [
         const S = (sessionId, cwd, updatedAt) => ({ sessionId, cwd, title: sessionId, updatedAt });
         const read = () => [...document.querySelectorAll("#session-list > *")].flatMap((el) =>
           el.classList.contains("group-title")
-            ? [el.querySelector(".name") ? \`# \${el.querySelector(".name").textContent} (\${el.querySelector(".count").textContent})\${el.querySelector(".new-here") ? " +" : ""}\` : "# " + el.querySelector("span").textContent]
-          : [...(el.classList.contains("item-row") ? [el] : el.querySelectorAll(".item-row"))].map((r) => {
+            ? [el.querySelector(".name") ? \`#\${el.classList.contains("section-group") ? "#" : ""} \${el.querySelector(".name").textContent} (\${el.querySelector(".count").textContent})\${el.querySelector(".new-here") ? " +" : ""}\` : "# " + el.querySelector("span").textContent]
+          : [...(el.classList.contains("item-row") ? [el] : el.querySelectorAll(".item-row, .sub-title"))].map((r) => {
+              if (r.classList.contains("sub-title")) return "~" + (r.querySelector(".sub-toggle span:last-child")?.textContent ?? r.textContent.trim());
               const id = r.querySelector(".item").title.split("\\n")[2];
               const depth = r.style.getPropertyValue("--depth") || "0";
               return id + ":" + depth + (id === "C" ? " | " + r.querySelector(".m").textContent : "");
@@ -6261,13 +6262,13 @@ export const checks = [
         }
       })()`);
       const strip = (rows) => rows.map((r) => r.split(" | ")[0]);
-      assert.deepEqual(strip(out.first), ["# 📌 Pinned", "Q:0", "# Open in app", "scripted-work:0", "# work (0) +", "# a (3) +", "P:0", "C:1", "R:0", "# b (0) +"]);
-      assert.equal(new Set(strip(out.first).filter((r) => !r.startsWith("#")).map((r) => r.split(":")[0])).size, 5, "no session twice");
+      assert.deepEqual(strip(out.first), ["# 📌 Pinned", "## a (1) +", "~Closed · 1", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (3) +", "P:0", "C:1", "R:0", "# b (0) +"]);
+      assert.equal(new Set(strip(out.first).filter((r) => !/^[#~]/.test(r)).map((r) => r.split(":")[0])).size, 4, "no session twice (Q sits in the collapsed Closed)");
       const meta = out.first.find((r) => r.startsWith("C:")).split(" | ")[1];
       assert.match(meta, /^b · /, "the child shows its own folder");
       assert.doesNotMatch(meta, /child of/);
-      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "P:0", "C:1", "Q:0", "# Open in app", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
-      assert.deepEqual(strip(out.third).slice(0, 5), ["# 📌 Pinned", "scripted-work:0", "P:0", "C:1", "Q:0"]);
+      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
+      assert.deepEqual(strip(out.third).slice(0, 5), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "## work (1) +", "scripted-work:0"]);
     },
   },
   {
@@ -6374,6 +6375,209 @@ export const checks = [
       assert.deepEqual(out.marks, ["attention|! 1", "fold-dot|1|dot busy", "held-mark|⏸ 2", "count|3"], "the hidden sessions' markers (none for 0), then how many are hidden");
       assert.match(out.mText, /^\S.* · P$/, "time and id stay on the left");
       assert.equal(out.listed, 1, "P alone is listed");
+    },
+  },
+  {
+    // Pinned and Open in app split a folder's trees into Open and Closed: Closed is collapsed until clicked (stored),
+    // the same under an open session; a filter shows it expanded and refuses the toggle
+    name: "sidebar-closed",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(() => {
+        const sv = views.get("scripted-work");
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), stored: localStorage.getItem(UI_KEY) };
+        const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
+        const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
+        const read = () => [...document.querySelectorAll("#session-list .sub-title, #session-list .item-row")]
+          .map((el) => el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : idOf(el))
+          .filter((x) => x.startsWith("~") || ["P", "Q", "D", "scripted-work"].includes(x));
+        const clickClosed = (n) => document.querySelectorAll("#session-list .sub-toggle")[n].click();
+        const r = {};
+        try {
+          sessions = [S("P"), S("Q"), S("D"), { ...S("scripted-work"), cwd: sv.cwd }];
+          ui.pinned.clear();
+          ui.pinned.add("P");
+          ui.pinned.add("Q");
+          ui.shown.clear();
+          setLinks([{ key: "cli:scripted-work", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:D", parent: "cli:P", createdAt: 2, parentDeleted: false }]);
+          r.first = read();
+          setLinks({ links, held: { "cli:Q": 2 } });
+          const marks = document.querySelectorAll("#session-list .sub-title .fold-marks")[1];
+          r.marks = marks ? { display: getComputedStyle(marks).display, count: getComputedStyle(marks.querySelector(".count")).display, text: marks.textContent } : null;
+          setLinks(links);
+          clickClosed(1); // the folder's Closed (the one under P comes first)
+          r.afterTop = read();
+          const cwd = "/x/a";
+          r.stored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedTop(cwd));
+          r.loaded = loadUi().shown.has(UiState.keys.closedTop(cwd));
+          r.expanded = document.querySelectorAll("#session-list .sub-toggle")[1].getAttribute("aria-expanded");
+          clickClosed(0);
+          r.afterChild = read();
+          r.childStored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P"));
+          ui.shown.clear();
+          renderList();
+          $("#search").value = "x/a";
+          renderList();
+          r.search = read();
+          const before = [...ui.shown];
+          clickClosed(0);
+          r.status = $("#side-status").textContent;
+          r.unchanged = before.length === ui.shown.size;
+          // deleting a session (the same cleanup the delete flow runs) drops its Closed-children key
+          ui.shown.clear();
+          ui.shown.add(UiState.keys.closedChildren("P"));
+          ui.shown.add(UiState.keys.closedChildren("Q"));
+          forgetSessionUi("P");
+          r.deleted = { p: ui.shown.has(UiState.keys.closedChildren("P")), q: ui.shown.has(UiState.keys.closedChildren("Q")), storedP: JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P")) };
+          return r;
+        } finally {
+          $("#search").value = "";
+          sessions = keep.sessions;
+          ui.pinned.clear();
+          for (const id of keep.pinned) ui.pinned.add(id);
+          ui.shown.clear();
+          for (const k of keep.shown) ui.shown.add(k);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+        }
+      })()`);
+      assert.deepEqual(out.first, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1"], "Q and D stay out of the list until their Closed is opened");
+      assert.deepEqual(out.afterTop, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1", "Q"]);
+      assert.ok(out.marks, "the collapsed Closed shows its hidden sessions' markers");
+      assert.match(out.marks.display, /flex$/, "markers laid out as in a folded row (inline-flex, blockified as a flex item)");
+      assert.equal(out.marks.count, "none", "no count pill: N is in the label");
+      assert.match(out.marks.text, /2/, "the held message is marked");
+      assert.equal(out.stored, true, "the expanded Closed is stored");
+      assert.equal(out.loaded, true, "and read back after a restart");
+      assert.equal(out.expanded, "true");
+      assert.deepEqual(out.afterChild, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "D", "~Closed · 1", "Q"]);
+      assert.equal(out.childStored, true);
+      assert.ok(out.search.includes("Q") && out.search.includes("D"), "a filter shows every Closed expanded");
+      assert.equal(out.status, "Clear the filter to collapse or expand Closed.");
+      assert.equal(out.unchanged, true, "the stored state is untouched while filtering");
+      assert.deepEqual(out.deleted, { p: false, q: true, storedP: false }, "a deleted session's Closed-children key is dropped, another's kept (the delete flow's own cleanup, not a real delete)");
+    },
+  },
+  {
+    // opening a session expands only its own section group (and a links change that moves it into another one)
+    name: "sidebar-reveal",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(() => {
+        const sv = views.get("scripted-work");
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), collapsed: new Set(ui.collapsed), stored: localStorage.getItem(UI_KEY) };
+        const open = UiState.keys.group("open", sv.cwd);
+        const pinB = UiState.keys.group("pinned", "/x/b");
+        const closedB = UiState.keys.closedTop("/x/b");
+        const headers = () => [...document.querySelectorAll("#session-list .group-title.section-group")];
+        const state = () => ({ open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB), closed: ui.shown.has(closedB) });
+        const r = {};
+        try {
+          sessions = [{ sessionId: "PB", cwd: "/x/b", title: "PB", updatedAt: "2026-11-20T10:00:00Z" }, { sessionId: "scripted-work", cwd: sv.cwd, title: "w", updatedAt: "2026-11-20T10:00:00Z" }];
+          ui.pinned.clear();
+          ui.pinned.add("PB");
+          ui.shown.clear();
+          ui.shown.add(closedB);
+          ui.collapsed.clear();
+          setLinks([]);
+          headers().forEach((hd) => hd.click());
+          r.collapsedBoth = state();
+          activate("scripted-work");
+          r.afterActivate = state();
+          headers()[1].click(); // the user collapses the open group again
+          r.recollapsed = state();
+          setLinks([]); // a broadcast with no change
+          r.afterBroadcast = state();
+          setLinks([{ key: "cli:scripted-work", parent: "cli:PB", createdAt: 1, parentDeleted: false }]);
+          r.afterMove = state();
+          // pinning / unpinning the shown session moves its tree between Open in app and Pinned: its new group expands
+          setLinks([]);
+          const pinSv = UiState.keys.group("pinned", sv.cwd);
+          activate("scripted-work");
+          ui.collapsed.clear();
+          ui.collapsed.add(pinSv);
+          ui.collapsed.add(pinB);
+          togglePin("scripted-work");
+          r.afterPin = { pinSv: ui.collapsed.has(pinSv), pinB: ui.collapsed.has(pinB) };
+          ui.collapsed.add(open);
+          runAction("unpin", "scripted-work", "w", []); // the action path: set_pinned
+          r.afterUnpin = { open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB) };
+          return r;
+        } finally {
+          sessions = keep.sessions;
+          ui.pinned.clear();
+          for (const id of keep.pinned) ui.pinned.add(id);
+          ui.shown.clear();
+          for (const k of keep.shown) ui.shown.add(k);
+          ui.collapsed.clear();
+          for (const k of keep.collapsed) ui.collapsed.add(k);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+        }
+      })()`);
+      assert.deepEqual(out.collapsedBoth, { open: true, pinB: true, closed: true });
+      assert.deepEqual(out.afterActivate, { open: false, pinB: true, closed: true }, "only the opened session's group expands; Closed keeps its state");
+      assert.deepEqual(out.recollapsed, { open: true, pinB: true, closed: true });
+      assert.deepEqual(out.afterBroadcast, { open: true, pinB: true, closed: true }, "a links broadcast with no change leaves it collapsed");
+      assert.equal(out.afterMove.pinB, false, "a link moving the session under a pinned tree expands that group");
+      assert.equal(out.afterMove.closed, true);
+      assert.deepEqual(out.afterPin, { pinSv: false, pinB: true }, "pinning the shown session expands its new Pinned group, not another");
+      assert.deepEqual(out.afterUnpin, { open: false, pinB: true }, "unpinning it (an action) expands its Open in app group");
+    },
+  },
+  {
+    // the sidebar's width: 300 px by default, dragged by its handle within 300-600 px, stored, reset by a double click;
+    // the rows' meta line is quieter and the titles regular
+    name: "sidebar-width",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const keep = await app.ev(`localStorage.getItem(UI_KEY)`);
+      const width = () => app.ev(`document.getElementById("sidebar").getBoundingClientRect().width`);
+      const stored = () => app.ev(`JSON.parse(localStorage.getItem(UI_KEY)).sidebarWidth`);
+      const drag = (dx) => app.ev(`(() => {
+        const h = document.getElementById("side-handle");
+        const x = h.getBoundingClientRect().left;
+        const ev = (type, cx) => new PointerEvent(type, { clientX: cx, clientY: 50, button: 0, bubbles: true, cancelable: true });
+        h.dispatchEvent(ev("pointerdown", x));
+        window.dispatchEvent(ev("pointermove", x + ${dx}));
+        window.dispatchEvent(ev("pointerup", x + ${dx}));
+      })()`);
+      const near = (a, b, msg) => assert.ok(Math.abs(a - b) <= 1, `${msg}: ${a} vs ${b}`);
+      try {
+        near(await width(), 300, "starts at 300");
+        await drag(200);
+        near(await width(), 500, "dragged +200");
+        near(await stored(), 500, "stored");
+        near(await app.ev(`loadUi().sidebarWidth`), 500, "loadUi");
+        await drag(1000);
+        near(await width(), 600, "capped at 600");
+        await drag(-1000);
+        near(await width(), 300, "floored at 300");
+        await drag(150);
+        await app.ev(`document.getElementById("side-handle").dispatchEvent(new MouseEvent("dblclick", { bubbles: true }))`);
+        near(await width(), 300, "double click resets");
+        near(await stored(), 300, "stored after reset");
+        const css = await app.ev(`(() => {
+          const m = document.querySelector("#session-list .item .m .m-text"), b = document.querySelector("#session-list .item .t b");
+          return { meta: m && getComputedStyle(m).color, weight: b && getComputedStyle(b).fontWeight };
+        })()`);
+        assert.equal(css.meta, "rgb(110, 118, 129)", "meta line colour");
+        assert.equal(css.weight, "400", "title weight");
+        // a wide stored width yields to a narrow window: the chat column keeps room
+        await drag(1000);
+        await app.resize(760, 600);
+        const narrow = await app.ev(`({ side: document.getElementById("sidebar").getBoundingClientRect().width, main: document.getElementById("main").getBoundingClientRect().width, stored: ui.sidebarWidth })`);
+        assert.ok(narrow.side <= 300 + 1, `sidebar capped at 760: ${narrow.side}`);
+        assert.ok(narrow.main >= 400, `chat keeps room: ${narrow.main}`);
+        assert.equal(narrow.stored, 600, "the stored width is untouched");
+      } finally {
+        await app.ev(`(() => { const k = ${JSON.stringify(keep)}; if (k === null) localStorage.removeItem(UI_KEY); else localStorage.setItem(UI_KEY, k); ui.sidebarWidth = loadUi().sidebarWidth; applySidebarWidth(); layoutPanels(); })()`);
+      }
     },
   },
   {
