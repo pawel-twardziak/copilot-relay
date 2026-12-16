@@ -127,6 +127,21 @@ export function decideForward({ snapshot, tools, parentKey, reported } = {}) {
   return { toKey: snapshot.origin.kind === "owner" ? parentKey : snapshot.origin.fromKey, kind: tool === "report_result" ? "report" : "message" };
 }
 
+/** Every session's sidebar mark: { [id]: { noRelay, pending } }. `sent` (what the window was last told) wins over
+ *  `stored` (the file); with the relay off nothing is forwarded, so no session counts as noRelay. A session with
+ *  neither a mark nor a waiting forward is left out. */
+export function fallbackSummary({ stored, sent, counts, relayOn }) {
+  const noRelay = new Map(Object.keys(stored).map((id) => [id, true]));
+  for (const [id, v] of sent) noRelay.set(id, v);
+  const out = {};
+  for (const id of new Set([...noRelay.keys(), ...Object.keys(counts)])) {
+    const off = relayOn && noRelay.get(id) === true;
+    const pending = counts[id] ?? 0;
+    if (off || pending) out[id] = { noRelay: off, pending };
+  }
+  return out;
+}
+
 /** Forwards waiting for approval, per session. Kept in main memory; with `file` they are also kept on disk
  *  ({ [sessionId]: Forward[] }, in arrival order) and read once at the start, so they survive a restart. A write that
  *  fails is logged once and never thrown (memory stays the source of truth); an unreadable file reads as empty. A taken

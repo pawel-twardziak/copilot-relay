@@ -9,19 +9,22 @@ const wellFormed = (v) =>
 export function createFallbackState(file, { now = Date.now } = {}) {
   const { read, write } = jsonFileMap(file, "fallback-state");
   let warned = false;
+  // true when the file was written
   const save = (data) => {
     try {
       write(data);
+      return true;
     } catch (e) {
       if (!warned) console.warn(`[fallback-state] could not write ${file}: ${e.message}`);
       warned = true;
+      return false;
     }
   };
   const get = (id) => {
     const v = read()[id];
     return wellFormed(v) ? { noRelay: true, agent: v.agent, at: v.at } : null;
   };
-  // Puts `entry` (or no entry, for null) under `id`; true when that changed the stored state.
+  // Puts `entry` (or no entry, for null) under `id`; true when that changed the stored state (false when the write failed).
   const put = (id, entry) => {
     const data = read();
     const old = wellFormed(data[id]) ? data[id] : null;
@@ -32,8 +35,7 @@ export function createFallbackState(file, { now = Date.now } = {}) {
       if (old && old.agent === entry.agent) return false;
       data[id] = entry;
     }
-    save(data);
-    return true;
+    return save(data);
   };
   return {
     get,

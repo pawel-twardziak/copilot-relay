@@ -76,3 +76,18 @@ test("an unwritable file logs once and never throws", (t) => {
   });
   assert.equal(warn.mock.callCount(), 1);
 });
+
+test("set returns false when the write failed, and the state stays as it was", (t) => {
+  const dir = dirOf(t);
+  const blocker = path.join(dir, "blocker");
+  writeFileSync(blocker, "x"); // a file where the folder should be: every write fails
+  const s = createFallbackState(path.join(blocker, "fallback-state.json"));
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    assert.equal(s.set("a", { noRelay: true, agent: "Poeta" }), false);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(s.get("a"), null);
+});

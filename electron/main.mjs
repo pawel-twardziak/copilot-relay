@@ -26,7 +26,7 @@ import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mj
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
 import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
-import { agentChanged, createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
+import { agentChanged, createChainState, createPending, decideForward, fallbackSummary, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
 import { fallbackNote, listRelayTools, neededTool, noRelay } from "./relay-tools.mjs";
 import { createFallbackState } from "./fallback-state.mjs";
@@ -1758,13 +1758,20 @@ function relayToolsOf(sessionId, entry) {
   return handleRelayTools(entry, agent) ?? relayToolsFor({ agent, readEvents: () => readEvents(sessionDir(sessionId)) });
 }
 
+/** What the window was last told per session: noRelay true or false. It follows main's decision, not the file (an
+ *  unwritable store must not leave a mark the window cannot clear). */
+const fallbackSent = new Map();
+
 /** Stores whether the session's agent has no relay tools and tells the window when that changed. Not for a session
  *  without the relay or an entry that was replaced. */
 function recordRelayState(sessionId, entry, tools) {
   if (!entry.relay || open.get(sessionId) !== entry) return;
   const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue ?? "";
   const off = noRelay(tools);
-  if (fallbackState.set(sessionId, { noRelay: off, agent })) send("fallback:state", { sessionId, noRelay: off });
+  const before = fallbackSent.get(sessionId) ?? Boolean(fallbackState.get(sessionId)); // what the window shows
+  fallbackState.set(sessionId, { noRelay: off, agent });
+  fallbackSent.set(sessionId, off);
+  if (before !== off) send("fallback:state", { sessionId, noRelay: off });
 }
 
 /** Works out the tools of the entry's current agent and records them. Never throws. */
@@ -1780,8 +1787,8 @@ async function trackRelayState(sessionId, entry) {
   }
 }
 
-/** The one check of the three places the agent can change (an update, a start, an app's own set): tracks the relay
- *  state when the agent differs from the last one looked at. */
+/** The one check of the two places the agent can change (an update, which also carries the app's own set, and a
+ *  start): tracks the relay state when the agent differs from the last one looked at. */
 function checkAgent(sessionId, entry, configOptions = entry.configOptions) {
   const a = agentChanged(entry.fbAgent, configOptions);
   if (!a.changed) return;
@@ -1892,14 +1899,11 @@ handle("fallback:answer", async (sessionId, id, approved) => {
   pendingForwards.settle(sessionId, id);
   return { result: r.result };
 });
-// the session's pending forwards, for its view when it opens again
 // every session's mark for the window: { [sessionId]: { noRelay, pending } }
-handle("fallback:summary", () => {
-  const out = {};
-  for (const id of Object.keys(fallbackState.all())) out[id] = { noRelay: true, pending: 0 };
-  for (const [id, pending] of Object.entries(pendingForwards.counts())) out[id] = { noRelay: out[id]?.noRelay ?? false, pending };
-  return out;
-});
+handle("fallback:summary", () =>
+  fallbackSummary({ stored: fallbackState.all(), sent: fallbackSent, counts: pendingForwards.counts(), relayOn: relayConfig().enabled }),
+);
+// the session's pending forwards, for its view when it opens again
 handle("fallback:list", (sessionId) => {
   checkedSessionId(sessionId);
   let gone = false;
@@ -1989,7 +1993,10 @@ handle("sessions:fork", async (sessionId, target) => {
   holds.copy(sessionId, res.sessionId);
   fallbackSwitches.copy(sessionId, res.sessionId);
   fallbackState.copy(sessionId, res.sessionId);
-  if (fallbackState.get(res.sessionId)?.noRelay) send("fallback:state", { sessionId: res.sessionId, noRelay: true }); // the fork's sidebar mark
+  if (fallbackState.get(res.sessionId)?.noRelay) {
+    fallbackSent.set(res.sessionId, true);
+    send("fallback:state", { sessionId: res.sessionId, noRelay: true }); // the fork's sidebar mark
+  }
   keeperOptOut.copy(sessionId, res.sessionId);
   tiers.copy(sessionId, res.sessionId); // a long history must not land in a smaller window
   prompts.copy(sessionId, res.sessionId);
@@ -2105,6 +2112,8 @@ handle("sessions:delete", async (sessionId) => {
     holds.delete(sessionId);
     fallbackSwitches.delete(sessionId);
     fallbackState.delete(sessionId);
+    fallbackSent.delete(sessionId);
+    send("fallback:state", { sessionId, noRelay: false });
     pendingForwards.drop(sessionId);
     keeperOptOut.delete(sessionId);
     tiers.delete(sessionId);
