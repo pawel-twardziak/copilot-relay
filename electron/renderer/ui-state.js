@@ -119,13 +119,15 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
  *  draws one dot), the sum of their held messages and how many are hidden.
  *  states: { busy, dead, attention, keeper, held }[], one per hidden session. */
 function foldMarks(states) {
-  const out = { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, hidden: states.length };
+  const out = { attention: 0, busy: 0, dead: 0, keeper: 0, held: 0, noRelay: 0, forwards: 0, hidden: states.length };
   for (const x of states) {
     if (x.attention) out.attention++;
     if (x.dead) out.dead++;
     else if (x.busy) out.busy++;
     if (x.keeper) out.keeper++;
     out.held += x.held || 0;
+    if (x.noRelay) out.noRelay++;
+    out.forwards += x.forwards || 0;
   }
   return out;
 }

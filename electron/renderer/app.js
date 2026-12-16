@@ -265,6 +265,22 @@ function ago(iso) {
 let sessions = []; // from Copilot's session list: { sessionId, cwd, title, updatedAt } plus lastActivityAt (main)
 let links = []; // the broker's sub-session links (api.getLinks / api.onLinks), keys "cli:<sessionId>"
 let tree = SessionTree.index(links); // parent/child index over `links` (bare session ids)
+/** Sessions the reply fallback marks in the sidebar (main is the source of truth): { noRelay, pending } of a session whose
+ *  agent has no relay tools or that has forwards waiting. A session with neither has no entry. */
+const fbMarks = new Map();
+/** A session's fallback mark state: noRelay from main's map; an open view's own waiting cards replace main's count. */
+function fbMarkOf(sessionId) {
+  const m = fbMarks.get(sessionId);
+  const v = views.get(sessionId);
+  return { noRelay: !!m?.noRelay, pending: v ? v.forwards.length : (m?.pending ?? 0) };
+}
+function setFbMark(sessionId, patch) {
+  const next = { ...(fbMarks.get(sessionId) ?? { noRelay: false, pending: 0 }), ...patch };
+  if (next.noRelay || next.pending > 0) fbMarks.set(sessionId, next);
+  else fbMarks.delete(sessionId);
+  renderList();
+  commsRefresh();
+}
 let heldByKey = {}; // the broker's count of held messages per key "cli:<sessionId>" (for sessions not open here)
 let heldByKindKey = {}; // the same by kind: { "cli:<sessionId>": { child, parent, other } }
 // the Communication panel's data, per tree (key = its root's "cli:<id>"): the broker's { root, keys (Set), events,
@@ -4086,6 +4102,7 @@ class SessionView {
       }),
     );
     this.renderHoldSwitches();
+    renderList(); // the sidebar's count of waiting forwards follows
   }
 
   /** Send or Don't send on a card. Main's relay:fallbackSent writes the line of a sent one; a refused or failed send
@@ -4587,6 +4604,7 @@ function openRelative(id) {
  *  folded row shows the markers of the sessions it hides (hidden: their ids). */
 function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false, hidden = [] } = {}) {
   const heldCount = HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: s.sessionId });
+  const fb = Fallback.sidebarMark(fbMarkOf(s.sessionId));
   const pinned = ui.pinned.has(s.sessionId);
   const parent = tree.parentOf.get(s.sessionId);
   const relation = depth > 0 ? null : parent && parent !== s.sessionId ? `child of ${parentLabel(parent)}` : tree.link.get(s.sessionId)?.parentDeleted ? "parent deleted" : null;
@@ -4612,6 +4630,7 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
         v?.needsAttention && h("span", { class: "attention", title: "Waiting for your answer" }, "!"),
         v?.keeperState?.phase === "countdown" && h("span", { class: "keeper-mark", title: "Compacting soon" }, "⏳"),
         heldCount > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(heldCount) }, `⏸ ${heldCount}`),
+        fb && h("span", { class: fb.cls, title: fb.title }, fb.text),
       ),
       h(
         "div",
@@ -4647,6 +4666,8 @@ function foldMarksEl(hidden) {
         dead: v?.dead,
         keeper: v?.keeperState?.phase === "countdown",
         held: HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: id }),
+        noRelay: fbMarkOf(id).noRelay,
+        forwards: fbMarkOf(id).pending,
       };
     }),
   );
@@ -4659,6 +4680,9 @@ function foldMarksEl(hidden) {
     dot("dead", m.dead, `${m.dead}: its Copilot process ended`),
     m.keeper > 0 && h("span", { class: "keeper-mark", title: `${m.keeper} compacting soon` }, `⏳ ${m.keeper}`),
     m.held > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(m.held) }, `⏸ ${m.held}`),
+    m.forwards > 0
+      ? h("span", { class: "fb-mark waiting", title: Fallback.sidebarMark({ noRelay: true, pending: m.forwards }).title }, `↪ ${m.forwards}`)
+      : m.noRelay > 0 && h("span", { class: "fb-mark", title: Fallback.FOLD_TITLE(m.noRelay) }, `↪ ${m.noRelay}`),
     h("span", { class: "count", title: `${m.hidden} hidden sub-sessions` }, String(m.hidden)),
   );
 }
@@ -5651,6 +5675,17 @@ api.onRelayMessage((m) => {
 api.onRelayStatus((s) => forView(s.sessionId, (v) => v.relayStatus(s)));
 // the reply fallback: a forward of the session's reply waits for your approval; one went out (the broker's answer)
 api.onRelayFallback((f) => forView(f.sessionId, (v) => v.offerForward(f)));
+// main's marks: sessions without relay tools, and the forwards waiting for each (a start snapshot, then changes)
+api
+  .fallbackSummary()
+  .then((sum) => {
+    for (const [id, m] of Object.entries(sum ?? {})) fbMarks.set(id, { noRelay: !!m.noRelay, pending: m.pending ?? 0 });
+    renderList();
+    commsRefresh();
+  })
+  .catch(() => {});
+api.onFallbackState(({ sessionId, noRelay }) => setFbMark(sessionId, { noRelay: !!noRelay }));
+api.onFallbackPending(({ sessionId, count }) => setFbMark(sessionId, { pending: count ?? 0 }));
 api.onRelayFallbackSent((f) => forView(f.sessionId, (v) => v.system(Fallback.sentLine(f))));
 
 // delegated sessions: only the app's approval answers a request (see delegation:answer in main)

@@ -166,3 +166,12 @@ test("originOf: a relay item with a sender key, an owner turn, else none", () =>
   assert.equal(Fallback.originOf(null, "relay"), null);
   assert.equal(Fallback.originOf(null, "human"), null);
 });
+
+test("sidebarMark: nothing, dim, or waiting with a count", () => {
+  assert.equal(Fallback.sidebarMark({ noRelay: false, pending: 0 }), null);
+  assert.deepEqual(Fallback.sidebarMark({ noRelay: true, pending: 0 }), { cls: "fb-mark", text: "↪", title: "This session's agent has no relay tools: the app forwards its replies" });
+  assert.deepEqual(Fallback.sidebarMark({ noRelay: true, pending: 2 }), { cls: "fb-mark waiting", text: "↪ 2", title: "2 forwarded replies wait for your approval" });
+  assert.equal(Fallback.sidebarMark({ noRelay: true, pending: 1 }).title, "1 forwarded reply waits for your approval");
+  assert.equal(Fallback.sidebarMark({ noRelay: false, pending: 1 }).cls, "fb-mark waiting");
+  assert.equal(Fallback.FOLD_TITLE(3), "3 without relay tools");
+});

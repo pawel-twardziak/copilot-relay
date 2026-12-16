@@ -88,7 +88,19 @@
   /** The "fallback" switch after "Approve:" shows when the session cannot answer with the relay tools or has a forward waiting. */
   const showSwitch = ({ cannotAnswer, pending } = {}) => !!cannotAnswer || (pending ?? 0) > 0;
 
-  const Fallback = { NOTE_MARK, stripNote, originOf, customAgent, promptMeta, chainEnds, cardText, sentLine, droppedLine, OLD_BROKER, notSentLine, SWITCH_LABEL, SWITCH_TITLE, showSwitch };
+  /** The sidebar mark of a session: noRelay (its agent has no relay tools) and pending (forwards waiting for approval).
+   *  Waiting forwards win; null when there is nothing to show. */
+  function sidebarMark({ noRelay, pending } = {}) {
+    const n = pending ?? 0;
+    if (n > 0) return { cls: "fb-mark waiting", text: `↪ ${n}`, title: `${n} forwarded ${n === 1 ? "reply waits" : "replies wait"} for your approval` };
+    if (noRelay) return { cls: "fb-mark", text: "↪", title: "This session's agent has no relay tools: the app forwards its replies" };
+    return null;
+  }
+
+  /** The title of a folded row's dim mark: how many hidden sessions have no relay tools. */
+  const FOLD_TITLE = (n) => `${n} without relay tools`;
+
+  const Fallback = { sidebarMark, FOLD_TITLE, NOTE_MARK, stripNote, originOf, customAgent, promptMeta, chainEnds, cardText, sentLine, droppedLine, OLD_BROKER, notSentLine, SWITCH_LABEL, SWITCH_TITLE, showSwitch };
   globalThis.Fallback = Fallback;
   if (typeof module !== "undefined") module.exports = Fallback;
 })();
