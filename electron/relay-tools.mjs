@@ -112,3 +112,6 @@ export function stripNote(text) {
   }
   return text;
 }
+
+/** True when the agent lacks report_result or send_message (`tools` as agentRelayTools / listRelayTools answer). */
+export const noRelay = (tools) => !tools.report_result || !tools.send_message;
