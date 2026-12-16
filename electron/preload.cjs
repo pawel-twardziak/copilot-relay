@@ -91,6 +91,8 @@ contextBridge.exposeInMainWorld("api", {
   fallbackAnswer: (sessionId, id, send) => call("fallback:answer", sessionId, id, send),
   // the session's pending forwards [{ id, toName, kind, text }], for its view when it opens again
   fallbackList: (sessionId) => call("fallback:list", sessionId),
+  // { [sessionId]: { noRelay, pending } } for the sidebar and the communication panel
+  fallbackSummary: () => call("fallback:summary"),
   setHoldReplies: (sessionId, kind, on) => call("held:set", sessionId, kind, on),
   // keys are "cli:<sessionId>": removed from the tree by the user / no longer in Copilot's session list
   forgetLinks: (keys) => call("links:forget", keys),
@@ -193,6 +195,9 @@ contextBridge.exposeInMainWorld("api", {
   // a forward waiting for approval { sessionId, id, toName, kind, text, old?, error? }; one sent { sessionId, toName, kind, result }
   onRelayFallback: on("relay:fallback"),
   onRelayFallbackSent: on("relay:fallbackSent"),
+  // a session's agent gained or lost its relay tools { sessionId, noRelay }; the count of its waiting forwards changed { sessionId, count }
+  onFallbackState: on("fallback:state"),
+  onFallbackPending: on("fallback:pending"),
   onDelegationRequest: on("delegation:request"),
   onDelegationCreated: on("delegation:created"),
   onDelegationClosed: on("delegation:closed"),

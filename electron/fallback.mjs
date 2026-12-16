@@ -34,6 +34,12 @@ export function relayToolsFor({ agent, readEvents }) {
   return agentRelayTools(agent, events);
 }
 
+/** Did the session's agent change since `prevAgent` (undefined = never looked): the `agent` option's current value, "" when absent. */
+export function agentChanged(prevAgent, configOptions) {
+  const agent = configOptions?.find((o) => o.id === "agent")?.currentValue ?? "";
+  return { changed: agent !== prevAgent, agent };
+}
+
 /** How long after the app set the agent its subagent.selected event may still be missing from events.jsonl. */
 export const AGENT_EVENT_WAIT_MS = 2000;
 const AGENT_EVENT_STEP_MS = 100;

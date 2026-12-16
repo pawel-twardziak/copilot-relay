@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "../fallback.mjs";
+import { agentChanged, createChainState, createPending, decideForward, originOf, relayToolsAfterSet, relayToolsFor } from "../fallback.mjs";
 import { readEvents } from "../history.mjs";
 
 const chunk = (text, agentId) => ({
@@ -495,4 +495,13 @@ test("pending onChange is not called when the count did not change", () => {
   p.release("s", a, { text: "patched" });
   p.drop("nope");
   assert.deepEqual(calls, []);
+});
+
+test("agentChanged reports the first look and every change of the agent option", () => {
+  const opts = (v) => [{ id: "model", currentValue: "m" }, { id: "agent", currentValue: v }];
+  assert.deepEqual(agentChanged(undefined, opts("A")), { changed: true, agent: "A" });
+  assert.deepEqual(agentChanged("A", opts("A")), { changed: false, agent: "A" });
+  assert.deepEqual(agentChanged("A", opts("")), { changed: true, agent: "" });
+  assert.deepEqual(agentChanged(undefined, [{ id: "model", currentValue: "m" }]), { changed: true, agent: "" });
+  assert.deepEqual(agentChanged("", []), { changed: false, agent: "" });
 });

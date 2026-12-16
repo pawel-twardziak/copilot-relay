@@ -55,6 +55,7 @@
       "links-cache.mjs",
       "fallback.mjs",
       "fallback-store.mjs",
+      "fallback-state.mjs",
       "relay-tools.mjs",
       "held-replies.mjs",
       "json-file-map.mjs",
