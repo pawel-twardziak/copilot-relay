@@ -41,7 +41,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 
 /* ---------- sidebar ---------- */
 #sidebar {
-  min-width: 220px; display: flex; flex-direction: column; gap: 8px;
+  min-width: 220px; max-width: calc(100vw - 460px); /* a wide stored width yields: the chat keeps room */ display: flex; flex-direction: column; gap: 8px;
   padding: 10px; background: var(--panel);
 }
 .side-handle { flex: none; width: 1px; margin-left: -1px; /* sits over the sidebar's last pixel, as its border did */ background: var(--border); position: relative; cursor: col-resize; }

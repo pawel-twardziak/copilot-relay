@@ -6424,6 +6424,12 @@ export const checks = [
           clickClosed(0);
           r.status = $("#side-status").textContent;
           r.unchanged = before.length === ui.shown.size;
+          // deleting a session (the same cleanup the delete flow runs) drops its Closed-children key
+          ui.shown.clear();
+          ui.shown.add(UiState.keys.closedChildren("P"));
+          ui.shown.add(UiState.keys.closedChildren("Q"));
+          forgetSessionUi("P");
+          r.deleted = { p: ui.shown.has(UiState.keys.closedChildren("P")), q: ui.shown.has(UiState.keys.closedChildren("Q")), storedP: JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P")) };
           return r;
         } finally {
           $("#search").value = "";
@@ -6451,6 +6457,7 @@ export const checks = [
       assert.ok(out.search.includes("Q") && out.search.includes("D"), "a filter shows every Closed expanded");
       assert.equal(out.status, "Clear the filter to collapse or expand Closed.");
       assert.equal(out.unchanged, true, "the stored state is untouched while filtering");
+      assert.deepEqual(out.deleted, { p: false, q: true, storedP: false }, "a deleted session's Closed-children key is dropped, another's kept (the delete flow's own cleanup, not a real delete)");
     },
   },
   {
@@ -6486,6 +6493,18 @@ export const checks = [
           r.afterBroadcast = state();
           setLinks([{ key: "cli:scripted-work", parent: "cli:PB", createdAt: 1, parentDeleted: false }]);
           r.afterMove = state();
+          // pinning / unpinning the shown session moves its tree between Open in app and Pinned: its new group expands
+          setLinks([]);
+          const pinSv = UiState.keys.group("pinned", sv.cwd);
+          activate("scripted-work");
+          ui.collapsed.clear();
+          ui.collapsed.add(pinSv);
+          ui.collapsed.add(pinB);
+          togglePin("scripted-work");
+          r.afterPin = { pinSv: ui.collapsed.has(pinSv), pinB: ui.collapsed.has(pinB) };
+          ui.collapsed.add(open);
+          runAction("unpin", "scripted-work", "w", []); // the action path: set_pinned
+          r.afterUnpin = { open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB) };
           return r;
         } finally {
           sessions = keep.sessions;
@@ -6506,6 +6525,8 @@ export const checks = [
       assert.deepEqual(out.afterBroadcast, { open: true, pinB: true, closed: true }, "a links broadcast with no change leaves it collapsed");
       assert.equal(out.afterMove.pinB, false, "a link moving the session under a pinned tree expands that group");
       assert.equal(out.afterMove.closed, true);
+      assert.deepEqual(out.afterPin, { pinSv: false, pinB: true }, "pinning the shown session expands its new Pinned group, not another");
+      assert.deepEqual(out.afterUnpin, { open: false, pinB: true }, "unpinning it (an action) expands its Open in app group");
     },
   },
   {
@@ -6547,6 +6568,13 @@ export const checks = [
         })()`);
         assert.equal(css.meta, "rgb(110, 118, 129)", "meta line colour");
         assert.equal(css.weight, "400", "title weight");
+        // a wide stored width yields to a narrow window: the chat column keeps room
+        await drag(1000);
+        await app.resize(760, 600);
+        const narrow = await app.ev(`({ side: document.getElementById("sidebar").getBoundingClientRect().width, main: document.getElementById("main").getBoundingClientRect().width, stored: ui.sidebarWidth })`);
+        assert.ok(narrow.side <= 300 + 1, `sidebar capped at 760: ${narrow.side}`);
+        assert.ok(narrow.main >= 400, `chat keeps room: ${narrow.main}`);
+        assert.equal(narrow.stored, 600, "the stored width is untouched");
       } finally {
         await app.ev(`(() => { const k = ${JSON.stringify(keep)}; if (k === null) localStorage.removeItem(UI_KEY); else localStorage.setItem(UI_KEY, k); ui.sidebarWidth = loadUi().sidebarWidth; applySidebarWidth(); layoutPanels(); })()`);
       }

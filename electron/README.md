@@ -21,8 +21,11 @@ It runs on Windows, macOS and Linux.
   model does not offer) fails the start: the dialog stays open with the reason and the half-started session is
   discarded.
 - **Collapse** a folder in the list by clicking its name (▸ / ▾, the number is its session count). **Pin** a session
-  with 📌 (on hover): pinned sessions are listed on top, above the folders. Both are remembered. While you filter the
-  list every folder is shown expanded.
+  with 📌 (on hover). Pinned and Open in app are listed on top, each grouped by folder; below them come the other
+  folders. In each tree the sessions that are open sit under **Open** and the others under **Closed · N**, which is
+  collapsed by default (also among the children of an open session) and shows the markers of the sessions it hides.
+  Opening a session expands its group. All of it is remembered. While you filter the list every folder and Closed is
+  shown expanded. Drag the sidebar's right edge to resize it (300–600 px, a double click resets to 300).
 - **Fold** a session's sub-sessions with the ▸ / ▾ before its title, at any level of the tree. A folded session shows on
   the right of its second line how many of the hidden sub-sessions wait for your answer (`!`), work, ended, compact
   soon (⏳) or hold messages (⏸), then how many sessions it hides. Folds are remembered. While you filter the list every

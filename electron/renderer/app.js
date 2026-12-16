@@ -4534,10 +4534,17 @@ function scheduleRefresh() {
 }
 
 function togglePin(id) {
+  const keyBefore = activeId && sectionKeyOf(activeId);
   if (ui.pinned.has(id)) ui.pinned.delete(id);
   else ui.pinned.add(id);
+  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // the pin moved the shown session's tree to another group
   saveUi();
   renderList();
+}
+
+/** A deleted session leaves the stored pins, folds and its Closed-children state. */
+function forgetSessionUi(id) {
+  if (ui.pinned.delete(id) | ui.folded.delete(id) | ui.shown.delete(UiState.keys.closedChildren(id))) saveUi(); // all run
 }
 
 /** Fold / unfold a session's sub-sessions. While filtering every tree is shown unfolded and the stored folds stay as
@@ -4613,7 +4620,7 @@ function openRelative(id) {
   return openSession(s, { restart: Boolean(v?.dead) }); // a promise: a caller that needs the opened view awaits it
 }
 
-/** showProject: its folder goes into the meta line (in Pinned and Open in app, or its folder differs from its root's).
+/** showProject: its folder goes into the meta line (only when it differs from the tree root's folder).
  *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed).
  *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel); a
  *  folded row shows the markers of the sessions it hides (hidden: their ids). */
@@ -4859,7 +4866,7 @@ async function deleteOne(s) {
       return { deleted: false, text: `Could not delete the session: ${res.refused}`, isError: true };
     }
     deletedIds.add(s.sessionId);
-    if (ui.pinned.delete(s.sessionId) | ui.folded.delete(s.sessionId) | ui.shown.delete(UiState.keys.closedChildren(s.sessionId))) saveUi(); // all run
+    forgetSessionUi(s.sessionId);
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
