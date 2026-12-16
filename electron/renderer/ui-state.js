@@ -10,6 +10,15 @@ const time = (s) => (activityAt(s) == null ? Infinity : new Date(activityAt(s)).
 /** A title's first line with text, "" when it has none (app.js's shortTitle shows the same line). */
 const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? "";
 
+/** Stored-state keys of the sidebar (collapsed / shown sets); the lower folder groups keep their bare cwd. */
+const keys = {
+  group: (section, cwd) => `\u0000${section}:${cwd}`,
+  closedTop: (cwd) => `\u0000closed:pinned:${cwd}`,
+  closedChildren: (id) => `\u0000closed-children:${id}`,
+};
+/** A folder's name: the last segment of its path (/ or \ separators, trailing ones ignored), the path itself when none. */
+const folderName = (cwd) => String(cwd ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? String(cwd ?? "");
+
 const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
 
 /**
@@ -23,9 +32,11 @@ const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
  * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group and
  * every tree is shown expanded (the stored state is untouched).
  * folded: ids of sessions whose descendants are hidden (not while filtering); the folded row lists them in `hidden`.
- * Returns { pinned: Row[], open: Row[], groups: { cwd, rows, count, collapsed }[] },
- * Row = { s, depth, showProject, hasChildren, folded, hidden }
- * (showProject: its folder is shown, in Pinned and Open in app always, in a group when it differs from its root's;
+ * Returns { pinned: SectionGroup[], open: SectionGroup[], groups: Group[], sectionKey },
+ * SectionGroup = { key: keys.group(section, cwd), cwd, rows, count, collapsed }: the trees of one root folder in a
+ * section, folders by name; Group = { key: cwd, cwd, rows, count, collapsed }; sectionKey: session id -> the key of
+ * its section group; Row = { kind: "session", s, depth, showProject, hasChildren, folded, hidden }
+ * (showProject: its folder is shown, when it differs from its root's;
  * hasChildren: it has child rows; hidden: the ids of its hidden descendants, depth-first, [] unless folded).
  * A group's count includes its hidden sessions.
  */
@@ -76,7 +87,7 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
       let end = i + 1;
       if (isFolded) while (end < m.length && m[end].depth > depth) end++;
       const hidden = m.slice(i + 1, end).map((x) => x.s.sessionId);
-      out.push({ s, depth, showProject: allFolders || s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
+      out.push({ kind: "session", s, depth, showProject: allFolders || s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
       i = end;
     }
     return out;
@@ -105,14 +116,36 @@ function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new
   const folderLatest = new Map();
   for (const s of rows) folderLatest.set(s.cwd, Math.max(folderLatest.get(s.cwd) ?? -Infinity, time(s)));
   if (!query) for (const cwd of folderLatest.keys()) if (!groups.has(cwd)) groups.set(cwd, []);
+  const sectionKey = new Map();
+  const sectionGroups = (section, list) => {
+    const byCwd = new Map();
+    for (const t of list) {
+      if (!byCwd.has(t.root.cwd)) byCwd.set(t.root.cwd, []);
+      byCwd.get(t.root.cwd).push(t);
+    }
+    const cmp = (a, b) =>
+      folderName(a).localeCompare(folderName(b), undefined, { sensitivity: "base", numeric: true }) || (a > b) - (a < b);
+    return [...byCwd.keys()].sort(cmp).map((cwd) => {
+      const trees = byCwd.get(cwd);
+      const key = keys.group(section, cwd);
+      for (const t of trees) for (const { s } of t.members) sectionKey.set(s.sessionId, key);
+      return {
+        key,
+        cwd,
+        rows: flatten(alphabetical(trees)),
+        count: trees.reduce((n, t) => n + t.members.length, 0),
+        collapsed: collapsed.has(key) && !query,
+      };
+    });
+  };
   const out = [...groups.entries()].map(([cwd, list]) => {
     const groupRows = flatten([...list].sort(byLatest));
     const count = list.reduce((n, t) => n + t.members.length, 0); // hidden (folded) sessions count too
     const latest = Math.max(folderLatest.get(cwd) ?? -Infinity, ...list.map((t) => t.latest));
-    return { cwd, rows: groupRows, count, collapsed: collapsed.has(cwd) && !query, latest };
+    return { key: cwd, cwd, rows: groupRows, count, collapsed: collapsed.has(cwd) && !query, latest };
   });
   out.sort(byLatest);
-  return { pinned: flatten(alphabetical(top), true), open: flatten(alphabetical(opened), true), groups: out.map(({ latest, ...g }) => g) };
+  return { pinned: sectionGroups("pinned", top), open: sectionGroups("open", opened), groups: out.map(({ latest, ...g }) => g), sectionKey };
 }
 
 /** The markers of a folded row: how many hidden sessions are in each state (busy counts only a live one, as a row
@@ -250,6 +283,6 @@ function clampSplit(ratio, total, min = 120) {
   return Math.max(min / total, Math.min(1 - min / total, ratio));
 }
 
-const UiState = { slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { keys, folderName, slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

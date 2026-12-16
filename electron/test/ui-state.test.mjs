@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const UiState = createRequire(import.meta.url)("../renderer/ui-state.js");
-const { listModel, foldMarks, stepScale, readScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
+const { listModel, keys, folderName, foldMarks, stepScale, readScale, imageMentions, imageSource, fitScale, zoomAt, acceptDelivery, deliveryAck } = UiState;
 
 const SessionTree = createRequire(import.meta.url)("../renderer/session-tree.js");
 
@@ -18,7 +18,9 @@ const ids = (rows) => rows.map((r) => r.s.sessionId);
 const flat = (rows) => rows.map((r) => `${r.s.sessionId}:${r.depth}`);
 const L = (id, parent = null, createdAt = 0) => ({ key: `cli:${id}`, parent: parent && `cli:${parent}`, createdAt, parentDeleted: false });
 const T = (...links) => SessionTree.index(links);
-const allRows = (m) => [...m.pinned, ...m.open, ...m.groups.flatMap((g) => g.rows)];
+const secRows = (gs) => gs.flatMap((g) => g.rows).filter((r) => r.kind === "session");
+const allRows = (m) => [...secRows(m.pinned), ...secRows(m.open), ...m.groups.flatMap((g) => g.rows)];
+
 
 test("groups by cwd, newest group and session first", () => {
   const m = listModel(sessions);
@@ -56,7 +58,7 @@ test("collapsed state is not changed by query", () => {
 
 test("pinned sessions are listed first and removed from their group", () => {
   const m = listModel(sessions, { pinned: new Set(["s2"]) });
-  assert.deepEqual(ids(m.pinned), ["s2"]);
+  assert.deepEqual(ids(secRows(m.pinned)), ["s2"]);
   assert.ok(m.groups.every((g) => !ids(g.rows).includes("s2")));
   assert.equal(m.groups.find((g) => g.cwd === "/a").count, 1);
 });
@@ -74,7 +76,7 @@ test("stale pinned ids are ignored", () => {
 
 test("a folder whose sessions are all pinned keeps an empty group", () => {
   const m = listModel(sessions, { pinned: new Set(["s3", "s1"]) });
-  assert.deepEqual(ids(m.pinned), ["s1", "s3"]);
+  assert.deepEqual(ids(secRows(m.pinned)), ["s1", "s3"]);
   assert.deepEqual(
     m.groups.map((g) => [g.cwd, ids(g.rows), g.count]),
     [
@@ -125,15 +127,15 @@ test("a child stays under its parent across folders", () => {
 
 test("a pinned child pulls its tree into Pinned", () => {
   const m = listModel(treeRows, { tree: pc, pinned: new Set(["c"]) });
-  assert.deepEqual(flat(m.pinned), ["p:0", "c:1"]);
-  assert.ok(m.pinned.every((r) => r.showProject === true));
+  assert.deepEqual(flat(secRows(m.pinned)), ["p:0", "c:1"]);
+  assert.deepEqual(secRows(m.pinned).map((r) => r.showProject), [false, true]);
   assert.deepEqual(m.groups.flatMap((g) => ids(g.rows)), ["x"]);
 });
 
 test("an open child pulls its tree into Open in app", () => {
   const m = listModel(treeRows, { tree: pc, open: new Set(["c"]) });
-  assert.deepEqual(flat(m.open), ["p:0", "c:1"]);
-  assert.ok(m.open.every((r) => r.showProject === true), "Open in app shows every row's folder");
+  assert.deepEqual(flat(secRows(m.open)), ["p:0", "c:1"]);
+  assert.deepEqual(secRows(m.open).map((r) => r.showProject), [false, true], "a row shows its folder when it differs from its root's");
   assert.deepEqual(m.groups.flatMap((g) => ids(g.rows)), ["x"]);
 });
 
@@ -146,12 +148,12 @@ test("a folder with an open session Copilot does not list yet sorts first", () =
 test("Pinned wins over Open in app", () => {
   const m = listModel(treeRows, { tree: pc, pinned: new Set(["p"]), open: new Set(["c"]) });
   assert.deepEqual(m.open, []);
-  assert.deepEqual(flat(m.pinned), ["p:0", "c:1"]);
+  assert.deepEqual(flat(secRows(m.pinned)), ["p:0", "c:1"]);
 });
 
 test("a closed child of an open parent stays under it", () => {
   const m = listModel(treeRows, { tree: pc, open: new Set(["p"]) });
-  assert.deepEqual(flat(m.open), ["p:0", "c:1"]);
+  assert.deepEqual(flat(secRows(m.open)), ["p:0", "c:1"]);
 });
 
 test("grandchildren nest depth-first in link order", () => {
@@ -164,8 +166,8 @@ test("Pinned and Open in app list trees alphabetically, not by activity", () => 
   const rows = [S("1", "/a", "2026-11-05T10:00:00Z", "beta"), S("2", "/a", "2026-11-01T10:00:00Z", "Alfa"), S("3", "/b", "2026-11-09T10:00:00Z", "gamma"),
     S("4", "/a", "2026-11-07T10:00:00Z", "Łódź"), S("5", "/a", "2026-11-02T10:00:00Z", "lato"), S("6", "/b", "2026-11-03T10:00:00Z", "Session 10"), S("7", "/b", "2026-11-04T10:00:00Z", "Session 2")];
   const m = listModel(rows, { pinned: new Set(["1", "2", "3"]), open: new Set(["4", "5", "6", "7"]) });
-  assert.deepEqual(ids(m.pinned), ["2", "1", "3"]);
-  assert.deepEqual(ids(m.open), ["5", "4", "7", "6"]);
+  assert.deepEqual(ids(secRows(m.pinned)), ["2", "1", "3"]);
+  assert.deepEqual(ids(secRows(m.open)), ["5", "4", "7", "6"]);
 });
 
 test("children are alphabetical at every level in Pinned and Open in app, by link order in projects", () => {
@@ -173,8 +175,8 @@ test("children are alphabetical at every level in Pinned and Open in app, by lin
   const rows = [S("p", "/a", "2026-11-01T10:00:00Z", "root"), S("z", "/a", "2026-11-02T10:00:00Z", "zeta"), S("a", "/a", "2026-11-03T10:00:00Z", "alfa"),
     S("y", "/a", "2026-11-04T10:00:00Z", "ypsilon"), S("b", "/a", "2026-11-05T10:00:00Z", "beta")];
   const tree = T(L("z", "p", 1), L("a", "p", 2), L("y", "a", 3), L("b", "a", 4));
-  assert.deepEqual(flat(listModel(rows, { tree, pinned: new Set(["p"]) }).pinned), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
-  assert.deepEqual(flat(listModel(rows, { tree, open: new Set(["b"]) }).open), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
+  assert.deepEqual(flat(secRows(listModel(rows, { tree, pinned: new Set(["p"]) }).pinned)), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
+  assert.deepEqual(flat(secRows(listModel(rows, { tree, open: new Set(["b"]) }).open)), ["p:0", "a:1", "b:2", "y:2", "z:1"]);
   assert.deepEqual(flat(listModel(rows, { tree }).groups[0].rows), ["p:0", "z:1", "a:1", "y:2", "b:2"]);
 });
 
@@ -183,16 +185,16 @@ test("a tree in Pinned sorts by its root's name, folded rows hide alphabetically
     S("q", "/a", "2026-11-02T10:00:00Z", "kkk")];
   const tree = T(L("d", "p", 1), L("c", "p", 2));
   const m = listModel(rows, { tree, pinned: new Set(["c", "q"]), folded: new Set(["p"]) });
-  assert.deepEqual(flat(m.pinned), ["q:0", "p:0"]);
-  assert.deepEqual(m.pinned[1].hidden, ["c", "d"]);
+  assert.deepEqual(flat(secRows(m.pinned)), ["q:0", "p:0"]);
+  assert.deepEqual(secRows(m.pinned)[1].hidden, ["c", "d"]);
 });
 
 test("the name is the title's first non-empty line; untitled first; equal names by id; nameOf overrides", () => {
   const rows = [S("b", "/a", "2026-11-01T10:00:00Z", "\n  \nsame\nzzz"), S("a", "/a", "2026-11-02T10:00:00Z", "same"), { sessionId: "u", cwd: "/a", title: "" },
     S("c", "/a", "2026-11-03T10:00:00Z", "x\naaa")];
-  assert.deepEqual(ids(listModel(rows, { open: new Set(["a", "b", "c", "u"]) }).open), ["u", "a", "b", "c"]);
+  assert.deepEqual(ids(secRows(listModel(rows, { open: new Set(["a", "b", "c", "u"]) }).open)), ["u", "a", "b", "c"]);
   const nameOf = (s) => ({ a: "4", b: "3", c: "2", u: "1" })[s.sessionId];
-  assert.deepEqual(ids(listModel(rows, { open: new Set(["a", "b", "c", "u"]), nameOf }).open), ["u", "c", "b", "a"]);
+  assert.deepEqual(ids(secRows(listModel(rows, { open: new Set(["a", "b", "c", "u"]), nameOf }).open)), ["u", "c", "b", "a"]);
 });
 
 test("search on a child shows the whole tree", () => {
@@ -211,8 +213,8 @@ test("trees are ordered by their newest member", () => {
 test("an unlisted open child sits under its listed parent", () => {
   const rows = [S("p", "/a", "2026-11-05T10:00:00Z"), { sessionId: "c", cwd: "/a", title: "c" }];
   const m = listModel(rows, { tree: pc, open: new Set(["c"]) });
-  assert.deepEqual(flat(m.open), ["p:0", "c:1"]);
-  assert.deepEqual(m.groups, [{ cwd: "/a", rows: [], count: 0, collapsed: false }]);
+  assert.deepEqual(flat(secRows(m.open)), ["p:0", "c:1"]);
+  assert.deepEqual(m.groups, [{ key: "/a", cwd: "/a", rows: [], count: 0, collapsed: false }]);
 });
 
 test("a child of an absent parent is a root", () => {
@@ -276,8 +278,8 @@ test("hasChildren only on rows with child rows", () => {
 
 test("a folded tree in Pinned stays folded there", () => {
   const m = listModel(foldRows, { tree: foldTree, folded: new Set(["r"]), pinned: new Set(["c"]) });
-  assert.deepEqual(flat(m.pinned), ["r:0"]);
-  assert.deepEqual(m.pinned[0].hidden, ["a", "b", "c", "d"]);
+  assert.deepEqual(flat(secRows(m.pinned)), ["r:0"]);
+  assert.deepEqual(secRows(m.pinned)[0].hidden, ["a", "b", "c", "d"]);
 });
 
 test("foldMarks counts each state; busy only when not dead; held sums", () => {
@@ -422,7 +424,7 @@ test("order and shown time follow the last activity, not Copilot's updatedAt", (
   const unknown = { ...S("unknown", "/a", "2026-11-23T15:00:00Z"), lastActivityAt: null }; // falls back to updatedAt
   const m = listModel([opened, used, unknown]);
   assert.deepEqual(ids(m.groups[0].rows), ["new", "unknown", "old"]);
-  assert.deepEqual(ids(listModel([opened, used, unknown], { pinned: new Set(["old", "new"]) }).pinned), ["new", "old"]);
+  assert.deepEqual(ids(secRows(listModel([opened, used, unknown], { pinned: new Set(["old", "new"]) }).pinned)), ["new", "old"]);
   assert.equal(UiState.activityAt(opened), "2026-11-23T13:26:00Z");
   assert.equal(UiState.activityAt(unknown), "2026-11-23T15:00:00Z");
 });
@@ -449,4 +451,62 @@ test("clampSplit: default, out of range, too small total", () => {
   assert.equal(clampSplit(0.1, 1000, 200), 0.2);
   assert.equal(clampSplit(0.9, 239), 0.5); // no room for two parts of 120
   assert.equal(clampSplit(0.9, 0), 0.5);
+});
+
+test("sections group trees by their root's folder, groups by folder name", () => {
+  const rows = [S("1", "/x/b", "2026-11-01T10:00:00Z"), S("2", "/y/a", "2026-11-01T10:00:00Z"), S("3", "/x/a", "2026-11-01T10:00:00Z")];
+  const m = listModel(rows, { pinned: new Set(["1", "2", "3"]) });
+  assert.deepEqual(m.pinned.map((g) => g.cwd), ["/x/a", "/y/a", "/x/b"]);
+  for (const g of m.pinned) assert.equal(g.key, keys.group("pinned", g.cwd));
+});
+
+test("a child in another folder stays in its root's section group", () => {
+  const m = listModel(treeRows.slice(0, 2), { tree: pc, open: new Set(["p"]) });
+  assert.equal(m.open.length, 1);
+  assert.equal(m.open[0].cwd, "/a");
+  assert.deepEqual(flat(secRows(m.open)), ["p:0", "c:1"]);
+  assert.deepEqual(secRows(m.open).map((r) => r.showProject), [false, true]);
+});
+
+test("section groups collapse by their own key", () => {
+  const rows = [S("p", "/a", "2026-11-01T10:00:00Z"), S("q", "/a", "2026-11-02T10:00:00Z")];
+  const o = { open: new Set(["p"]) };
+  let m = listModel(rows, { ...o, collapsed: new Set([keys.group("open", "/a")]) });
+  assert.equal(m.open[0].collapsed, true);
+  assert.equal(m.groups.find((g) => g.cwd === "/a").collapsed, false);
+  m = listModel(rows, { ...o, collapsed: new Set(["/a"]) });
+  assert.equal(m.open[0].collapsed, false);
+  assert.equal(m.groups.find((g) => g.cwd === "/a").collapsed, true);
+  m = listModel(rows, { ...o, collapsed: new Set([keys.group("open", "/a"), "/a"]), query: "p" });
+  assert.equal(m.open[0].collapsed, false);
+  assert.ok(m.groups.every((g) => g.collapsed === false));
+});
+
+test("section group count includes folded sessions", () => {
+  const m = listModel(foldRows, { tree: foldTree, pinned: new Set(["c"]), folded: new Set(["r"]) });
+  assert.equal(m.pinned[0].count, 5);
+  assert.deepEqual(flat(secRows(m.pinned)), ["r:0"]);
+});
+
+test("an empty section group is not drawn", () => {
+  let m = listModel(sessions);
+  assert.deepEqual([m.pinned, m.open], [[], []]);
+  m = listModel(sessions, { pinned: new Set(["s2"]), query: "s3" });
+  assert.deepEqual([m.pinned, m.open], [[], []]);
+  assert.deepEqual(m.groups.map((g) => g.cwd), ["/b"]);
+});
+
+test("sectionKey maps every section session to its group key", () => {
+  const rows = [S("p", "/a", "2026-11-05T10:00:00Z"), S("c", "/a", "2026-11-04T10:00:00Z"), S("x", "/b", "2026-11-03T10:00:00Z"), S("low", "/b", "2026-11-02T10:00:00Z")];
+  const m = listModel(rows, { tree: T(L("c", "p", 1)), pinned: new Set(["c"]), open: new Set(["x"]) });
+  assert.equal(m.sectionKey.get("p"), keys.group("pinned", "/a"));
+  assert.equal(m.sectionKey.get("c"), keys.group("pinned", "/a"));
+  assert.equal(m.sectionKey.get("x"), keys.group("open", "/b"));
+  assert.equal(m.sectionKey.has("low"), false);
+});
+
+test("folderName", () => {
+  assert.equal(folderName("/x/a"), "a");
+  assert.equal(folderName("C:\\w\\proj\\"), "proj");
+  assert.equal(folderName("/"), "/");
 });

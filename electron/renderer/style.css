@@ -55,6 +55,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
   color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
   padding: 10px 8px 4px; display: flex; justify-content: space-between; gap: 6px;
 }
+.group-title.section-group { padding-left: 16px; text-transform: none; letter-spacing: 0; font-size: 12px; }
 .group-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* message hits under the list */
 .content-session { padding: 2px 0 6px; }

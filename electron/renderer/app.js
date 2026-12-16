@@ -5263,13 +5263,13 @@ function setPanelCollapsed(collapsed) {
 }
 
 /** Collapse / expand one project in place (no re-render, so the transition runs). */
-function toggleGroup(cwd, header, items) {
+function toggleGroup(key, header, items) {
   // while filtering every folder is shown expanded and the stored state stays as it was (a toggle you can't see
   // would surprise you when the filter is cleared)
   if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand folders.");
-  const collapsed = !ui.collapsed.has(cwd);
-  if (collapsed) ui.collapsed.add(cwd);
-  else ui.collapsed.delete(cwd);
+  const collapsed = !ui.collapsed.has(key);
+  if (collapsed) ui.collapsed.add(key);
+  else ui.collapsed.delete(key);
   saveUi();
   header.classList.toggle("collapsed", collapsed);
   header.setAttribute("aria-expanded", String(!collapsed));
@@ -5277,22 +5277,22 @@ function toggleGroup(cwd, header, items) {
   items.inert = collapsed;
 }
 
-function groupBlock(g) {
-  const items = h("div", { class: "group-items" + (g.collapsed ? " collapsed" : "") }, h("div", {}, ...rowItems(g.rows)));
+function groupBlock(g, { section = false } = {}) {
+  const items = h("div", { class: "group-items" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : "") }, h("div", {}, ...rowItems(g.rows)));
   items.inert = g.collapsed;
   const header = h(
     "div",
     {
-      class: "group-title toggle" + (g.collapsed ? " collapsed" : ""),
+      class: "group-title toggle" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : ""),
       title: g.cwd,
       role: "button",
       tabindex: "0",
       "aria-expanded": String(!g.collapsed),
-      onclick: () => toggleGroup(g.cwd, header, items),
+      onclick: () => toggleGroup(g.key, header, items),
       onkeydown: (e) => {
         if (e.target !== header || (e.key !== "Enter" && e.key !== " ")) return;
         e.preventDefault();
-        toggleGroup(g.cwd, header, items);
+        toggleGroup(g.key, header, items);
       },
     },
     h("span", { class: "chev" }, "▸"),
@@ -5418,8 +5418,8 @@ function renderList() {
   for (const v of views.values()) v.renderRelations();
 
   const model = UiState.listModel(listedSessions(), { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, query: q, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) });
-  if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...rowItems(model.pinned));
-  if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...rowItems(model.open));
+  if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...model.pinned.flatMap((g) => groupBlock(g, { section: true })));
+  if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...model.open.flatMap((g) => groupBlock(g, { section: true })));
   for (const g of model.groups) out.push(...groupBlock(g));
   const content = renderContentResults();
   if (content) out.push(content);
