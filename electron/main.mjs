@@ -1494,13 +1494,18 @@ function waitRegistered(client, ms) {
  *  its own. `opts` go to the handle: { confirm: true } when the window can show a model switch's question (task 4.1);
  *  the other callers pass none. */
 async function setConfigFollowing(sessionId, entry, configId, value, opts = undefined) {
-  const updated = await entry.handle.setConfigOption(configId, value, opts);
-  // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note waits for it
-  if (configId === "agent") {
-    entry.agentSetAt = { value, at: Date.now() };
-    checkAgent(sessionId, entry); // after agentSetAt: the tools are waited for until Copilot's subagent.selected
+  // the reply fallback: Copilot writes the agent's subagent.selected a moment later; fallback:note and the relay
+  // state wait for it. agentSetAt is set before the set: the handle's config_option_update (checkAgent) arrives
+  // before the set resolves, and its tracking must already see it.
+  const prevSetAt = entry.agentSetAt;
+  if (configId === "agent") entry.agentSetAt = { value, at: Date.now() };
+  try {
+    const updated = await entry.handle.setConfigOption(configId, value, opts);
+    return updated;
+  } catch (e) {
+    if (configId === "agent") entry.agentSetAt = prevSetAt; // the set failed: nothing was selected
+    throw e;
   }
-  return updated;
 }
 
 const DISCARD_DELETE_WAIT_MS = 10_000;
@@ -1765,6 +1770,7 @@ async function trackRelayState(sessionId, entry) {
     const agent = entry.configOptions?.find((o) => o.id === "agent")?.currentValue;
     if (!agent) return recordRelayState(sessionId, entry, { report_result: true, send_message: true });
     const tools = handleRelayTools(entry, agent) ?? (await relayToolsAfterSet({ agent, readEvents: () => readEvents(sessionDir(sessionId)), agentSetAt: entry.agentSetAt }));
+    if (entry.fbAgent !== (agent ?? "")) return; // the agent changed while waiting: a newer track records
     recordRelayState(sessionId, entry, tools);
   } catch (e) {
     console.warn("[fallback] relay state of", sessionId, "not recorded:", e?.message ?? e);
