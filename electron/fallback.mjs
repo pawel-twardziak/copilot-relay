@@ -125,7 +125,7 @@ export function decideForward({ snapshot, tools, parentKey, reported } = {}) {
  *  ({ [sessionId]: Forward[] }, in arrival order) and read once at the start, so they survive a restart. A write that
  *  fails is logged once and never thrown (memory stays the source of truth); an unreadable file reads as empty. A taken
  *  forward added again keeps its id; the ids of a file-backed set are UUIDs, unique across restarts. */
-export function createPending({ file } = {}) {
+export function createPending({ file, onChange } = {}) {
   const bySession = new Map(); // sessionId -> Map<id, forward>
   let n = 0;
   const store = file ? jsonFileMap(file, "fallback") : null;
@@ -160,52 +160,77 @@ export function createPending({ file } = {}) {
       warned = true;
     }
   };
+  const count = (sessionId) => [...(bySession.get(sessionId)?.keys() ?? [])].filter((id) => !inflight.has(key(sessionId, id))).length;
+  /** Runs a change and tells `onChange` the session's new visible count, only when it differs from before. */
+  const counted = (sessionId, change) => {
+    const before = count(sessionId);
+    const result = change();
+    const after = count(sessionId);
+    if (after !== before) onChange?.(sessionId, after);
+    return result;
+  };
+  const remove = (sessionId, id) => {
+    const m = bySession.get(sessionId);
+    const f = m?.get(id) ?? null;
+    if (f) {
+      m.delete(id);
+      if (!m.size) bySession.delete(sessionId);
+      save();
+    }
+    return f;
+  };
   return {
     add(sessionId, f) {
       const id = f.id ?? (store ? randomUUID() : `fb${++n}`);
-      if (!bySession.has(sessionId)) bySession.set(sessionId, new Map());
-      bySession.get(sessionId).set(id, { ...f, id });
-      save();
-      return id;
+      return counted(sessionId, () => {
+        if (!bySession.has(sessionId)) bySession.set(sessionId, new Map());
+        bySession.get(sessionId).set(id, { ...f, id });
+        save();
+        return id;
+      });
     },
     take(sessionId, id) {
-      const m = bySession.get(sessionId);
-      const f = m?.get(id) ?? null;
-      if (f && inflight.has(key(sessionId, id))) return null;
-      if (f) {
-        m.delete(id);
-        if (!m.size) bySession.delete(sessionId);
-        save();
-      }
-      return f;
+      if (inflight.has(key(sessionId, id))) return null;
+      return counted(sessionId, () => remove(sessionId, id));
     },
     /** Like take, but the forward stays in the map and on disk until settle (sent) or release (not sent): a quit
      *  while it is being sent loses nothing. A second claim or take of it gets null; list does not show it. */
     claim(sessionId, id) {
       const f = bySession.get(sessionId)?.get(id) ?? null;
       if (!f || inflight.has(key(sessionId, id))) return null;
-      inflight.add(key(sessionId, id));
+      counted(sessionId, () => inflight.add(key(sessionId, id)));
       return f;
     },
     /** The claimed forward went through: gone. */
     settle(sessionId, id) {
-      inflight.delete(key(sessionId, id));
-      this.take(sessionId, id);
+      counted(sessionId, () => {
+        inflight.delete(key(sessionId, id));
+        remove(sessionId, id);
+      });
     },
     /** The claimed forward did not go: back in the list, with `patch` merged in (an undefined value removes a key). A
      *  drop meanwhile wins. */
     release(sessionId, id, patch = {}) {
-      inflight.delete(key(sessionId, id));
-      const f = bySession.get(sessionId)?.get(id);
-      if (!f) return;
-      for (const [k, v] of Object.entries(patch)) if (v === undefined) delete f[k];
-      else f[k] = v;
-      save();
+      counted(sessionId, () => {
+        inflight.delete(key(sessionId, id));
+        const f = bySession.get(sessionId)?.get(id);
+        if (!f) return;
+        for (const [k, v] of Object.entries(patch)) if (v === undefined) delete f[k];
+        else f[k] = v;
+        save();
+      });
+    },
+    counts() {
+      const out = {};
+      for (const sessionId of bySession.keys()) if (count(sessionId) > 0) out[sessionId] = count(sessionId);
+      return out;
     },
     list: (sessionId) => [...(bySession.get(sessionId)?.values() ?? [])].filter((f) => !inflight.has(key(sessionId, f.id))),
     drop(sessionId) {
-      for (const f of bySession.get(sessionId)?.values() ?? []) inflight.delete(key(sessionId, f.id));
-      if (bySession.delete(sessionId)) save();
+      counted(sessionId, () => {
+        for (const f of bySession.get(sessionId)?.values() ?? []) inflight.delete(key(sessionId, f.id));
+        if (bySession.delete(sessionId)) save();
+      });
     },
   };
 }

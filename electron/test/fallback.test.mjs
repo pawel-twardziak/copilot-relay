@@ -456,3 +456,43 @@ test("file-backed pending: a garbled file is logged once", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("pending counts excludes claimed forwards", () => {
+  const p = createPending();
+  const a = p.add("s", fwd("one"));
+  p.add("s", fwd("two"));
+  assert.deepEqual(p.counts(), { s: 2 });
+  p.claim("s", a);
+  assert.deepEqual(p.counts(), { s: 1 });
+  p.release("s", a);
+  assert.deepEqual(p.counts(), { s: 2 });
+  p.drop("s");
+  assert.deepEqual(p.counts(), {});
+});
+
+test("pending onChange reports every count change, including drop and settle", () => {
+  const calls = [];
+  const p = createPending({ onChange: (sessionId, count) => calls.push([sessionId, count]) });
+  const a = p.add("s", fwd("one"));
+  const b = p.add("s", fwd("two"));
+  p.claim("s", a);
+  p.settle("s", a);
+  assert.deepEqual(calls, [["s", 1], ["s", 2], ["s", 1]]);
+  p.take("s", b);
+  assert.deepEqual(calls.at(-1), ["s", 0]);
+  p.add("s", fwd("three"));
+  p.drop("s");
+  assert.deepEqual(calls.slice(-2), [["s", 1], ["s", 0]]);
+});
+
+test("pending onChange is not called when the count did not change", () => {
+  const calls = [];
+  const p = createPending({ onChange: (sessionId, count) => calls.push([sessionId, count]) });
+  const a = p.add("s", fwd("one"));
+  calls.length = 0;
+  p.take("s", "nope");
+  p.take("nope", a);
+  p.release("s", a, { text: "patched" });
+  p.drop("nope");
+  assert.deepEqual(calls, []);
+});
