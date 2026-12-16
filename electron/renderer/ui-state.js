@@ -301,17 +301,24 @@ function deliveryAck(id, seen, ack) {
 const PANEL = { min: 280, chatMin: 480, def: 420, drawerGap: 40 };
 
 /** Below chatMin + min the panel overlays the chat (narrow) instead of sharing the row; width is the stored one
- *  (or the default) kept within [min, what the layout leaves]. */
-function panelLayout(viewWidth, stored) {
+ *  (or the default) kept within [min, what the layout leaves]. The "changes" tenant is a wider drawer: narrow below
+ *  840 px (width = the row minus the gap), else the stored width or 55% of the row, within [360, row - 480]. */
+function panelLayout(viewWidth, stored, tenant = "activity") {
+  if (tenant === "changes") {
+    if (viewWidth < 840) return { narrow: true, width: viewWidth - PANEL.drawerGap };
+    const want = Number.isFinite(stored) ? stored : Math.round(viewWidth * 0.55);
+    return { narrow: false, width: Math.max(360, Math.min(want, viewWidth - PANEL.chatMin)) };
+  }
   const narrow = viewWidth < PANEL.chatMin + PANEL.min;
   const want = Number.isFinite(stored) ? stored : PANEL.def;
   const room = viewWidth - (narrow ? PANEL.drawerGap : PANEL.chatMin);
   return { narrow, width: Math.max(PANEL.min, Math.min(want, room)) };
 }
 
-/** Which panel holds the right-hand slot: the choice ("activity" | "comms") if available, else the other one if
- *  available, else null. */
+/** Which panel holds the right-hand slot: "changes" when chosen (it needs no availability and is never a fallback),
+ *  else the choice ("activity" | "comms") if available, else the other one if available, else null. */
 function slotPanel(choice, activityAvailable, commsAvailable) {
+  if (choice === "changes") return "changes";
   const first = choice === "comms" ? "comms" : "activity";
   const ok = { activity: !!activityAvailable, comms: !!commsAvailable };
   if (ok[first]) return first;

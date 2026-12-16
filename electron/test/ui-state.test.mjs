@@ -620,3 +620,19 @@ test("sidebarWidth clamps", () => {
   assert.equal(sidebarWidth(9999), 600);
   for (const bad of [-1, NaN, "abc", undefined, null, Infinity]) assert.equal(sidebarWidth(bad), 300);
 });
+
+test("panelLayout: changes is narrow below 840 px and its drawer takes the row", () => {
+  assert.deepEqual(UiState.panelLayout(840, NaN, "changes"), { narrow: false, width: 360 });
+  assert.deepEqual(UiState.panelLayout(2000, NaN, "changes"), { narrow: false, width: 1100 });
+  assert.deepEqual(UiState.panelLayout(2000, 3000, "changes"), { narrow: false, width: 1520 });
+  assert.deepEqual(UiState.panelLayout(2000, 100, "changes"), { narrow: false, width: 360 });
+  assert.deepEqual(UiState.panelLayout(839, 500, "changes"), { narrow: true, width: 799 });
+});
+
+test("slotPanel: changes when chosen, never as a fallback", () => {
+  const { slotPanel } = UiState;
+  assert.equal(slotPanel("changes", false, false), "changes");
+  assert.equal(slotPanel("activity", false, false), null);
+  assert.equal(slotPanel("comms", false, false), null);
+  assert.equal(slotPanel("activity", false, true), "comms");
+});

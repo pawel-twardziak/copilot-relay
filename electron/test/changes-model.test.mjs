@@ -170,3 +170,16 @@ test("viewFor: a search hit shows the file, next to the diff when Both is stored
   assert.equal(ChangesModel.viewFor("file", "hit"), "file");
   assert.equal(ChangesModel.viewFor("both", "hit"), "both");
 });
+
+test("step walks the keys and stops at the ends", () => {
+  const { step } = ChangesModel;
+  const k = ["a", "b", "c"];
+  assert.equal(step(k, "b", 1), "c");
+  assert.equal(step(k, "b", -1), "a");
+  assert.equal(step(k, "c", 1), null);
+  assert.equal(step(k, "a", -1), null);
+  assert.equal(step(k, null, 1), "a");
+  assert.equal(step(k, "zz", 1), "a");
+  assert.equal(step(k, null, -1), null);
+  assert.equal(step([], null, 1), null);
+});
