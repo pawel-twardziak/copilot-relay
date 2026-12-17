@@ -268,10 +268,11 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 .panel-head button { padding: 1px 8px; }
 /* collapsed (wide layout): the log takes the row; narrow: the panel is a drawer over the log's right side, closed
    until opened (panel.hidden still means "no entry") */
-.chat-row.collapsed > .panel-handle, .chat-row.collapsed > .activity-panel, .chat-row.collapsed > .comms-panel, .chat-row.narrow > .panel-handle,
-.chat-row.narrow:not(.drawer-open) > .activity-panel, .chat-row.narrow:not(.drawer-open) > .comms-panel { display: none; }
+.chat-row.collapsed > .panel-handle, .chat-row.collapsed > .activity-panel, .chat-row.collapsed > .comms-panel, .chat-row.collapsed > #file-preview,
+.chat-row.narrow > .panel-handle, .chat-row.narrow:not(.drawer-open) > .activity-panel, .chat-row.narrow:not(.drawer-open) > .comms-panel,
+.chat-row.narrow:not(.drawer-open) > #file-preview { display: none; }
 .chat-row.narrow { position: relative; }
-.chat-row.narrow > .activity-panel, .chat-row.narrow > .comms-panel { position: absolute; top: 0; right: 0; bottom: 0; z-index: 3; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45); }
+.chat-row.narrow > .activity-panel, .chat-row.narrow > .comms-panel, .chat-row.narrow > #file-preview { position: absolute; top: 0; right: 0; bottom: 0; z-index: 3; background: var(--bg); border-left: 1px solid var(--border); box-shadow: -8px 0 24px rgba(0, 0, 0, 0.45); }
 .comms-body { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; } /* filled by comms-view */
 .panel-body { flex: 1; overflow-y: auto; padding: 16px 12px 24px; display: flex; flex-direction: column; gap: 8px; }
 .panel-entry { flex: none; }
@@ -588,8 +589,9 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .viewer-bar .viewer-zoom { min-width: 64px; font-variant-numeric: tabular-nums; }
 .viewer-cap { position: absolute; left: 14px; bottom: 10px; color: var(--muted); font-size: 12px; pointer-events: none; }
 
-/* file preview: the changes browser */
-#file-preview { position: fixed; inset: 0; z-index: 1000; display: flex; background: var(--bg); outline: none; }
+/* the changes browser: the Changes tenant of a session view's panel slot, moved into the active view's .chat-row
+   (after .comms-panel) while it is on screen; its width comes from layoutPanel, as the other tenants' */
+#file-preview { flex: none; display: flex; min-height: 0; position: relative; background: var(--bg); outline: none; }
 #file-preview[hidden] { display: none; }
 .fp-list { width: 280px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); min-height: 0; }
 .fp-list-title { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 12px; color: var(--muted); font-size: 12px; letter-spacing: .04em; }

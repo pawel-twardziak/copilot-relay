@@ -486,6 +486,12 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key }, "pressing Escape");
         await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key }, "releasing Escape");
       },
+      /** A real Tab key press on the focused element (the browser's own focus move, which a synthetic event lacks). */
+      async pressTab({ shift = false } = {}) {
+        const key = { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9, modifiers: shift ? 8 : 0 };
+        await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key }, "pressing Tab");
+        await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key }, "releasing Tab");
+      },
       /** A new session in the work folder (scripted-work, or the launch's sessionId), with own as its own prompt
        *  part; later calls act on it. */
       async newSession({ own } = {}) {

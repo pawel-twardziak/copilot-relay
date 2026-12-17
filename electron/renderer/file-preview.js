@@ -1,5 +1,7 @@
-// Full-screen changes browser: the files changed in the session's repositories (main's changes:* records), their
-// commits and the git diff of the selected one; a file link from the chat opens that file alone. This file holds
+// The changes browser: the files changed in the session's repositories (main's changes:* records), their commits and
+// the git diff of the selected one; a file link from the chat opens that file alone. One element for the window, the
+// Changes tenant of a session view's panel slot: app.js attaches it to the active view's row while that view's slot
+// shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds
 // the state; changes-list.js draws the list. Diff, File and Both choose the panes: the diff, the file on disk, or the
 // two side by side; the file on show is watched. The field above the list filters it by path and finds text in its files;
 // Ctrl+F finds text in the diff or the file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once. File and
@@ -12,8 +14,11 @@ const OVERSCAN = 40; // extra lines rendered above and below the viewport in the
 const PLATFORM = /^win/i.test(navigator.platform) ? "win32" : "other";
 const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio, scale } of the right side, for all sessions
 
-function createFilePreview({ api, h, md, onStatus }) {
+/** reveal(v): the app puts Changes on screen in v's slot (attach follows when v is the active view); hide(v): the
+ *  app hides v's panel (Esc in the browser, its ✕). */
+function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
   const el = document.querySelector("#file-preview");
+  const home = el.parentNode; // where the element waits while detached
   const itemsEl = el.querySelector(".fp-items");
   const filterEl = el.querySelector(".fp-filter");
   const loadingEl = el.querySelector(".fp-loading");
@@ -31,8 +36,8 @@ function createFilePreview({ api, h, md, onStatus }) {
   el.querySelector(".fp-head").after(errEl);
   const confirmPath = el.querySelector(".fp-confirm-path");
 
-  let view = null; // the SessionView the overlay belongs to
-  let data = null; // the last list of dataOf's session: { repos, loose, opened }; kept while closed, for the next show
+  let view = null; // the SessionView the browser is attached to; null while detached
+  let data = null; // the last list of dataOf's session: { repos, loose, opened }; kept while detached, for the next show
   let dataOf = null;
   // the selection: key (a ChangesModel.key; findRow(sel.key) gives its file) and version ("uncommitted" or a commit's sha)
   let sel = null;
@@ -49,18 +54,17 @@ function createFilePreview({ api, h, md, onStatus }) {
   let cur = null; // { path, line, result, note } of the file on show; in "change" mode the selected row's file
   let mdSource = false;
   let pending = null; // { view, href, base } waiting for the user's answer to the confirmation
-  let confirmOnly = false; // the overlay was opened by a link's confirmation, not by the browser
   let fullText = null; // text of the windowed (plain tier) file on show, for Select all + copy
   let allSelected = false;
-  let seq = 0; // a newer read or selection, a close or another session makes older content answers stale
+  let seq = 0; // a newer read or selection, an attach, a detach or another session makes older content answers stale
   let diffSeq = 0; // a newer diff request (another version, a refresh) makes older diff answers stale
-  // a newer list request, a close or another session makes an older list, and the commits read for it, stale
+  // a newer list request, a detach or another session makes an older list, and the commits read for it, stale
   let listSeq = 0;
   let refreshSeq = 0; // a newer refresh makes older refreshes stale
   // the search for the filter's text in the listed files: its query ("": none), and its state (ChangesList.renderHits)
   let hitsQuery = "";
   let hitsState = null;
-  let hitsSeq = 0; // a newer text, a new list, a close or another session makes older answers stale
+  let hitsSeq = 0; // a newer text, a new list, a detach or another session makes older answers stale
   let hitsTimer = null;
   let findPane = "diff"; // what Ctrl+F searches when both panes show: the one you last worked in since the selection
   let prefs = { view: "diff", ratio: 0.5, scale: 1 };
@@ -72,13 +76,9 @@ function createFilePreview({ api, h, md, onStatus }) {
   const baseName = (p) => p.split(/[/\\]/).pop() || p;
   const sizeText = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
   const absPath = (root, rel) => ChangesModel.abs(root, rel, PLATFORM);
-  /** An error goes into the preview while it is open (the status line is hidden under it), else to the status line. */
+  /** An error goes into the browser while it is on screen, else to the status line. */
   const fail = (text) => {
     if (el.hidden) return onStatus(text);
-    if (confirmOnly) {
-      close();
-      return onStatus(text);
-    }
     errEl.textContent = text;
     errEl.hidden = false;
   };
@@ -779,7 +779,12 @@ function createFilePreview({ api, h, md, onStatus }) {
 
   // --- opening ------------------------------------------------------------------------------------------
 
-  function showOverlay(v) {
+  /** Into v's panel slot (after its Communication panel), on screen, the session's list read again with the selection
+   *  kept while still listed. The same view again: nothing. */
+  function attach(v) {
+    if (view === v) return;
+    detach();
+    v.commsPanel.after(el);
     if (dataOf !== v.sessionId) {
       // another session: its own list, nothing of the previous one's answers
       listSeq++;
@@ -792,32 +797,31 @@ function createFilePreview({ api, h, md, onStatus }) {
     }
     view = v;
     el.hidden = false;
-    if (!el.contains(document.activeElement)) el.focus();
+    seq++;
+    setMode(null);
+    reloadList();
   }
 
+  /** The question over the panel: Changes is put on screen in v's slot first. */
   function askConfirm(v, href, base, path) {
+    reveal(v);
+    if (view !== v) return; // v is not the view on show
     pending = { view: v, href, base };
     confirmPath.textContent = path;
     confirmEl.hidden = false;
-    if (el.hidden) confirmOnly = true;
-    showOverlay(v);
-    if (confirmOnly) {
-      setMode(null);
-      setHeader("", "");
-    }
     confirmEl.querySelector('[data-act="allow"]').focus();
   }
 
+  /** The question is put away; the panel stays with what it showed under it. */
   function cancelConfirm() {
     pending = null;
     confirmEl.hidden = true;
-    if (confirmOnly) close();
-    else el.focus();
+    el.focus();
   }
 
   /** Read `href` and show it alone. Resolves false when it is not a text file (the caller opens it another way). */
   async function openTarget(v, href, base, confirmed = false) {
-    const my = ++seq;
+    let my = ++seq;
     let r;
     try {
       r = await api.readFile(base, href, { viewingCwd: v.cwd, confirmed });
@@ -835,8 +839,9 @@ function createFilePreview({ api, h, md, onStatus }) {
     const line = FileLinks.splitPathSuffix(href).line;
     pending = null;
     confirmEl.hidden = true;
-    confirmOnly = false;
-    showOverlay(v);
+    reveal(v);
+    if (view !== v) return true; // v is not the view on show
+    my = seq; // an attach started a new showing
     setMode("file", "nodiff");
     mdSource = line != null;
     cur = { path: r.path, line, result: r, note: null };
@@ -898,8 +903,10 @@ function createFilePreview({ api, h, md, onStatus }) {
   }
   api.onFileChanged(refresh);
 
-  /** The list and the selection stay for the next show of the same session; the filter and the find bar do not. */
-  function close() {
+  /** Off screen: back where it waits, nothing read or watched. The list and the selection stay for the next attach of
+   *  the same session; the filter and the find bar do not. Detached already: nothing. */
+  function detach() {
+    if (!view) return;
     seq++;
     listSeq++;
     find.close();
@@ -908,13 +915,15 @@ function createFilePreview({ api, h, md, onStatus }) {
     setMode(null);
     errEl.hidden = true;
     pending = null;
-    confirmOnly = false;
     confirmEl.hidden = true;
     loadingEl.hidden = true;
     setHeader("", "");
     el.hidden = true;
     view = null;
+    home.append(el);
   }
+  /** Whether node is inside the browser while it is on screen. */
+  const contains = (node) => !el.hidden && !!node && el.contains(node);
 
   // --- the find bar ---------------------------------------------------------------------------------------
 
@@ -943,7 +952,7 @@ function createFilePreview({ api, h, md, onStatus }) {
     const pick = e.target.closest(".fp-view button[data-view]")?.dataset.view;
     if (pick && shown) return setView(pick);
     const act = e.target.closest("button[data-act]")?.dataset.act;
-    if (act === "close") close();
+    if (act === "close" && view) hide(view);
     else if (act === "refresh" && view) reloadList();
     else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
@@ -961,23 +970,19 @@ function createFilePreview({ api, h, md, onStatus }) {
       errEl.hidden = true;
       openTarget(p.view, p.href, p.base, true)
         .then((handled) => handled || api.openLink(p.base, p.href))
-        .catch((err) => fail(err.message))
-        .finally(() => {
-          if (confirmOnly && !el.hidden) close(); // nothing on show: do not leave an empty overlay
-        });
+        .catch((err) => fail(err.message));
     } else if (act === "deny") cancelConfirm();
   });
 
   const MAC = /Mac/.test(navigator.platform); // there Ctrl+F moves the caret
   const ZOOM_KEY = /^(\+|=|-|_|0)$/;
   const ZOOM_CODE = /^Numpad(Add|Subtract|0)$/;
-  // while open the preview has the keyboard: no chat shortcuts underneath. Default actions (copy, select all,
-  // scrolling) are left alone; only Ctrl+F, Esc, Tab, the find bar's keys and Enter or Space on a search hit are
-  // handled here (no listener further in gets a key).
-  document.addEventListener(
+  // the keys typed in the browser are its own: no chat shortcut acts on them, and no key typed elsewhere reaches it.
+  // Default actions (copy, select all, scrolling, Tab) are left alone; only Ctrl+F, Esc, the find bar's keys and Enter
+  // or Space on a search hit are handled here (no listener further in gets a key).
+  el.addEventListener(
     "keydown",
     (e) => {
-      if (el.hidden) return;
       if (e.key === "Control") return; // the app tracks which Ctrl is down
       if ((e.ctrlKey || e.metaKey) && (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code))) return; // the app's: they come back as changeScale
       e.stopImmediatePropagation();
@@ -996,7 +1001,7 @@ function createFilePreview({ api, h, md, onStatus }) {
         return;
       }
       if (e.target === find.input && e.key !== "Tab") return find.key(e);
-      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]') && el.contains(e.target)) {
+      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.('[role="button"]')) {
         e.preventDefault();
         e.target.click();
         return;
@@ -1011,6 +1016,7 @@ function createFilePreview({ api, h, md, onStatus }) {
         }
         return;
       }
+      // one step at a time: the question, the filter's text, the find bar, then the panel hides
       if (e.key === "Escape") {
         e.preventDefault();
         if (!confirmEl.hidden) cancelConfirm();
@@ -1018,23 +1024,16 @@ function createFilePreview({ api, h, md, onStatus }) {
           clearFilter();
           renderList();
         } else if (find.isOpen) find.dismiss();
-        else close();
-      } else if (e.key === "Tab") {
-        e.preventDefault(); // focus stays in the preview
-        const scope = confirmEl.hidden ? el : confirmEl;
-        const items = [...scope.querySelectorAll("button:not([hidden]), input, [role='button'], .fp-scroll, .fp-md, .fp-diff")].filter((x) => x.offsetParent !== null);
-        if (!items.length) return;
-        const i = items.indexOf(document.activeElement);
-        items[(i + (e.shiftKey ? -1 : 1) + items.length) % items.length].focus();
+        else if (view) hide(view);
       }
     },
-    true,
+    true, // before the listeners inside the browser
   );
 
   el.addEventListener("mousedown", () => (allSelected = false));
   // Select all on the windowed view only covers the rendered lines: copy then supplies the whole file
   document.addEventListener("copy", (e) => {
-    if (el.hidden || !allSelected || fullText == null || getSelection().isCollapsed) return;
+    if (!contains(getSelection().anchorNode) || !allSelected || fullText == null || getSelection().isCollapsed) return;
     e.clipboardData.setData("text/plain", fullText);
     e.preventDefault();
   });
@@ -1043,21 +1042,20 @@ function createFilePreview({ api, h, md, onStatus }) {
   applyScale();
 
   return {
-    /** Resolves false when the target is not a text file; the caller then opens it with the system. */
+    /** Shows a file link's target in v's panel (reveal). Resolves false when the target is not a text file; the
+     *  caller then opens it with the system. */
     open: (v, href, base = v.cwd) => openTarget(v, href, base),
-    /** Open the browser on the session's changes: the list is read again, the selection kept when still listed. */
-    show(v) {
-      seq++;
-      confirmOnly = false;
-      showOverlay(v);
-      setMode(null);
-      reloadList();
+    attach,
+    detach,
+    /** The view the browser is attached to, null while detached. */
+    get host() {
+      return view;
     },
-    close,
+    contains,
     changeScale,
-    /** The session is deleted: the browser closes if it shows it, and its list goes. */
+    /** The session is deleted: the browser detaches if it shows it, and its list goes. */
     forget(sessionId) {
-      if (view?.sessionId === sessionId) close();
+      if (view?.sessionId === sessionId) detach();
       if (dataOf === sessionId) {
         data = dataOf = sel = null;
         commitCache.clear();
@@ -1066,9 +1064,6 @@ function createFilePreview({ api, h, md, onStatus }) {
       }
       for (const fold of collapsed) if (fold.startsWith(`${sessionId}\n`)) collapsed.delete(fold);
       for (const id of unfolded) if (id.startsWith(`${sessionId}\n`)) unfolded.delete(id);
-    },
-    get isOpen() {
-      return !el.hidden;
     },
   };
 }
