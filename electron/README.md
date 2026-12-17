@@ -73,6 +73,9 @@ It runs on Windows, macOS and Linux.
   reboot; a new folder is then created on the next paste.
   **⚙ Settings → Files** shows the exact folder, the number and size of the files, **Open folder** and
   **Delete pasted images**, plus the location of the settings file.
+- **⚙ Settings → About** shows the app's version, the commit it was built from (click to copy the full SHA) and the
+  build date. Run from source it shows `(dev)`, the checkout's commit (`-dirty` with uncommitted changes) and
+  "run from source"; `npm run dist` writes these into `build-info.json` for a packaged build.
 - **Images in the chat**: images mentioned with `@path` in prompts and relay messages, and Markdown images in answers,
   are shown as thumbnails. Click one to open the viewer: the wheel zooms around the cursor, drag moves the image,
   double-click switches between fit and 100 %, `+` / `-` / `0`, `F` or ⛶ for full screen, `←` / `→` for the other

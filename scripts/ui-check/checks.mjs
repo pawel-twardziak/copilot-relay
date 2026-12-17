@@ -2308,7 +2308,7 @@ export const checks = [
       assert.deepStrictEqual(r.slice(0, 4), [0, 0, r[4], r[5]], "covers the window");
       assert.deepStrictEqual(
         await app.ev(`[...document.querySelectorAll("#settings .set-card > h3")].map((e) => e.textContent)`),
-        ["Copilot", "Sessions", "Cache keeper", "Prompts", "Relay", "Files"],
+        ["Copilot", "Sessions", "Cache keeper", "Local models (Ollama)", "Prompts", "Relay", "Files", "About"],
         "the sections, in order",
       );
       const cols = `getComputedStyle(document.querySelector("#settings .set-grid")).gridTemplateColumns.split(" ").length`;
@@ -2333,6 +2333,37 @@ export const checks = [
       await app.ev(`document.querySelector("#btn-settings").click()`);
       await app.check(`document.querySelector("#settings").open`, "the Settings page");
       assert.equal(await app.ev(`document.querySelector("#set-queue").checked`), before, "Escape did not save");
+    },
+  },
+  {
+    // Settings → About: the build's version, commit and date as main serves them; a click on the commit copies it whole;
+    // without a commit the cell is plain text (nothing to copy)
+    name: "settings-about",
+    modes: ["off"],
+    async run(app) {
+      await app.ev(`document.querySelector("#btn-settings").click()`);
+      await app.check(`document.querySelector("#settings").open && document.querySelector("#about-version").textContent !== ""`, "the About card filled");
+      assert.equal(await app.ev(`[...document.querySelectorAll("#settings .set-card > h3")].at(-1).textContent`), "About", "About is the last card");
+      const want = await app.ev(`api.buildInfo().then((i) => UiState.buildInfoView(i))`);
+      const shown = await app.ev(`["#about-version", "#about-commit", "#about-built"].map((s) => document.querySelector(s).textContent)`);
+      assert.deepEqual(shown, [want.version, want.commit, want.built], "the card shows main's build info");
+      // run from source in the checkout: no build date, a commit
+      assert.equal(want.built, "run from source", "no build-info.json in the checkout");
+      assert.ok(want.commitFull, "the checkout's commit");
+      await app.ev(`document.querySelector("#about-commit button").click()`);
+      await app.check(`document.querySelector(".toast")?.textContent === "Commit copied"`, "the copy toast");
+      assert.equal(await app.ev(`navigator.clipboard.readText()`), want.commitFull, "the full SHA on the clipboard");
+      // a packaged build: its version and date; and without a commit, plain "unknown"
+      await app.ev(`renderAbout({ version: "0.48.0", commit: null, dirty: false, date: "2026-12-17T14:08:00.000Z", dev: false })`);
+      assert.deepEqual(
+        await app.ev(`["#about-version", "#about-commit"].map((s) => document.querySelector(s).textContent)`),
+        ["0.48.0", "unknown"],
+      );
+      assert.equal(await app.ev(`document.querySelector("#about-commit button")`), null, "no copy button without a commit");
+      assert.equal(await app.ev(`document.querySelector("#about-built").title`), "2026-12-17T14:08:00.000Z", "the UTC time as the title");
+      assert.match(await app.ev(`document.querySelector("#about-built").textContent`), /^2026-12-1[78] \d\d:\d\d$/, "the local time");
+      await app.pressEscape();
+      await app.check(`!document.querySelector("#settings").open`, "Settings closed");
     },
   },
   {

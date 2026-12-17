@@ -346,6 +346,28 @@ function sidebarWidth(stored) {
   return Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, stored));
 }
 
-const UiState = { SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+/** A build time as local `YYYY-MM-DD HH:MM`; a string that is not a date comes back as it is. */
+function localStamp(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** The Settings page's About card from the main side's build info `{ version, commit, dirty, date, dev }`: the commit
+ *  short (7 characters, `-dirty` with changes, `unknown` without one), the build time local with the UTC string as its
+ *  title, `run from source` without a build. `commitFull` is what a click copies (null: nothing to copy). */
+function buildInfoView(info, fmt = localStamp) {
+  const commit = typeof info.commit === "string" && info.commit ? info.commit : null;
+  return {
+    version: info.dev ? `${info.version} (dev)` : String(info.version),
+    commit: commit ? commit.slice(0, 7) + (info.dirty ? "-dirty" : "") : "unknown",
+    commitFull: commit,
+    built: info.date ? fmt(info.date) : "run from source",
+    builtTitle: info.date ? String(info.date) : "",
+  };
+}
+
+const UiState = { buildInfoView, SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

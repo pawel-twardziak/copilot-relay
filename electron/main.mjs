@@ -47,8 +47,11 @@ import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
 import { isLocalModelId } from "./backend/sdk-local.mjs";
+import { loadBuildInfo, shortCommit } from "./build-info.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+/** This build: version, commit, build date (build-info.json from `npm run dist`, else read from the checkout). */
+const buildInfo = loadBuildInfo(here, { version: app.getVersion(), packaged: app.isPackaged });
 
 // A UI-check run (scripts/ui-check/driver.mjs sets COPILOT_RELAY_UI_CHECK=1 on Windows; a packaged app never reads
 // it). The checks run on the user's own desktop while they work, so the window must not take the focus or cover
@@ -2636,6 +2639,8 @@ handle("images:load", async (cwd, src, { clicked = false } = {}) => {
 
 handle("images:config", async () => ({ mimes: Object.keys(EXT_FOR_MIME), maxBytes: MAX_IMAGE_BYTES, maxSide: MAX_IMAGE_SIDE }));
 
+handle("app:build-info", async () => buildInfo);
+
 handle("storage:get", async () => ({ pastes: await pasteStats(), settingsFile: settingsFile() }));
 
 handle("storage:openPastes", async () => {
@@ -2888,7 +2893,7 @@ function startMainLog() {
   // only watched: Electron's own handling of an uncaught exception (its error dialog) stays as it was. Node's
   // warnings need nothing more: its printer writes them with console.error, which now writes the file too.
   process.on("uncaughtExceptionMonitor", (err, origin) => mainLog.write("error", [`[main] ${origin}:`, err]));
-  console.info(`[log] Copilot Sessions ${app.getVersion()} started (${process.platform} ${process.arch}, Electron ${process.versions.electron})`);
+  console.info(`[log] Copilot Sessions ${buildInfo.version} (${shortCommit(buildInfo)}, ${buildInfo.date ? `built ${buildInfo.date}` : "run from source"}) started (${process.platform} ${process.arch}, Electron ${process.versions.electron})`);
 }
 
 /** View → Show Log File: the file in its folder, or the folder when no line could be written to it. */
