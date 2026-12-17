@@ -143,6 +143,7 @@ contextBridge.exposeInMainWorld("api", {
   changesRemove: (sessionId, root) => call("changes:remove", sessionId, root),
   changesOpened: (sessionId, p) => call("changes:opened", sessionId, p),
   changesForgetOpened: (sessionId, p) => call("changes:forget-opened", sessionId, p),
+  buildInfo: () => call("app:build-info"),
   storage: () => call("storage:get"),
   openPastes: () => call("storage:openPastes"),
   clearPastes: () => call("storage:clearPastes"),

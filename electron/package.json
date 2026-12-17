@@ -9,7 +9,7 @@
     "copy-relay": "node -e \"require('fs').copyFileSync('../extension/copilot-relay/relay-client.mjs','relay-client.mjs')\"",
     "prestart": "npm run copy-relay",
     "start": "electron .",
-    "predist": "npm run copy-relay",
+    "predist": "npm run copy-relay && node scripts/build-info.mjs",
     "dist": "electron-builder --publish never",
     "dist:win": "npm run dist -- --win",
     "dist:linux": "npm run dist -- --linux"
@@ -36,6 +36,8 @@
     ],
     "files": [
       "main.mjs",
+      "build-info.mjs",
+      "build-info.json",
       "backend/**",
       "history.mjs",
       "content-search.mjs",

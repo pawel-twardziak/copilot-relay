@@ -31,8 +31,10 @@ test("every module main.mjs loads is in build.files", () => {
 });
 
 test("every file build.files names exists: a deleted module leaves the list too", () => {
-  // relay-client.mjs is copied from the extension before a start or a build (npm run copy-relay)
-  const named = files.filter((f) => !f.startsWith("!") && !f.includes("*") && f !== "relay-client.mjs");
+  // relay-client.mjs is copied from the extension before a start or a build (npm run copy-relay); build-info.json is
+  // written by a build (npm run dist → scripts/build-info.mjs)
+  const generated = ["relay-client.mjs", "build-info.json"];
+  const named = files.filter((f) => !f.startsWith("!") && !f.includes("*") && !generated.includes(f));
   const gone = named.filter((f) => !existsSync(path.join(ROOT, f)));
   assert.deepEqual(gone, [], `remove from electron/package.json build.files: ${gone.join(", ")}`);
 });
@@ -60,4 +62,10 @@ test("the broker's install leaves out only the SDK's bundled runtime and koffi's
   const known = /^node_modules\/(@microsoft\/copilot-sdk-[a-z0-9]+-[a-z0-9]+|@koromix\/koffi-[a-z0-9_]+-[a-z0-9_]+)$/;
   assert.deepEqual(optional.filter((where) => !known.test(where)), []);
   assert.ok(optional.length > 0, "the SDK's platform packages are expected in the lock");
+});
+
+test("a build writes build-info.json before packaging it", () => {
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  assert.match(pkg.scripts.predist, /node scripts\/build-info\.mjs/);
+  assert.ok(files.includes("build-info.json") && files.includes("build-info.mjs"));
 });
