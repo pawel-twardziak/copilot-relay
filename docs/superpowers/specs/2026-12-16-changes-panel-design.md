@@ -83,7 +83,7 @@ session remembers what its slot shows and what its browser showed.
     inside the panel (absolute over it, not over the window).
 11. **Panel head.** One head row for the panel (the browser's `.fp-head` takes the role of `.panel-head`):
     `☰ ‹ › name (path under it, ellipsised; full path in its title) … [scale] [md] [Diff|File|Both] [↗] [⤢] [»/✕]`.
-    `↗` is today's "Open in system app" as an icon button with that title. `»` hides the panel in the wide layout,
+    `↗` is today's "Open in the system app" as an icon button with that title. `»` hides the panel in the wide layout,
     `✕` closes the drawer in the narrow one (as the other tenants). The list column keeps its own title row
     (`Changes ⟳ +`).
 12. **Both needs room.** The `Both` view (diff and file side by side) is offered only while the panes area is at

@@ -1,4 +1,4 @@
-// The changes browser: the files changed in the session's repositories (main's changes:* records), their commits and
+// The changes browser, the panel beside the chat: the files changed in the session's repositories (main's changes:* records), their commits and
 // the git diff of the selected one; a file link from the chat opens that file alone. One element for the window, the
 // Changes tenant of a session view's panel slot: app.js attaches it to the active view's row while that view's slot
 // shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds
