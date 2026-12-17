@@ -4460,8 +4460,7 @@ export const checks = [
         await relaunched.ev(`openSession({ sessionId: "scripted-work", cwd: ${JSON.stringify(work)} })`, "the session to reopen");
         await relaunched.check(`(() => { const v = ${V}; return v && !v.busy && !v.resuming; })()`, "the reopened session");
         // the link before the relaunch left Changes on screen in the session's slot: the browser attached while the
-        // session was opening, and main knows the scripted id (not a Copilot session id) only once it is open: ⟳
-        await relaunched.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+        // session was opening, and read the list once it was open (main knows the scripted id only then)
         await fpOpen(relaunched);
         await relaunched.ev(`${fpRow("README.md")}.click()`);
         await relaunched.check(`${fpRow("README.md")}.classList.contains("active") && !!${FP}.querySelector(".fp-diff .dv")`, "README.md's diff after the relaunch");
@@ -5073,7 +5072,6 @@ export const checks = [
 
       // under 640 px: folded whatever is stored (A's stored value is unfolded now), ☰ shows an overlay
       await activate(app, A);
-      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`); // the reload attached it before main opened the session
       await fpListed(app);
       await app.ev(`${head("list")}.click()`);
       assert.equal(await stored(A), false, "A unfolded");
@@ -5201,6 +5199,109 @@ export const checks = [
       await app.resize(FP_WIDE, 800);
       await frames(app);
       assert.deepStrictEqual(await state(), { disabled: false, title: "", diff: true, file: true, active: "both", stored: "both", room: true }, "room again: both panes");
+    },
+  },
+  {
+    // each session keeps its own browser: A's commit, filter and diff scroll come back after B had the panel; after a
+    // restart (a change since the last switch kept too) the selection and the filter, read once the session is open
+    // (no ⟳); a link in A's chat wins over A's stored selection; deleting B while it is shown detaches the browser and
+    // drops B's record
+    name: "changes-memory",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const A = await notesWritten(app, work);
+      writeFileSync(path.join(work, "b.txt"), Array.from({ length: 300 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+      await gitIn(work, ["add", "b.txt"]);
+      await gitIn(work, ["commit", "-q", "-m", "second"]);
+      const B = randomUUID(); // main deletes only a session with a UUID: the runtime names it after its folder
+      const other = path.join(app.dir, B);
+      mkdirSync(other);
+      writeFileSync(path.join(other, "o.txt"), "o\n");
+      await gitIn(other, ["init", "-q", "-b", "main"]);
+      await gitIn(other, ["add", "o.txt"]);
+      await gitIn(other, ["commit", "-q", "-m", "first"]);
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`(() => { const v = ${VC(B)}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+      await app.check(`api.changesList(${J(B)}).then((l) => l.repos.length === 1)`, "B's repository to be recorded");
+      await app.check(`!${VC(B)}.busy`, "B's turn to end");
+      writeFileSync(path.join(other, "o.txt"), "o changed\n"); // stays uncommitted
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await app.resize(1600, 800);
+      await activate(app, A);
+      await fpOpen(app);
+      const filter = `${FP}.querySelector(".fp-filter")`;
+      const typeFilter = (a, text) => a.ev(`(() => { const f = ${filter}; f.value = ${J(text)}; f.dispatchEvent(new Event("input")); })()`);
+      const diffLines = `${FP}.querySelectorAll(".fp-diff .dv-line").length > 100`;
+      const stored = async (a) => JSON.parse((await a.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}");
+
+      // A: b.txt's commit, the filter "txt", the diff scrolled
+      await app.ev(`${fpArrow("b.txt")}.click()`);
+      await app.check(`!!${fpCommitsOf("b.txt")}?.querySelector(".fp-commit")`, "b.txt's commits");
+      await app.ev(`${fpCommitsOf("b.txt")}.querySelector(".fp-commit").click()`);
+      await app.check(`${fpCommitsOf("b.txt")}.querySelector(".fp-commit").classList.contains("active") && ${diffLines}`, "b.txt's commit diff");
+      await typeFilter(app, "txt");
+      const top = await app.ev(`(() => { const d = ${FP}.querySelector(".fp-diff"); d.scrollTop = 1000; return d.scrollTop; })()`);
+      assert.ok(top > 500, `the diff scrolled: ${top}`);
+      await frames(app); // its scroll event
+
+      // B (Changes too): its own list, no filter; another file selected there
+      await activate(app, B);
+      await app.check(`${VC(B)}.row.contains(${FP}) && !${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && !!${fpRow("o.txt")}`, "B's list");
+      assert.equal(await app.ev(`${filter}.value`), "", "B has no filter");
+      await fpSelect(app, "o.txt");
+
+      // back to A: its commit, its filter, its diff at the same place
+      await activate(app, A);
+      await app.check(
+        `${VC(A)}.row.contains(${FP}) && !!${fpCommitsOf("b.txt")}?.querySelector(".fp-commit.active") && ${diffLines} && Math.abs(${FP}.querySelector(".fp-diff").scrollTop - ${top}) <= 2`,
+        "A's commit, its diff where it was",
+      );
+      assert.equal(await app.ev(`${filter}.value`), "txt", "A's filter");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-error").hidden`), true, "no error");
+
+      // a change after the switch, then the app closes while A shows the panel: kept too
+      await typeFilter(app, "b.t");
+      await app.close({ keep: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: 1600 });
+      try {
+        for (const [id, cwd] of [[B, other], [A, work]]) await again.ev(`openSession({ sessionId: ${J(id)}, cwd: ${J(cwd)} })`, "the session to reopen");
+        await again.check(`(() => { const v = ${VC(A)}; return v && !v.busy && !v.resuming; })()`, "A reopened");
+        // the list was read once A was open: no "Unknown session", no ⟳
+        await again.check(`filePreview.host === ${VC(A)} && ${FP}.querySelector(".fp-loading").hidden && ${fpRow("b.txt")}?.classList.contains("current") && ${diffLines}`, "A's commit after the restart");
+        assert.equal(await again.ev(`${filter}.value`), "b.t", "A's filter after the restart");
+        assert.equal(await again.ev(`${FP}.querySelector(".fp-error").hidden`), true, "no error after the restart");
+
+        // a link in A's chat while A's memory holds b.txt's commit: the link wins
+        await typeFilter(again, "");
+        await fpHide(again);
+        assert.ok((await stored(again))[A]?.sel?.key?.includes("b.txt"), "A's memory holds b.txt");
+        await again.ev(`${V}.log.querySelector('.diff-path[data-path="notes.txt"]').click()`);
+        await again.check(`!${FP}.hidden && ${FP}.querySelector(".fp-name").textContent === "notes.txt" && ${FP}.querySelector(".fp-content").textContent.includes("hello")`, "notes.txt from the link");
+        await fpListed(again);
+        await again.ev("new Promise((r) => setTimeout(r, 500))"); // the restore's answers have come by now
+        assert.deepStrictEqual(
+          await again.ev(`({ name: ${FP}.querySelector(".fp-name").textContent, view: ${FP}.querySelector(".fp-view button.active")?.dataset.view, row: !!${fpRow("notes.txt")}?.classList.contains("active"), text: ${FP}.querySelector(".fp-content").textContent.includes("hello") })`),
+          { name: "notes.txt", view: "file", row: true, text: true },
+          "the link wins over A's stored selection",
+        );
+
+        // B deleted while it is shown: the browser detaches (A's panel is hidden) and B's record goes
+        await fpHide(again);
+        await activate(again, B);
+        await again.check(`filePreview.host === ${VC(B)} && ${FP}.querySelector(".fp-loading").hidden`, "the browser in B's slot");
+        assert.ok(B in (await stored(again)), "B has a record");
+        await again.ev(`(() => { window.confirm = () => true; window.__deleted = deleteSessionFlow({ sessionId: ${J(B)}, cwd: ${J(other)}, title: "t" }); })()`);
+        await again.check(`!views.has(${J(B)})`, "B's view to go");
+        await again.ev(`window.__deleted`);
+        assert.equal(await again.ev(`filePreview.host === null && ${FP}.hidden`), true, "detached");
+        assert.equal(B in (await stored(again)), false, "B's record gone from the stored JSON");
+        assert.equal(A in (await stored(again)), true, "A's record stays");
+      } finally {
+        await again.close();
+      }
     },
   },
   {

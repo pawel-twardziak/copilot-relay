@@ -171,7 +171,8 @@ globalThis.AppUi = { h, md, copyBtn };
 // The changes browser (file-preview.js): one for the whole window, the Changes tenant of the active view's panel slot
 // (syncChangesHost). A file link puts Changes on screen in its view's slot (reveal: stored for the session, not as the
 // default); Esc in it or its » / ✕ hides the panel as the other tenants' do, the focus on the header's Changes button.
-// It keeps its column's fold and ⤢ in the session's PanelMemory record (memory); layoutPanel applies ⤢ to the row.
+// It keeps its column's fold, ⤢ and what it showed when it left the screen (selection, a file shown alone, filter) in
+// the session's PanelMemory record (memory); layoutPanel applies ⤢ to the row.
 const filePreviewEl = $("#file-preview");
 const changesClose = $('[data-act="close"]', filePreviewEl); // the browser's » / ✕: hides the panel, or closes the drawer
 const changesMax = $('[data-act="max"]', filePreviewEl); // ⤢: the panel over the whole row (wide layout only)
@@ -4348,13 +4349,14 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   }
   v.setBusy(true); // before flushEarly: an early relay message must wait until the session is open
   flushEarly(v);
+  let opened;
+  // settles when the replay is shown (or failed); set before activate: the changes browser waits for it to read the list
+  v.opening = new Promise((resolve) => (opened = resolve));
   if (show) activate(s.sessionId);
   v.statusEl.textContent = "Resuming session…";
   v.resuming = true;
   const replayId = ++replaySeq;
   const replayed = new Promise((resolve) => replayEnds.set(replayId, resolve));
-  let opened;
-  v.opening = new Promise((resolve) => (opened = resolve)); // settles when the replay is shown (or failed)
   try {
     const res = await api.openSession(s.sessionId, s.cwd, replayId, restart);
     await replayed; // the answer may overtake the last replayed updates, the marker cannot
@@ -4947,6 +4949,7 @@ async function deleteOne(s) {
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
+    if (panelMemory.delete(s.sessionId)) savePanelMemory(); // after forget: detaching saved its state there
     sessions = sessions.filter((x) => x.sessionId !== s.sessionId);
     return dropped
       ? { deleted: true, clean: false, text: `Session deleted, but ${dropped} queued message(s) waiting for it were discarded`, isError: true }

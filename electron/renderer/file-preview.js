@@ -16,7 +16,8 @@ const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio, scale } of th
 
 /** reveal(v): the app puts Changes on screen in v's slot (attach follows when v is the active view); hide(v): the
  *  app hides v's panel (Esc in the browser, its »/✕). memory: the session's stored record (PanelMemory): get(id) gives
- *  it ({} when none), set(id, patch) merges into it and stores it; the browser keeps `listFolded` and `maximized` there. */
+ *  it ({} when none), set(id, patch) merges into it and stores it; the browser keeps `listFolded` and `maximized` there,
+ *  and what it showed when it left the screen: `sel`, `link` (a file shown alone) and `filter`. */
 function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const el = document.querySelector("#file-preview");
   const home = el.parentNode; // where the element waits while detached
@@ -80,6 +81,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   let hitsSeq = 0; // a newer text, a new list, a detach or another session makes older answers stale
   let hitsTimer = null;
   let findPane = "diff"; // what Ctrl+F searches when both panes show: the one you last worked in since the selection
+  // session id -> { list, diff, file }: the scroll positions of the list, the diff pane and the file pane when the
+  // session's browser left the screen (null: that pane was hidden); in memory only
+  const scrolls = new Map();
+  // an attach's scroll positions still to apply ({ seq, armed, list, diff, file }): armed once the list picked the
+  // restored selection (seq is then that selection's), each applied once its part is drawn (restoreScroll) and then
+  // null; a newer selection or a link (seq) leaves the rest unapplied
+  let restore = null;
+  // the last scroll event's position of the list, of the diff pane's content and of the file pane's scroller: a
+  // snapshot taken once the view is off screen already (a session switch, », a tenant switch hide it first) reads 0
+  const lastScroll = new WeakMap();
   let prefs = { view: "diff", ratio: 0.5, scale: 1 };
   try {
     prefs = ChangesModel.parsePrefs(localStorage.getItem(PREFS_KEY));
@@ -96,6 +107,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     errEl.hidden = false;
   };
   const message = (text) => content.replaceChildren(h("div", { class: "fp-msg" }, text));
+  const fileScroller = () => content.querySelector(".fp-scroll, .fp-md");
+  itemsEl.addEventListener("scroll", () => lastScroll.set(itemsEl, itemsEl.scrollTop), { passive: true });
+  diffEl.addEventListener("scroll", () => diffEl.firstChild && lastScroll.set(diffEl.firstChild, diffEl.scrollTop), { passive: true });
+  content.addEventListener("scroll", (e) => lastScroll.set(e.target, e.target.scrollTop), { capture: true, passive: true });
+  /** The scroll position of `pane` (`of`: the content it scrolls): read while the browser is laid out, else its last
+   *  scroll event's (0: none for that content). */
+  const scrollOf = (pane, of) => (el.checkVisibility() ? pane.scrollTop : (lastScroll.get(of) ?? 0));
   const isMd = (r) => /\.(md|markdown)$/i.test(r?.name ?? "") && r.tier === "highlight";
   /** The Markdown toggle: shown for a Markdown file in the content pane while that pane shows. */
   const syncMd = () => {
@@ -316,12 +334,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       box._find = PaneFind.markdownSource(`rendered\n${result.path}`, box);
       content.replaceChildren(box);
       if (top != null) box.scrollTop = top;
+      restoreScroll();
       return refocus();
     }
     const language = result.tier === "highlight" ? FileLinks.previewLanguage(result.name) : null;
     const { scroll, reveal } = codeView(result.text, language, line, result.tier === "plain", `file\n${result.path}`);
     content.replaceChildren(scroll);
     reveal(top);
+    restoreScroll();
     refocus();
   }
 
@@ -380,12 +400,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   /** Show an opened file's row (`recorded`: its real path when it was opened), read by readSame; when it leads
    *  elsewhere now the note shows, and after a click on the row (`ask`) the confirmation asks over it, as for a link.
-   *  `my` is its selection's seq. */
-  async function loadOpened(my, recorded, ask) {
+   *  `my` is its selection's seq; `line` (a link's, restored) is marked, a Markdown file then shown as source. */
+  async function loadOpened(my, recorded, ask, line = null) {
     setMode("file", "nodiff");
     const v = view;
-    cur = { path: recorded, line: null, result: null, note: null };
-    mdSource = false;
+    cur = { path: recorded, line, result: null, note: null };
+    mdSource = line != null;
     setHeader(baseName(recorded), recorded);
     paintFile(); // empty while it is read
     let r;
@@ -402,7 +422,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return ask && askConfirm(v, recorded, v.cwd, r.elsewhere);
     }
     if (notText(r)) return showUnavailable(recorded, "This file is not a text file.");
-    cur = { path: r.path, line: null, result: r, note: null };
+    cur = { path: r.path, line, result: r, note: null };
     watch(cur.path);
     setHeader(r.name, cur.path);
     paintFile();
@@ -726,17 +746,60 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   /** After a list: the file on show from a link keeps showing and gets its row; otherwise the selection is kept or the
    *  first file is picked. A selected commit is kept while its file's commits still hold it, else the file's
-   *  uncommitted version is shown. */
-  function afterList(reads) {
-    if (mode === "file") return locateCur();
+   *  uncommitted version is shown. `selected` runs once the selection is made (not when it was dropped). */
+  function afterList(reads, selected = () => {}) {
+    if (mode === "file") {
+      locateCur();
+      return selected();
+    }
     const key = ChangesModel.pick(data, sel?.key, PLATFORM);
-    if (key == null || key !== sel?.key || sel.version === "uncommitted") return select(key);
+    if (key == null || key !== sel?.key || sel.version === "uncommitted") {
+      select(key);
+      return selected();
+    }
     const { version } = sel;
     renderList();
     (reads.get(key) ?? readCommits(key)).then((commits) => {
       if (commits === undefined || sel?.key !== key || sel.version !== version) return; // dropped, or the user moved on
       select(key, ChangesModel.keepVersion(version, Array.isArray(commits) ? commits : []));
+      selected();
     });
+  }
+
+  /** After the list an attach read (`my`: its seq): the session's stored selection goes through afterList; a file it
+   *  showed alone shows again while it is listed (else the list picks, as for a selection that is gone). Then the
+   *  scroll positions follow it. A link or a newer selection meanwhile: only afterList. */
+  function afterAttach(my, reads) {
+    if (my !== seq) return afterList(reads);
+    if (mode === "file") {
+      if (curKey() == null) setMode(null);
+      else loadOpened(my, cur.path, false, cur.line);
+    }
+    const r = restore;
+    afterList(reads, () => {
+      if (restore !== r) return;
+      r.seq = seq;
+      r.armed = true;
+      restoreScroll();
+    });
+  }
+
+  /** The restored scroll positions of what is drawn now, while the restored selection is on show. */
+  function restoreScroll() {
+    if (!restore?.armed || restore.seq !== seq) return;
+    if (restore.list != null) {
+      itemsEl.scrollTop = restore.list;
+      restore.list = null;
+    }
+    if (restore.diff != null && !diffEl.hidden && diffEl.firstChild) {
+      diffEl.scrollTop = restore.diff;
+      restore.diff = null;
+    }
+    const f = fileScroller();
+    if (restore.file != null && !content.hidden && f) {
+      f.scrollTop = restore.file;
+      restore.file = null;
+    }
   }
   const reloadList = () => loadList(afterList);
 
@@ -805,14 +868,15 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** A commit row: of the file whose diff is on show only the diff changes (the file pane keeps its file). */
   function selectCommit(key, sha) {
     if (mode !== "change" || sel?.key !== key) return select(key, sha);
+    restore = null; // a newer selection (seq stays: the file pane's read goes on)
     sel = { key, version: sha };
     renderList();
     setMode("change", "commit");
   }
 
-  /** The file on show came from a link or a row without a diff: mark its row in the changes list when it is there, else
-   *  its opened row (its diff is read if the diff pane shows). */
-  function locateCur() {
+  /** The key of the row of the file on show from a link or a row without a diff: its row in the changes list when it is
+   *  there, else its loose or opened row; null when it is not listed. */
+  function curKey() {
     const found = cur && ChangesModel.locate(data, cur.path, PLATFORM);
     let key = found ? ChangesModel.key(found.root, found.rel) : null;
     if (!findRow(key)) key = cur && data.loose.includes(cur.path) ? ChangesModel.key(null, cur.path) : null;
@@ -822,7 +886,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       const p = ChangesModel.openedShown(data, PLATFORM).find((o) => ChangesModel.samePath(o, cur.path, PLATFORM));
       if (p !== undefined) key = ChangesModel.key(null, p);
     }
-    select(key, "uncommitted", false);
+    return key;
+  }
+  /** The file on show came from a link or a row without a diff: mark its row (curKey; its diff is read if the diff pane
+   *  shows). */
+  function locateCur() {
+    select(curKey(), "uncommitted", false);
     itemsEl.querySelector(".fp-row.active")?.scrollIntoView({ block: "nearest" });
   }
 
@@ -852,6 +921,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       diffEl.replaceChildren(node);
       diffEl.scrollTop = scrollTop;
       diffEl.scrollLeft = scrollLeft;
+      restoreScroll();
     };
     const say = (text) => show(h("div", { class: "fp-msg" }, text));
     if (found?.root == null) return say("No changes."); // only a repository's file has versions
@@ -890,8 +960,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   // --- opening ------------------------------------------------------------------------------------------
 
-  /** Into v's panel slot (after its Communication panel), on screen, the session's list read again with the selection
-   *  kept while still listed. The same view again: nothing. */
+  /** Into v's panel slot (after its Communication panel), on screen, with what the session showed when it left the
+   *  screen (memory, scrolls): its filter, then its list read again (the filter's hits searched again), its selection
+   *  or the file it showed alone restored through afterAttach, then its scroll positions. A view still opening: the
+   *  list is read once it is open (main knows its session only then). The same view again: nothing. */
   function attach(v) {
     if (view === v) return;
     detach();
@@ -901,17 +973,28 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       listSeq++;
       data = null;
       dataOf = v.sessionId;
-      sel = null;
       commitCache.clear();
-      clearFilter();
-      renderList();
     }
     view = v;
     el.hidden = false;
     layoutList(); // the session's fold (the ResizeObserver sees no change when the width stays)
-    seq++;
+    const my = ++seq;
     setMode(null);
-    reloadList();
+    const rec = memory.get(v.sessionId);
+    sel = rec.sel ?? null;
+    filterEl.value = rec.filter ?? "";
+    if (rec.link) {
+      setMode("file", "nodiff");
+      cur = { path: rec.link.path, line: rec.link.line, result: null, note: null };
+      setHeader(baseName(cur.path), cur.path);
+    }
+    restore = { seq: my, armed: false, ...scrolls.get(v.sessionId) };
+    renderList();
+    const read = () => loadList((reads) => afterAttach(my, reads));
+    if (!v.opening) return read();
+    const mine = listSeq; // a detach, ⟳ or a link's list read meanwhile wins
+    loadingEl.hidden = false;
+    v.opening.then(() => mine === listSeq && read());
   }
 
   /** The question over the panel: Changes is put on screen in v's slot first. */
@@ -953,7 +1036,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     confirmEl.hidden = true;
     reveal(v);
     if (view !== v) return true; // v is not the view on show
-    my = seq; // an attach started a new showing
+    my = ++seq; // after an attach's restore: the link wins
     setMode("file", "nodiff");
     mdSource = line != null;
     cur = { path: r.path, line, result: r, note: null };
@@ -1015,10 +1098,27 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   }
   api.onFileChanged(refresh);
 
-  /** Off screen: back where it waits, nothing read or watched. The list and the selection stay for the next attach of
-   *  the same session; the filter and the find bar do not. Detached already: nothing. */
+  /** What the session on show shows, for its next attach: its selection, a file shown alone (its path and line) and
+   *  the filter's text into its memory; the scroll positions here (a restore not yet applied keeps its own). */
+  function snapshot() {
+    const id = view.sessionId;
+    memory.set(id, { sel, link: mode === "file" && cur ? { path: cur.path, line: cur.line ?? null } : null, filter: filterEl.value });
+    const left = restore?.seq === seq ? restore : {};
+    const f = fileScroller();
+    scrolls.set(id, {
+      list: left.list ?? scrollOf(itemsEl, itemsEl),
+      diff: left.diff ?? (diffEl.hidden ? null : scrollOf(diffEl, diffEl.firstChild)),
+      file: left.file ?? (content.hidden || !f ? null : scrollOf(f, f)),
+    });
+  }
+  addEventListener("beforeunload", () => view && snapshot()); // the app closes with the browser on screen
+
+  /** Off screen: back where it waits, nothing read or watched, its session's state saved (snapshot). The list stays
+   *  for the next attach of the same session; the filter and the find bar go. Detached already: nothing. */
   function detach() {
     if (!view) return;
+    snapshot();
+    restore = null;
     seq++;
     listSeq++;
     find.close();
@@ -1173,9 +1273,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     },
     contains,
     changeScale,
-    /** The session is deleted: the browser detaches if it shows it, and its list goes. */
+    /** The session is deleted: the browser detaches if it shows it, and its list and scroll positions go (its stored
+     *  record is the app's to drop, after this). */
     forget(sessionId) {
       if (view?.sessionId === sessionId) detach();
+      scrolls.delete(sessionId);
       if (dataOf === sessionId) {
         data = dataOf = sel = null;
         commitCache.clear();
