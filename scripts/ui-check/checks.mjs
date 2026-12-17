@@ -4911,6 +4911,19 @@ export const checks = [
       await frames(app);
       assert.equal(await app.ev(`${FP}.contains(document.activeElement)`), false, "Tab leaves the panel");
 
+      // Ctrl+N typed in the panel reaches the app (a new session)
+      await app.ev(`(() => { window.__news = 0; window.__newSession = newSession; window.newSession = () => { __news++; }; })()`);
+      await key(`${FP}.querySelector(".fp-diff")`, "n", { ctrlKey: true });
+      assert.equal(await app.ev(`(window.newSession = window.__newSession, __news)`), 1, "Ctrl+N in the panel reaches the app");
+
+      // a held Esc (repeat) closes nothing: the find bar stays open, the panel stays
+      await key(`${FP}.querySelector(".fp-diff")`, "f", { ctrlKey: true });
+      assert.equal(await app.ev(`!${bar}.hidden`), true, "the browser's find bar open");
+      await key(`${bar}.querySelector("input")`, "Escape", { repeat: true });
+      assert.deepStrictEqual(await app.ev(`[${bar}.hidden, ${FP}.hidden]`), [false, false], "a repeated Esc leaves the find bar and the panel");
+      await key(`${bar}.querySelector("input")`, "Escape");
+      await app.check(`${bar}.hidden && !${FP}.hidden`, "Esc closes the find bar");
+
       // Esc in the panel: it hides, the focus goes to the header's Changes (not the message box: Esc there stops)
       await key(`${FP}.querySelector(".fp-diff")`, "Escape");
       await frames(app);
@@ -4981,7 +4994,9 @@ export const checks = [
     modes: ["off"],
     scenario: CHANGES_SCENARIO,
     async run(app) {
-      await app.newSession();
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n"); // for the Markdown head at the end
       const off = 1280 - (await app.ev(`${V}.row.clientWidth`)); // the sidebar and its handle
       const rowAt = async (w) => {
         await app.resize(w + off, 800);
@@ -5012,6 +5027,22 @@ export const checks = [
       await frames(app);
       assert.equal((await geo()).width, 870, "dragged 100 px wider");
       assert.deepStrictEqual(await app.ev(`[ui.changesWidth, JSON.parse(localStorage.getItem(UI_KEY)).changesWidth, ui.panelWidth]`), [870, 870, panelWidth], "Changes' own width stored, Activity's unchanged");
+
+      // the head at the panel's minimum (360 px): a Markdown file shown, the list folded; every control stays inside
+      // the panel and the title keeps a readable width
+      await rowAt(840);
+      await fpOpen(app);
+      await fpSelect(app, "README.md");
+      await app.ev(`${FP}.querySelector('.fp-view button[data-view="file"]').click()`);
+      await app.check(`!${FP}.querySelector('.fp-head [data-act="md"]').hidden`, "the Markdown toggle");
+      await frames(app);
+      const head = await app.ev(`(() => {
+        const p = ${FP}.getBoundingClientRect(), q = (s) => ${FP}.querySelector(s).getBoundingClientRect();
+        return { width: Math.round(p.width), close: Math.round(p.right - q('.fp-head [data-act="close"]').right), max: Math.round(p.right - q('.fp-head [data-act="max"]').right), system: Math.round(p.right - q('.fp-head [data-act="system"]').right), title: Math.round(q(".fp-title").width) };
+      })()`);
+      assert.equal(head.width, 360, `the panel at its minimum: ${JSON.stringify(head)}`);
+      assert.ok(head.close >= 0 && head.max >= 0 && head.system >= 0, `» ⤢ ↗ inside the panel: ${JSON.stringify(head)}`);
+      assert.ok(head.title >= 80, `the title keeps a readable width: ${JSON.stringify(head)}`);
     },
   },
   {

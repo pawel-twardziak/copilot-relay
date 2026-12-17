@@ -49,9 +49,9 @@ It runs on Windows, macOS and Linux.
   Drag its left edge to resize it, » hides it and **Activity** in the header brings it back; the width is kept for
   all sessions. The same panel also shows the Communication graph and the changes browser; which of the three it
   shows, and whether it is hidden, is remembered per session. A session without its own choice follows the last
-  choice made with the header buttons or by hiding. In a view narrower than 760 px the panel is a drawer over the chat, opened by
-  **Activity** or a header click and closed by ✕, `Esc` inside it, or a permission card. While you edit a message,
-  the panel entries of the groups after it are dimmed with them.
+  choice made with the header buttons or by hiding. In a view narrower than 760 px the panel is a drawer over the
+  chat, opened by **Activity** or a header click and closed by ✕, `Esc` inside it, or a permission card. While you
+  edit a message, the panel entries of the groups after it are dimmed with them.
 - Links are clickable. Web and `mailto:` links open in your browser or mail app. File links and file paths in
   tool calls and diffs open in the app's preview (see "File links and preview" below); a file that is not text goes
   to the default app. Relative paths resolve against the session folder. In the default app `:line` / `#L12`
@@ -211,7 +211,7 @@ Copilot's permission prompt (the ones that change something are approved on the 
 File paths in the chat (`src/app.mjs`, `src/app.mjs:42`, `~/notes.md`, Markdown `file://` links) become links when the file exists.
 A click opens the file in the changes browser, in the panel beside the chat instead of the system app, showing that file alone.
 
-- Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer **Open in system app**.
+- Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer ↗ (open in the system app).
   Markdown can be switched between rendered and source. A `:42` suffix marks that line and scrolls to it.
 - **Changes** in the session header shows the browser on the session's changes in the right-hand panel beside the
   chat (the Activity and Communication tenant's place); the message box and the status bar stay usable. The panel has

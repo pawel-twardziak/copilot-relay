@@ -1202,9 +1202,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     (e) => {
       if (e.key === "Control") return; // the app tracks which Ctrl is down
       if ((e.ctrlKey || e.metaKey) && (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code))) return; // the app's: they come back as changeScale
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") return; // the app's: a new session
       e.stopImmediatePropagation();
       if (e.isComposing) return;
       const typing = e.target === filterEl || e.target === find.input;
+      if (e.key === "Escape" && e.repeat) {
+        e.preventDefault(); // a held Esc is one step, not the whole chain (nor the find bar's own)
+        return;
+      }
       if ((MAC ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         allSelected = false;

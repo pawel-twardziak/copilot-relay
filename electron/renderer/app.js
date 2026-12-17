@@ -2332,7 +2332,8 @@ class SessionView {
   /** The panel's geometry for the view's width (UiState.panelLayout): its width, the narrow layout (a drawer over
    *  the log) and what shows: in the wide layout the panel unless hidden (slot().hidden), in the narrow one
    *  the drawer while open (drawerOpen). panel.hidden / commsPanel.hidden mean "not in the slot"; the rest is
-   *  classes on the row. Changes has its own geometry and width (ui.changesWidth); the browser follows. */
+   *  classes on the row. Changes has its own geometry and width (ui.changesWidth); the browser follows: it also
+   *  decides whether the changes browser is attached (it ends in syncChangesHost, which may attach it and read the list). */
   layoutPanel() {
     this.activityBtn.hidden = !this.activityAvailable;
     this.commsBtn.hidden = !this.commsAvailable;
@@ -4305,7 +4306,9 @@ function activate(id, { keepSchedules = false } = {}) {
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
   if (v && !v.dead) v.input.focus();
-  syncChangesHost(); // the browser moves into this view's slot, or is detached
+  // the browser moves into this view's slot, or is detached (layoutPanel first: the shown view's geometry may be stale)
+  if (v) v.layoutPanel();
+  else syncChangesHost();
 }
 
 /** The changes browser follows the active view: attached to it while its slot shows Changes on screen (wide: not
@@ -4352,7 +4355,11 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   let opened;
   // settles when the replay is shown (or failed); set before activate: the changes browser waits for it to read the list
   v.opening = new Promise((resolve) => (opened = resolve));
-  if (show) activate(s.sessionId);
+  try {
+    if (show) activate(s.sessionId);
+  } catch (e) {
+    console.error("activate failed while opening a session", e); // v.opening must settle whatever happens here
+  }
   v.statusEl.textContent = "Resuming session…";
   v.resuming = true;
   const replayId = ++replaySeq;
