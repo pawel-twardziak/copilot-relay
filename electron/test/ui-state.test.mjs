@@ -640,3 +640,41 @@ test("slotPanel: changes when chosen, never as a fallback", () => {
 test("CHANGES: the changes tenant's geometry", () => {
   assert.deepEqual(UiState.CHANGES, { min: 360, def: 0.55, listFoldAt: 640, bothMin: 720, list: 260 });
 });
+
+test("buildInfoView formats a release build", () => {
+  const info = { version: "0.48.0", commit: "abcdef123456", dirty: false, date: "2026-12-17T14:08:00.000Z", dev: false };
+  assert.deepEqual(UiState.buildInfoView(info, () => "2026-12-17 15:08"), {
+    version: "0.48.0",
+    commit: "abcdef1",
+    commitFull: "abcdef123456",
+    built: "2026-12-17 15:08",
+    builtTitle: "2026-12-17T14:08:00.000Z",
+  });
+});
+
+test("buildInfoView from source", () => {
+  const v = UiState.buildInfoView({ version: "0.1.0", commit: "abcdef123456", dirty: true, date: null, dev: true });
+  assert.equal(v.version, "0.1.0 (dev)");
+  assert.equal(v.commit, "abcdef1-dirty");
+  assert.equal(v.commitFull, "abcdef123456");
+  assert.equal(v.built, "run from source");
+  assert.equal(v.builtTitle, "");
+});
+
+test("buildInfoView without a commit", () => {
+  const v = UiState.buildInfoView({ version: "0.48.0", commit: null, dirty: false, date: null, dev: false });
+  assert.equal(v.commit, "unknown");
+  assert.equal(v.commitFull, null);
+});
+
+test("buildInfoView keeps an unparsable date as text", () => {
+  const v = UiState.buildInfoView({ version: "0.48.0", commit: null, dirty: false, date: "yesterday", dev: false });
+  assert.equal(v.built, "yesterday");
+  assert.equal(v.builtTitle, "yesterday");
+});
+
+test("buildInfoView's default date format is local YYYY-MM-DD HH:MM", () => {
+  const d = new Date(2026, 11, 7, 9, 5);
+  const v = UiState.buildInfoView({ version: "1", commit: null, dirty: false, date: d.toISOString(), dev: false });
+  assert.equal(v.built, "2026-12-07 09:05");
+});

@@ -5621,6 +5621,7 @@ async function openSettings() {
     (s.platform === "win32" ? `${PromptEditor.WINDOWS_QUOTES}\n` : "") +
     `A session can have its own command in its Setup. Find Copilot with: ${s.platform === "win32" ? "where copilot" : "which copilot"}`;
   renderStorage();
+  renderAbout();
   $("#set-relay").checked = s.relay;
   $("#set-queue").checked = s.queueMidTurn;
   steerAvailable = s.steerAvailable === true;
@@ -5726,6 +5727,30 @@ $("#broker-restart").addEventListener("click", async () => {
     $("#broker-summary").textContent = err.message;
   }
 });
+/** Settings → About: this build's version, commit and date (main's app:build-info, or `info` given: the UI checks, as
+ *  window.api is frozen); a click on the commit copies it whole. */
+async function renderAbout(info) {
+  try {
+    const v = UiState.buildInfoView(info ?? (await api.buildInfo()));
+    $("#about-version").textContent = v.version;
+    $("#about-built").textContent = v.built;
+    $("#about-built").title = v.builtTitle;
+    const cell = $("#about-commit");
+    if (!v.commitFull) return cell.replaceChildren(v.commit);
+    const b = h("button", { type: "button", class: "about-commit about-copy", title: `${v.commitFull}\nClick to copy` }, v.commit);
+    b.addEventListener("click", async () => {
+      try {
+        await api.copy(v.commitFull);
+        toast("Commit copied", b);
+      } catch (e) {
+        toast(`Could not copy the commit: ${e.message}`, b);
+      }
+    });
+    cell.replaceChildren(b);
+  } catch (err) {
+    $("#about-version").textContent = err.message;
+  }
+}
 async function renderStorage(message = "") {
   try {
     const st = await api.storage();
