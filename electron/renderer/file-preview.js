@@ -15,8 +15,9 @@ const PLATFORM = /^win/i.test(navigator.platform) ? "win32" : "other";
 const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio, scale } of the right side, for all sessions
 
 /** reveal(v): the app puts Changes on screen in v's slot (attach follows when v is the active view); hide(v): the
- *  app hides v's panel (Esc in the browser, its ✕). */
-function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
+ *  app hides v's panel (Esc in the browser, its »/✕). memory: the session's stored record (PanelMemory): get(id) gives
+ *  it ({} when none), set(id, patch) merges into it and stores it; the browser keeps `listFolded` and `maximized` there. */
+function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const el = document.querySelector("#file-preview");
   const home = el.parentNode; // where the element waits while detached
   const itemsEl = el.querySelector(".fp-items");
@@ -31,6 +32,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
   const mdBtn = el.querySelector('[data-act="md"]');
   const scaleBtn = el.querySelector('[data-act="scale"]');
   const viewEl = el.querySelector(".fp-view");
+  const bothBtn = viewEl.querySelector('[data-view="both"]');
+  const listEl = el.querySelector(".fp-list");
+  const listBtn = el.querySelector('[data-act="list"]');
+  const prevBtn = el.querySelector('[data-act="prev"]');
+  const nextBtn = el.querySelector('[data-act="next"]');
   const confirmEl = el.querySelector(".fp-confirm");
   const errEl = h("div", { class: "fp-error", hidden: true });
   el.querySelector(".fp-head").after(errEl);
@@ -44,7 +50,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
   // "change": a repository file's row is on show (cur is its file); "file": a file without a diff (a loose row, an
   // opened row, a link; a link's row may be selected); null: nothing
   let mode = null;
-  let shown = null; // the view on show, "diff", "file" or "both" (ChangesModel.viewFor); null with nothing on show
+  // the view this showing asks for, "diff", "file" or "both" (ChangesModel.viewFor, or a click on the control); null
+  // with nothing on show. `shown` is the view on show: `want`, but the diff for Both while the panes have no room for
+  // it (a search hit's file instead: the hit is a place in it)
+  let want = null;
+  let wantKind = null; // the kind of row `want` was given for (ChangesModel.viewFor)
+  let shown = null;
+  let bothRoom = true; // the panes area is CHANGES.bothMin wide or more
+  let overlay = false; // the folded list shows over the panes (a panel under CHANGES.listFoldAt: ☰)
   let diffOf; // the selection whose diff the diff pane holds or reads; undefined: none (null is a selection too)
   const diskNewer = new Set(); // keys of the files changed on disk since the list was read: their flags are older
   const collapsed = new Set(); // `${sessionId}\n${root}` of the folded groups
@@ -91,14 +104,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
   };
   const setHeader = (name, path) => {
     nameEl.textContent = name;
-    pathEl.textContent = path;
+    pathEl.textContent = pathEl.title = path; // cut with an ellipsis: the whole path in its title
     syncMd();
   };
   /** What is on show: mode `m`, in the view the stored one gives for a row of `kind` (ChangesModel.viewFor). Leaving
    *  both modes drops the file and the diff on show. */
   function setMode(m, kind) {
     mode = m;
-    shown = m ? ChangesModel.viewFor(prefs.view, kind) : null;
+    want = m ? ChangesModel.viewFor(prefs.view, kind) : null;
+    wantKind = kind;
+    shown = fit(want);
     if (m == null) {
       cur = null;
       fullText = null;
@@ -122,14 +137,21 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     if (diff && diffOf !== sel) loadDiff(sel?.version);
     find.sync();
   }
+  /** The view on show for `v`: Both only while the panes have room for it. */
+  const fit = (v) => (v === "both" && !bothRoom ? (wantKind === "hit" ? "file" : "diff") : v);
+  /** `shown` again from `want` (the room for Both changed); the file is drawn when its pane comes back. */
+  function refit() {
+    const wasHidden = content.hidden;
+    shown = fit(want);
+    setPanes();
+    if (wasHidden) paintFile();
+  }
   /** A click on the control: this showing's view, and the stored one for the next showings. */
   function setView(v) {
     prefs.view = v;
     savePrefs();
-    const wasHidden = content.hidden;
-    shown = v;
-    setPanes();
-    if (wasHidden) paintFile();
+    want = v;
+    refit();
   }
   const savePrefs = () => {
     try {
@@ -285,11 +307,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     };
     errEl.hidden = true;
     fullText = result.tier === "plain" ? result.text : null;
-    nameEl.textContent = result.name;
-    pathEl.textContent = result.path;
-    syncMd();
+    setHeader(result.name, result.path);
     if (result.tier === "too-large") {
-      return message(`${result.name} is ${sizeText(result.size)}, too large to preview (the limit is 20 MB). Use "Open in system app".`);
+      return message(`${result.name} is ${sizeText(result.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in system app).`);
     }
     if (isMd(result) && !mdSource) {
       const box = markdownView(result.text);
@@ -455,6 +475,81 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
   }
   splitEl.addEventListener("pointerdown", dragSplit);
 
+  // --- the panel's layout: the list column, ‹ ›, maximise, the room for Both ------------------------------
+
+  /** The list column for the panel's width: folded under CHANGES.listFoldAt (☰ then shows it over the panes), else as
+   *  the session stored it (☰); ‹ › while it is folded either way. Then Both for the panes' width. */
+  function layoutList() {
+    const width = el.offsetWidth;
+    if (!view || !width) return; // detached or not laid out yet: the ResizeObserver comes back
+    const small = width < UiState.CHANGES.listFoldAt;
+    if (!small) overlay = false;
+    const folded = small || !!memory.get(view.sessionId).listFolded;
+    el.classList.toggle("list-folded", folded && !overlay);
+    el.classList.toggle("list-overlay", overlay);
+    listBtn.title = folded && !overlay ? "Show the file list" : "Hide the file list";
+    prevBtn.hidden = nextBtn.hidden = !folded;
+    const room = panesEl.offsetWidth >= UiState.CHANGES.bothMin;
+    bothBtn.disabled = !room;
+    bothBtn.title = room ? "" : "Needs a wider panel";
+    if (room === bothRoom) return;
+    bothRoom = room;
+    if (want) refit();
+  }
+  new ResizeObserver(() => layoutList()).observe(el);
+
+  /** ☰: a panel under CHANGES.listFoldAt shows or closes the overlay (not stored); a wider one folds or unfolds the
+   *  column for the session (stored). */
+  function toggleList() {
+    if (el.offsetWidth < UiState.CHANGES.listFoldAt) overlay = !overlay;
+    else memory.set(view.sessionId, { listFolded: !memory.get(view.sessionId).listFolded });
+    layoutList();
+  }
+  /** The overlay goes (a pick, Esc, a click on the panes); a focus that was in the list stays in the panel. */
+  function closeOverlay() {
+    if (!overlay) return;
+    const hadFocus = listEl.contains(document.activeElement);
+    overlay = false;
+    layoutList();
+    if (hadFocus) el.focus({ preventScroll: true });
+  }
+  panesEl.addEventListener("pointerdown", closeOverlay);
+
+  /** The keys of the file rows the list draws, in order: the files of the repositories whose group is open, the loose
+   *  files, the opened files, all after the filter (commits and search hits are not stepped through). */
+  function stepKeys() {
+    if (!data) return [];
+    const query = filterEl.value.trim();
+    const listed = ChangesModel.filterData(data, query);
+    const open = (foldId) => query !== "" || !collapsed.has(`${dataOf}\n${foldId}`); // filtering opens every group
+    const keys = [];
+    for (const r of listed.repos) if (open(r.root)) for (const f of r.files) keys.push(ChangesModel.key(r.root, f.path));
+    if (open(ChangesList.LOOSE)) for (const p of listed.loose) keys.push(ChangesModel.key(null, p));
+    for (const o of openedRows(query)) keys.push(ChangesModel.key(null, o.path));
+    return keys;
+  }
+  /** ‹ ›: disabled at the ends; with nothing selected only › (the first file). */
+  function syncSteps() {
+    const keys = stepKeys();
+    prevBtn.disabled = ChangesModel.step(keys, sel?.key ?? null, -1) == null;
+    nextBtn.disabled = ChangesModel.step(keys, sel?.key ?? null, 1) == null;
+  }
+  /** ‹ (dir -1) or › (1): the previous or next file of the list, as a click on its row. */
+  function stepFile(dir) {
+    const key = ChangesModel.step(stepKeys(), sel?.key ?? null, dir);
+    if (key == null) return;
+    select(key, "uncommitted", true, true);
+    itemsEl.querySelector(".fp-row.active")?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** ⤢ in effect: the app gives the row's class (the session's stored `maximized`, a wide layout, the panel shown). */
+  const maximized = () => !!el.parentNode?.classList.contains("changes-max");
+  /** ⤢ on or off for the session (stored); the view lays out again. */
+  function setMaximized(on) {
+    memory.set(view.sessionId, { maximized: on });
+    view.layoutPanel();
+  }
+
   // --- the list -----------------------------------------------------------------------------------------
 
   /** { root, rel, file, opened } of a key that is in the list, else null; root null for a loose or an opened file. */
@@ -468,9 +563,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
 
   function renderList() {
     const fold = (id) => `${dataOf}\n${id}`; // a group's foldId or a file's key
+    // a pick in the list's overlay closes it
     const on = {
-      select: (key) => select(key, "uncommitted", true, true),
-      commit: (key, sha) => selectCommit(key, sha),
+      select(key) {
+        closeOverlay();
+        select(key, "uncommitted", true, true);
+      },
+      commit(key, sha) {
+        closeOverlay();
+        selectCommit(key, sha);
+      },
       unfold(key) {
         if (!unfolded.delete(fold(key))) {
           unfolded.add(fold(key));
@@ -489,15 +591,23 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     const isShut = (foldId) => collapsed.has(fold(foldId));
     const isUnfolded = (key) => unfolded.has(fold(key));
     const query = filterEl.value.trim();
-    const opened = ChangesModel.openedShown(data, PLATFORM)
-      .map((p) => ({ path: p, ...ChangesModel.openedLabel(p, view?.cwd, PLATFORM) }))
-      .filter((o) => ChangesModel.pathMatches(o.dir + o.name, query));
+    const opened = openedRows(query);
     const rows = ChangesList.render(ChangesModel.filterData(data, query), { h, sel, isShut, isUnfolded, commitsOf: (key) => commitCache.get(key), opened, filtering: query !== "", on });
-    const hits = data && hitsQuery ? ChangesList.renderHits(hitsState, { h, on: { hit: (key, hit) => openHit(key, hit) } }) : null;
+    const hit = (key, at) => {
+      closeOverlay();
+      openHit(key, at);
+    };
+    const hits = data && hitsQuery ? ChangesList.renderHits(hitsState, { h, on: { hit } }) : null;
     if (hits) rows.push(hits);
     else if (data && query && !rows.length) rows.push(h("div", { class: "fp-empty" }, "No matches"));
     itemsEl.replaceChildren(...rows);
+    syncSteps();
   }
+  /** The opened files the list shows ({ path, dir, name }), after the filter's `query`. */
+  const openedRows = (query) =>
+    ChangesModel.openedShown(data, PLATFORM)
+      .map((p) => ({ path: p, ...ChangesModel.openedLabel(p, view?.cwd, PLATFORM) }))
+      .filter((o) => ChangesModel.pathMatches(o.dir + o.name, query));
 
   // --- the filter field -----------------------------------------------------------------------------------
 
@@ -769,7 +879,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     const r = await api.readFile(root, abs, { viewingCwd: v.cwd, confirmed: true });
     if (stale()) return;
     if (r.notText || r.tier === "binary") say("Binary file.");
-    else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use "Open in system app".`);
+    else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in system app).`);
     else {
       const parsed = DiffView.added(r.text);
       if (parsed.lines.length) showDiff(parsed);
@@ -797,6 +907,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     }
     view = v;
     el.hidden = false;
+    layoutList(); // the session's fold (the ResizeObserver sees no change when the width stays)
     seq++;
     setMode(null);
     reloadList();
@@ -918,6 +1029,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     confirmEl.hidden = true;
     loadingEl.hidden = true;
     setHeader("", "");
+    overlay = false;
     el.hidden = true;
     view = null;
     home.append(el);
@@ -953,6 +1065,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
     if (pick && shown) return setView(pick);
     const act = e.target.closest("button[data-act]")?.dataset.act;
     if (act === "close" && view) hide(view);
+    else if (act === "list" && view) toggleList();
+    else if (act === "prev" && view) stepFile(-1);
+    else if (act === "next" && view) stepFile(1);
+    else if (act === "max" && view) setMaximized(!maximized());
     else if (act === "refresh" && view) reloadList();
     else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
@@ -1016,14 +1132,17 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide }) {
         }
         return;
       }
-      // one step at a time: the question, the filter's text, the find bar, then the panel hides
+      // one step at a time: the question, the list's overlay, the filter's text, the find bar, maximised back beside
+      // the chat, then the panel hides
       if (e.key === "Escape") {
         e.preventDefault();
         if (!confirmEl.hidden) cancelConfirm();
+        else if (overlay) closeOverlay();
         else if (e.target === filterEl && filterEl.value) {
           clearFilter();
           renderList();
         } else if (find.isOpen) find.dismiss();
+        else if (maximized()) setMaximized(false);
         else if (view) hide(view);
       }
     },

@@ -621,8 +621,9 @@ async function fpOpen(app) {
   await app.ev(`(${FP}.hidden || !${V}.row.contains(${FP})) && ${changesBtn()}.click()`);
   await fpListed(app);
 }
-/** A window wide enough for the Changes panel (55 % of the row) to give its panes about the room the full-window
- *  browser gave them, for the checks of what the panes show (search, split, zoom). */
+/** A window wide enough for the Changes panel (55 % of the row) to give its panes beside the list column the room
+ *  Both needs (UiState.CHANGES.bothMin), for the checks that show the diff and the file side by side (search, split,
+ *  zoom). At the default 1280 px the panel is about 550 px and Both is disabled. */
 const FP_WIDE = 2400;
 /** Esc in the panel with nothing in it to close first: the panel hides, and the browser detaches. */
 async function fpHide(app) {
@@ -5012,6 +5013,170 @@ export const checks = [
       await frames(app);
       assert.equal((await geo()).width, 870, "dragged 100 px wider");
       assert.deepStrictEqual(await app.ev(`[ui.changesWidth, JSON.parse(localStorage.getItem(UI_KEY)).changesWidth, ui.panelWidth]`), [870, 870, panelWidth], "Changes' own width stored, Activity's unchanged");
+    },
+  },
+  {
+    // the file list is a 260 px column: ☰ folds it (stored per session) and ‹ › step through the files while it is
+    // folded; a panel under 640 px folds it whatever is stored, and ☰ then shows it as an overlay that a pick or Esc closes
+    name: "changes-list-column",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const A = await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n"); // stays uncommitted
+      const other = path.join(app.dir, "other");
+      mkdirSync(other);
+      const B = "scripted-other";
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await activate(app, A);
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      const head = (act) => `${FP}.querySelector('.fp-head [data-act="${act}"]')`;
+      const col = () => app.ev(`(() => {
+        const l = ${FP}.querySelector(".fp-list"), b = (a) => ${FP}.querySelector('.fp-head [data-act="' + a + '"]');
+        return { list: l.checkVisibility(), width: Math.round(l.getBoundingClientRect().width), overlay: getComputedStyle(l).position === "absolute", steps: b("prev").checkVisibility() && b("next").checkVisibility() };
+      })()`);
+      const stored = async (id) => JSON.parse((await app.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}")[id]?.listFolded;
+      const steps = () => app.ev(`[${head("prev")}.disabled, ${head("next")}.disabled]`);
+      assert.equal(await app.ev(`${FP}.offsetWidth >= UiState.CHANGES.listFoldAt`), true, "a panel of 640 px or more");
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "the list a 260 px column, no ‹ ›");
+
+      await fpSelect(app, "README.md");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "☰ folds the list, ‹ › show");
+      assert.equal(await stored(A), true, "folded, stored for the session");
+      assert.deepStrictEqual(await steps(), [true, false], "‹ disabled on the first file");
+      await app.ev(`${head("next")}.click()`);
+      await app.check(`${fpRow("notes.txt")}.classList.contains("active") && ${FP}.querySelector(".fp-name").textContent === "notes.txt"`, "› selects the next file, notes.txt");
+      assert.deepStrictEqual(await steps(), [false, true], "› disabled on the last file");
+      await app.ev(`${head("prev")}.click()`);
+      await app.check(`${fpRow("README.md")}.classList.contains("active")`, "‹ selects README.md again");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "☰ again shows the column");
+      assert.equal(await stored(A), false, "unfolded, stored");
+      await app.ev(`${head("list")}.click()`);
+
+      // the fold is the session's own: after a reload it is still folded, the other session's is not
+      await app.reload();
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP})`, "the panel after the reload");
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "still folded after the reload");
+      await activate(app, B);
+      await app.check(`!${FP}.hidden && ${VC(B)}.row.contains(${FP})`, "the panel in B's slot");
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "B's list not folded");
+
+      // under 640 px: folded whatever is stored (A's stored value is unfolded now), ☰ shows an overlay
+      await activate(app, A);
+      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`); // the reload attached it before main opened the session
+      await fpListed(app);
+      await app.ev(`${head("list")}.click()`);
+      assert.equal(await stored(A), false, "A unfolded");
+      await app.resize(1280, 800);
+      await frames(app);
+      assert.equal(await app.ev(`${FP}.offsetWidth < UiState.CHANGES.listFoldAt`), true, "a panel under 640 px");
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "folded under 640 px");
+      assert.equal(await stored(A), false, "the auto-fold stores nothing");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: true, steps: true }, "☰ shows the list over the panes");
+      await app.ev(`${fpRow("notes.txt")}.click()`);
+      await frames(app);
+      assert.equal(await app.ev(`${fpRow("notes.txt")}.classList.contains("active")`), true, "notes.txt selected");
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "the pick closed the overlay");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.equal((await col()).overlay, true, "the overlay again");
+      await app.ev(`(() => { const f = ${FP}.querySelector(".fp-filter"); f.focus(); f.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); })()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "Esc closed the overlay");
+      assert.equal(await app.ev(`!${FP}.hidden && ${FP}.contains(document.activeElement)`), true, "the panel stays, the focus in it");
+      assert.equal(await stored(A), false, "the overlay stores nothing");
+    },
+  },
+  {
+    // ⤢ gives Changes the whole row (the message box stays), per session; Esc puts it back beside the log; a card
+    // that needs an answer turns it off (stored); the narrow layout has no ⤢
+    name: "changes-max",
+    modes: ["off"],
+    async run(app) {
+      await firstTurn(app);
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP})`, "the panel beside the chat");
+      const maxBtn = `${FP}.querySelector('.fp-head [data-act="max"]')`;
+      const state = () => app.ev(`(() => {
+        const v = ${V};
+        return { log: v.log.checkVisibility(), input: v.input.checkVisibility(), fills: Math.round(${FP}.getBoundingClientRect().width) === v.row.clientWidth, shown: !${FP}.hidden };
+      })()`);
+      const stored = async () => JSON.parse((await app.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}")["scripted-work"]?.maximized;
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "side by side");
+      const close = `${FP}.querySelector('.fp-head [data-act="close"]').textContent`;
+      assert.equal(await app.ev(close), "»", "» hides the panel beside the log");
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: false, input: true, fills: true, shown: true }, "⤢: the panel fills the row, the message box stays");
+      assert.equal(await stored(), true, "maximised, stored for the session");
+      await app.ev(`(() => { ${FP}.focus(); ${FP}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); })()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "Esc: side by side again, the panel stays");
+      assert.equal(await stored(), false, "not maximised, stored");
+
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      assert.equal((await state()).fills, true, "maximised again");
+      await app.send("Run both checks.");
+      await app.check(`!!${V}.el.querySelector(".perm:not(.done)")`, "a permission card");
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "the card puts the log back");
+      assert.equal(await shown(app, `${V}.el.querySelector(".perm:not(.done)")`), true, "the card shows");
+      assert.equal(await stored(), false, "the card turned maximise off, stored");
+      await app.answerPermission();
+      await app.idle();
+
+      await app.resize(900, 800);
+      await frames(app);
+      await app.ev(`${FP}.hidden && ${changesBtn()}.click()`);
+      await app.check(`!${FP}.hidden && ${V}.isNarrow()`, "the drawer");
+      assert.equal(await app.ev(`${maxBtn}.checkVisibility()`), false, "no ⤢ in the narrow layout");
+      assert.equal(await app.ev(close), "✕", "✕ closes the drawer");
+    },
+  },
+  {
+    // Both needs a panes area of 720 px: narrower, the button is disabled and the diff shows; the stored view stays
+    // Both and comes back with the room
+    name: "changes-both-room",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n");
+      await app.resize(FP_WIDE, 800);
+      await fpOpen(app);
+      await fpSelect(app, "README.md");
+      await app.ev(`${FP}.querySelector('.fp-view button[data-view="both"]').click()`);
+      const state = () => app.ev(`(() => {
+        const b = ${FP}.querySelector('.fp-view button[data-view="both"]');
+        return {
+          disabled: b.disabled, title: b.title,
+          diff: ${FP}.querySelector(".fp-diff").checkVisibility(), file: ${FP}.querySelector(".fp-content").checkVisibility(),
+          active: ${FP}.querySelector(".fp-view button.active")?.dataset.view, stored: JSON.parse(localStorage.getItem("copilot-sessions.changes.v1")).view,
+          room: ${FP}.querySelector(".fp-panes").offsetWidth >= UiState.CHANGES.bothMin,
+        };
+      })()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: false, title: "", diff: true, file: true, active: "both", stored: "both", room: true }, "Both with room");
+      await app.resize(1280, 800);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: true, title: "Needs a wider panel", diff: true, file: false, active: "diff", stored: "both", room: false }, "no room: the diff, Both disabled");
+      await app.resize(FP_WIDE, 800);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: false, title: "", diff: true, file: true, active: "both", stored: "both", room: true }, "room again: both panes");
     },
   },
   {

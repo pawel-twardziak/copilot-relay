@@ -170,9 +170,11 @@ globalThis.AppUi = { h, md, copyBtn };
 
 // The changes browser (file-preview.js): one for the whole window, the Changes tenant of the active view's panel slot
 // (syncChangesHost). A file link puts Changes on screen in its view's slot (reveal: stored for the session, not as the
-// default); Esc in it or its ✕ hides the panel as » / ✕ do, the focus on the header's Changes button.
+// default); Esc in it or its » / ✕ hides the panel as the other tenants' do, the focus on the header's Changes button.
+// It keeps its column's fold and ⤢ in the session's PanelMemory record (memory); layoutPanel applies ⤢ to the row.
 const filePreviewEl = $("#file-preview");
-const changesClose = $('[data-act="close"]', filePreviewEl); // the browser's ✕: hides the panel, or closes the drawer
+const changesClose = $('[data-act="close"]', filePreviewEl); // the browser's » / ✕: hides the panel, or closes the drawer
+const changesMax = $('[data-act="max"]', filePreviewEl); // ⤢: the panel over the whole row (wide layout only)
 const filePreview = createFilePreview({
   api,
   h,
@@ -187,6 +189,7 @@ const filePreview = createFilePreview({
     v.hidePanel();
     v.changesBtn.focus();
   },
+  memory: { get: (id) => panelMemory.get(id) ?? {}, set: setPanelRecord },
 });
 // the preview's list of opened files before the changes browser
 try {
@@ -2296,8 +2299,7 @@ class SessionView {
   setSlot(patch, { asDefault = false } = {}) {
     const { tenant, hidden } = this.slot();
     const next = { tenant, hidden, ...patch };
-    panelMemory.set(this.sessionId, { ...panelMemory.get(this.sessionId), slot: next });
-    savePanelMemory();
+    setPanelRecord(this.sessionId, { slot: next });
     if (asDefault) {
       ui.slotDefault = next;
       saveUi();
@@ -2343,6 +2345,8 @@ class SessionView {
       this.row.classList.toggle("narrow", narrow);
       this.row.classList.toggle("collapsed", !narrow && this.slot().hidden);
       this.row.classList.toggle("drawer-open", narrow && this.drawerOpen);
+      // ⤢ (the session's): the browser over the whole row, while it shows beside the log
+      this.row.classList.toggle("changes-max", changes && !narrow && !this.slot().hidden && !!panelMemory.get(this.sessionId)?.maximized);
       this.panelClose.textContent = this.commsClose.textContent = narrow ? "✕" : "»";
       this.panelClose.title = narrow ? "Close (Esc)" : "Hide the activity panel";
       this.commsClose.title = narrow ? "Close (Esc)" : "Hide the communication panel";
@@ -2350,7 +2354,12 @@ class SessionView {
     syncChangesHost();
     if (filePreview.host === this) {
       if (this.changesWidth) filePreviewEl.style.width = `${this.changesWidth}px`;
-      changesClose.title = this.isNarrow() ? "Close (Esc)" : "Hide the changes panel (Esc)"; // as the other tenants' » / ✕
+      const narrow = this.isNarrow(), max = this.row.classList.contains("changes-max");
+      changesClose.textContent = narrow ? "✕" : "»"; // as the other tenants' » / ✕
+      changesClose.title = narrow ? "Close (Esc)" : "Hide the changes panel (Esc)";
+      changesMax.hidden = narrow; // the drawer already takes almost the whole row
+      changesMax.classList.toggle("active", max);
+      changesMax.title = max ? "Back beside the chat (Esc)" : "Maximise";
     }
   }
   /** The layout applied: the panel is a drawer over the log. */
@@ -3269,7 +3278,9 @@ class SessionView {
   }
 
   openCard(card) {
-    this.setDrawer(false); // the question must be visible (permission, delegation, reopen and link cards)
+    // the question must be visible (permission, delegation, reopen and link cards): no ⤢ (stored), no drawer
+    if (panelMemory.get(this.sessionId)?.maximized) setPanelRecord(this.sessionId, { maximized: false });
+    this.setDrawer(false); // lays the view out
     this.openCards.add(card);
     const p = card._pending;
     if (p && !this.pendingCards.some((c) => c.kind === p.kind && c.id === p.id)) {
@@ -5049,6 +5060,11 @@ function savePanelMemory() {
   try {
     localStorage.setItem(PanelMemory.KEY, PanelMemory.serialize(panelMemory));
   } catch {}
+}
+/** Merges `patch` into the record of session `id` and stores it. */
+function setPanelRecord(id, patch) {
+  panelMemory.set(id, { ...panelMemory.get(id), ...patch });
+  savePanelMemory();
 }
 applySidebarWidth();
 document.getElementById("side-handle").addEventListener("pointerdown", dragSidebar);
