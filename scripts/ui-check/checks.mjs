@@ -199,7 +199,7 @@ function placementErrors(app, mode) {
     const entries = [...v.panelBody.children];
     const expected = groups.filter(inPanel).map((g) => g._entry);
     if (entries.length !== expected.length || entries.some((e, i) => e !== expected[i])) errors.push("the panel's entries are not those of the log's panel groups in log order");
-    const activity = !!entries.length && (!v.commsAvailable || ui.rightPanel === "activity");
+    const activity = !!entries.length && (!v.commsAvailable || v.slot().tenant === "activity");
     if ((v.panelKind === "activity") !== activity) errors.push("panelKind is " + v.panelKind + " with " + entries.length + " entries");
     if (v.panel.hidden !== (v.panelKind !== "activity")) errors.push("panel.hidden is " + v.panel.hidden + " with panelKind " + v.panelKind);
     if (v.activityBtn.hidden !== !entries.length) errors.push("the Activity button's hidden is " + v.activityBtn.hidden + " with " + entries.length + " entries");
@@ -613,6 +613,23 @@ const fpCommitsOf = (rel) => `(() => { const b = ${fpRow(rel)}?.nextElementSibli
 const fpCommits = (app, rel) => app.ev(`[...(${fpCommitsOf(rel)}?.querySelectorAll(".fp-commit") ?? [])].map((c) => ({ label: c.textContent, active: c.classList.contains("active") }))`);
 const fpDiffTypes = (app) => app.ev(`[...${FP}.querySelectorAll(".fp-diff .dv-line")].map((l) => l.className.replace("dv-line ", ""))`);
 const fpListed = (app) => app.check(`!${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && ${FP}.querySelectorAll(".fp-row").length > 0`, "the list of changes");
+/** The header's Changes button of the view `v` (an expression): it switches the slot to Changes, or hides / shows it. */
+const changesBtn = (v = V) => `[...${v}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes")`;
+/** The view's Changes panel on screen (its header button, clicked only while the panel is not, since it toggles), and
+ *  the list read. */
+async function fpOpen(app) {
+  await app.ev(`(${FP}.hidden || !${V}.row.contains(${FP})) && ${changesBtn()}.click()`);
+  await fpListed(app);
+}
+/** A window wide enough for the Changes panel (55 % of the row) to give its panes beside the list column the room
+ *  Both needs (UiState.CHANGES.bothMin), for the checks that show the diff and the file side by side (search, split,
+ *  zoom). At the default 1280 px the panel is about 550 px and Both is disabled. */
+const FP_WIDE = 2400;
+/** Esc in the panel with nothing in it to close first: the panel hides, and the browser detaches. */
+async function fpHide(app) {
+  await app.ev(`${FP}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+  await app.check(`${FP}.hidden`, "the panel to hide");
+}
 /** Clicks the row of rel and waits for its diff (or a message) in the diff pane. */
 async function fpSelect(app, rel) {
   await app.ev(`${fpRow(rel)}.click()`);
@@ -1038,11 +1055,11 @@ const commsChecks = [
       await frames(app);
       assert.deepEqual(await slotOf(app, parent), { kind: "comms", activity: false, comms: true, activityBtn: true, commsBtn: true }, "Communication switches the slot");
       await app.check(`${VC(parent)}.commsBody.querySelectorAll(".cn").length === 2`, "the graph of parent and child");
-      assert.equal(JSON.parse(await storedUi(app)).rightPanel, "comms", "the choice is stored");
+      assert.equal(JSON.parse(await storedUi(app)).slotDefault.tenant, "comms", "the choice is stored as the default");
       await app.ev(`${VC(parent)}.activityBtn.click()`);
       await frames(app);
       assert.deepEqual(await slotOf(app, parent), { kind: "activity", activity: true, comms: false, activityBtn: true, commsBtn: true }, "Activity switches back");
-      assert.equal(JSON.parse(await storedUi(app)).rightPanel, "activity");
+      assert.equal(JSON.parse(await storedUi(app)).slotDefault.tenant, "activity");
       await app.ev(`${VC(parent)}.commsBtn.click()`);
       await frames(app);
       assert.equal((await slotOf(app, parent)).comms, true, "Communication again");
@@ -1063,13 +1080,69 @@ const commsChecks = [
       await app.close({ keep: true });
       const again = await launch({ scenario: COMMS_SCENARIO, dir: app.dir, broker: true });
       try {
-        assert.equal(await again.ev("ui.rightPanel"), "comms", "the choice read back");
+        assert.equal(await again.ev("ui.slotDefault.tenant"), "comms", "the choice read back");
         await again.ev(`openSession({ sessionId: ${J(parent)}, cwd: ${J(path.join(app.dir, parent))} })`, "the parent to reopen");
         await again.check(`(() => { const v = ${VC(parent)}; return v && !v.busy && !v.resuming && !!v.panelBody.firstElementChild; })()`, "the replay");
         await again.check(`tree.parentOf.get(${J(kid)}) === ${J(parent)}`, "the link from the broker");
         await again.check(`${VC(parent)}.panelKind === "comms"`, "Communication in the slot");
         await frames(again);
         assert.deepEqual(await slotOf(again, parent), { kind: "comms", activity: false, comms: true, activityBtn: true, commsBtn: true }, "after the relaunch");
+      } finally {
+        await again.close();
+      }
+    },
+  },
+  {
+    // the slot's tenant and its hidden state are kept per session: a choice in one session leaves the other as it
+    // was; a session without its own state follows the default (the last header button or hiding), and everything
+    // comes back after a relaunch
+    name: "slot-per-session",
+    modes: ["all"],
+    scenario: COMMS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const { parent, kids: [kid] } = await commsTree(app, ["helper"]);
+      for (const id of [kid, parent]) await commsSend(app, id, "work"); // both have an Activity entry and Communication
+      const state = (id) => app.ev(`(() => { const v = ${VC(id)}; return { kind: v.panelKind, collapsed: v.row.classList.contains("collapsed") }; })()`);
+      const stored = async () => JSON.parse((await app.ev(`localStorage.getItem("copilot-sessions.changes-sessions.v1")`)) ?? "{}");
+      await activate(app, parent);
+      await frames(app);
+      assert.deepEqual(await state(parent), { kind: "activity", collapsed: false }, "A: the default, Activity");
+      await app.ev(`${VC(parent)}.commsBtn.click()`);
+      await frames(app);
+      assert.deepEqual(await state(parent), { kind: "comms", collapsed: false }, "A chose Communication");
+      assert.deepEqual((await stored())[parent]?.slot, { tenant: "comms", hidden: false }, "A's choice stored under its id");
+      // B follows the default, which the choice moved
+      await activate(app, kid);
+      await frames(app);
+      assert.equal(await app.ev(`${VC(kid)}.slot().own`), false, "B has no state of its own yet");
+      // B chooses Activity, then hides: A is untouched
+      await app.ev(`${VC(kid)}.activityBtn.click()`);
+      await frames(app);
+      assert.deepEqual(await state(kid), { kind: "activity", collapsed: false }, "B chose Activity: A's Communication did not move it");
+      await app.ev(`${VC(kid)}.panelClose.click()`);
+      await frames(app);
+      assert.deepEqual(await state(kid), { kind: "activity", collapsed: true }, "B hidden");
+      assert.deepEqual(await state(parent), { kind: "comms", collapsed: false }, "A still Communication, not collapsed");
+      assert.deepEqual((await stored())[kid]?.slot, { tenant: "activity", hidden: true }, "B's state stored");
+      assert.deepEqual(await app.ev("ui.slotDefault"), { tenant: "activity", hidden: true }, "the hiding updated the default");
+      assert.equal(await app.ev(`"rightPanel" in JSON.parse(localStorage.getItem(UI_KEY)) || "panelCollapsed" in JSON.parse(localStorage.getItem(UI_KEY))`), false, "the old global keys are gone");
+
+      await app.close({ keep: true });
+      const again = await launch({ scenario: COMMS_SCENARIO, dir: app.dir, broker: true });
+      try {
+        for (const id of [parent, kid]) await again.ev(`openSession({ sessionId: ${J(id)}, cwd: ${J(path.join(app.dir, id))} })`, "the session to reopen");
+        await again.check(`[${J(parent)}, ${J(kid)}].every((id) => { const v = views.get(id); return v && !v.busy && !v.resuming && !!v.panelBody.firstElementChild && tree.parentOf.get(${J(kid)}) === ${J(parent)}; })`, "both replayed, linked");
+        await activate(again, parent);
+        await frames(again);
+        const at = (id) => again.ev(`(() => { const v = ${VC(id)}; return { kind: v.panelKind, collapsed: v.row.classList.contains("collapsed") }; })()`);
+        assert.deepEqual(await at(parent), { kind: "comms", collapsed: false }, "A after the relaunch");
+        assert.deepEqual(await at(kid), { kind: "activity", collapsed: true }, "B after the relaunch");
+        // a session opened now has no state of its own: the default (the hiding in B)
+        const third = await commsSession(again);
+        assert.deepEqual(await again.ev(`${VC(third)}.slot()`), { tenant: "activity", hidden: true, own: false }, "a new session follows the default");
+        assert.equal(await again.ev(`${VC(third)}.row.classList.contains("collapsed")`), true, "and shows it hidden");
       } finally {
         await again.close();
       }
@@ -1233,7 +1306,7 @@ const commsChecks = [
       for (const id of [kid, parent]) await commsSend(app, id, "work");
       await activate(app, parent);
       await app.ev(`${VC(parent)}.commsBtn.click()`);
-      await app.check(`ui.rightPanel === "comms" && ${VC(parent)}.panelKind === "comms"`, "Communication chosen");
+      await app.check(`ui.slotDefault.tenant === "comms" && ${VC(parent)}.panelKind === "comms"`, "Communication chosen");
       await app.check(`${VC(parent)}.commsBody.querySelectorAll(".cn").length === 3`, "the parent's graph");
       // (and no refetch after a links change still due)
       await app.check(`!commsFetching.size && !commsSoon.size && !commsStale.size && !!commsByRoot.get(${J(`cli:${parent}`)})?.events`, "the tree's log fetched");
@@ -1276,7 +1349,7 @@ const commsChecks = [
       await app.check(`${VC(kid)}.panelKind === "activity"`, "the child falls back to Activity");
       await activate(app, kid);
       assert.deepEqual(await slotOf(app, kid), { kind: "activity", activity: true, comms: false, activityBtn: true, commsBtn: false }, "the released child: Activity, no Communication button");
-      assert.equal(await app.ev("ui.rightPanel"), "comms", "the stored choice stays");
+      assert.equal(await app.ev("ui.slotDefault.tenant"), "comms", "the stored default stays");
       // the parent keeps its tree (the other child) and shows the released one apart
       await activate(app, parent);
       assert.equal((await slotOf(app, parent)).comms, true, "the parent still shows Communication");
@@ -2713,7 +2786,7 @@ export const checks = [
         assert.equal(await panelWidth(again), 0, "still collapsed after a relaunch");
         await activityButton(again);
         assert.equal(await panelWidth(again), 420, "Activity brings it back");
-        assert.equal(await again.ev("ui.panelCollapsed"), false, "stored: not collapsed");
+        assert.equal(await again.ev("ui.slotDefault.hidden"), false, "stored: not collapsed");
         await panelHeadButton(again);
         assert.equal(await panelWidth(again), 0, "collapsed again");
         await headerClick(again);
@@ -3985,8 +4058,8 @@ export const checks = [
       await gitIn(work, ["add", "b.txt"]);
       await gitIn(work, ["commit", "-q", "-m", "second"]);
 
-      await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-      await fpListed(app);
+      await fpOpen(app);
+      assert.equal(await app.ev(`${V}.row.contains(${FP}) && ${V}.log.checkVisibility()`), true, "the panel beside the chat");
       const groups = await fpGroups(app);
       assert.deepStrictEqual(groups.map((g) => g.name), ["work"], "one group named after the session folder");
       assert.deepStrictEqual(groups[0].rows.map(({ state, flags, path: p }) => ({ state, flags, path: p })), [
@@ -4037,10 +4110,9 @@ export const checks = [
       const types = await fpDiffTypes(app);
       assert.ok(types.length > 0 && types.every((t) => t === "add"), `notes.txt is all added: ${types}`);
 
-      await app.ev(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-      await app.check(`${FP}.hidden`, "the browser to close");
+      await fpHide(app);
       await app.ev(`${V}.log.querySelector('.diff-path[data-path="notes.txt"]').click()`);
-      await app.check(`!${FP}.hidden && ${FP}.querySelector(".fp-content").textContent.includes("hello")`, "notes.txt alone");
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP}) && ${FP}.querySelector(".fp-content").textContent.includes("hello")`, "notes.txt alone, in the panel");
       await fpListed(app);
       await app.check(`${fpRow("notes.txt")}.classList.contains("active")`, "notes.txt's row selected");
       assert.equal(await app.ev(`${FP}.querySelector(".fp-diff").hidden`), true, "no diff pane for a file link");
@@ -4091,6 +4163,7 @@ export const checks = [
       writeFileSync(path.join(work, "big.txt"), big.join("\n") + "\n");
 
       writeFileSync(path.join(work, "cr.js"), "let crumb = 1;\rlet b = crumb;\rlet c = crumb;\r"); // lone CRs
+      await app.resize(FP_WIDE, 800);
 
       const bar = `${FP}.querySelector(".find-bar")`;
       const type = (sel, text) => app.ev(`(() => { const i = ${FP}.querySelector(${JSON.stringify(sel)}); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
@@ -4099,8 +4172,7 @@ export const checks = [
       const paths = () => app.ev(`[...${FP}.querySelectorAll(".fp-row-path")].map((p) => p.textContent)`);
       const current = (pane) => fpCurrent(app, pane);
 
-      await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-      await fpListed(app);
+      await fpOpen(app);
       assert.deepEqual(await paths(), ["README.md", "big.txt", "cr.js", "notes.txt", "src/code.js"]);
 
       // by path
@@ -4150,7 +4222,7 @@ export const checks = [
       await app.ev(`${FP}.querySelectorAll(".content-hit")[1].click()`);
       await counter("2/3", "cr.js's second hit");
 
-      // Esc: the bar, then the filter's text while its field has the focus, then the browser
+      // Esc: the bar, then the filter's text while its field has the focus, then the panel hides
       await key("Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden && !CSS.highlights.has("pane-find-match")`, "the bar to close");
       await app.ev(`${FP}.querySelector(".fp-filter").focus()`);
@@ -4215,7 +4287,7 @@ export const checks = [
       await key("Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden`, "the bar to close again");
       await key("Escape");
-      await app.check(`${FP}.hidden`, "the browser to close");
+      await app.check(`${FP}.hidden && ${V}.row.classList.contains("collapsed")`, "the panel to hide");
     },
   },
   {
@@ -4232,14 +4304,9 @@ export const checks = [
       writeFileSync(path.join(work, "b.txt"), "b\ncommitted\n"); // committed, no uncommitted change
       await gitIn(work, ["add", "b.txt"]);
       await gitIn(work, ["commit", "-q", "-m", "second"]);
-      const openBrowser = async () => {
-        await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-        await fpListed(app);
-      };
-      const closeBrowser = async () => {
-        await app.ev(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-        await app.check(`${FP}.hidden`, "the browser to close");
-      };
+      await app.resize(FP_WIDE, 800);
+      const openBrowser = () => fpOpen(app);
+      const closeBrowser = () => fpHide(app);
       const viewBtn = (v) => `${FP}.querySelector('.fp-view button[data-view="${v}"]')`;
       const active = () => app.ev(`[...${FP}.querySelectorAll(".fp-view button.active")].map((b) => b.dataset.view).join()`);
       const stored = () => app.ev(`JSON.parse(localStorage.getItem("copilot-sessions.changes.v1"))`);
@@ -4301,7 +4368,7 @@ export const checks = [
       // Ctrl+A selects the pane that has the focus; with the diff pane hidden, the file pane
       const selectAllIn = (pane) => app.ev(`(() => {
         (${JSON.stringify(pane)} ? ${FP}.querySelector(${JSON.stringify(pane)}) : ${FP}).focus();
-        document.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
         const s = getSelection(), where = s.rangeCount ? s.getRangeAt(0).commonAncestorContainer : null;
         const r = { content: !!where && ${FP}.querySelector(".fp-content").contains(where), diff: !!where && ${FP}.querySelector(".fp-diff").contains(where) };
         s.removeAllRanges();
@@ -4388,12 +4455,13 @@ export const checks = [
       // ratio, which is not the dragged one
       await app.ev(`localStorage.setItem("copilot-sessions.changes.v1", '{"showFile":true,"ratio":0.7}')`);
       await app.close({ keep: true });
-      const relaunched = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir });
+      const relaunched = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: FP_WIDE });
       try {
         await relaunched.ev(`openSession({ sessionId: "scripted-work", cwd: ${JSON.stringify(work)} })`, "the session to reopen");
         await relaunched.check(`(() => { const v = ${V}; return v && !v.busy && !v.resuming; })()`, "the reopened session");
-        await relaunched.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-        await fpListed(relaunched);
+        // the link before the relaunch left Changes on screen in the session's slot: the browser attached while the
+        // session was opening, and read the list once it was open (main knows the scripted id only then)
+        await fpOpen(relaunched);
         await relaunched.ev(`${fpRow("README.md")}.click()`);
         await relaunched.check(`${fpRow("README.md")}.classList.contains("active") && !!${FP}.querySelector(".fp-diff .dv")`, "README.md's diff after the relaunch");
         assert.equal(await relaunched.ev(`[...${FP}.querySelectorAll(".fp-view button.active")].map((b) => b.dataset.view).join()`), "both", "Both from the old Show file");
@@ -4418,18 +4486,23 @@ export const checks = [
       writeFileSync(path.join(work, "big.txt"), Array.from({ length: 200000 }, (_, i) => (i % 50000 === 49999 ? `needle ${i + 1}` : `plain line ${i + 1}`)).join("\n") + "\n"); // over 2 MB: windowed
       writeFileSync(path.join(app.dir, "outside.txt"), "outside\n");
       writeFileSync(path.join(work, "long.js"), Array.from({ length: 6000 }, (_, i) => `let w${i + 1};`).join("\n") + "\n"); // not windowed
+      await app.resize(FP_WIDE, 800);
 
-      const openBrowser = async (a = app) => {
-        await a.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-        await fpListed(a);
-      };
+      const openBrowser = (a = app) => fpOpen(a);
       const setView = (v) => app.ev(`${FP}.querySelector('.fp-view button[data-view="${v}"]').click()`);
       const stored = () => app.ev(`JSON.parse(localStorage.getItem("copilot-sessions.changes.v1"))?.scale`);
       const zoomOf = (sel) => app.ev(`Math.round(${FP}.querySelector("${sel}").currentCSSZoom * 1000) / 1000`);
       /** The header's button: its text, null while it is hidden. */
       const button = (a = app) => a.ev(`(() => { const b = ${FP}.querySelector('[data-act="scale"]'); return b && !b.hidden ? b.textContent : null; })()`);
+      // a gesture acts on the browser while the focus is in it: on its pane, or on the browser itself when the pane
+      // that had it went (another view); with the panel hidden it stays where it is
+      const focusIn = () => app.ev(`(${FP}.contains(document.activeElement) || ${FP}.hidden || ${FP}.focus(), true)`);
+      const gesture = async (how, opts) => {
+        await focusIn();
+        return sizeGesture(app, how, opts);
+      };
       const times = async (n, how) => {
-        for (let i = 0; i < n; i++) await sizeGesture(app, how);
+        for (let i = 0; i < n; i++) await gesture(how);
         await frames(app);
       };
       const rects = (...sels) => app.ev(`${JSON.stringify(sels)}.map((s) => { const r = ${FP}.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.width, r.height].map(Math.round); })`);
@@ -4445,11 +4518,11 @@ export const checks = [
       await app.check(`${FP}.querySelector(".fp-diff").textContent.includes("para 299")`, "README.md's diff");
       assert.equal(await button(), null, "no button at 100 %");
 
-      // one step, and what it must not touch; Ctrl went down with the browser open
-      assert.equal(await sizeGesture(app, "in"), true, "the app takes the wheel");
+      // one step, and what it must not touch; Ctrl went down with the focus in the browser
+      assert.equal(await gesture("in"), true, "the app takes the wheel");
       await frames(app);
       assert.deepEqual([await zoomOf(".fp-diff"), await button(), await stored(), await app.ev("ui.chatScale")], [1.1, "110 %", 1.1, 1], "one step up");
-      assert.equal(await sizeGesture(app, "in", { ctrl: "ControlRight" }), true, "the window does not zoom with the right Ctrl");
+      assert.equal(await gesture("in", { ctrl: "ControlRight" }), true, "the window does not zoom with the right Ctrl");
       assert.equal(await stored(), 1.1, "the right Ctrl changes nothing");
       await times(1, "out");
       assert.equal(await stored(), 1, "one step down");
@@ -4541,7 +4614,7 @@ export const checks = [
         }
       };
       await deep("the file");
-      await app.ev("(filePreview.close(), true)");
+      await fpHide(app);
       await openBrowser();
       await app.ev(`${fpRow("long.js")}.click()`);
       await setView("diff");
@@ -4571,6 +4644,7 @@ export const checks = [
       // Ctrl+F brings its match into view at any size: down, sideways in a long line, and in the windowed file
       const bar = `${FP}.querySelector(".find-bar")`;
       const find = async (text, count) => {
+        await focusIn();
         await app.ev(`(document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true })), true)`);
         // a text without a match first: the counter of the search before can be the same
         for (const [q, n] of [["no such text", "0/0"], [text, count]]) {
@@ -4627,12 +4701,12 @@ export const checks = [
       await app.ev(`${FP}.querySelector('[data-act="deny"]').click()`);
       await times(5, "+");
       assert.equal(await stored(), 1.5);
-      await app.ev("(filePreview.close(), true)");
+      await fpHide(app);
       await times(1, "+");
-      assert.deepEqual([await stored(), await app.ev("ui.chatScale")], [1.5, 1.1], "the chat's own size with the browser closed");
+      assert.deepEqual([await stored(), await app.ev("ui.chatScale")], [1.5, 1.1], "the chat's own size with the panel hidden");
 
       await app.close({ keep: true });
-      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: FP_WIDE });
       try {
         await again.ev(`openSession({ sessionId: "scripted-work", cwd: ${JSON.stringify(work)} })`, "the session to reopen");
         await again.check(`(() => { const v = ${V}; return v && !v.busy && !v.resuming; })()`, "the reopened session");
@@ -4664,14 +4738,8 @@ export const checks = [
       const real = realpathSync(work);
 
       const open = (href) => app.ev(`filePreview.open(${V}, ${JSON.stringify(href)})`);
-      const openBrowser = async () => {
-        await app.ev(`[...${V}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes").click()`);
-        await fpListed(app);
-      };
-      const closeBrowser = async () => {
-        await app.ev(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
-        await app.check(`${FP}.hidden`, "the browser to close");
-      };
+      const openBrowser = () => fpOpen(app);
+      const closeBrowser = () => fpHide(app);
       const openedRows = () => app.ev(`[...${FP}.querySelectorAll(".fp-opened .fp-row")].map((r) => r.querySelector(".fp-row-path").textContent)`);
       const openedRow = (label) => `[...${FP}.querySelectorAll(".fp-opened .fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(label)})`;
       const groupRow = (rel) => `[...${FP}.querySelectorAll(".fp-group .fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(rel)})`;
@@ -4790,6 +4858,481 @@ export const checks = [
       await app.reload();
       await openBrowser();
       assert.deepStrictEqual(await openedRows(), listed, "the opened rows after the reload");
+    },
+  },
+  {
+    // the Changes panel beside the chat takes only the keys typed in it: Esc and Ctrl+F in the message box are the
+    // chat's (the turn stops, the chat's find bar opens, the panel stays), Ctrl+F in a pane is the browser's, Tab
+    // leaves the panel, and Esc in it with nothing else to close hides it, the focus on the header's Changes
+    name: "changes-panel-keys",
+    modes: ["off"],
+    scenario: LONG_WAIT_SCENARIO,
+    async run(app) {
+      writeFileSync(path.join(app.dir, "work", "keys.txt"), "alpha\nbeta\n");
+      await app.newSession();
+      await app.send("Look around.");
+      await app.check(`${V}.busy`, "the turn to run");
+      await app.ev(`(() => { const v = ${V}, stop = v.cancel; window.__stops = 0; v.cancel = function () { __stops++; return stop.call(this); }; })()`);
+      const key = (target, k, mods = {}) =>
+        app.ev(`(() => { const t = ${target}; t.focus(); t.dispatchEvent(new KeyboardEvent("keydown", { key: ${J(k)}, bubbles: true, cancelable: true, ...${J(mods)} })); return true; })()`);
+      const bar = `${FP}.querySelector(".find-bar")`;
+
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP}) && ${FP}.querySelector(".fp-loading").hidden`, "the panel beside the chat");
+      assert.equal(await app.ev(`${V}.log.checkVisibility() && ${V}.input.checkVisibility()`), true, "the log and the message box stay on screen");
+      assert.equal(await app.ev(`filePreview.open(${V}, "keys.txt")`), true);
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("beta")`, "keys.txt in the panel");
+
+      // Esc in the message box: the turn stops, the panel stays
+      await key(`${V}.input`, "Escape");
+      await app.check(`!${V}.busy`, "the turn to stop"); // the scripted runtime ends the turn on abort()
+      assert.deepStrictEqual(await app.ev(`({ shown: !${FP}.hidden, stops: __stops })`), { shown: true, stops: 1 }, "Esc in the message box stops the turn, the panel stays");
+
+      // Ctrl+F: the chat's bar from the message box, the browser's from its pane
+      await key(`${V}.input`, "f", { ctrlKey: true });
+      assert.deepStrictEqual(await app.ev(`[${V}.findBar.el.hidden, ${bar}.hidden]`), [false, true], "Ctrl+F in the message box: the chat's find bar");
+      await app.ev(`(${V}.findBar.close(), true)`);
+      await app.ev(`${FP}.querySelector('.fp-view button[data-view="diff"]').click()`);
+      await app.check(`!!${FP}.querySelector(".fp-diff .fp-msg, .fp-diff .dv")`, "the diff pane");
+      await key(`${FP}.querySelector(".fp-diff")`, "f", { ctrlKey: true });
+      assert.deepStrictEqual(
+        await app.ev(`[${V}.findBar.el.hidden, ${bar}.hidden, document.activeElement === ${bar}.querySelector("input")]`),
+        [true, false, true],
+        "Ctrl+F in the diff pane: the browser's find bar",
+      );
+      await key(`${bar}.querySelector("input")`, "Escape");
+      await app.check(`${bar}.hidden && !${FP}.hidden`, "the browser's bar to close, the panel stays");
+
+      // Tab from the browser's last control leaves it (no trap)
+      const last = `[...${FP}.querySelectorAll("button, input, [tabindex]")].filter((e) => e.tabIndex >= 0 && e.checkVisibility()).at(-1)`;
+      await app.ev(`(${last}.focus(), true)`);
+      assert.equal(await app.ev(`${FP}.contains(document.activeElement)`), true, "the focus on the browser's last control");
+      await app.pressTab();
+      await frames(app);
+      assert.equal(await app.ev(`${FP}.contains(document.activeElement)`), false, "Tab leaves the panel");
+
+      // Ctrl+N typed in the panel reaches the app (a new session)
+      await app.ev(`(() => { window.__news = 0; window.__newSession = newSession; window.newSession = () => { __news++; }; })()`);
+      await key(`${FP}.querySelector(".fp-diff")`, "n", { ctrlKey: true });
+      assert.equal(await app.ev(`(window.newSession = window.__newSession, __news)`), 1, "Ctrl+N in the panel reaches the app");
+
+      // a held Esc (repeat) closes nothing: the find bar stays open, the panel stays
+      await key(`${FP}.querySelector(".fp-diff")`, "f", { ctrlKey: true });
+      assert.equal(await app.ev(`!${bar}.hidden`), true, "the browser's find bar open");
+      await key(`${bar}.querySelector("input")`, "Escape", { repeat: true });
+      assert.deepStrictEqual(await app.ev(`[${bar}.hidden, ${FP}.hidden]`), [false, false], "a repeated Esc leaves the find bar and the panel");
+      await key(`${bar}.querySelector("input")`, "Escape");
+      await app.check(`${bar}.hidden && !${FP}.hidden`, "Esc closes the find bar");
+
+      // Esc in the panel: it hides, the focus goes to the header's Changes (not the message box: Esc there stops)
+      await key(`${FP}.querySelector(".fp-diff")`, "Escape");
+      await frames(app);
+      assert.deepStrictEqual(
+        await app.ev(`({ collapsed: ${V}.row.classList.contains("collapsed"), hidden: ${FP}.hidden, host: filePreview.host === null, focus: document.activeElement === ${changesBtn()} })`),
+        { collapsed: true, hidden: true, host: true, focus: true },
+        "Esc in the panel hides it",
+      );
+    },
+  },
+  {
+    // one browser for the window, in the active session's slot: a session whose slot shows another panel detaches it,
+    // one whose slot shows Changes gets it with its own list; quick switches show the list of the session on show
+    name: "changes-panel-switch",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const A = await notesWritten(app, work);
+      const other = path.join(app.dir, "other");
+      mkdirSync(other);
+      writeFileSync(path.join(other, "o.txt"), "o\n");
+      await gitIn(other, ["init", "-q", "-b", "main"]);
+      await gitIn(other, ["add", "o.txt"]);
+      await gitIn(other, ["commit", "-q", "-m", "first"]);
+      const B = "scripted-other";
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`(() => { const v = ${VC(B)}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+      await app.check(`api.changesList(${J(B)}).then((l) => l.repos.length === 1)`, "B's repository to be recorded");
+      await app.check(`!${VC(B)}.busy`, "B's turn to end");
+      writeFileSync(path.join(other, "b-notes.txt"), "b\n");
+      await app.ev(`${VC(B)}.setSlot({ tenant: "activity", hidden: false })`);
+      const names = async () => (await fpGroups(app)).map((g) => g.name);
+
+      await activate(app, A);
+      await fpOpen(app);
+      assert.deepStrictEqual(await names(), ["work"], "A's list");
+      await activate(app, B);
+      assert.deepStrictEqual(await app.ev(`[${FP}.hidden, filePreview.host === null, ${VC(B)}.row.contains(${FP})]`), [true, true, false], "B shows Activity: the browser is detached");
+      await app.ev(`(activate(${J(A)}), activate(${J(B)}), activate(${J(A)}), true)`);
+      await fpListed(app);
+      await app.ev("new Promise((r) => setTimeout(r, 500))"); // any older answer has come by now
+      assert.deepStrictEqual(await names(), ["work"], "A's list after A, B, A");
+      assert.equal(await app.ev(`filePreview.host === ${VC(A)} && ${VC(A)}.row.contains(${FP})`), true, "in A's slot");
+
+      // B shows Changes too: the browser moves into B's slot with B's list, and back
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await activate(app, B);
+      await app.check(`${VC(B)}.row.contains(${FP}) && !${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && ${FP}.querySelectorAll(".fp-row").length > 0`, "B's list");
+      assert.deepStrictEqual(await names(), ["other"], "B's list in B's slot");
+      assert.equal(
+        await app.ev(`Math.round(${FP}.getBoundingClientRect().width) === UiState.panelLayout(${VC(B)}.row.clientWidth, ui.changesWidth, "changes").width`),
+        true,
+        "B's panel at Changes' width",
+      );
+      await app.ev(`(activate(${J(A)}), activate(${J(B)}), activate(${J(A)}), true)`);
+      await fpListed(app);
+      await app.ev("new Promise((r) => setTimeout(r, 500))");
+      assert.deepStrictEqual(await names(), ["work"], "A's list after A, B, A: B's answer dropped");
+      assert.equal(await app.ev(`${VC(A)}.row.contains(${FP}) && !${VC(B)}.row.contains(${FP})`), true, "in A's slot only");
+    },
+  },
+  {
+    // Changes' own geometry: below an 840 px row a drawer of the row minus 40 px, above it beside the log at 55 % of
+    // the row (the log keeps 480 px); its handle stores Changes' own width, not Activity's
+    name: "changes-panel-narrow",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n"); // for the Markdown head at the end
+      const off = 1280 - (await app.ev(`${V}.row.clientWidth`)); // the sidebar and its handle
+      const rowAt = async (w) => {
+        await app.resize(w + off, 800);
+        await frames(app);
+        assert.equal(await app.ev(`${V}.row.clientWidth`), w, "the row's width");
+      };
+      const geo = () => app.ev(`(() => {
+        const v = ${V}, p = ${FP}.getBoundingClientRect(), r = v.row.getBoundingClientRect();
+        return { attached: v.row.contains(${FP}) && !${FP}.hidden, narrow: v.isNarrow(), position: getComputedStyle(${FP}).position, width: Math.round(p.width), right: Math.round(r.right - p.right), log: v.log.offsetWidth, close: ${FP}.querySelector('[data-act="close"]').title };
+      })()`);
+      await rowAt(800);
+      await app.ev(`${changesBtn()}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await geo(), { attached: true, narrow: true, position: "absolute", width: 760, right: 0, log: 800, close: "Close (Esc)" }, "a drawer of 760 px over the log");
+      await rowAt(1400);
+      const wide = await geo();
+      assert.deepStrictEqual({ ...wide, log: wide.log >= 480 }, { attached: true, narrow: false, position: "relative", width: 770, right: 0, log: true, close: "Hide the changes panel (Esc)" }, `beside the log at 55 %: ${JSON.stringify(wide)}`);
+      assert.equal(await app.ev(`document.querySelector('#viewer [data-act="close"]').title`), "Close (Esc)", "the image viewer's ✕ unchanged");
+      const panelWidth = await app.ev("ui.panelWidth");
+      // the handle dragged 100 px to the left
+      await app.ev(`(() => {
+        const h = ${V}.panelHandle, r = h.getBoundingClientRect(), x = r.left, y = r.top + r.height / 2;
+        const ev = (type, clientX) => new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, pointerType: "mouse", button: 0, buttons: type === "pointerup" ? 0 : 1, clientX, clientY: y });
+        h.dispatchEvent(ev("pointerdown", x));
+        document.body.dispatchEvent(ev("pointermove", x - 100));
+        document.body.dispatchEvent(ev("pointerup", x - 100));
+      })()`);
+      await frames(app);
+      assert.equal((await geo()).width, 870, "dragged 100 px wider");
+      assert.deepStrictEqual(await app.ev(`[ui.changesWidth, JSON.parse(localStorage.getItem(UI_KEY)).changesWidth, ui.panelWidth]`), [870, 870, panelWidth], "Changes' own width stored, Activity's unchanged");
+
+      // the head at the panel's minimum (360 px): a Markdown file shown, the list folded; every control stays inside
+      // the panel and the title keeps a readable width
+      await rowAt(840);
+      await fpOpen(app);
+      await fpSelect(app, "README.md");
+      await app.ev(`${FP}.querySelector('.fp-view button[data-view="file"]').click()`);
+      await app.check(`!${FP}.querySelector('.fp-head [data-act="md"]').hidden`, "the Markdown toggle");
+      await frames(app);
+      const head = await app.ev(`(() => {
+        const p = ${FP}.getBoundingClientRect(), q = (s) => ${FP}.querySelector(s).getBoundingClientRect();
+        return { width: Math.round(p.width), close: Math.round(p.right - q('.fp-head [data-act="close"]').right), max: Math.round(p.right - q('.fp-head [data-act="max"]').right), system: Math.round(p.right - q('.fp-head [data-act="system"]').right), title: Math.round(q(".fp-title").width) };
+      })()`);
+      assert.equal(head.width, 360, `the panel at its minimum: ${JSON.stringify(head)}`);
+      assert.ok(head.close >= 0 && head.max >= 0 && head.system >= 0, `» ⤢ ↗ inside the panel: ${JSON.stringify(head)}`);
+      assert.ok(head.title >= 80, `the title keeps a readable width: ${JSON.stringify(head)}`);
+    },
+  },
+  {
+    // the file list is a 260 px column: ☰ folds it (stored per session) and ‹ › step through the files while it is
+    // folded; a panel under 640 px folds it whatever is stored, and ☰ then shows it as an overlay that a pick or Esc closes
+    name: "changes-list-column",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const A = await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n"); // stays uncommitted
+      const other = path.join(app.dir, "other");
+      mkdirSync(other);
+      const B = "scripted-other";
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await activate(app, A);
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      const head = (act) => `${FP}.querySelector('.fp-head [data-act="${act}"]')`;
+      const col = () => app.ev(`(() => {
+        const l = ${FP}.querySelector(".fp-list"), b = (a) => ${FP}.querySelector('.fp-head [data-act="' + a + '"]');
+        return { list: l.checkVisibility(), width: Math.round(l.getBoundingClientRect().width), overlay: getComputedStyle(l).position === "absolute", steps: b("prev").checkVisibility() && b("next").checkVisibility() };
+      })()`);
+      const stored = async (id) => JSON.parse((await app.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}")[id]?.listFolded;
+      const steps = () => app.ev(`[${head("prev")}.disabled, ${head("next")}.disabled]`);
+      assert.equal(await app.ev(`${FP}.offsetWidth >= UiState.CHANGES.listFoldAt`), true, "a panel of 640 px or more");
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "the list a 260 px column, no ‹ ›");
+
+      await fpSelect(app, "README.md");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "☰ folds the list, ‹ › show");
+      assert.equal(await stored(A), true, "folded, stored for the session");
+      assert.deepStrictEqual(await steps(), [true, false], "‹ disabled on the first file");
+      await app.ev(`${head("next")}.click()`);
+      await app.check(`${fpRow("notes.txt")}.classList.contains("active") && ${FP}.querySelector(".fp-name").textContent === "notes.txt"`, "› selects the next file, notes.txt");
+      assert.deepStrictEqual(await steps(), [false, true], "› disabled on the last file");
+      await app.ev(`${head("prev")}.click()`);
+      await app.check(`${fpRow("README.md")}.classList.contains("active")`, "‹ selects README.md again");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "☰ again shows the column");
+      assert.equal(await stored(A), false, "unfolded, stored");
+      await app.ev(`${head("list")}.click()`);
+
+      // the fold is the session's own: after a reload it is still folded, the other session's is not
+      await app.reload();
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP})`, "the panel after the reload");
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "still folded after the reload");
+      await activate(app, B);
+      await app.check(`!${FP}.hidden && ${VC(B)}.row.contains(${FP})`, "the panel in B's slot");
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: false, steps: false }, "B's list not folded");
+
+      // under 640 px: folded whatever is stored (A's stored value is unfolded now), ☰ shows an overlay
+      await activate(app, A);
+      await fpListed(app);
+      await app.ev(`${head("list")}.click()`);
+      assert.equal(await stored(A), false, "A unfolded");
+      await app.resize(1280, 800);
+      await frames(app);
+      assert.equal(await app.ev(`${FP}.offsetWidth < UiState.CHANGES.listFoldAt`), true, "a panel under 640 px");
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "folded under 640 px");
+      assert.equal(await stored(A), false, "the auto-fold stores nothing");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: true, width: 260, overlay: true, steps: true }, "☰ shows the list over the panes");
+      await app.ev(`${fpRow("notes.txt")}.click()`);
+      await frames(app);
+      assert.equal(await app.ev(`${fpRow("notes.txt")}.classList.contains("active")`), true, "notes.txt selected");
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "the pick closed the overlay");
+      await app.ev(`${head("list")}.click()`);
+      await frames(app);
+      assert.equal((await col()).overlay, true, "the overlay again");
+      await app.ev(`(() => { const f = ${FP}.querySelector(".fp-filter"); f.focus(); f.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); })()`);
+      await frames(app);
+      assert.deepStrictEqual(await col(), { list: false, width: 0, overlay: false, steps: true }, "Esc closed the overlay");
+      assert.equal(await app.ev(`!${FP}.hidden && ${FP}.contains(document.activeElement)`), true, "the panel stays, the focus in it");
+      assert.equal(await stored(A), false, "the overlay stores nothing");
+    },
+  },
+  {
+    // ⤢ gives Changes the whole row (the message box stays), per session; Esc puts it back beside the log; a card
+    // that needs an answer turns it off (stored); the narrow layout has no ⤢
+    name: "changes-max",
+    modes: ["off"],
+    async run(app) {
+      await firstTurn(app);
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`!${FP}.hidden && ${V}.row.contains(${FP})`, "the panel beside the chat");
+      const maxBtn = `${FP}.querySelector('.fp-head [data-act="max"]')`;
+      const state = () => app.ev(`(() => {
+        const v = ${V};
+        return { log: v.log.checkVisibility(), input: v.input.checkVisibility(), fills: Math.round(${FP}.getBoundingClientRect().width) === v.row.clientWidth, shown: !${FP}.hidden };
+      })()`);
+      const stored = async () => JSON.parse((await app.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}")["scripted-work"]?.maximized;
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "side by side");
+      const close = `${FP}.querySelector('.fp-head [data-act="close"]').textContent`;
+      assert.equal(await app.ev(close), "»", "» hides the panel beside the log");
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: false, input: true, fills: true, shown: true }, "⤢: the panel fills the row, the message box stays");
+      assert.equal(await stored(), true, "maximised, stored for the session");
+      await app.ev(`(() => { ${FP}.focus(); ${FP}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); })()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "Esc: side by side again, the panel stays");
+      assert.equal(await stored(), false, "not maximised, stored");
+
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      assert.equal((await state()).fills, true, "maximised again");
+      await app.send("Run both checks.");
+      await app.check(`!!${V}.el.querySelector(".perm:not(.done)")`, "a permission card");
+      await frames(app);
+      assert.deepStrictEqual(await state(), { log: true, input: true, fills: false, shown: true }, "the card puts the log back");
+      assert.equal(await shown(app, `${V}.el.querySelector(".perm:not(.done)")`), true, "the card shows");
+      assert.equal(await stored(), false, "the card turned maximise off, stored");
+      await app.answerPermission();
+      await app.idle();
+
+      // ⤢ in a session that follows the default makes its slot state its own: another session's » leaves it
+      await app.startSession(app.dir);
+      const B = await app.ev(`[...views.keys()].find((id) => id !== "scripted-work") ?? null`);
+      assert.ok(B, "a second view");
+      const VB = VC(B);
+      await app.check(`!${VB}.busy && activeId === ${J(B)}`, "B, active");
+      await app.check(`!${FP}.hidden && ${VB}.row.contains(${FP})`, "B shows Changes (the default)");
+      assert.equal(await app.ev(`${VB}.slot().own`), false, "B has no slot state of its own");
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      const recordB = JSON.parse(await app.ev(`localStorage.getItem(PanelMemory.KEY)`))[B];
+      assert.deepStrictEqual({ slot: recordB?.slot, maximized: recordB?.maximized }, { slot: { tenant: "changes", hidden: false }, maximized: true }, "⤢ stored B's slot as its own");
+      await activate(app, "scripted-work");
+      await app.ev(`${FP}.querySelector('.fp-head [data-act="close"]').click()`);
+      await frames(app);
+      assert.deepStrictEqual(await app.ev("ui.slotDefault"), { tenant: "changes", hidden: true }, "» in A hid the default");
+      await activate(app, B);
+      assert.deepStrictEqual(
+        await app.ev(`({ shown: !${FP}.hidden && ${VB}.row.contains(${FP}), log: ${VB}.log.checkVisibility(), max: ${VB}.row.classList.contains("changes-max") })`),
+        { shown: true, log: false, max: true },
+        "B still shows Changes, maximised",
+      );
+      await activate(app, "scripted-work");
+
+      await app.resize(900, 800);
+      await frames(app);
+      await app.ev(`${FP}.hidden && ${changesBtn()}.click()`);
+      await app.check(`!${FP}.hidden && ${V}.isNarrow()`, "the drawer");
+      assert.equal(await app.ev(`${maxBtn}.checkVisibility()`), false, "no ⤢ in the narrow layout");
+      assert.equal(await app.ev(close), "✕", "✕ closes the drawer");
+    },
+  },
+  {
+    // Both needs a panes area of 720 px: narrower, the button is disabled and the diff shows; the stored view stays
+    // Both and comes back with the room
+    name: "changes-both-room",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await notesWritten(app, work);
+      writeFileSync(path.join(work, "README.md"), "# changed\n");
+      await app.resize(FP_WIDE, 800);
+      await fpOpen(app);
+      await fpSelect(app, "README.md");
+      await app.ev(`${FP}.querySelector('.fp-view button[data-view="both"]').click()`);
+      const state = () => app.ev(`(() => {
+        const b = ${FP}.querySelector('.fp-view button[data-view="both"]');
+        return {
+          disabled: b.disabled, title: b.title,
+          diff: ${FP}.querySelector(".fp-diff").checkVisibility(), file: ${FP}.querySelector(".fp-content").checkVisibility(),
+          active: ${FP}.querySelector(".fp-view button.active")?.dataset.view, stored: JSON.parse(localStorage.getItem("copilot-sessions.changes.v1")).view,
+          room: ${FP}.querySelector(".fp-panes").offsetWidth >= UiState.CHANGES.bothMin,
+        };
+      })()`);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: false, title: "", diff: true, file: true, active: "both", stored: "both", room: true }, "Both with room");
+      await app.resize(1280, 800);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: true, title: "Needs a wider panel", diff: true, file: false, active: "diff", stored: "both", room: false }, "no room: the diff, Both disabled");
+      await app.resize(FP_WIDE, 800);
+      await frames(app);
+      assert.deepStrictEqual(await state(), { disabled: false, title: "", diff: true, file: true, active: "both", stored: "both", room: true }, "room again: both panes");
+    },
+  },
+  {
+    // each session keeps its own browser: A's commit, filter and diff scroll come back after B had the panel; after a
+    // restart (a change since the last switch kept too) the selection and the filter, read once the session is open
+    // (no ⟳); a link in A's chat wins over A's stored selection; deleting B while it is shown detaches the browser and
+    // drops B's record
+    name: "changes-memory",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const A = await notesWritten(app, work);
+      writeFileSync(path.join(work, "b.txt"), Array.from({ length: 300 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+      await gitIn(work, ["add", "b.txt"]);
+      await gitIn(work, ["commit", "-q", "-m", "second"]);
+      const B = randomUUID(); // main deletes only a session with a UUID: the runtime names it after its folder
+      const other = path.join(app.dir, B);
+      mkdirSync(other);
+      writeFileSync(path.join(other, "o.txt"), "o\n");
+      await gitIn(other, ["init", "-q", "-b", "main"]);
+      await gitIn(other, ["add", "o.txt"]);
+      await gitIn(other, ["commit", "-q", "-m", "first"]);
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`(() => { const v = ${VC(B)}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+      await app.check(`api.changesList(${J(B)}).then((l) => l.repos.length === 1)`, "B's repository to be recorded");
+      await app.check(`!${VC(B)}.busy`, "B's turn to end");
+      writeFileSync(path.join(other, "o.txt"), "o changed\n"); // stays uncommitted
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await app.resize(1600, 800);
+      await activate(app, A);
+      await fpOpen(app);
+      const filter = `${FP}.querySelector(".fp-filter")`;
+      const typeFilter = (a, text) => a.ev(`(() => { const f = ${filter}; f.value = ${J(text)}; f.dispatchEvent(new Event("input")); })()`);
+      const diffLines = `${FP}.querySelectorAll(".fp-diff .dv-line").length > 100`;
+      const stored = async (a) => JSON.parse((await a.ev(`localStorage.getItem(PanelMemory.KEY)`)) ?? "{}");
+
+      // A: b.txt's commit, the filter "txt", the diff scrolled
+      await app.ev(`${fpArrow("b.txt")}.click()`);
+      await app.check(`!!${fpCommitsOf("b.txt")}?.querySelector(".fp-commit")`, "b.txt's commits");
+      await app.ev(`${fpCommitsOf("b.txt")}.querySelector(".fp-commit").click()`);
+      await app.check(`${fpCommitsOf("b.txt")}.querySelector(".fp-commit").classList.contains("active") && ${diffLines}`, "b.txt's commit diff");
+      await typeFilter(app, "txt");
+      const top = await app.ev(`(() => { const d = ${FP}.querySelector(".fp-diff"); d.scrollTop = 1000; return d.scrollTop; })()`);
+      assert.ok(top > 500, `the diff scrolled: ${top}`);
+      await frames(app); // its scroll event
+
+      // B (Changes too): its own list, no filter; another file selected there
+      await activate(app, B);
+      await app.check(`${VC(B)}.row.contains(${FP}) && !${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && !!${fpRow("o.txt")}`, "B's list");
+      assert.equal(await app.ev(`${filter}.value`), "", "B has no filter");
+      await fpSelect(app, "o.txt");
+
+      // back to A: its commit, its filter, its diff at the same place
+      await activate(app, A);
+      await app.check(
+        `${VC(A)}.row.contains(${FP}) && !!${fpCommitsOf("b.txt")}?.querySelector(".fp-commit.active") && ${diffLines} && Math.abs(${FP}.querySelector(".fp-diff").scrollTop - ${top}) <= 2`,
+        "A's commit, its diff where it was",
+      );
+      assert.equal(await app.ev(`${filter}.value`), "txt", "A's filter");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-error").hidden`), true, "no error");
+
+      // a change after the switch, then the app closes while A shows the panel: kept too
+      await typeFilter(app, "b.t");
+      await app.close({ keep: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: 1600 });
+      try {
+        for (const [id, cwd] of [[B, other], [A, work]]) await again.ev(`openSession({ sessionId: ${J(id)}, cwd: ${J(cwd)} })`, "the session to reopen");
+        await again.check(`(() => { const v = ${VC(A)}; return v && !v.busy && !v.resuming; })()`, "A reopened");
+        // the list was read once A was open: no "Unknown session", no ⟳
+        await again.check(`filePreview.host === ${VC(A)} && ${FP}.querySelector(".fp-loading").hidden && ${fpRow("b.txt")}?.classList.contains("current") && ${diffLines}`, "A's commit after the restart");
+        assert.equal(await again.ev(`${filter}.value`), "b.t", "A's filter after the restart");
+        assert.equal(await again.ev(`${FP}.querySelector(".fp-error").hidden`), true, "no error after the restart");
+
+        // a link in A's chat while A's memory holds b.txt's commit: the link wins
+        await typeFilter(again, "");
+        await fpHide(again);
+        assert.ok((await stored(again))[A]?.sel?.key?.includes("b.txt"), "A's memory holds b.txt");
+        await again.ev(`${V}.log.querySelector('.diff-path[data-path="notes.txt"]').click()`);
+        await again.check(`!${FP}.hidden && ${FP}.querySelector(".fp-name").textContent === "notes.txt" && ${FP}.querySelector(".fp-content").textContent.includes("hello")`, "notes.txt from the link");
+        await fpListed(again);
+        await again.ev("new Promise((r) => setTimeout(r, 500))"); // the restore's answers have come by now
+        assert.deepStrictEqual(
+          await again.ev(`({ name: ${FP}.querySelector(".fp-name").textContent, view: ${FP}.querySelector(".fp-view button.active")?.dataset.view, row: !!${fpRow("notes.txt")}?.classList.contains("active"), text: ${FP}.querySelector(".fp-content").textContent.includes("hello") })`),
+          { name: "notes.txt", view: "file", row: true, text: true },
+          "the link wins over A's stored selection",
+        );
+
+        // B deleted while it is shown: the browser detaches (A's panel is hidden) and B's record goes
+        await fpHide(again);
+        await activate(again, B);
+        await again.check(`filePreview.host === ${VC(B)} && ${FP}.querySelector(".fp-loading").hidden`, "the browser in B's slot");
+        assert.ok(B in (await stored(again)), "B has a record");
+        await again.ev(`(() => { window.confirm = () => true; window.__deleted = deleteSessionFlow({ sessionId: ${J(B)}, cwd: ${J(other)}, title: "t" }); })()`);
+        await again.check(`!views.has(${J(B)})`, "B's view to go");
+        await again.ev(`window.__deleted`);
+        assert.equal(await again.ev(`filePreview.host === null && ${FP}.hidden`), true, "detached");
+        assert.equal(B in (await stored(again)), false, "B's record gone from the stored JSON");
+        assert.equal(A in (await stored(again)), true, "A's record stays");
+      } finally {
+        await again.close();
+      }
     },
   },
   {

@@ -300,18 +300,29 @@ function deliveryAck(id, seen, ack) {
  *  beside the drawer when the panel overlays a narrow window. */
 const PANEL = { min: 280, chatMin: 480, def: 420, drawerGap: 40 };
 
+/** The changes tenant's geometry: min drawer width px, default share of the row, the widths (px) under which its
+ *  file list folds and below which "both" view cannot stay, and the list column's width. */
+const CHANGES = { min: 360, def: 0.55, listFoldAt: 640, bothMin: 720, list: 260 };
+
 /** Below chatMin + min the panel overlays the chat (narrow) instead of sharing the row; width is the stored one
- *  (or the default) kept within [min, what the layout leaves]. */
-function panelLayout(viewWidth, stored) {
+ *  (or the default) kept within [min, what the layout leaves]. The "changes" tenant is a wider drawer: narrow below
+ *  840 px (width = the row minus the gap), else the stored width or 55% of the row, within [360, row - 480]. */
+function panelLayout(viewWidth, stored, tenant = "activity") {
+  if (tenant === "changes") {
+    if (viewWidth < PANEL.chatMin + CHANGES.min) return { narrow: true, width: viewWidth - PANEL.drawerGap };
+    const want = Number.isFinite(stored) ? stored : Math.round(viewWidth * CHANGES.def);
+    return { narrow: false, width: Math.max(CHANGES.min, Math.min(want, viewWidth - PANEL.chatMin)) };
+  }
   const narrow = viewWidth < PANEL.chatMin + PANEL.min;
   const want = Number.isFinite(stored) ? stored : PANEL.def;
   const room = viewWidth - (narrow ? PANEL.drawerGap : PANEL.chatMin);
   return { narrow, width: Math.max(PANEL.min, Math.min(want, room)) };
 }
 
-/** Which panel holds the right-hand slot: the choice ("activity" | "comms") if available, else the other one if
- *  available, else null. */
+/** Which panel holds the right-hand slot: "changes" when chosen (it needs no availability and is never a fallback),
+ *  else the choice ("activity" | "comms") if available, else the other one if available, else null. */
 function slotPanel(choice, activityAvailable, commsAvailable) {
+  if (choice === "changes") return "changes";
   const first = choice === "comms" ? "comms" : "activity";
   const ok = { activity: !!activityAvailable, comms: !!commsAvailable };
   if (ok[first]) return first;
@@ -335,6 +346,6 @@ function sidebarWidth(stored) {
   return Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, stored));
 }
 
-const UiState = { SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

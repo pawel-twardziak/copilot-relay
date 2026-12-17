@@ -168,12 +168,29 @@ const md = (text, options) => DOMPurify.sanitize(marked.parse(text ?? ""), Model
 // the DOM helpers schedules.js builds its page with (it loads before this file, so it reads them at call time)
 globalThis.AppUi = { h, md, copyBtn };
 
-// The full-screen changes browser (file-preview.js); one for the whole window, it closes when the active session changes.
+// The changes browser (file-preview.js): one for the whole window, the Changes tenant of the active view's panel slot
+// (syncChangesHost). A file link puts Changes on screen in its view's slot (reveal: stored for the session, not as the
+// default); Esc in it or its » / ✕ hides the panel as the other tenants' do, the focus on the header's Changes button.
+// It keeps its column's fold, ⤢ and what it showed when it left the screen (selection, a file shown alone, filter) in
+// the session's PanelMemory record (memory); layoutPanel applies ⤢ to the row.
+const filePreviewEl = $("#file-preview");
+const changesClose = $('[data-act="close"]', filePreviewEl); // the browser's » / ✕: hides the panel, or closes the drawer
+const changesMax = $('[data-act="max"]', filePreviewEl); // ⤢: the panel over the whole row (wide layout only)
 const filePreview = createFilePreview({
   api,
   h,
   md,
   onStatus: (text) => setStatus(text, true),
+  reveal(v) {
+    v.setSlot({ tenant: "changes", hidden: false });
+    if (v.isNarrow()) v.setDrawer(true);
+    syncChangesHost();
+  },
+  hide(v) {
+    v.hidePanel();
+    v.changesBtn.focus();
+  },
+  memory: { get: (id) => panelMemory.get(id) ?? {}, set: setPanelRecord },
 });
 // the preview's list of opened files before the changes browser
 try {
@@ -528,6 +545,8 @@ class SessionView {
     this.cmdMatches = [];
     this.cmdIndex = 0;
     this.cmdToken = null;
+    // always shown: the changes in the session's repositories, a slot tenant like the two below
+    this.changesBtn = h("button", { title: "Show or hide the changes in this session's repositories", onclick: () => this.switchPanel("changes") }, "Changes");
     // shown while the view has a panel entry: shows or hides the panel (wide layout) or the drawer (narrow)
     this.activityBtn = h("button", { title: "Show or hide the activity panel", hidden: true, onclick: () => this.switchPanel("activity") }, "Activity");
     // shown while the session belongs to a tree (a parent or sub-sessions)
@@ -602,7 +621,7 @@ class SessionView {
         h(
           "div",
           { class: "head-actions" },
-          h("button", { title: "Changes in this session's repositories", onclick: () => filePreview.show(this) }, "Changes"),
+          this.changesBtn,
           this.activityBtn,
           this.commsBtn,
           h("div", { class: "more" }, this.moreBtn, this.moreMenu),
@@ -2272,12 +2291,35 @@ class SessionView {
     this.followBottom(); // bodies that moved changed the content of the log and the panel, not always their size
   }
 
+  /** The session's slot state: its own when remembered, else the default (ui.slotDefault, followed live). */
+  slot() {
+    return PanelMemory.slotOf(panelMemory, this.sessionId, ui.slotDefault);
+  }
+  /** Merges the patch into the session's slot state (it is now its own). asDefault: the default for sessions without
+   *  their own follows. This view, and every view following the default when it changed, lays out again. */
+  setSlot(patch, { asDefault = false } = {}) {
+    const { tenant, hidden } = this.slot();
+    const next = { tenant, hidden, ...patch };
+    setPanelRecord(this.sessionId, { slot: next });
+    if (asDefault) {
+      ui.slotDefault = next;
+      saveUi();
+    }
+    for (const v of views.values()) {
+      if (v !== this && !(asDefault && !v.slot().own)) continue;
+      v.updatePanelShown();
+      v.layoutPanel();
+    }
+    if (!next.hidden) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
+  }
+
   /** The slot holds Activity while it has an entry, Communication while the session belongs to a tree; when both
-   *  are available, the stored choice (ui.rightPanel) wins; never both shown. */
+   *  are available, the session's slot tenant wins; never both shown. Changes shows whenever it is the tenant (the
+   *  browser's element is in the row only while it is on screen, syncChangesHost). */
   updatePanelShown() {
     const activity = !!this.panelBody.firstElementChild;
     const comms = CommsModel.inTree(tree, this.sessionId);
-    const kind = UiState.slotPanel(ui.rightPanel, activity, comms);
+    const kind = UiState.slotPanel(this.slot().tenant, activity, comms);
     if (kind === this.panelKind && activity === this.activityAvailable && comms === this.commsAvailable) return;
     Object.assign(this, { panelKind: kind, activityAvailable: activity, commsAvailable: comms });
     this.panel.hidden = kind !== "activity";
@@ -2288,29 +2330,47 @@ class SessionView {
   }
 
   /** The panel's geometry for the view's width (UiState.panelLayout): its width, the narrow layout (a drawer over
-   *  the log) and what shows: in the wide layout the panel unless collapsed (ui.panelCollapsed), in the narrow one
+   *  the log) and what shows: in the wide layout the panel unless hidden (slot().hidden), in the narrow one
    *  the drawer while open (drawerOpen). panel.hidden / commsPanel.hidden mean "not in the slot"; the rest is
-   *  classes on the row. */
+   *  classes on the row. Changes has its own geometry and width (ui.changesWidth); the browser follows: it also
+   *  decides whether the changes browser is attached (it ends in syncChangesHost, which may attach it and read the list). */
   layoutPanel() {
     this.activityBtn.hidden = !this.activityAvailable;
     this.commsBtn.hidden = !this.commsAvailable;
     const viewWidth = this.row.clientWidth;
-    if (!viewWidth) return; // not shown: laid out when it shows (the row's ResizeObserver)
-    const { narrow, width } = UiState.panelLayout(viewWidth, ui.panelWidth);
-    this.panel.style.width = this.commsPanel.style.width = `${width}px`;
-    this.row.classList.toggle("narrow", narrow);
-    this.row.classList.toggle("collapsed", !narrow && ui.panelCollapsed);
-    this.row.classList.toggle("drawer-open", narrow && this.drawerOpen);
-    this.panelClose.textContent = this.commsClose.textContent = narrow ? "✕" : "»";
-    this.panelClose.title = narrow ? "Close (Esc)" : "Hide the activity panel";
-    this.commsClose.title = narrow ? "Close (Esc)" : "Hide the communication panel";
+    // not shown: laid out when it shows (the row's ResizeObserver)
+    if (viewWidth) {
+      const changes = this.panelKind === "changes";
+      const { narrow, width } = changes ? UiState.panelLayout(viewWidth, ui.changesWidth, "changes") : UiState.panelLayout(viewWidth, ui.panelWidth);
+      if (changes) this.changesWidth = width;
+      else this.panel.style.width = this.commsPanel.style.width = `${width}px`;
+      this.row.classList.toggle("narrow", narrow);
+      this.row.classList.toggle("collapsed", !narrow && this.slot().hidden);
+      this.row.classList.toggle("drawer-open", narrow && this.drawerOpen);
+      // ⤢ (the session's): the browser over the whole row, while it shows beside the log
+      this.row.classList.toggle("changes-max", changes && !narrow && !this.slot().hidden && !!panelMemory.get(this.sessionId)?.maximized);
+      this.panelClose.textContent = this.commsClose.textContent = narrow ? "✕" : "»";
+      this.panelClose.title = narrow ? "Close (Esc)" : "Hide the activity panel";
+      this.commsClose.title = narrow ? "Close (Esc)" : "Hide the communication panel";
+    }
+    syncChangesHost();
+    if (filePreview.host === this) {
+      if (this.changesWidth) filePreviewEl.style.width = `${this.changesWidth}px`;
+      const narrow = this.isNarrow(), max = this.row.classList.contains("changes-max");
+      changesClose.textContent = narrow ? "✕" : "»"; // as the other tenants' » / ✕
+      changesClose.title = narrow ? "Close (Esc)" : "Hide the changes panel (Esc)";
+      changesMax.hidden = narrow; // the drawer already takes almost the whole row
+      changesMax.classList.toggle("active", max);
+      changesMax.title = max ? "Side by side (Esc)" : "Maximise";
+    }
   }
   /** The layout applied: the panel is a drawer over the log. */
   isNarrow() {
     return this.row.classList.contains("narrow");
   }
-  /** The aside in the slot (null when none). */
+  /** The element in the slot (null when none; Changes only while the browser is attached here). */
   shownPanel() {
+    if (this.panelKind === "changes") return filePreview.host === this ? filePreviewEl : null;
     return this.panelKind === "comms" ? this.commsPanel : this.panelKind === "activity" ? this.panel : null;
   }
   setDrawer(open) {
@@ -2320,43 +2380,46 @@ class SessionView {
     if (open) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
     // the focus leaves the drawer it was in for the button that opens it again (not the message box, where the next
     // Esc would stop the turn)
-    if (closing) (this.panelKind === "comms" ? this.commsBtn : this.activityBtn).focus();
+    if (closing) ({ comms: this.commsBtn, changes: this.changesBtn }[this.panelKind] ?? this.activityBtn).focus();
   }
-  /** A header button ("Activity" / "Communication"): the other panel's button switches the slot to its panel and
+  /** A header button ("Changes" / "Activity" / "Communication"): the other panel's button switches the slot to its panel and
    *  reveals it; the shown panel's button hides or shows it. */
   switchPanel(kind) {
     if (this.panelKind === kind) this.togglePanel();
     else this.showPanel(kind);
   }
-  /** The slot's choice is `kind` (stored, every view follows); this view reveals it. */
+  /** The slot's choice is `kind` (stored for this session and as the default); this view reveals it. */
   showPanel(kind) {
-    setRightPanel(kind);
-    this.revealPanel();
+    this.setSlot({ tenant: kind, hidden: false }, { asDefault: true });
+    if (this.isNarrow()) this.setDrawer(true);
   }
   /** The shown panel's button. */
   togglePanel() {
     if (this.isNarrow()) this.setDrawer(!this.drawerOpen);
-    else setPanelCollapsed(!ui.panelCollapsed);
+    else this.setSlot({ hidden: !this.slot().hidden }, { asDefault: true });
   }
   /** The panel head's button. */
   hidePanel() {
     if (this.isNarrow()) this.setDrawer(false);
-    else setPanelCollapsed(true);
+    else this.setSlot({ hidden: true }, { asDefault: true });
   }
   /** A group is shown: the panel un-collapsed, or the drawer opened. */
   revealPanel() {
     if (this.isNarrow()) this.setDrawer(true);
-    else if (ui.panelCollapsed) setPanelCollapsed(false);
+    else if (this.slot().hidden) this.setSlot({ hidden: false });
   }
   /** The handle dragged: the width follows the pointer in real pixels, kept within the layout's limits; stored and
-   *  applied to every view when the drag ends. */
+   *  applied to every view when the drag ends. Changes has its own width (ui.changesWidth), the others share one. */
   dragPanel(e) {
     if (e.button !== 0) return;
     e.preventDefault(); // no text selection while dragging
     const startX = e.clientX;
     const start = (this.shownPanel() ?? this.panel).getBoundingClientRect().width; // the one in the slot (the other is display:none)
+    const changes = this.panelKind === "changes";
     const move = (m) => {
-      ui.panelWidth = UiState.panelLayout(this.row.clientWidth, start + startX - m.clientX).width;
+      const want = start + startX - m.clientX;
+      if (changes) ui.changesWidth = UiState.panelLayout(this.row.clientWidth, want, "changes").width;
+      else ui.panelWidth = UiState.panelLayout(this.row.clientWidth, want).width;
       this.layoutPanel();
     };
     const end = () => {
@@ -2391,9 +2454,9 @@ class SessionView {
   /** An in-panel group's header clicked in the chat (or "N subagents running"): its entry opened, scrolled into view
    *  and highlighted for a second. The panel stops following, and the scroll made here does not turn it back on. */
   showInPanel(group) {
-    // the entry is in Activity: bring it into the slot first (setRightPanel re-evaluates every view synchronously)
-    if (this.panelKind !== "activity") this.showPanel("activity");
-    else this.revealPanel();
+    // the entry is in Activity: bring it into this session's slot first (setSlot re-evaluates the view synchronously)
+    if (this.panelKind !== "activity") this.setSlot({ tenant: "activity", hidden: false });
+    this.revealPanel();
     const entry = group._entry;
     entry.open = true;
     this.panelFollow = false;
@@ -3217,7 +3280,9 @@ class SessionView {
   }
 
   openCard(card) {
-    this.setDrawer(false); // the question must be visible (permission, delegation, reopen and link cards)
+    // the question must be visible (permission, delegation, reopen and link cards): no ⤢ (stored), no drawer
+    if (panelMemory.get(this.sessionId)?.maximized) setPanelRecord(this.sessionId, { maximized: false });
+    this.setDrawer(false); // lays the view out
     this.openCards.add(card);
     const p = card._pending;
     if (p && !this.pendingCards.some((c) => c.kind === p.kind && c.id === p.id)) {
@@ -4225,7 +4290,6 @@ function renderRun(r, final = false) {
 /** keepSchedules: a session closing in the background must not close the Schedules page (it hides every view). */
 function activate(id, { keepSchedules = false } = {}) {
   if (!keepSchedules) Schedules.hide();
-  filePreview.close();
   activeId = id;
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
@@ -4242,6 +4306,21 @@ function activate(id, { keepSchedules = false } = {}) {
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
   if (v && !v.dead) v.input.focus();
+  // the browser moves into this view's slot, or is detached (layoutPanel first: the shown view's geometry may be stale)
+  if (v) v.layoutPanel();
+  else syncChangesHost();
+}
+
+/** The changes browser follows the active view: attached to it while its slot shows Changes on screen (wide: not
+ *  hidden; narrow: the drawer open), else detached (nothing read or watched). */
+function syncChangesHost() {
+  const v = views.get(activeId);
+  const onScreen = !!v && v.panelKind === "changes" && (v.isNarrow() ? v.drawerOpen : !v.slot().hidden);
+  if (!onScreen) filePreview.detach();
+  else if (filePreview.host !== v) {
+    filePreview.attach(v);
+    v.layoutPanel(); // its width (host is v now: no second attach)
+  }
 }
 
 let replaySeq = 0;
@@ -4273,13 +4352,18 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   }
   v.setBusy(true); // before flushEarly: an early relay message must wait until the session is open
   flushEarly(v);
-  if (show) activate(s.sessionId);
+  let opened;
+  // settles when the replay is shown (or failed); set before activate: the changes browser waits for it to read the list
+  v.opening = new Promise((resolve) => (opened = resolve));
+  try {
+    if (show) activate(s.sessionId);
+  } catch (e) {
+    console.error("activate failed while opening a session", e); // v.opening must settle whatever happens here
+  }
   v.statusEl.textContent = "Resuming session…";
   v.resuming = true;
   const replayId = ++replaySeq;
   const replayed = new Promise((resolve) => replayEnds.set(replayId, resolve));
-  let opened;
-  v.opening = new Promise((resolve) => (opened = resolve)); // settles when the replay is shown (or failed)
   try {
     const res = await api.openSession(s.sessionId, s.cwd, replayId, restart);
     await replayed; // the answer may overtake the last replayed updates, the marker cannot
@@ -4510,6 +4594,8 @@ async function refresh() {
       const v = views.get(s.sessionId);
       if (v && s.title && !v.title) v.setTitle(s.title);
     }
+    // the memory of sessions that no longer exist goes (never an open view's)
+    if (complete && PanelMemory.prune(panelMemory, new Set([...sessions.map((s) => s.sessionId), ...views.keys()]))) savePanelMemory();
     setStatus(`${sessions.length} sessions`);
   } catch (e) {
     setStatus(e.message, true);
@@ -4870,6 +4956,7 @@ async function deleteOne(s) {
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
     filePreview.forget(s.sessionId);
+    if (panelMemory.delete(s.sessionId)) savePanelMemory(); // after forget: detaching saved its state there
     sessions = sessions.filter((x) => x.sessionId !== s.sessionId);
     return dropped
       ? { deleted: true, clean: false, text: `Session deleted, but ${dropped} queued message(s) waiting for it were discarded`, isError: true }
@@ -4968,14 +5055,27 @@ function loadUi() {
     shown: set(raw.shown), // expanded Closed subgroups (UiState.keys)
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
+    changesWidth: Number.isFinite(raw.changesWidth) ? raw.changesWidth : undefined, // the Changes panel's; unset: 55 % of the row
     sidebarWidth: UiState.sidebarWidth(raw.sidebarWidth),
-    panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
-    rightPanel: raw.rightPanel === "comms" ? "comms" : "activity", // which panel holds the right-hand slot
+    // the slot of a session without its own state: which panel holds it, hidden (the wide layout only)
+    slotDefault: PanelMemory.parseSlot(raw.slotDefault) ?? { tenant: raw.rightPanel === "comms" ? "comms" : "activity", hidden: raw.panelCollapsed === true },
     commsSplit: Number.isFinite(raw.commsSplit) && raw.commsSplit >= 0 && raw.commsSplit <= 1 ? raw.commsSplit : 0.5, // the graph's share of the Communication panel
     commsSplitSet: raw.commsSplitSet === true, // you dragged the split: until then the graph gets the height it needs
   };
 }
 const ui = loadUi();
+// What each session's side panel shows (PanelMemory): its slot state, and later the changes browser's own state.
+const panelMemory = PanelMemory.parse(localStorage.getItem(PanelMemory.KEY));
+function savePanelMemory() {
+  try {
+    localStorage.setItem(PanelMemory.KEY, PanelMemory.serialize(panelMemory));
+  } catch {}
+}
+/** Merges `patch` into the record of session `id` and stores it. */
+function setPanelRecord(id, patch) {
+  panelMemory.set(id, { ...panelMemory.get(id), ...patch });
+  savePanelMemory();
+}
 applySidebarWidth();
 document.getElementById("side-handle").addEventListener("pointerdown", dragSidebar);
 document.getElementById("side-handle").addEventListener("dblclick", () => {
@@ -5131,8 +5231,8 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, shown, chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, shown, chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet }));
   } catch {}
 }
 /** The sidebar takes its stored width. */
@@ -5166,12 +5266,6 @@ function dragSidebar(e) {
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
 function layoutPanels() {
   for (const v of views.values()) v.layoutPanel();
-}
-/** The right-hand slot's choice changed: stored, and every view re-evaluates what it shows. */
-function setRightPanel(kind) {
-  ui.rightPanel = kind;
-  saveUi();
-  for (const v of views.values()) v.updatePanelShown();
 }
 /** The Communication panel's content changed (a graph or log input, a pending card): every view showing it redraws,
  *  once for a burst of calls (and safe to call while a view is being built: it draws once it is registered). */
@@ -5311,12 +5405,6 @@ function commsLinksChanged() {
     else if (entry.events) commsRefetchSoon(rootKey);
   }
   commsRefresh();
-}
-function setPanelCollapsed(collapsed) {
-  ui.panelCollapsed = collapsed;
-  saveUi();
-  layoutPanels();
-  if (!collapsed) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
 }
 
 /** Collapse / expand one project in place (no re-render, so the transition runs). */
@@ -5879,15 +5967,11 @@ $("#btn-new-2").addEventListener("click", () => newSession());
 $("#btn-refresh").addEventListener("click", refresh);
 $("#btn-settings").addEventListener("click", openSettings);
 // the page is a modal dialog over the whole window; activeId stays, so the session is there again when it closes
-$("#btn-schedules").addEventListener("click", () => {
-  filePreview.close();
-  Schedules.show();
-});
+$("#btn-schedules").addEventListener("click", () => Schedules.show());
 Schedules.init();
 // a notification click: the same path as ⏰, straight to the run (from any state, a session or an open job form too).
 // Registered at load time, so the message main sends after a fresh window's did-finish-load is not missed.
 function openJobRun({ jobId, runId }) {
-  filePreview.close();
   if (viewer.isOpen) viewer.close(); // a fixed overlay: the modal page would cover it, its keys would still act
   Schedules.openRun(jobId, runId);
 }
@@ -5943,11 +6027,12 @@ function changeChatScale(dir) {
 }
 applyChatScale();
 
-/** A text-size step (1, -1, or 0 for 100 %) goes to what is on show: the changes browser while it is open, else the
- *  chat. (The image viewer handles its own wheel and keys while it is open.) */
-function changeTextScale(dir) {
+/** A text-size step (1, -1, or 0 for 100 %) goes to the changes browser when `target` is in it (the focus for the
+ *  keys, the pointer for the wheel), else to the chat. (The image viewer handles its own wheel and keys while it is
+ *  open.) */
+function changeTextScale(dir, target = document.activeElement) {
   if (viewer.isOpen) return;
-  if (filePreview.isOpen) filePreview.changeScale(dir);
+  if (filePreview.contains(target)) filePreview.changeScale(dir);
   else changeChatScale(dir);
 }
 // Ctrl+wheel and Ctrl + +/-/0 never zoom the whole window; with Left Ctrl they change the text size.
@@ -5956,7 +6041,7 @@ document.addEventListener(
   (e) => {
     if (!e.ctrlKey) return;
     e.preventDefault();
-    if (leftCtrl.down && e.deltaY) changeTextScale(e.deltaY < 0 ? 1 : -1);
+    if (leftCtrl.down && e.deltaY) changeTextScale(e.deltaY < 0 ? 1 : -1, e.target);
   },
   { passive: false, capture: true },
 );
@@ -5980,12 +6065,12 @@ document.addEventListener("keydown", (e) => {
   }
 });
 // Ctrl+F (Cmd+F on macOS, where Ctrl+F moves the caret): the active view's find bar. Not over a modal page or dialog,
-// the image viewer (it takes its own keys) or the file preview (it has its own find bar).
+// the image viewer (it takes its own keys), or with the focus in the changes browser (it has its own find bar).
 const IS_MAC = /Mac/.test(navigator.platform);
 document.addEventListener("keydown", (e) => {
   if (!(IS_MAC ? e.metaKey : e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== "f") return;
   const v = views.get(activeId);
-  if (!v || document.querySelector("dialog[open]") || viewer.isOpen || filePreview.isOpen) return;
+  if (!v || document.querySelector("dialog[open]") || viewer.isOpen || filePreview.contains(document.activeElement)) return;
   e.preventDefault();
   v.findBar.open();
 });

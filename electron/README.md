@@ -46,10 +46,12 @@ It runs on Windows, macOS and Linux.
   a turn runs. Each group keeps its one-line header in the chat (mark, ⏸, Fork/Delete); a click on it, or on
   "N subagents running", opens the group in the panel. Permission cards stay in the chat. The panel appears with its
   first group and follows its output while you are at its bottom; opening an entry or scrolling up stops that.
-  Drag its left edge to resize it, » hides it and **Activity** in the header brings it back; the width and the hidden
-  state are kept for all sessions. In a view narrower than 760 px the panel is a drawer over the chat, opened by
-  **Activity** or a header click and closed by ✕, `Esc` inside it, or a permission card. While you edit a message,
-  the panel entries of the groups after it are dimmed with them.
+  Drag its left edge to resize it, » hides it and **Activity** in the header brings it back; the width is kept for
+  all sessions. The same panel also shows the Communication graph and the changes browser; which of the three it
+  shows, and whether it is hidden, is remembered per session. A session without its own choice follows the last
+  choice made with the header buttons or by hiding. In a view narrower than 760 px the panel is a drawer over the
+  chat, opened by **Activity** or a header click and closed by ✕, `Esc` inside it, or a permission card. While you
+  edit a message, the panel entries of the groups after it are dimmed with them.
 - Links are clickable. Web and `mailto:` links open in your browser or mail app. File links and file paths in
   tool calls and diffs open in the app's preview (see "File links and preview" below); a file that is not text goes
   to the default app. Relative paths resolve against the session folder. In the default app `:line` / `#L12`
@@ -207,12 +209,22 @@ Copilot's permission prompt (the ones that change something are approved on the 
 ## File links and preview
 
 File paths in the chat (`src/app.mjs`, `src/app.mjs:42`, `~/notes.md`, Markdown `file://` links) become links when the file exists.
-A click opens a full-screen preview instead of the system app: the changes browser, showing that file alone.
+A click opens the file in the changes browser, in the panel beside the chat instead of the system app, showing that file alone.
 
-- Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer **Open in system app**.
+- Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer ↗ (open in the system app).
   Markdown can be switched between rendered and source. A `:42` suffix marks that line and scrolls to it.
-- **Changes** in the session header opens the browser on the session's changes. Its list is read again each time
-  it opens (with a loader) and with ⟳; it does not refresh in the background.
+- **Changes** in the session header shows the browser on the session's changes in the right-hand panel beside the
+  chat (the Activity and Communication tenant's place); the message box and the status bar stay usable. The panel has
+  its own width (drag the handle) and below an 840-px row it is a drawer. Its list is read again each time it opens
+  (with a loader) and with ⟳; it does not refresh in the background.
+- Each session remembers its browser: the selected file or commit, a file opened from a link and the filter text
+  (all across restarts of the app), and the scroll positions (until the app closes).
+- The head: **☰** folds the 260-px file list (it folds by itself under a 640-px panel and then opens as an
+  overlay); **‹ ›** step through the files while it is folded; **⤢** maximises the browser over the chat (the message
+  box stays; `Esc` or ⤢ goes back, a permission card turns it off); **↗** opens the file in the system app. **Both**
+  needs a wide enough panel (720 px of panes); otherwise the diff shows.
+- Keys act only while the focus is in the panel: `Ctrl/Cmd+F` finds in the diff or file there (in the chat
+  elsewhere), and the text size keys act on the browser when the focus is in it (the wheel: the pointer).
 - What starts the tracking: the first file the agent edits in a repository records that repository with a start
   point (its `HEAD` commit and the files that already had uncommitted changes). If the session folder is inside a
   repository, that one is recorded at the agent's first tool call of any kind. Only live tool calls count: an old
@@ -247,7 +259,8 @@ A click opens a full-screen preview instead of the system app: the changes brows
   point, at the agent's next edit there.
 - The field above the list filters it by path and, from 2 characters, finds text in the listed files as they are on
   disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
-- `Esc` closes the browser (an open find bar first), `Ctrl/Cmd+A` selects the text of the pane that has the focus.
+- `Esc` steps back, one thing per press: a confirmation, the list overlay, the filter, the find bar, the maximised
+  view, and last it hides the panel. `Ctrl/Cmd+A` selects the text of the pane that has the focus.
 - Limits: a diff up to 2 MB (a larger one says so; **File** still works) and at most 20000 lines shown, 2000
   files per repository. Git is only read: nothing is written to a repository (not even `index.lock`), and a
   repository's config cannot make the app run an fsmonitor hook, an external diff, a textconv driver or a signature
@@ -580,7 +593,7 @@ the history and not in the view. Keep-alive prompts and their replies are not se
 In a session, `Ctrl+F` (`Cmd+F` on macOS) opens a find bar over its messages. `Enter` goes to the next match,
 `Shift+Enter` to the previous one, `Esc` closes the bar.
 
-The changes browser has the same two searches. The field above its list keeps the files whose path contains the text,
+The changes browser, in its panel, has the same two searches. The field above its list keeps the files whose path contains the text,
 and lists under them, as **In files**, the matches in the text of all listed files: up to 3 snippets with their line
 numbers per file, for the first 50 files. Click one to open the file there, with the find bar on the match (a Markdown
 file opens as source). Only the files of the list are searched, not the whole repository, and only as they are on disk

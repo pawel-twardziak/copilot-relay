@@ -159,7 +159,15 @@ function parsePrefs(text) {
   return { view, ratio: clampRatio(raw.ratio), scale: State.readScale(raw.scale) };
 }
 
-const ChangesModel = { key, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
+/** The neighbour of `current` in `keys` (dir 1 = next, -1 = previous); null at the ends. A `current` that is null or
+ *  not in `keys` steps forward to the first key and backward to nothing. */
+function step(keys, current, dir) {
+  const i = current === null ? -1 : keys.indexOf(current);
+  if (i < 0) return dir === 1 ? keys[0] ?? null : null;
+  return keys[i + dir] ?? null;
+}
+
+const ChangesModel = { step, key, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
 globalThis.ChangesModel = ChangesModel;
 if (typeof module !== "undefined") module.exports = ChangesModel;
 })();

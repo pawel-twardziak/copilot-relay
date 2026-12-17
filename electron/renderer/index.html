@@ -221,7 +221,7 @@
       <div class="viewer-cap"></div>
     </div>
 
-    <div id="file-preview" hidden tabindex="-1" role="dialog" aria-label="Changes">
+    <div id="file-preview" hidden tabindex="-1" aria-label="Changes">
       <aside class="fp-list">
         <div class="fp-list-title">
           <span>Changes</span>
@@ -234,6 +234,9 @@
       </aside>
       <section class="fp-main">
         <header class="fp-head">
+          <button data-act="list" title="Hide the file list">☰</button>
+          <button data-act="prev" hidden title="Previous file">‹</button>
+          <button data-act="next" hidden title="Next file">›</button>
           <div class="fp-title">
             <div class="fp-name"></div>
             <div class="fp-path"></div>
@@ -246,8 +249,9 @@
               <button data-view="file">File</button>
               <button data-view="both">Both</button>
             </div>
-            <button data-act="system" title="Open with the default application">Open in system app</button>
-            <button data-act="close" title="Close (Esc)">✕</button>
+            <button data-act="system" title="Open in the system app">↗</button>
+            <button data-act="max" title="Maximise">⤢</button>
+            <button data-act="close" title="Hide the changes panel (Esc)">»</button>
           </div>
         </header>
         <div class="fp-panes">
@@ -274,6 +278,7 @@
     <script src="commands.js"></script>
     <script src="file-links.js"></script>
     <script src="ui-state.js"></script>
+    <script src="panel-memory.js"></script>
     <script src="session-tree.js"></script>
     <script src="comms-model.js"></script>
     <script src="schedule-form.js"></script>
