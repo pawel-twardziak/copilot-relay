@@ -2272,12 +2272,35 @@ class SessionView {
     this.followBottom(); // bodies that moved changed the content of the log and the panel, not always their size
   }
 
+  /** The session's slot state: its own when remembered, else the default (ui.slotDefault, followed live). */
+  slot() {
+    return PanelMemory.slotOf(panelMemory, this.sessionId, ui.slotDefault);
+  }
+  /** Merges the patch into the session's slot state (it is now its own). asDefault: the default for sessions without
+   *  their own follows. This view, and every view following the default when it changed, lays out again. */
+  setSlot(patch, { asDefault = false } = {}) {
+    const { tenant, hidden } = this.slot();
+    const next = { tenant, hidden, ...patch };
+    panelMemory.set(this.sessionId, { ...panelMemory.get(this.sessionId), slot: next });
+    savePanelMemory();
+    if (asDefault) {
+      ui.slotDefault = next;
+      saveUi();
+    }
+    for (const v of views.values()) {
+      if (v !== this && !(asDefault && !v.slot().own)) continue;
+      v.updatePanelShown();
+      v.layoutPanel();
+    }
+    if (!next.hidden) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
+  }
+
   /** The slot holds Activity while it has an entry, Communication while the session belongs to a tree; when both
-   *  are available, the stored choice (ui.rightPanel) wins; never both shown. */
+   *  are available, the session's slot tenant wins; never both shown. */
   updatePanelShown() {
     const activity = !!this.panelBody.firstElementChild;
     const comms = CommsModel.inTree(tree, this.sessionId);
-    const kind = UiState.slotPanel(ui.rightPanel, activity, comms);
+    const kind = UiState.slotPanel(this.slot().tenant, activity, comms);
     if (kind === this.panelKind && activity === this.activityAvailable && comms === this.commsAvailable) return;
     Object.assign(this, { panelKind: kind, activityAvailable: activity, commsAvailable: comms });
     this.panel.hidden = kind !== "activity";
@@ -2288,7 +2311,7 @@ class SessionView {
   }
 
   /** The panel's geometry for the view's width (UiState.panelLayout): its width, the narrow layout (a drawer over
-   *  the log) and what shows: in the wide layout the panel unless collapsed (ui.panelCollapsed), in the narrow one
+   *  the log) and what shows: in the wide layout the panel unless hidden (slot().hidden), in the narrow one
    *  the drawer while open (drawerOpen). panel.hidden / commsPanel.hidden mean "not in the slot"; the rest is
    *  classes on the row. */
   layoutPanel() {
@@ -2299,7 +2322,7 @@ class SessionView {
     const { narrow, width } = UiState.panelLayout(viewWidth, ui.panelWidth);
     this.panel.style.width = this.commsPanel.style.width = `${width}px`;
     this.row.classList.toggle("narrow", narrow);
-    this.row.classList.toggle("collapsed", !narrow && ui.panelCollapsed);
+    this.row.classList.toggle("collapsed", !narrow && this.slot().hidden);
     this.row.classList.toggle("drawer-open", narrow && this.drawerOpen);
     this.panelClose.textContent = this.commsClose.textContent = narrow ? "✕" : "»";
     this.panelClose.title = narrow ? "Close (Esc)" : "Hide the activity panel";
@@ -2328,25 +2351,25 @@ class SessionView {
     if (this.panelKind === kind) this.togglePanel();
     else this.showPanel(kind);
   }
-  /** The slot's choice is `kind` (stored, every view follows); this view reveals it. */
+  /** The slot's choice is `kind` (stored for this session and as the default); this view reveals it. */
   showPanel(kind) {
-    setRightPanel(kind);
-    this.revealPanel();
+    this.setSlot({ tenant: kind, hidden: false }, { asDefault: true });
+    if (this.isNarrow()) this.setDrawer(true);
   }
   /** The shown panel's button. */
   togglePanel() {
     if (this.isNarrow()) this.setDrawer(!this.drawerOpen);
-    else setPanelCollapsed(!ui.panelCollapsed);
+    else this.setSlot({ hidden: !this.slot().hidden }, { asDefault: true });
   }
   /** The panel head's button. */
   hidePanel() {
     if (this.isNarrow()) this.setDrawer(false);
-    else setPanelCollapsed(true);
+    else this.setSlot({ hidden: true }, { asDefault: true });
   }
   /** A group is shown: the panel un-collapsed, or the drawer opened. */
   revealPanel() {
     if (this.isNarrow()) this.setDrawer(true);
-    else if (ui.panelCollapsed) setPanelCollapsed(false);
+    else if (this.slot().hidden) this.setSlot({ hidden: false });
   }
   /** The handle dragged: the width follows the pointer in real pixels, kept within the layout's limits; stored and
    *  applied to every view when the drag ends. */
@@ -2391,9 +2414,9 @@ class SessionView {
   /** An in-panel group's header clicked in the chat (or "N subagents running"): its entry opened, scrolled into view
    *  and highlighted for a second. The panel stops following, and the scroll made here does not turn it back on. */
   showInPanel(group) {
-    // the entry is in Activity: bring it into the slot first (setRightPanel re-evaluates every view synchronously)
-    if (this.panelKind !== "activity") this.showPanel("activity");
-    else this.revealPanel();
+    // the entry is in Activity: bring it into this session's slot first (setSlot re-evaluates the view synchronously)
+    if (this.panelKind !== "activity") this.setSlot({ tenant: "activity", hidden: false });
+    this.revealPanel();
     const entry = group._entry;
     entry.open = true;
     this.panelFollow = false;
@@ -4510,6 +4533,8 @@ async function refresh() {
       const v = views.get(s.sessionId);
       if (v && s.title && !v.title) v.setTitle(s.title);
     }
+    // the memory of sessions that no longer exist goes (never an open view's)
+    if (complete && PanelMemory.prune(panelMemory, new Set([...sessions.map((s) => s.sessionId), ...views.keys()]))) savePanelMemory();
     setStatus(`${sessions.length} sessions`);
   } catch (e) {
     setStatus(e.message, true);
@@ -4969,13 +4994,20 @@ function loadUi() {
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
     sidebarWidth: UiState.sidebarWidth(raw.sidebarWidth),
-    panelCollapsed: raw.panelCollapsed === true, // applies to the wide layout only
-    rightPanel: raw.rightPanel === "comms" ? "comms" : "activity", // which panel holds the right-hand slot
+    // the slot of a session without its own state: which panel holds it, hidden (the wide layout only)
+    slotDefault: PanelMemory.parseSlot(raw.slotDefault) ?? { tenant: raw.rightPanel === "comms" ? "comms" : "activity", hidden: raw.panelCollapsed === true },
     commsSplit: Number.isFinite(raw.commsSplit) && raw.commsSplit >= 0 && raw.commsSplit <= 1 ? raw.commsSplit : 0.5, // the graph's share of the Communication panel
     commsSplitSet: raw.commsSplitSet === true, // you dragged the split: until then the graph gets the height it needs
   };
 }
 const ui = loadUi();
+// What each session's side panel shows (PanelMemory): its slot state, and later the changes browser's own state.
+const panelMemory = PanelMemory.parse(localStorage.getItem(PanelMemory.KEY));
+function savePanelMemory() {
+  try {
+    localStorage.setItem(PanelMemory.KEY, PanelMemory.serialize(panelMemory));
+  } catch {}
+}
 applySidebarWidth();
 document.getElementById("side-handle").addEventListener("pointerdown", dragSidebar);
 document.getElementById("side-handle").addEventListener("dblclick", () => {
@@ -5131,8 +5163,8 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, shown, chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, sidebarWidth, panelCollapsed, rightPanel, commsSplit, commsSplitSet }));
+    const { pinned, collapsed, folded, shown, chatScale, panelWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet }));
   } catch {}
 }
 /** The sidebar takes its stored width. */
@@ -5166,12 +5198,6 @@ function dragSidebar(e) {
 /** The activity panel's stored width or collapsed state changed: every view lays its panel out again. */
 function layoutPanels() {
   for (const v of views.values()) v.layoutPanel();
-}
-/** The right-hand slot's choice changed: stored, and every view re-evaluates what it shows. */
-function setRightPanel(kind) {
-  ui.rightPanel = kind;
-  saveUi();
-  for (const v of views.values()) v.updatePanelShown();
 }
 /** The Communication panel's content changed (a graph or log input, a pending card): every view showing it redraws,
  *  once for a burst of calls (and safe to call while a view is being built: it draws once it is registered). */
@@ -5311,12 +5337,6 @@ function commsLinksChanged() {
     else if (entry.events) commsRefetchSoon(rootKey);
   }
   commsRefresh();
-}
-function setPanelCollapsed(collapsed) {
-  ui.panelCollapsed = collapsed;
-  saveUi();
-  layoutPanels();
-  if (!collapsed) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
 }
 
 /** Collapse / expand one project in place (no re-render, so the transition runs). */

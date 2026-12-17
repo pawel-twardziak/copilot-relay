@@ -199,7 +199,7 @@ function placementErrors(app, mode) {
     const entries = [...v.panelBody.children];
     const expected = groups.filter(inPanel).map((g) => g._entry);
     if (entries.length !== expected.length || entries.some((e, i) => e !== expected[i])) errors.push("the panel's entries are not those of the log's panel groups in log order");
-    const activity = !!entries.length && (!v.commsAvailable || ui.rightPanel === "activity");
+    const activity = !!entries.length && (!v.commsAvailable || v.slot().tenant === "activity");
     if ((v.panelKind === "activity") !== activity) errors.push("panelKind is " + v.panelKind + " with " + entries.length + " entries");
     if (v.panel.hidden !== (v.panelKind !== "activity")) errors.push("panel.hidden is " + v.panel.hidden + " with panelKind " + v.panelKind);
     if (v.activityBtn.hidden !== !entries.length) errors.push("the Activity button's hidden is " + v.activityBtn.hidden + " with " + entries.length + " entries");
@@ -1038,11 +1038,11 @@ const commsChecks = [
       await frames(app);
       assert.deepEqual(await slotOf(app, parent), { kind: "comms", activity: false, comms: true, activityBtn: true, commsBtn: true }, "Communication switches the slot");
       await app.check(`${VC(parent)}.commsBody.querySelectorAll(".cn").length === 2`, "the graph of parent and child");
-      assert.equal(JSON.parse(await storedUi(app)).rightPanel, "comms", "the choice is stored");
+      assert.equal(JSON.parse(await storedUi(app)).slotDefault.tenant, "comms", "the choice is stored as the default");
       await app.ev(`${VC(parent)}.activityBtn.click()`);
       await frames(app);
       assert.deepEqual(await slotOf(app, parent), { kind: "activity", activity: true, comms: false, activityBtn: true, commsBtn: true }, "Activity switches back");
-      assert.equal(JSON.parse(await storedUi(app)).rightPanel, "activity");
+      assert.equal(JSON.parse(await storedUi(app)).slotDefault.tenant, "activity");
       await app.ev(`${VC(parent)}.commsBtn.click()`);
       await frames(app);
       assert.equal((await slotOf(app, parent)).comms, true, "Communication again");
@@ -1063,13 +1063,69 @@ const commsChecks = [
       await app.close({ keep: true });
       const again = await launch({ scenario: COMMS_SCENARIO, dir: app.dir, broker: true });
       try {
-        assert.equal(await again.ev("ui.rightPanel"), "comms", "the choice read back");
+        assert.equal(await again.ev("ui.slotDefault.tenant"), "comms", "the choice read back");
         await again.ev(`openSession({ sessionId: ${J(parent)}, cwd: ${J(path.join(app.dir, parent))} })`, "the parent to reopen");
         await again.check(`(() => { const v = ${VC(parent)}; return v && !v.busy && !v.resuming && !!v.panelBody.firstElementChild; })()`, "the replay");
         await again.check(`tree.parentOf.get(${J(kid)}) === ${J(parent)}`, "the link from the broker");
         await again.check(`${VC(parent)}.panelKind === "comms"`, "Communication in the slot");
         await frames(again);
         assert.deepEqual(await slotOf(again, parent), { kind: "comms", activity: false, comms: true, activityBtn: true, commsBtn: true }, "after the relaunch");
+      } finally {
+        await again.close();
+      }
+    },
+  },
+  {
+    // the slot's tenant and its hidden state are kept per session: a choice in one session leaves the other as it
+    // was; a session without its own state follows the default (the last header button or hiding), and everything
+    // comes back after a relaunch
+    name: "slot-per-session",
+    modes: ["all"],
+    scenario: COMMS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const { parent, kids: [kid] } = await commsTree(app, ["helper"]);
+      for (const id of [kid, parent]) await commsSend(app, id, "work"); // both have an Activity entry and Communication
+      const state = (id) => app.ev(`(() => { const v = ${VC(id)}; return { kind: v.panelKind, collapsed: v.row.classList.contains("collapsed") }; })()`);
+      const stored = async () => JSON.parse((await app.ev(`localStorage.getItem("copilot-sessions.changes-sessions.v1")`)) ?? "{}");
+      await activate(app, parent);
+      await frames(app);
+      assert.deepEqual(await state(parent), { kind: "activity", collapsed: false }, "A: the default, Activity");
+      await app.ev(`${VC(parent)}.commsBtn.click()`);
+      await frames(app);
+      assert.deepEqual(await state(parent), { kind: "comms", collapsed: false }, "A chose Communication");
+      assert.deepEqual((await stored())[parent]?.slot, { tenant: "comms", hidden: false }, "A's choice stored under its id");
+      // B follows the default, which the choice moved
+      await activate(app, kid);
+      await frames(app);
+      assert.equal(await app.ev(`${VC(kid)}.slot().own`), false, "B has no state of its own yet");
+      // B chooses Activity, then hides: A is untouched
+      await app.ev(`${VC(kid)}.activityBtn.click()`);
+      await frames(app);
+      assert.deepEqual(await state(kid), { kind: "activity", collapsed: false }, "B chose Activity: A's Communication did not move it");
+      await app.ev(`${VC(kid)}.panelClose.click()`);
+      await frames(app);
+      assert.deepEqual(await state(kid), { kind: "activity", collapsed: true }, "B hidden");
+      assert.deepEqual(await state(parent), { kind: "comms", collapsed: false }, "A still Communication, not collapsed");
+      assert.deepEqual((await stored())[kid]?.slot, { tenant: "activity", hidden: true }, "B's state stored");
+      assert.deepEqual(await app.ev("ui.slotDefault"), { tenant: "activity", hidden: true }, "the hiding updated the default");
+      assert.equal(await app.ev(`"rightPanel" in JSON.parse(localStorage.getItem(UI_KEY)) || "panelCollapsed" in JSON.parse(localStorage.getItem(UI_KEY))`), false, "the old global keys are gone");
+
+      await app.close({ keep: true });
+      const again = await launch({ scenario: COMMS_SCENARIO, dir: app.dir, broker: true });
+      try {
+        for (const id of [parent, kid]) await again.ev(`openSession({ sessionId: ${J(id)}, cwd: ${J(path.join(app.dir, id))} })`, "the session to reopen");
+        await again.check(`[${J(parent)}, ${J(kid)}].every((id) => { const v = views.get(id); return v && !v.busy && !v.resuming && !!v.panelBody.firstElementChild && tree.parentOf.get(${J(kid)}) === ${J(parent)}; })`, "both replayed, linked");
+        await activate(again, parent);
+        await frames(again);
+        const at = (id) => again.ev(`(() => { const v = ${VC(id)}; return { kind: v.panelKind, collapsed: v.row.classList.contains("collapsed") }; })()`);
+        assert.deepEqual(await at(parent), { kind: "comms", collapsed: false }, "A after the relaunch");
+        assert.deepEqual(await at(kid), { kind: "activity", collapsed: true }, "B after the relaunch");
+        // a session opened now has no state of its own: the default (the hiding in B)
+        const third = await commsSession(again);
+        assert.deepEqual(await again.ev(`${VC(third)}.slot()`), { tenant: "activity", hidden: true, own: false }, "a new session follows the default");
+        assert.equal(await again.ev(`${VC(third)}.row.classList.contains("collapsed")`), true, "and shows it hidden");
       } finally {
         await again.close();
       }
@@ -1233,7 +1289,7 @@ const commsChecks = [
       for (const id of [kid, parent]) await commsSend(app, id, "work");
       await activate(app, parent);
       await app.ev(`${VC(parent)}.commsBtn.click()`);
-      await app.check(`ui.rightPanel === "comms" && ${VC(parent)}.panelKind === "comms"`, "Communication chosen");
+      await app.check(`ui.slotDefault.tenant === "comms" && ${VC(parent)}.panelKind === "comms"`, "Communication chosen");
       await app.check(`${VC(parent)}.commsBody.querySelectorAll(".cn").length === 3`, "the parent's graph");
       // (and no refetch after a links change still due)
       await app.check(`!commsFetching.size && !commsSoon.size && !commsStale.size && !!commsByRoot.get(${J(`cli:${parent}`)})?.events`, "the tree's log fetched");
@@ -1276,7 +1332,7 @@ const commsChecks = [
       await app.check(`${VC(kid)}.panelKind === "activity"`, "the child falls back to Activity");
       await activate(app, kid);
       assert.deepEqual(await slotOf(app, kid), { kind: "activity", activity: true, comms: false, activityBtn: true, commsBtn: false }, "the released child: Activity, no Communication button");
-      assert.equal(await app.ev("ui.rightPanel"), "comms", "the stored choice stays");
+      assert.equal(await app.ev("ui.slotDefault.tenant"), "comms", "the stored default stays");
       // the parent keeps its tree (the other child) and shows the released one apart
       await activate(app, parent);
       assert.equal((await slotOf(app, parent)).comms, true, "the parent still shows Communication");
@@ -2713,7 +2769,7 @@ export const checks = [
         assert.equal(await panelWidth(again), 0, "still collapsed after a relaunch");
         await activityButton(again);
         assert.equal(await panelWidth(again), 420, "Activity brings it back");
-        assert.equal(await again.ev("ui.panelCollapsed"), false, "stored: not collapsed");
+        assert.equal(await again.ev("ui.slotDefault.hidden"), false, "stored: not collapsed");
         await panelHeadButton(again);
         assert.equal(await panelWidth(again), 0, "collapsed again");
         await headerClick(again);
