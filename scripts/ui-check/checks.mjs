@@ -5138,6 +5138,30 @@ export const checks = [
       await app.answerPermission();
       await app.idle();
 
+      // ⤢ in a session that follows the default makes its slot state its own: another session's » leaves it
+      await app.startSession(app.dir);
+      const B = await app.ev(`[...views.keys()].find((id) => id !== "scripted-work") ?? null`);
+      assert.ok(B, "a second view");
+      const VB = VC(B);
+      await app.check(`!${VB}.busy && activeId === ${J(B)}`, "B, active");
+      await app.check(`!${FP}.hidden && ${VB}.row.contains(${FP})`, "B shows Changes (the default)");
+      assert.equal(await app.ev(`${VB}.slot().own`), false, "B has no slot state of its own");
+      await app.ev(`${maxBtn}.click()`);
+      await frames(app);
+      const recordB = JSON.parse(await app.ev(`localStorage.getItem(PanelMemory.KEY)`))[B];
+      assert.deepStrictEqual({ slot: recordB?.slot, maximized: recordB?.maximized }, { slot: { tenant: "changes", hidden: false }, maximized: true }, "⤢ stored B's slot as its own");
+      await activate(app, "scripted-work");
+      await app.ev(`${FP}.querySelector('.fp-head [data-act="close"]').click()`);
+      await frames(app);
+      assert.deepStrictEqual(await app.ev("ui.slotDefault"), { tenant: "changes", hidden: true }, "» in A hid the default");
+      await activate(app, B);
+      assert.deepStrictEqual(
+        await app.ev(`({ shown: !${FP}.hidden && ${VB}.row.contains(${FP}), log: ${VB}.log.checkVisibility(), max: ${VB}.row.classList.contains("changes-max") })`),
+        { shown: true, log: false, max: true },
+        "B still shows Changes, maximised",
+      );
+      await activate(app, "scripted-work");
+
       await app.resize(900, 800);
       await frames(app);
       await app.ev(`${FP}.hidden && ${changesBtn()}.click()`);

@@ -2359,7 +2359,7 @@ class SessionView {
       changesClose.title = narrow ? "Close (Esc)" : "Hide the changes panel (Esc)";
       changesMax.hidden = narrow; // the drawer already takes almost the whole row
       changesMax.classList.toggle("active", max);
-      changesMax.title = max ? "Back beside the chat (Esc)" : "Maximise";
+      changesMax.title = max ? "Side by side (Esc)" : "Maximise";
     }
   }
   /** The layout applied: the panel is a drawer over the log. */

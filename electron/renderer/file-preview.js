@@ -309,7 +309,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     fullText = result.tier === "plain" ? result.text : null;
     setHeader(result.name, result.path);
     if (result.tier === "too-large") {
-      return message(`${result.name} is ${sizeText(result.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in system app).`);
+      return message(`${result.name} is ${sizeText(result.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in the system app).`);
     }
     if (isMd(result) && !mdSource) {
       const box = markdownView(result.text);
@@ -544,10 +544,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   /** ⤢ in effect: the app gives the row's class (the session's stored `maximized`, a wide layout, the panel shown). */
   const maximized = () => !!el.parentNode?.classList.contains("changes-max");
-  /** ⤢ on or off for the session (stored); the view lays out again. */
+  /** ⤢ on or off for the session (stored), which makes its slot state its own (setSlot: not the default, so another
+   *  session's » leaves it); the views lay out again. */
   function setMaximized(on) {
     memory.set(view.sessionId, { maximized: on });
-    view.layoutPanel();
+    view.setSlot({});
   }
 
   // --- the list -----------------------------------------------------------------------------------------
@@ -879,7 +880,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const r = await api.readFile(root, abs, { viewingCwd: v.cwd, confirmed: true });
     if (stale()) return;
     if (r.notText || r.tier === "binary") say("Binary file.");
-    else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in system app).`);
+    else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in the system app).`);
     else {
       const parsed = DiffView.added(r.text);
       if (parsed.lines.length) showDiff(parsed);
