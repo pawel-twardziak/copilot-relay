@@ -172,6 +172,7 @@ globalThis.AppUi = { h, md, copyBtn };
 // (syncChangesHost). A file link puts Changes on screen in its view's slot (reveal: stored for the session, not as the
 // default); Esc in it or its ✕ hides the panel as » / ✕ do, the focus on the header's Changes button.
 const filePreviewEl = $("#file-preview");
+const changesClose = $('[data-act="close"]', filePreviewEl); // the browser's ✕: hides the panel, or closes the drawer
 const filePreview = createFilePreview({
   api,
   h,
@@ -2347,7 +2348,10 @@ class SessionView {
       this.commsClose.title = narrow ? "Close (Esc)" : "Hide the communication panel";
     }
     syncChangesHost();
-    if (filePreview.host === this && this.changesWidth) filePreviewEl.style.width = `${this.changesWidth}px`;
+    if (filePreview.host === this) {
+      if (this.changesWidth) filePreviewEl.style.width = `${this.changesWidth}px`;
+      changesClose.title = this.isNarrow() ? "Close (Esc)" : "Hide the changes panel (Esc)"; // as the other tenants' » / ✕
+    }
   }
   /** The layout applied: the panel is a drawer over the log. */
   isNarrow() {

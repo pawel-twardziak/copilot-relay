@@ -4990,15 +4990,16 @@ export const checks = [
       };
       const geo = () => app.ev(`(() => {
         const v = ${V}, p = ${FP}.getBoundingClientRect(), r = v.row.getBoundingClientRect();
-        return { attached: v.row.contains(${FP}) && !${FP}.hidden, narrow: v.isNarrow(), position: getComputedStyle(${FP}).position, width: Math.round(p.width), right: Math.round(r.right - p.right), log: v.log.offsetWidth };
+        return { attached: v.row.contains(${FP}) && !${FP}.hidden, narrow: v.isNarrow(), position: getComputedStyle(${FP}).position, width: Math.round(p.width), right: Math.round(r.right - p.right), log: v.log.offsetWidth, close: ${FP}.querySelector('[data-act="close"]').title };
       })()`);
       await rowAt(800);
       await app.ev(`${changesBtn()}.click()`);
       await frames(app);
-      assert.deepStrictEqual(await geo(), { attached: true, narrow: true, position: "absolute", width: 760, right: 0, log: 800 }, "a drawer of 760 px over the log");
+      assert.deepStrictEqual(await geo(), { attached: true, narrow: true, position: "absolute", width: 760, right: 0, log: 800, close: "Close (Esc)" }, "a drawer of 760 px over the log");
       await rowAt(1400);
       const wide = await geo();
-      assert.deepStrictEqual({ ...wide, log: wide.log >= 480 }, { attached: true, narrow: false, position: "relative", width: 770, right: 0, log: true }, `beside the log at 55 %: ${JSON.stringify(wide)}`);
+      assert.deepStrictEqual({ ...wide, log: wide.log >= 480 }, { attached: true, narrow: false, position: "relative", width: 770, right: 0, log: true, close: "Hide the changes panel (Esc)" }, `beside the log at 55 %: ${JSON.stringify(wide)}`);
+      assert.equal(await app.ev(`document.querySelector('#viewer [data-act="close"]').title`), "Close (Esc)", "the image viewer's ✕ unchanged");
       const panelWidth = await app.ev("ui.panelWidth");
       // the handle dragged 100 px to the left
       await app.ev(`(() => {
