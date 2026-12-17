@@ -64,3 +64,26 @@ test("shortCommit", () => {
   assert.equal(shortCommit({ commit: "abcdef123456", dirty: true }), "abcdef1-dirty");
   assert.equal(shortCommit({ commit: null, dirty: false }), "unknown");
 });
+
+test("gitInfo leaves the given files out of the dirty check, over the whole repository", () => {
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push(args);
+    return args[0] === "rev-parse" ? "abc\n" : "";
+  };
+  assert.deepEqual(gitInfo("/x", run, ["package.json", "package-lock.json"]), { commit: "abc", dirty: false });
+  assert.deepEqual(calls[1], ["status", "--porcelain", "--", ":/", ":(exclude)package.json", ":(exclude)package-lock.json"]);
+});
+
+test("loadBuildInfo run from source ignores a leftover build-info.json", () => {
+  let reads = 0;
+  const file = '{"version":"0.48.0","commit":"old","dirty":false,"date":"2026-12-01T00:00:00.000Z"}';
+  const info = loadBuildInfo("/app", {
+    version: "0.1.0",
+    packaged: false,
+    read: () => (reads++, file),
+    git: () => ({ commit: "abc", dirty: true }),
+  });
+  assert.deepEqual(info, { version: "0.1.0", commit: "abc", dirty: true, date: null, dev: true });
+  assert.equal(reads, 0);
+});

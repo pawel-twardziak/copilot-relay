@@ -51,7 +51,7 @@ import { loadBuildInfo, shortCommit } from "./build-info.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** This build: version, commit, build date (build-info.json from `npm run dist`, else read from the checkout). */
-const buildInfo = loadBuildInfo(here, { version: app.getVersion() });
+const buildInfo = loadBuildInfo(here, { version: app.getVersion(), packaged: app.isPackaged });
 
 // A UI-check run (scripts/ui-check/driver.mjs sets COPILOT_RELAY_UI_CHECK=1 on Windows; a packaged app never reads
 // it). The checks run on the user's own desktop while they work, so the window must not take the focus or cover

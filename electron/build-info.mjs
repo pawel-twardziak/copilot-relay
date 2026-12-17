@@ -5,13 +5,15 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-/** The commit checked out in `cwd` and whether it has changes; `commit: null` without git or outside a repository. */
-export function gitInfo(cwd, run = execFileSync) {
+/** The commit checked out in `cwd` and whether the repository has changes, leaving out `ignore` (paths relative to
+ *  `cwd`: a release build sets the version in package.json from the tag just before it builds); `commit: null`
+ *  without git or outside a repository. */
+export function gitInfo(cwd, run = execFileSync, ignore = []) {
   const git = (args) => String(run("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true }));
   try {
     const commit = git(["rev-parse", "HEAD"]).trim();
     if (!commit) return { commit: null, dirty: false };
-    return { commit, dirty: git(["status", "--porcelain"]).trim() !== "" };
+    return { commit, dirty: git(["status", "--porcelain", ...(ignore.length ? ["--", ":/", ...ignore.map((f) => `:(exclude)${f}`)] : [])]).trim() !== "" };
   } catch {
     return { commit: null, dirty: false };
   }
@@ -24,15 +26,19 @@ export function makeBuildInfo({ version, git, date, dev = false }) {
 
 const isStrOrNull = (v) => v === null || typeof v === "string";
 
-/** build-info.json in `dir`, or (missing, unreadable, not the right shape) the from-source info built from `version` and git. */
-export function loadBuildInfo(dir, { version, read = fs.readFileSync, git = () => gitInfo(dir) }) {
-  try {
-    const f = JSON.parse(read(path.join(dir, "build-info.json"), "utf8"));
-    if (f && typeof f.version === "string" && f.version && isStrOrNull(f.commit ?? null) && isStrOrNull(f.date ?? null)) {
-      return makeBuildInfo({ version: f.version, git: { commit: f.commit, dirty: f.dirty }, date: f.date });
+/** build-info.json in `dir` (a packaged app only: one left by a local `npm run dist` must not stand for a later run
+ *  from source), or (run from source, missing, unreadable, not the right shape) the from-source info built from
+ *  `version` and git. */
+export function loadBuildInfo(dir, { version, packaged = true, read = fs.readFileSync, git = () => gitInfo(dir) }) {
+  if (packaged) {
+    try {
+      const f = JSON.parse(read(path.join(dir, "build-info.json"), "utf8"));
+      if (f && typeof f.version === "string" && f.version && isStrOrNull(f.commit ?? null) && isStrOrNull(f.date ?? null)) {
+        return makeBuildInfo({ version: f.version, git: { commit: f.commit, dirty: f.dirty }, date: f.date });
+      }
+    } catch {
+      // no file or not JSON: the fallback below
     }
-  } catch {
-    // no file (run from source) or not JSON: the fallback below
   }
   return makeBuildInfo({ version, git: git(), date: null, dev: true });
 }
