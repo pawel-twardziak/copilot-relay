@@ -58,10 +58,11 @@
   }
 
   /** Whether the chain is over when its renderer chain ended: not while the continue prompt follows or answers to
-   *  queued messages are still due (the interrupted task waits); always after a Stop or an error. */
-  const chainEnds = ({ afterTurn, answerDue, stopped, failed }) => {
+   *  queued messages are still due (the interrupted task waits), nor while a turn the credit limit cut waits for its
+   *  `Continue.` (limitCut); always after a Stop or an error. */
+  const chainEnds = ({ afterTurn, answerDue, stopped, failed, limitCut }) => {
     if (stopped || failed) return true;
-    if (afterTurn === "continue") return false;
+    if (afterTurn === "continue" || limitCut) return false;
     return !answerDue;
   };
 

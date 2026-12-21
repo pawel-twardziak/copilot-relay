@@ -480,6 +480,11 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
         for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, `clicking ${selector}`);
       },
+      /** The pointer moved to the middle of the element selector names (real mouse events: its :hover, mouseenter). */
+      async hover(selector) {
+        const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+        await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, `moving the pointer to ${selector}`);
+      },
       /** A real Escape key press on the focused element (a modal dialog's own cancel handling). */
       async pressEscape() {
         const key = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };

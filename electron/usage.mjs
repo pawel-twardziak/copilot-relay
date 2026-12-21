@@ -398,7 +398,8 @@ export function quotaView(state, { timeZone } = {}) {
   return { line, tooltip };
 }
 
-/** Display strings for the context meter, session credits (+ tooltip) and premium quota. */
+/** Display strings for the context meter, session credits (+ tooltip) and premium quota, and the credits as a number
+ *  (`creditsUsed`, unrounded, for the credit limit). */
 export function summarize({ context = null, session = null, quota = null } = {}) {
   const parts = [];
   let credits = null;
@@ -413,7 +414,7 @@ export function summarize({ context = null, session = null, quota = null } = {})
       parts.push(`Changes: +${session.linesAdded} −${session.linesRemoved}`);
     }
   }
-  return { context: contextView(context), credits, tooltip: parts.join(" · "), quota: quotaView(quota)?.line ?? null };
+  return { context: contextView(context), credits, creditsUsed: session?.aiCredits ?? null, tooltip: parts.join(" · "), quota: quotaView(quota)?.line ?? null };
 }
 
 /**

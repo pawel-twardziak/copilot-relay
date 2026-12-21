@@ -756,7 +756,8 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   // no keeper turns for a pinned session
   assert.match(main, /const keeperOn = \(sessionId\) => [^\n]*&& !pins\.get\(sessionId\);/);
   // ... nor timers armed before the pin came: the runner counts a pinned session as opted out
-  assert.match(main, /\n  optedOut: \(sessionId\) => keeperOptOut\.get\(sessionId\) \|\| Boolean\(pins\.get\(sessionId\)\),\n/);
+  // (and so one whose credit limit is reached, until its card is answered or the limit is raised)
+  assert.match(main, /\n  optedOut: \(sessionId\) => keeperOptOut\.get\(sessionId\) \|\| Boolean\(pins\.get\(sessionId\)\) \|\| Boolean\(open\.get\(sessionId\)\?\.limit\.blocked\(\)\),\n/);
   // the handle's events: its pin as it says, its hold to the window
   const wire = body("function attach(");
   assert.match(wire, /handle\.on\("local", \(\{ modelId \}\) => \{\n    pins\.set\(sessionId, modelId\);\n    keeper\.replan\(sessionId\);[^\n]*\n  \}\);/);

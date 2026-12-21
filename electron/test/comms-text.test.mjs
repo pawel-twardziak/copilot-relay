@@ -66,6 +66,7 @@ test("the corner badges: held by kind and the cards that wait for an answer", ()
   assert.match(T.cornerOf(asked)[0].title, /: a question of the agent, a permission question$/);
   // and a plan-mode exit request (design 5.2)
   assert.match(T.cornerOf(node("c", "idle", { cards: [{ kind: "planExit", id: "x1" }] }))[0].title, /: a plan to approve$/);
+  assert.match(T.cornerOf(node("c", "idle", { cards: [{ kind: "limit", id: "limit" }] }))[0].title, /: a reached credit limit$/);
   // and an action card (close, pin, unpin, delete a session)
   assert.match(T.cornerOf(node("c", "idle", { cards: [{ kind: "action", id: "a1" }] }))[0].title, /: a session action to approve$/);
 });

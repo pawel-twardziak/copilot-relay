@@ -501,7 +501,12 @@ describe("summarize", () => {
   });
 
   test("nothing", () => {
-    assert.deepEqual(summarize({}), { context: null, credits: null, tooltip: "", quota: null });
+    assert.deepEqual(summarize({}), { context: null, credits: null, creditsUsed: null, tooltip: "", quota: null });
+  });
+
+  test("the credits used are given unrounded, for the credit limit", () => {
+    assert.equal(summarize({ session: { ...session, aiCredits: 8.4216 } }).creditsUsed, 8.4216);
+    assert.equal(summarize({ session: { ...session, aiCredits: null } }).creditsUsed, null);
   });
 });
 

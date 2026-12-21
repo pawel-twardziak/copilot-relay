@@ -3,6 +3,7 @@
 // `run`, `emit`, the clock and the timers), so main wires it and the tests drive it with fake timers. Also the
 // per-session opt-out store.
 import { jsonFileMap } from "./json-file-map.mjs";
+import { KEEPER_LIMIT_ERROR } from "./credit-limit.mjs";
 import { COMPACT_LEAD_MS, compactText, initialState, keepAliveText, next, reduce } from "./cache-keeper.mjs";
 
 const STOPPED_NOTICE = "Keep-alive stopped: the agent started working.";
@@ -189,7 +190,10 @@ export function createKeeperRunner(deps) {
     try {
       if (!isOpen(id, e)) return;
       if (kind === "compact") {
-        deps.emit("session:notice", { sessionId: id, text: res.error ? `Automatic compaction failed: ${res.error}` : compactedNotice(res.text) });
+        // over the credit limit: `run` has said so itself
+        if (res.error !== KEEPER_LIMIT_ERROR) {
+          deps.emit("session:notice", { sessionId: id, text: res.error ? `Automatic compaction failed: ${res.error}` : compactedNotice(res.text) });
+        }
         if (current()) e.state = reduce(e.state, { type: "compactEnded" });
         return;
       }

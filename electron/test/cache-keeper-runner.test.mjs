@@ -153,6 +153,16 @@ test("a failed compaction leaves a notice and ends the pause", async () => {
   assert.equal(h.runs.length, 1);
 });
 
+test("a compaction over the credit limit ends the pause without a notice of the runner: main says why", async () => {
+  const h = harness({ settings: { pings: 0 } });
+  await toCompaction(h);
+  await h.finish({ text: "", toolCalled: false, error: "credit limit reached" });
+  assert.deepEqual(h.notices(), []);
+  assert.equal(h.phases().at(-1), "done");
+  await h.advance(T0 + 60 * MIN);
+  assert.equal(h.runs.length, 1);
+});
+
 test("a run that throws counts as a failed compaction", async () => {
   const h = harness({ settings: { pings: 0 } });
   h.expiry("c1");

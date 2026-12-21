@@ -59,6 +59,8 @@
 //                        came, in scripted-runtime.json `switches`
 //   messagesRemoved: n   what history.compact reports removed (default 0; the measured runs removed 3 and 7: fixture
 //                        compact)
+//   noLimits: true       a runtime without the session's credit limit: options.update with `execution` is an
+//                        unhandled method
 //   mcp: { servers: [Server] }  the session's MCP servers: each server of the session options (connected, one tool),
 //                        then these (one with the same name replaces it). Server: { name, status = "connected", error?,
 //                        errorClassification?, source? (left out of the list answer and the summary when not given,
@@ -89,6 +91,18 @@
 //                        session whose model is a local id leaves it on no model, with a root session.model_deselected
 //                        { previousModel, reason: "provider_withdrawn" }. A local model's turn plays the scenario's steps
 //                        as any model's. Without the option getCatalog answers { providers: [] }, the other calls fail
+// The session's credit limit, `execution.limits.maxAiCredits` (measured by the probe of 2026-12-21, see
+// docs/superpowers/specs/2026-12-21-credit-limit-design.md). The limit and the credits used are the session's
+// (scripted-runtime.json), so a resume has them, and session.start (the create's `execution.limits`) and session.resume
+// carry `sessionLimits` when a limit is set. options.update refuses a limit below 30 and one not above the credits
+// used, in the runtime's words, else it stores it (null: none) and sends session.session_limits_changed.
+// usage.getMetrics answers { totalNanoAiu, modelMetrics: {} }, and a { checkpoint } has that figure too. While the
+// credits used are not below the limit, a prompt plays no steps and uses up no scenario entry: user.message,
+// assistant.turn_start, session.info "session_limits", the turn's end and idle; and history.compact is refused.
+// Which steps a prompt has is decided when it is sent, whether it is blocked when it starts: one queued before the
+// crossing and blocked at its start has used its scenario entry, and one sent while over the limit plays an empty turn
+// if the limit is raised before it starts.
+//
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
 //                        completion ends the turn and opens the next one (turnId + 1): one turn per model call
@@ -105,6 +119,8 @@
 //                        ends it as Stop does; any other reason as "end_turn" (the SDK has no stop reason)
 //   { error: message }   the turn fails: session.error { originatingMessageId } and idle. As the first step the
 //                        prompt never starts (no user.message), as fixture `error` shows
+//   { credits: n }       the turn's model call costs n AI credits. When that takes the session over its limit, the
+//                        session.info "session_limits" follows what was said so far
 //   { checkpoint }       a session.usage_checkpoint with the cache entry (stored, so it reaches events.jsonl)
 //   { switch: change }   Copilot changes the session's model state by itself ({ modelId?, contextTier?,
 //                        reasoningEffort?, source = "automatic" }; what is left out stays): the state is set and a
@@ -234,7 +250,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {}, ollama = null } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, noLimits = false, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {}, ollama = null } = scenario;
 const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` in the header)
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
@@ -409,6 +425,7 @@ function newRecord(id, cwd, options) {
     sessionId: id, cwd, name: options.name ?? null, summary: null, clientName: options.clientName ?? null, startTime: now(),
     prompts: 0, configOptions: optionsFor(cwd), model: { contextTier: options.inference?.contextTier ?? null, reasoningEffort: options.inference?.reasoningEffort ?? null },
     mode: null, permissionMode: null, todos: [], commands: [], starts: [],
+    limit: options.execution?.limits?.maxAiCredits ?? null, credits: 0, // the credit limit and the credits used
     // not stored before its first turn; named at the create: stored at its disconnect (see the header)
     stored: false, storeAtDetach: Boolean(options.name),
   };
@@ -506,6 +523,36 @@ function emit(s, ev, { liveOnly = false } = {}) {
   return event;
 }
 const emitAll = (s, events) => events.forEach((e) => emit(s, e));
+
+// ---- the credit limit (see the header) ---------------------------------------------------------------------------
+
+const MIN_LIMIT = 30;
+const LIMIT_TEXT = "Session limit reached. Increase or unset the session limit to continue.";
+const usedCredits = (s) => s.record.credits ?? 0;
+const overLimit = (s) => s.record.limit != null && usedCredits(s) >= s.record.limit;
+const nanoAiu = (s) => Math.round(usedCredits(s) * 1e9);
+/** The `sessionLimits` of session.start and session.resume: left out without a limit. */
+const limitsOf = (record) => (record.limit != null ? { sessionLimits: { maxAiCredits: record.limit } } : {});
+const sayLimit = (s) => emit(s, { type: "session.info", data: { infoType: "session_limits", message: LIMIT_TEXT } });
+
+function setLimit(s, value) {
+  if (value != null) {
+    if (value < MIN_LIMIT) throw fail(`Minimum session limit is ${MIN_LIMIT} AI credits.`);
+    const used = usedCredits(s);
+    if (value <= used) throw fail(`This session has already used ${used.toFixed(2)} AI credits. The session limit must be above ${used.toFixed(2)}.`);
+  }
+  s.record.limit = value;
+  save(s);
+  emit(s, { type: "session.session_limits_changed", data: { sessionLimits: value == null ? null : { maxAiCredits: value } } });
+}
+
+/** { credits }: what a model call cost. The call that crosses the limit is followed by the session.info. */
+function spend(s, credits) {
+  const over = overLimit(s);
+  s.record.credits = usedCredits(s) + credits;
+  save(s);
+  if (!over && overLimit(s)) sayLimit(s);
+}
 
 // ---- turns -----------------------------------------------------------------------------------------------------
 
@@ -714,12 +761,13 @@ function stopPlayers(s, which = [...s.players]) {
 }
 
 function startPrompt(s, job) {
-  if (job.steps[0] && "error" in job.steps[0]) {
+  const blocked = overLimit(s); // no model call: none of its steps plays
+  if (!blocked && job.steps[0] && "error" in job.steps[0]) {
     // a prompt that cannot run: no user.message and no turn (fixture error)
     emit(s, { type: "session.error", data: { errorType: "query", message: String(job.steps[0].error), originatingMessageId: job.messageId } });
     return afterTurn(s);
   }
-  const player = createPlayer(s, job.steps, job.text);
+  const player = blocked ? null : createPlayer(s, job.steps, job.text);
   s.catalog = true; // a turn resolves the session's model catalog (rpc.d.ts ModelGetReasoningSummariesResult.ready)
   if (startupModel && !modelState(s).modelId) {
     // a session created without a model learns it at its first turn, before the turn's user.message; the change
@@ -748,7 +796,9 @@ function startPrompt(s, job) {
   const stored = s.events.some((e) => e.type === "system.message" && !e.agentId);
   emit(s, { type: "system.message", data: { content: "You are the scripted Copilot runtime.", role: "system", interactionId: s.turn.interactionId } }, { liveOnly: stored });
   emit(s, { type: "assistant.turn_start", data: { turnId: "0", interactionId: s.turn.interactionId, agentMode: job.agentMode ?? currentMode(s) } });
-  player.run();
+  if (player) return player.run();
+  sayLimit(s);
+  closeTurn(s);
 }
 
 const pump = (s) => {
@@ -839,6 +889,12 @@ function createPlayer(s, steps, text) {
       } else if ("wait" in step) await Promise.race([sleep(step.wait), cancelled]);
       else if ("todosRead" in step) await Promise.race([todosRead(s), sleep(step.todosRead), cancelled]);
       else if ("checkpoint" in step) checkpoint(s, step.checkpoint);
+      else if ("credits" in step) {
+        await turn();
+        if (stopped) return;
+        emitAll(s, s.converter.flush());
+        spend(s, step.credits);
+      }
       else if ("switch" in step) {
         emitAll(s, s.converter.flush());
         copilotSwitch(s, step.switch);
@@ -1097,7 +1153,7 @@ function sideEffects(s, u) {
 function checkpoint(s, { ttlMs, model }) {
   const cache = { modelId: model, cacheExpiresAt: new Date(Date.now() + ttlMs).toISOString(), cacheTtlSeconds: ttlMs / 1000 };
   emitAll(s, s.converter.flush());
-  emit(s, { type: "session.usage_checkpoint", data: { totalNanoAiu: 0, totalPremiumRequests: 0, modelCacheState: [cache] } });
+  emit(s, { type: "session.usage_checkpoint", data: { totalNanoAiu: nanoAiu(s), totalPremiumRequests: 0, modelCacheState: [cache] } });
 }
 
 /** The relay tool a prompt names, as the scripted agent reads it: { tool, args }, or null. "relay_json <tool> <json>"
@@ -1286,10 +1342,11 @@ const sessionCalls = {
       if (wasCut || live.get(s.id) !== s) throw fail("Plugin admission was canceled");
     }
     const messageId = randomUUID();
-    const n = s.record.prompts++;
+    const blocked = overLimit(s); // uses up no scenario entry
+    const n = blocked ? s.record.prompts : s.record.prompts++;
     save(s);
     const text = p.prompt ?? "";
-    const steps = (typeof prompts === "function" ? prompts(text, n) : prompts[n]) ?? [];
+    const steps = blocked ? [] : ((typeof prompts === "function" ? prompts(text, n) : prompts[n]) ?? []);
     // "immediate" in a turn without tool calls arrived as queued (fixture queue); during a turn it waits in the
     // steering lane for the turn's next model call (see the header)
     const busy = Boolean(s.turn || s.queue.length);
@@ -1570,7 +1627,11 @@ const sessionCalls = {
     emit(s, { type: "session.title_changed", data: { title: name }, ephemeral: true }); // [run]
     return null;
   },
-  "history.compact": (s) => compact(s),
+  "history.compact"(s) {
+    if (overLimit(s)) throw fail(LIMIT_TEXT);
+    return compact(s);
+  },
+  "usage.getMetrics": (s) => ({ totalNanoAiu: nanoAiu(s), modelMetrics: {} }),
   "history.truncate"(s, p) {
     const i = s.events.findIndex((e) => e.id === p.eventId);
     if (i < 0) throw fail(`Event ${p.eventId} not found in session ${s.id}`); // as fork words it ([run] probe-raw.log)
@@ -1630,6 +1691,10 @@ const sessionCalls = {
   },
   "metadata.isProcessing": (s) => ({ processing: Boolean(s.turn) }),
   "options.update"(s, p) {
+    if (p.execution) {
+      if (noLimits) throw wireError("Unhandled method session.options.update", -32601);
+      if (Object.hasOwn(p.execution, "limits")) setLimit(s, p.execution.limits?.maxAiCredits ?? null);
+    }
     if (p.mcp?.servers) s.mcpServers = p.mcp.servers;
     // the tier of the inference options, as at a create: getCurrent() reports it from now on, with no event ([run] CLI
     // 1.0.119, a session without a turn), and the startup change of a first turn carries it (a guess: needs a turn)
@@ -1707,7 +1772,7 @@ const serverCalls = {
     const model = modelState(s);
     emit(s, {
       type: "session.start",
-      data: { sessionId: id, version: 1, producer: "scripted-runtime", startTime: s.record.startTime, ...(model.modelId ? { selectedModel: model.modelId } : {}), contextTier: s.record.model.contextTier ?? null, context: { cwd }, alreadyInUse: false },
+      data: { sessionId: id, version: 1, producer: "scripted-runtime", startTime: s.record.startTime, ...(model.modelId ? { selectedModel: model.modelId } : {}), contextTier: s.record.model.contextTier ?? null, context: { cwd }, alreadyInUse: false, ...limitsOf(s.record) },
     });
     emit(s, { type: "session.tool_baseline", data: {} }); // bookkeeping, a guess
     for (const u of early) {
@@ -1744,7 +1809,7 @@ const serverCalls = {
     }
     emit(s, {
       type: "session.resume",
-      data: { eventCount: s.events.length, resumeTime: now(), ...(model.modelId ? { selectedModel: model.modelId } : {}), ...(s.record.model.contextTier ? { contextTier: s.record.model.contextTier } : {}), ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}), alreadyInUse: false, sessionWasActive: false, context: { cwd: s.record.cwd } },
+      data: { eventCount: s.events.length, resumeTime: now(), ...(model.modelId ? { selectedModel: model.modelId } : {}), ...(s.record.model.contextTier ? { contextTier: s.record.model.contextTier } : {}), ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}), alreadyInUse: false, sessionWasActive: false, context: { cwd: s.record.cwd }, ...limitsOf(s.record) },
     });
     return { sessionId: id };
   },

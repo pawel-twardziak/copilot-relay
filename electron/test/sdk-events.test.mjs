@@ -1320,3 +1320,72 @@ test("cut(): the message and reasoning state and the ended ids go; the tools sta
   const { updates } = t.push({ type: "assistant.message", data: { messageId: "m2", content: "again" } });
   assert.deepEqual(updates.map((u) => u.content.text), ["again"]);
 });
+
+describe("the credit limit", () => {
+  const INFO = { id: "e9", type: "session.info", data: { infoType: "session_limits", message: "Session limit reached. Increase or unset the session limit to continue." } };
+  const user = (id) => ({ type: "user.message", data: { messageId: id, content: "go" } });
+  const answer = (id, toolRequests) => ({ type: "assistant.message", data: { messageId: id, content: "", toolRequests } });
+  const TOOLS = [{ toolCallId: "t1", name: "view" }];
+  /** The limit signals the events make, pushed live, as their kinds; each carries the session.info that made it. */
+  const kinds = (events) =>
+    run(events).signals.filter((s) => s.type === "limit").map((s) => {
+      assert.equal(s.event.data.infoType, "session_limits");
+      return s.kind;
+    });
+
+  test("over the limit before any reply: the turn was cut; a signal and no update", () => {
+    const t = createTranslator();
+    t.push(user("u1"));
+    assert.deepEqual(t.push(INFO), { updates: [], signals: [{ type: "limit", kind: "cut", event: INFO }] });
+  });
+
+  test("after a reply that asked for tools the turn was cut; after one that did not it had finished", () => {
+    assert.deepEqual(kinds([user("u1"), answer("m1", TOOLS), INFO]), ["cut"]);
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), INFO]), ["finished"]);
+  });
+
+  test("a new root user message forgets the finished reply", () => {
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), user("u2"), INFO]), ["cut"]);
+  });
+
+  test("a root assistant.idle forgets the finished reply: a turn nobody sent starts with none", () => {
+    const idle = { type: "assistant.idle", data: {} };
+    const note = { type: "system.notification", data: { content: "A shell command finished." } };
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), idle, note, INFO]), ["cut"]);
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), { ...idle, agentId: "a1" }, INFO]), ["finished"]);
+  });
+
+  test("a sub-agent's user message after the root's answer leaves it finished", () => {
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), { ...user("u2"), agentId: "a1" }, INFO]), ["finished"]);
+  });
+
+  test("a sub-agent's reply or notice changes nothing and gives no signal", () => {
+    const sub = { ...answer("m2", TOOLS), agentId: "a1" };
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), sub, { ...INFO, agentId: "a1" }]), []);
+    assert.deepEqual(kinds([user("u1"), answer("m1", []), sub, INFO]), ["finished"]);
+  });
+
+  test("an unknown session.info type gives nothing", () => {
+    const t = createTranslator();
+    assert.deepEqual(t.push({ type: "session.info", data: { infoType: "something_new", message: "x" } }), { updates: [], signals: [] });
+  });
+
+  test("a replay shows the limit's line as a bubble of its own, with the limit of then, and no signal", () => {
+    const { updates, signals } = run([{ type: "session.start", data: { sessionLimits: { maxAiCredits: 30 } } }, INFO], { replay: true });
+    assert.deepEqual(signals, []);
+    assert.deepEqual(updates.map(brief), [[AGENT, "Credit limit reached (30 AI credits).", "e9", null]]);
+  });
+
+  test("a replay's limit lines follow a change of the limit", () => {
+    const { updates } = run([
+      { type: "session.start", data: { sessionLimits: { maxAiCredits: 30 } } },
+      INFO,
+      { type: "session.session_limits_changed", data: { sessionLimits: { maxAiCredits: 80 } } },
+      { ...INFO, id: "e11" },
+    ], { replay: true });
+    assert.deepEqual(updates.map(brief), [
+      [AGENT, "Credit limit reached (30 AI credits).", "e9", null],
+      [AGENT, "Credit limit reached (80 AI credits).", "e11", null],
+    ]);
+  });
+});

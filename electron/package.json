@@ -70,6 +70,7 @@
       "comms-forward.mjs",
       "context-tier.mjs",
       "copilot-command.mjs",
+      "credit-limit.mjs",
       "copilot-runtime.mjs",
       "child-command.mjs",
       "session-prompts.mjs",

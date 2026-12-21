@@ -89,7 +89,7 @@ const mid = { enabled: true, paused: false, prompting: true, edit: null, history
 test("canDeliverMidTurn", () => {
   assert.equal(canDeliverMidTurn(mid), true);
   // asking: a question of the agent waits for its answer, also when no tool of it is in flight
-  for (const patch of [{ enabled: false }, { paused: true }, { prompting: false }, { inFlight: 1 }, { head: { command: true } }, { head: undefined }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }, { asking: true }]) {
+  for (const patch of [{ enabled: false }, { paused: true }, { prompting: false }, { inFlight: 1 }, { head: { command: true } }, { head: undefined }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }, { asking: true }, { limitHold: true }]) {
     assert.equal(canDeliverMidTurn({ ...mid, ...patch }), false, JSON.stringify(patch));
   }
 });
@@ -98,7 +98,7 @@ const idle = { busy: false, paused: false, edit: null, historyOp: false, holdInb
 
 test("canDeliverIdle", () => {
   assert.equal(canDeliverIdle(idle), true);
-  for (const patch of [{ paused: true }, { busy: true }, { queued: 0 }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }]) {
+  for (const patch of [{ paused: true }, { busy: true }, { queued: 0 }, { edit: {} }, { historyOp: true }, { holdInbox: true }, { deleting: true }, { dead: true }, { limitHold: true }]) {
     assert.equal(canDeliverIdle({ ...idle, ...patch }), false, JSON.stringify(patch));
   }
 });
@@ -117,6 +117,15 @@ test("statusText", () => {
   assert.equal(statusText({ deleting: true, busy: true }), "Deleting session…");
   assert.equal(statusText({ dead: true }), "Copilot process ended");
   assert.equal(statusText({}), "");
+});
+
+test("statusText: a reached credit limit, below busy and dead", () => {
+  assert.equal(statusText({ busy: false, queued: 2, limit: true }), "Credit limit reached (2 queued)");
+  assert.equal(statusText({ busy: false, queued: 0, limit: true }), "Credit limit reached");
+  assert.equal(statusText({ queued: 1, paused: true, held: 1, agents: 1, limit: true }), "Credit limit reached (1 queued)");
+  assert.equal(statusText({ busy: true, queued: 2, limit: true }), "Working… (2 queued)");
+  assert.equal(statusText({ dead: true, queued: 2, limit: true }), "Copilot process ended");
+  assert.equal(statusText({ deleting: true, limit: true }), "Deleting session…");
 });
 
 test("statusText distinguishes background work from a turn and preserves notices", () => {
@@ -540,7 +549,7 @@ test("canSteer: only with the setting on, while a prompt of the view runs, for p
   assert.equal(MQ.canSteer(ok), true);
   // with the setting off nothing changes: the queue, the hold or the refusal of today
   assert.equal(MQ.canSteer({ ...ok, enabled: false }), false);
-  for (const [k, v] of [["prompting", false], ["blocked", true], ["command", true], ["edit", { ordinal: 1 }], ["historyOp", Symbol("fork")], ["deleting", true], ["dead", true]]) {
+  for (const [k, v] of [["prompting", false], ["blocked", true], ["command", true], ["edit", { ordinal: 1 }], ["historyOp", Symbol("fork")], ["deleting", true], ["dead", true], ["limitHold", true]]) {
     assert.equal(MQ.canSteer({ ...ok, [k]: v }), false, k);
   }
   assert.equal(MQ.canSteer({}), false);

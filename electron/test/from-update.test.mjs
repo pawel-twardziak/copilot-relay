@@ -11,7 +11,7 @@ import { completedResult, createConverter, permissionData, toolOf } from "./fixt
 const SCENARIOS = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "scenarios");
 const load = (file, query = "") => import(pathToFileURL(path.join(SCENARIOS, file)).href + query);
 // the step kinds the scripted runtime plays without a conversion
-const PLAYED = ["end", "wait", "todosRead", "relay", "checkpoint", "error", "e", "ask", "planExit"];
+const PLAYED = ["end", "wait", "todosRead", "relay", "checkpoint", "credits", "error", "e", "ask", "planExit"];
 
 /**
  * The scenarios whose prompts are a function: one prompt text per branch of the function, so that every branch is
@@ -21,6 +21,7 @@ const PLAYED = ["end", "wait", "todosRead", "relay", "checkpoint", "error", "e",
 async function branchTexts() {
   const comms = await load("comms-scenario.mjs");
   const fallback = await load("fallback-scenario.mjs");
+  const limit = await load("limit-card-scenario.mjs");
   const { KEEPALIVE_MARKER } = await import("../cache-keeper.mjs");
   process.env.SCRIPTED_KEEPER_PING_WAIT_MS = "5";
   const keeperWait = await load("keeper-scenario.mjs", "?ping-wait");
@@ -35,6 +36,7 @@ async function branchTexts() {
     },
     { file: "keeper-scenario.mjs", texts: [`${KEEPALIVE_MARKER} ping`, "/compact", "hello"] },
     { file: "keeper-scenario.mjs", module: keeperWait, texts: [`${KEEPALIVE_MARKER} ping`] },
+    { file: "limit-card-scenario.mjs", texts: ["send_message a hi", limit.CUT, limit.FINISHED, "Continue.", fallback.TASK, "hello"] },
     { file: "model-switch-scenario.mjs", texts: ["more"] }, // one branch: every turn reports 150k tokens
   ];
 }
