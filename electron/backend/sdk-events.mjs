@@ -131,7 +131,8 @@ const RECENT = 256;
  * `push(event)` returns `{ updates, signals }`; an event the translator does not know gives neither.
  *
  * State, and when it shrinks:
- * - the credit limit and whether the root's last reply asked for tools; a new root user message forgets the reply;
+ * - the credit limit and whether the root's last reply asked for tools; a new root user message forgets the reply, and
+ *   so does a root `assistant.idle` (the runtime also starts turns with no user message);
  * - message and reasoning ids whose deltas were translated, with their owner, until their final event;
  * - per tool call: its name, kind, owner and MCP source, until its completion (a permission may name it until then);
  *   after it only a task whose sub-agent still runs is kept, as `{ owner, task, completed, subagent }`, until the
@@ -150,7 +151,7 @@ export function createTranslator() {
   const tools = new Map(); // toolCallId -> { toolName, kind, owner, mcpServerName, mcpConfigSource, mcpToolName, task, subagent, running, completed }
   const recent = new Set(); // "m:<id>", "r:<id>", "t:<id>" of what ended lately
   let limit = null; // the session's credit limit (sdk-limits.mjs), null: none known
-  let reply = null; // the root's last reply since the user's message: null (none), "tools" or "answer"
+  let reply = null; // the root's last reply since its user message or idle: null (none), "tools" or "answer"
 
   // an event without an id is never remembered: it cannot be told from another one
   const key = (prefix, id) => (id == null ? null : `${prefix}:${id}`);
@@ -244,6 +245,9 @@ export function createTranslator() {
         // never shows. An interrupt by another client or by an MCP server has that reason too: live its line is
         // shown, in a replay it is not (backlog)
         if (replay && !owner && d.reason !== "user_abort") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
+        return;
+      case "assistant.idle":
+        if (!owner) reply = null;
         return;
       case "session.idle":
         // the runtime has nothing left to do for the root
