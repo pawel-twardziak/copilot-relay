@@ -361,6 +361,10 @@ function isEditableBubble(el) {
   return el._kind === "user" && EditMessage.isOwnMessage({ relay: el.classList.contains("relay"), human: !!el._human, hidden: el.hidden, text });
 }
 
+// the credit limit field's tooltip: how long the pointer rests on the field first, and how long a refusal stays
+const LIMIT_TIP_DELAY_MS = 400;
+const LIMIT_REFUSED_MS = 4000;
+
 class SessionView {
   constructor({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }) {
     Object.assign(this, { sessionId, cwd, title: title ?? "" });
@@ -446,6 +450,16 @@ class SessionView {
     } });
     this.keeperLabel = h("label", { class: "keeper-switch-label", title: "Keep this session's prompt cache warm, then compact it, while it is idle" }, this.keeperSwitch, " Keep cache");
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
+    // the session's credit limit (CreditLimit): the field right after the usage chip, and its tooltip
+    this.creditLimit = null; // the limit in force, as main last said; null: none
+    this.limitCard = null; // main's card of a reached limit
+    this.creditsUsed = null; // the usage view's figure
+    this.limitError = null; // why the last value was refused, until the next input
+    this.limitTimer = null; // opens the tooltip after the hover's delay, or closes the one of a refusal
+    this.limitTip = h("div", { class: "limit-tip", role: "tooltip", id: `limit-tip-${this.sessionId}`, hidden: true });
+    this.limitField = h("input", { type: "text", inputmode: "decimal", class: "limit-field", placeholder: CreditLimit.FIELD.placeholder, "aria-label": CreditLimit.FIELD.label, "aria-describedby": this.limitTip.id, autocomplete: "off" });
+    this.wireLimitField();
+    this.renderLimitTip();
     // the session's MCP servers (mcp_servers_update, SDK only): "MCP 4/5" beside the selects, a click lists them
     this.mcpServers = [];
     this.mcpReloading = false;
@@ -502,7 +516,10 @@ class SessionView {
     this.row = h("div", { class: "chat-row" }, this.log, this.panelHandle, this.panel, this.commsPanel);
     this.findBar = new FindBar(this.log, { onClose: () => this.input.focus() }); // Ctrl+F, above the log
     this.drawerOpen = false; // the narrow layout's drawer: per view, not stored (layoutPanel)
-    new ResizeObserver(() => this.layoutPanel()).observe(this.row); // the layout follows the view's width
+    new ResizeObserver(() => {
+      this.layoutPanel(); // the layout follows the view's width
+      if (!this.limitTip.hidden) this.placeLimitTip(); // the header wrapped, or not any more
+    }).observe(this.row);
     this.follow = true; // follow streamed output: off once you scroll up, on again near the bottom
     this.lastTop = 0;
     this.log.addEventListener("scroll", () => {
@@ -615,6 +632,7 @@ class SessionView {
         ),
         this.relayChip,
         this.usageChip,
+        this.limitField,
         this.keeperChip,
         this.mcpBox,
         this.selects,
@@ -627,6 +645,7 @@ class SessionView {
           h("div", { class: "more" }, this.moreBtn, this.moreMenu),
         ),
       ),
+      this.limitTip,
       this.relationsEl,
       this.findBar.el,
       this.row,
@@ -1571,6 +1590,7 @@ class SessionView {
     this.stopBtn.disabled = !b || this.dead || this.deleting;
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
+    this.updateLimitField(); // not off during a turn: the limit counts from Copilot's next call
     this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
     // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
@@ -1865,6 +1885,109 @@ class SessionView {
     this.usageFill.style.width = `${ctx ? Math.max(0, Math.min(100, ctx.pct)) : 0}%`;
     this.usageLabel.textContent = (ctx ? ctx.label : "context: —") + (view?.credits ? ` · ${view.credits}` : "");
     this.usageChip.title = view ? [view.tooltip, view.quota].filter(Boolean).join("\n") : "";
+    this.creditsUsed = view?.creditsUsed ?? null;
+    this.renderLimitTip();
+  }
+
+  // --- the credit limit
+  wireLimitField() {
+    const field = this.limitField;
+    field.addEventListener("blur", () => {
+      if (document.activeElement === field) return; // the window lost the focus, not the field: the typing goes on
+      if (!field.matches(":hover")) this.hideLimitTip();
+      this.commitLimit();
+    });
+    field.addEventListener("keydown", (e) => {
+      if (e.isComposing || (e.key !== "Enter" && e.key !== "Escape")) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") this.showLimit(); // the blur then finds nothing changed
+      field.blur();
+    });
+    field.addEventListener("input", () => {
+      if (!this.limitError) return;
+      this.limitError = null;
+      this.hideLimitTip();
+      this.renderLimitTip();
+    });
+    field.addEventListener("focus", () => {
+      if (!field.matches(":hover")) this.openLimitTip(); // from the keyboard; the pointer has its delay
+    });
+    field.addEventListener("mouseenter", () => {
+      clearTimeout(this.limitTimer);
+      this.limitTimer = setTimeout(() => this.openLimitTip(), LIMIT_TIP_DELAY_MS);
+    });
+    field.addEventListener("mouseleave", () => this.hideLimitTip());
+  }
+
+  /** The field shows the limit in force. */
+  showLimit() {
+    this.limitField.value = this.creditLimit === null ? "" : CreditLimit.figure(this.creditLimit);
+  }
+
+  /** Main's word of the session's limit and of the card of a reached one (session:limit). What you are typing stays. */
+  setLimit({ limit, card }) {
+    this.creditLimit = limit;
+    this.limitCard = card;
+    if (document.activeElement !== this.limitField) this.showLimit();
+    this.renderLimitTip();
+  }
+
+  /** The field was left: a changed value goes to Copilot; a refused one (here or there) goes back to the limit in
+   *  force, and the tooltip says why. */
+  async commitLimit() {
+    const text = this.limitField.value.trim();
+    if (text === (this.creditLimit === null ? "" : CreditLimit.figure(this.creditLimit))) return this.showLimit();
+    const { value, error } = CreditLimit.parse(text, this.creditsUsed);
+    if (error) return this.refuseLimit(error);
+    if (value === this.creditLimit) return this.showLimit();
+    try {
+      const { limit } = await api.setCreditLimit(this.sessionId, value);
+      this.setLimit({ limit, card: this.limitCard });
+    } catch (e) {
+      this.refuseLimit(e.message);
+    }
+  }
+
+  refuseLimit(reason) {
+    if (document.activeElement !== this.limitField) this.showLimit();
+    this.limitError = reason;
+    this.renderLimitTip();
+    if (this.limitField.disabled) return; // the session ended meanwhile: the chat says so
+    this.openLimitTip();
+    this.limitTimer = setTimeout(() => this.hideLimitTip(), LIMIT_REFUSED_MS);
+  }
+
+  renderLimitTip() {
+    const lines = CreditLimit.tooltip({ limit: this.creditLimit, used: this.creditsUsed, error: this.limitError });
+    this.limitTip.replaceChildren(...lines.map((line, i) => h("div", { class: i === 0 && this.limitError ? "refused" : null }, line)));
+  }
+
+  openLimitTip() {
+    clearTimeout(this.limitTimer);
+    this.limitTip.hidden = false;
+    this.placeLimitTip();
+  }
+
+  /** Under the field (nothing fits above it: the header is the window's top edge), inside the window. */
+  placeLimitTip() {
+    const r = this.limitField.getBoundingClientRect();
+    this.limitTip.style.left = `${Math.max(8, Math.min(r.left, innerWidth - this.limitTip.offsetWidth - 8))}px`;
+    this.limitTip.style.top = `${r.bottom + 6}px`;
+  }
+
+  hideLimitTip() {
+    clearTimeout(this.limitTimer);
+    this.limitTip.hidden = true;
+  }
+
+  /** The field is off while the session is not open. */
+  updateLimitField() {
+    const off = Boolean(this.dead || this.deleting || this.resuming);
+    this.limitField.disabled = off;
+    if (!off) return;
+    this.hideLimitTip(); // a disabled field gets no mouseleave or blur
+    this.showLimit();
   }
 
   // --- copilot-relay
@@ -4362,6 +4485,7 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   }
   v.statusEl.textContent = "Resuming session…";
   v.resuming = true;
+  v.updateLimitField();
   const replayId = ++replaySeq;
   const replayed = new Promise((resolve) => replayEnds.set(replayId, resolve));
   try {
@@ -5848,6 +5972,9 @@ api.onExit((e) => views.get(e.sessionId)?.markDead(e));
 // (main sends held: false for every new handle); one for a view closed in this run is dropped
 api.onHold((e) => {
   if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setHeld(e));
+});
+api.onLimit((e) => {
+  if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setLimit(e));
 });
 api.onActivity((e) => {
   if (!closedIds.has(e.sessionId)) forView(e.sessionId, (v) => v.setActivity(e));

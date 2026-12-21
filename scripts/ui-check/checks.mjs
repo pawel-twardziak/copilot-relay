@@ -39,6 +39,7 @@ const OLLAMA_DOWN_SCENARIO = path.join(SCENARIOS, "ollama-down-scenario.mjs");
 const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const QUESTION_SCENARIO = path.join(SCENARIOS, "question-scenario.mjs");
+const LIMIT_SCENARIO = path.join(SCENARIOS, "limit-scenario.mjs");
 const PLAN_EXIT_SCENARIO = path.join(SCENARIOS, "plan-exit-scenario.mjs");
 const MD_SANITIZE_SCENARIO = path.join(SCENARIOS, "md-sanitize-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
@@ -7745,6 +7746,157 @@ export const checks = [
       const rec = JSON.parse(readFileSync(path.join(app.dir, "copilot-home", "session-state", "scripted-work", "scripted-runtime.json"), "utf8"));
       const answered = (rec.answers ?? []).filter((a) => a.result).map((a) => a.result.answer);
       assert.deepEqual(answered, [QUESTION_CHOICES[1], "src/c.ts", ""], JSON.stringify(rec.answers));
+    },
+  },
+  {
+    // the session's credit limit in the header (limit-scenario.mjs): blur and Enter commit, Esc and a window that loses
+    // the focus do not; a refused value (by the app's check or by the runtime) goes back to the limit in force and opens
+    // the tooltip with the reason; the tooltip's delay and place; the limit after a reopen
+    name: "limit-field",
+    scenario: LIMIT_SCENARIO,
+    modes: ["off"],
+    sessionId: HISTORY_ID, // the credits used are read from the history files of a UUID session only
+    async run(app) {
+      const V = `views.get(${JSON.stringify(HISTORY_ID)})`;
+      const field = `${V}.el.querySelector(".head .limit-field")`;
+      const tip = `${V}.el.querySelector(".limit-tip")`;
+      const focused = () => app.ev(`document.activeElement === ${field}`);
+      const value = () => app.ev(`${field}.value`);
+      const type = (text) => app.ev(`(() => { const f = ${field}; f.focus(); f.value = ${JSON.stringify(text)}; f.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      const blur = () => app.ev(`${field}.blur()`);
+      const tipLines = () => app.ev(`${tip}.checkVisibility() ? [...${tip}.children].map((l) => l.textContent) : null`);
+      const sent = () => startsOf(app, HISTORY_ID).filter((s) => s.kind === "update" && "limits" in (s.options.execution ?? {})).map((s) => s.options.execution.limits?.maxAiCredits ?? null);
+      const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+      const pointer = (over) => app.hover(over ? ".session-view.active .head .limit-field" : ".session-view.active .log");
+      /** Nothing more went to the runtime than `limits` (after time for a call that should not come). */
+      const onlySent = async (limits, what) => {
+        await pause(200);
+        assert.deepEqual(sent(), limits, what);
+      };
+
+      await app.newSession();
+      await pointer(false);
+      assert.deepEqual(
+        await app.ev(`(() => { const f = ${field}; return { placeholder: f.placeholder, label: f.getAttribute("aria-label"), labels: f.labels.length, type: f.type, value: f.value, off: f.disabled, after: f.previousElementSibling === ${V}.usageChip, tip: document.getElementById(f.getAttribute("aria-describedby"))?.getAttribute("role") }; })()`),
+        { placeholder: "limit", label: "Session limit in AI credits", labels: 0, type: "text", value: "", off: false, after: true, tip: "tooltip" },
+      );
+      await app.send("One.");
+      await app.idle();
+      await app.check(`${V}.creditsUsed === 8.42`, "the credits used");
+
+      // blur commits, once
+      await type("50");
+      await blur();
+      await app.check(`${V}.creditLimit === 50`, "the limit 50");
+      assert.deepEqual([sent(), await value()], [[50], "50"]);
+      await app.ev(`${field}.focus()`);
+      await blur();
+      await onlySent([50], "an unchanged value sends nothing");
+
+      // Esc reverts, Enter commits; both leave the field
+      await type("60");
+      await app.pressEscape();
+      assert.deepEqual([await value(), await focused()], ["50", false], "Esc");
+      await onlySent([50], "Esc sends nothing");
+      await type("70");
+      await app.pressEnter();
+      assert.equal(await focused(), false, "Enter leaves the field");
+      await app.check(`${V}.creditLimit === 70`, "the limit 70");
+      assert.deepEqual([sent(), await value()], [[50, 70], "70"]);
+
+      // refused by the check, on blur: at once and without a hover; it goes after 4 s
+      const minimum = "The minimum is 30 AI credits.";
+      await type("10");
+      await blur();
+      assert.deepEqual([(await tipLines())?.[0], await value()], [minimum, "70"], "refused on blur");
+      await pause(3000);
+      assert.equal((await tipLines())?.[0], minimum, "still there after 3 s");
+      await pause(1500);
+      assert.equal(await tipLines(), null, "gone after 4 s");
+      // on Enter; it goes on the next input, and the reason with it
+      await type("10");
+      await app.pressEnter();
+      assert.deepEqual([(await tipLines())?.[0], await value()], [minimum, "70"], "refused on Enter");
+      await type("7");
+      assert.equal(await tipLines(), null, "gone on the next input");
+      await app.pressEscape();
+      // and on mouse leave
+      await type("10");
+      await pointer(true);
+      await app.pressEnter();
+      assert.equal((await tipLines())?.[0], minimum, "refused under the pointer");
+      await pointer(false);
+      assert.equal(await tipLines(), null, "gone on mouse leave");
+      await onlySent([50, 70], "refused values are not sent");
+
+      // refused by the runtime, which knows of more credits used than the app
+      await app.send("Two.");
+      await app.idle();
+      const refused = /already used 38\.42 AI credits/;
+      for (const commit of [blur, () => app.pressEnter()]) {
+        await type("35");
+        await commit();
+        await app.check(`${tip}.checkVisibility()`, "the runtime's refusal");
+        assert.match((await tipLines())[0], refused);
+        assert.equal(await value(), "70", "the limit in force");
+      }
+      await type("");
+      await blur();
+      await app.check(`${V}.creditLimit === null`, "no limit");
+      assert.deepEqual([sent().at(-1), await value()], [null, ""]);
+      const before = sent();
+
+      // the window loses the focus while a number is half typed: the field is still the document's active element
+      await type("5");
+      await app.ev(`${field}.dispatchEvent(new FocusEvent("blur"))`);
+      await onlySent(before, "a window without the focus commits nothing");
+      assert.deepEqual([await value(), await focused()], ["5", true]);
+      // a limit that comes while the field has the focus: kept, the text stays
+      await app.ev(`${V}.setLimit({ limit: 90, card: null })`);
+      assert.deepEqual([await value(), await app.ev(`${V}.creditLimit`)], ["5", 90]);
+      await app.pressEscape();
+      assert.equal(await value(), "90");
+      await app.ev(`${V}.setLimit({ limit: null, card: null })`);
+      assert.equal(await value(), "");
+
+      // the tooltip: after a delay, below the field, inside the window (also a narrow one); on keyboard focus too
+      const rules = ["Minimum 30, above what is used", "Soft cap: one model call can go over it", "Empty: no limit"];
+      for (const width of [1280, 620]) {
+        await app.resize(width, 800);
+        await frames(app);
+        assert.equal(await app.ev(`(() => { const e = ${V}.el.querySelector(".head"); return e.scrollWidth <= e.clientWidth; })()`), true, `the header fits at ${width}`);
+        await pointer(true);
+        await pause(100);
+        assert.equal(await tipLines(), null, "not at once");
+        await pause(600);
+        assert.deepEqual(await tipLines(), ["No limit · used 8.42", ...rules]);
+        assert.equal(
+          await app.ev(`(() => { const t = ${tip}.getBoundingClientRect(), f = ${field}.getBoundingClientRect(); return t.top > f.bottom && t.left >= 0 && t.right <= innerWidth && t.bottom <= innerHeight; })()`),
+          true,
+          `below the field and inside the window at ${width}`,
+        );
+        await pointer(false);
+        assert.equal(await tipLines(), null, "gone on mouse leave");
+      }
+      await app.resize(1280, 800);
+      await app.ev(`(() => { const c = ${V}.usageChip; c.tabIndex = -1; c.focus(); })()`); // Tab goes on from the element before it
+      await app.pressTab();
+      assert.equal(await focused(), true, "Tab reaches the field");
+      assert.equal((await tipLines())?.[0], "No limit · used 8.42", "the tooltip on keyboard focus");
+      await blur();
+      assert.equal(await tipLines(), null, "gone with the focus");
+
+      // the limit stays with the session
+      await type("80,5");
+      await blur();
+      await app.check(`${V}.creditLimit === 80.5 && ${field}.value === "80.5"`, "a decimal comma");
+      await app.reload();
+      await app.check(`${field}.value === "80.5" && !${field}.disabled`, "the limit of the reopened session");
+
+      // a dead session: the field is off
+      for (const pid of app.runtimes()) process.kill(pid, "SIGKILL");
+      await app.check(`${V}.dead`, "the view to be dead");
+      assert.equal(await app.ev(`${field}.disabled`), true, "off in a dead view");
     },
   },
   {
