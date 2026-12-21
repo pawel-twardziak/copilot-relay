@@ -319,6 +319,13 @@ body.panel-resizing { cursor: col-resize; user-select: none; }
 .perm.question .question-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .perm.question .question-free { display: flex; gap: 6px; flex-basis: 100%; }
 .perm.question .question-free input { flex: 1; min-width: 200px; }
+.perm.limit .limit-lines { margin-bottom: 8px; overflow-wrap: anywhere; }
+.perm.limit .limit-line + .limit-line { color: var(--muted); font-size: 12.5px; }
+.perm.limit .opts { align-items: center; }
+.perm.limit .limit-new { display: flex; align-items: center; gap: 6px; }
+.perm.limit .limit-new-value { width: 80px; }
+.perm.limit [hidden] { display: none; }
+.perm.limit:focus { outline: none; } /* focused by the app (a card without its field), never by Tab */
 .perm.question:focus { outline: none; } /* focused by the app (a card without a text box), never by Tab */
 .perm.plan-exit:focus { outline: none; } /* focused by the app, never by Tab */
 .perm.plan-exit .plan-summary { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }

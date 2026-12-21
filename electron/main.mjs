@@ -597,8 +597,9 @@ function watchLimit(sessionId, entry) {
   };
   tell((state) => state.changed(handle.creditLimit));
   handle.on("creditLimit", ({ limit }) => tell((state) => state.changed(limit)));
-  // it comes at once with `used` null, before the prompt's answer, and again with the figure, which may be read after
-  // the turn: what the first word said of its turn holds for both
+  // it comes at once with `used` null, before the turn ends, and again with the figure, which may be read after the
+  // turn: what the first word said of its turn holds for both. Sent before the prompt's answer, it may still reach the
+  // window after it (an invoke's answer can overtake events): the window asks limit:get at the turn's end
   let word = null;
   handle.on("limitReached", ({ kind, limit, used }) => {
     if (open.get(sessionId) !== entry) return;
@@ -2376,27 +2377,34 @@ handle("question:answer", async (sessionId, reqId, answer) => {
   return session.answerQuestion(String(reqId), answer ?? null);
 });
 
-// the session's credit limit from the window: null for none. { limit }: the runtime's; its refusal is the error
+// The three calls answer with the view session:limit carries ({ rev, limit, card }): an answer can overtake the events
+// sent before it, and the window ignores a view older than the last one it applied.
+handle("limit:get", async (sessionId) => {
+  return getOpen(sessionId).limit.view();
+});
+
+// the session's credit limit from the window: null for none. The runtime's refusal is the error
 handle("limit:set", async (sessionId, value) => {
-  const { handle: session } = getOpen(sessionId);
+  const entry = getOpen(sessionId);
   if (value !== null && !(Number.isFinite(value) && value > 0)) throw new Error("The credit limit must be a positive number.");
-  return session.setCreditLimit(value);
+  await entry.handle.setCreditLimit(value);
+  return entry.limit.view();
 });
 
 // the window's answer to the card of a reached limit: "continue" (the window then sends `Continue.`) or "stop". false:
-// no card is open, or the limit was not raised. After "stop" session:limit says whether the queue is still held (a
-// stopped card) or not (none: the limit was raised already). "continue" sends nothing, as the window starts `Continue.`
-// before it lifts its hold, and leaves the keeper alone: a ping or compaction must not start before that prompt, which
-// ends the keeper's pause anyway
+// no card is open, or the limit was not raised. After "stop" the view, sent as session:limit too, says whether the queue
+// is still held (a stopped card) or not (none: the limit was raised already). "continue" sends no event: the window
+// applies the answer's view once it has started `Continue.`, which must come before the queue. It also leaves the
+// keeper alone: a ping or compaction must not start before that prompt, which ends the keeper's pause anyway
 handle("limit:answer", async (sessionId, answer) => {
   if (answer !== "continue" && answer !== "stop") throw new Error("Bad answer to the credit limit card.");
   const entry = getOpen(sessionId);
-  if (answer === "continue") return entry.limit.answered(answer);
+  if (answer === "continue") return entry.limit.answered(answer) && entry.limit.view();
   const cut = entry.limit.view().card?.kind === "cut";
   if (!changeLimit(sessionId, entry, (state) => state.answered(answer))) return false;
   if (cut) entry.chain.start(); // the blocked turn's chain ends, and nothing is forwarded
   send("session:limit", { sessionId, ...entry.limit.view() });
-  return true;
+  return entry.limit.view();
 });
 
 // the window's decision on a plan-mode exit request (design 5.2): { approved: true, selectedAction }, { approved:

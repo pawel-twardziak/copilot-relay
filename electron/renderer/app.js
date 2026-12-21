@@ -452,8 +452,11 @@ class SessionView {
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
     // the session's credit limit (CreditLimit): the field right after the usage chip, and its tooltip
     this.creditLimit = null; // the limit in force, as main last said; null: none
+    this.limitRev = 0; // the revision of main's last view applied (setLimit)
     this.limitSent = null; // { value }: the last committed limit while Copilot has not answered it
-    this.limitCard = null; // main's card of a reached limit
+    this.limitCard = null; // main's card of a reached limit: open, or stopped (you answered Stop here)
+    this.limitEl = null; // the open one in the log (limitReached)
+    this.turnEndDue = false; // a chain ended over the limit: what follows its end (afterChain) waits for the hold
     this.creditsUsed = null; // the usage view's figure
     this.limitError = null; // why the last value was refused, until the next input
     this.limitTimer = null; // opens the tooltip after the hover's delay, or closes the one of a refusal
@@ -1576,6 +1579,7 @@ class SessionView {
     if (!this.busy && (turnChanged || wasWorking !== this.working) && !this.pendingCards.some((c) => ["permission", "question", "planExit"].includes(c.kind))) this.showQueueStatus();
     if (wasWorking !== this.working) this.refreshWorking();
     else if (turnChanged) commsRefresh(); // the reading edge can change while the node stays working
+    this.limitEl?._refresh();
   }
 
   refreshWorking() {
@@ -1592,6 +1596,7 @@ class SessionView {
     this.input.disabled = this.dead || this.deleting;
     this.agentPicker.disabled = off;
     this.updateLimitField(); // not off during a turn: the limit counts from Copilot's next call
+    this.limitEl?._refresh();
     this.setMcpReloadOff(!this.mcpCanReload()); // a reload drops the connections a turn's tools use
     // Setup waits for the turn's end (a new command restarts Copilot); a dead view keeps it: Setup repairs it
     this.promptBtn.disabled = b || this.deleting;
@@ -1628,6 +1633,12 @@ class SessionView {
     return this.queue.length + this.held.filter((item) => item.typed).length;
   }
 
+  /** The session is over its credit limit: nothing goes out by itself until the card is answered and, after a Stop
+   *  here, the limit raised. Also while a click on the card runs: what it does comes before the queue. */
+  get limitHold() {
+    return this.limitCard !== null || Boolean(this.limitEl?._answering);
+  }
+
   /** What Send does with a message while the view is busy: queue it or hold it (the queue setting, or a running turn with the "user" switch on), or send it to Copilot's own queue (the steering setting, while a prompt of this view runs). */
   sendsWhileBusy() {
     return queueMidTurn || this.holdsTyped() || (steerMidTurn && this.prompting);
@@ -1641,7 +1652,7 @@ class SessionView {
   showQueueStatus() {
     const { dead, deleting, paused } = this;
     const busy = this.busy || (!dead && this.runtimeTurn);
-    this.statusEl.textContent = MessageQueue.statusText({ busy, dead, deleting, queued: this.queue.length, paused, held: this.held.length, agents: this.runningAgents.size });
+    this.statusEl.textContent = MessageQueue.statusText({ busy, dead, deleting, queued: this.queue.length, paused, held: this.held.length, agents: this.runningAgents.size, limit: this.limitHold });
   }
 
   /** Draws the lists of held messages (parent, other, user, child) above the queue; called after every change of `held`. */
@@ -1931,13 +1942,32 @@ class SessionView {
     return limit === null ? "" : CreditLimit.figure(limit);
   }
 
-  /** Main's word of the session's limit and of the card of a reached one (session:limit). What you are typing stays. */
-  setLimit({ limit, card }) {
+  /** Main's word of the session's limit and of the card of a reached one (session:limit and the answers of its
+   *  calls); one older than the last applied is ignored. What you are typing stays. While a click on the card runs, the
+   *  card is drawn at its end. */
+  setLimit(view) {
+    if (!CreditLimit.isCurrent(view, this.limitRev)) return;
+    const { rev, limit, card } = view;
+    this.limitRev = rev;
+    const held = this.limitHold;
     if (limit !== this.creditLimit) this.limitError = null; // it was about the limit before
     this.creditLimit = limit;
     this.limitCard = card;
     if (document.activeElement !== this.limitField) this.showLimit();
     this.renderLimitTip();
+    if (!this.limitEl?._answering) this.drawLimitCard();
+    if (this.limitHold !== held) this.limitHoldChanged();
+  }
+
+  /** The view a call answered with. A view that is dead or closed by now takes none: main's card went with the session. */
+  limitAnswer(view) {
+    if (view && !this.dead && views.get(this.sessionId) === this) this.setLimit(view);
+  }
+
+  limitHoldChanged() {
+    if (this.busy) return; // the turn's end does both
+    if (!this.limitHold) this.pump();
+    this.showQueueStatus();
   }
 
   /** The field was left: a value other than the last one sent goes to Copilot; a refused one (here or there) goes back to the limit in
@@ -1953,9 +1983,9 @@ class SessionView {
       if (this.limitSent === sent) this.limitSent = null; // else a later value is on its way
     };
     try {
-      const { limit } = await api.setCreditLimit(this.sessionId, value);
+      const view = await api.setCreditLimit(this.sessionId, value);
       answered();
-      this.setLimit({ limit, card: this.limitCard });
+      this.limitAnswer(view);
     } catch (e) {
       answered();
       this.refuseLimit(e.message);
@@ -2085,8 +2115,12 @@ class SessionView {
   /** End of a turn: the head item starts a new one; while an interrupted task waits it goes as an answer prompt
    *  (wrapped), otherwise as a plain prompt. */
   pump() {
-    const { busy, paused, edit, historyOp, holdInbox, deleting, dead } = this;
-    if (!MessageQueue.canDeliverIdle({ busy, paused, edit, historyOp, holdInbox, deleting, dead, queued: this.queue.length })) return;
+    if (this.turnEndDue && !(this.busy || this.edit || this.historyOp || this.holdInbox || this.deleting || this.dead || this.limitHold)) {
+      this.turnEndDue = false;
+      this.afterChain(); // may send the continue prompt: then the view is busy
+    }
+    const { busy, paused, edit, historyOp, holdInbox, deleting, dead, limitHold } = this;
+    if (!MessageQueue.canDeliverIdle({ busy, paused, edit, historyOp, holdInbox, deleting, dead, limitHold, queued: this.queue.length })) return;
     const item = this.queue.shift();
     this.renderQueue();
     const { el, source, delivery } = this.itemPrompt(item);
@@ -2688,11 +2722,11 @@ class SessionView {
     // one mid-turn send at a time: until its switch point the tools of the turn are not known to be settled; after
     // your Stop a tool may still report completed/failed: what is queued then waits for the end of the turn
     if (this.chain.midTurnBlocked()) return;
-    const { prompting, paused, edit, historyOp, holdInbox, deleting, dead } = this;
+    const { prompting, paused, edit, historyOp, holdInbox, deleting, dead, limitHold } = this;
     // a question or a plan-mode exit request waits for its answer (design 5.1, 5.2). A subagent's card kept from an
     // earlier turn does not hold this turn's queue (a card without an owner counts as the main agent's: backlog B3)
     const asking = [...this.openCards].some((c) => (c._pending?.kind === "question" || c._pending?.kind === "planExit") && !c._agentId);
-    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, inFlight: this.chain.inFlight(), head: this.queue[0] };
+    const s = { enabled: queueMidTurn, paused, prompting, edit, historyOp, holdInbox, deleting, dead, asking, limitHold, inFlight: this.chain.inFlight(), head: this.queue[0] };
     if (MessageQueue.canDeliverMidTurn(s)) this.deliverMidTurn();
   }
 
@@ -2956,6 +2990,193 @@ class SessionView {
   /** Copilot no longer asks the question `reqId` (a Stop cancelled it, Copilot ended it): its card goes. */
   questionDone({ reqId, reason }) {
     for (const card of [...this.openCards]) if (card._pending?.kind === "question" && card._reqId === reqId) card._done?.(reason);
+  }
+
+  // --- the card of a reached credit limit (main's `card` of session:limit; its texts are CreditLimit's)
+
+  /** The log follows main's card: opened, updated in place, or closed with its line (it went without a click here). */
+  drawLimitCard() {
+    const card = this.limitCard?.status === "open" ? this.limitCard : null;
+    if (card) return this.limitEl ? this.limitEl._show(card) : this.limitReached(card);
+    if (!this.limitEl) return;
+    const { kind, limit } = this.limitEl._card;
+    // a raise takes only a finished turn's card away. A restart in place (busy without a prompt) takes any, and the new
+    // Copilot's limit is not known yet
+    const raised = kind === "finished" && this.creditLimit !== limit && !(this.busy && !this.prompting);
+    const action = !raised ? "reopened" : this.creditLimit === null ? "removed" : "raised";
+    this.finishLimitCard(CreditLimit.doneLine({ action, limit: this.creditLimit }));
+  }
+
+  /** The card at the end of the conversation, with the question card's look, focus and Esc. It comes before the turn's
+   *  end: its buttons are off while a turn runs, and while a click on it does. */
+  limitReached(card) {
+    this.flush();
+    const title = h("b", {});
+    const lines = h("div", { class: "limit-lines" });
+    const input = h("input", { type: "text", inputmode: "decimal", class: "limit-new-value", autocomplete: "off" });
+    const field = h("label", { class: "limit-new" }, CreditLimit.NEW_LIMIT, input);
+    const error = h("span", { class: "err", hidden: true });
+    const raise = h("button", { class: "primary", onclick: () => this.raiseLimit() });
+    const stop = h("button", { onclick: () => this.stopAtLimit() });
+    const el = h("div", { class: "perm limit", tabindex: "-1" }, h("div", { class: "q" }, title), lines, h("div", { class: "opts" }, error, field, raise, stop));
+    let offered = ""; // the value the app put in the field: a newer one replaces it, never what you typed
+    input.value = offered;
+    el._input = input;
+    el._pending = { kind: "limit", id: "limit" };
+    el._answering = false; // a click runs
+    el._fail = (text) => {
+      error.textContent = text;
+      error.hidden = !text;
+    };
+    el._refresh = () => (raise.disabled = stop.disabled = this.busy || this.runtimeTurn || el._answering);
+    el._show = (c) => {
+      if (c.raised !== el._card?.raised) el._fail("");
+      el._card = c;
+      const v = CreditLimit.cardView(c);
+      title.textContent = v.title;
+      lines.replaceChildren(...[v.line, v.note, v.waiting].filter(Boolean).map((line) => h("div", { class: "limit-line" }, line)));
+      field.hidden = !v.field;
+      if (v.field) {
+        if (input.value === offered) {
+          input.value = v.field.value;
+          if (document.activeElement === input) input.select(); // as the focus left it: typing replaces it
+        }
+        offered = v.field.value;
+      }
+      raise.textContent = v.primary;
+      stop.textContent = v.stop;
+      el._refresh();
+    };
+    input.addEventListener("input", () => el._fail(""));
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" || ev.isComposing || ev.repeat) return;
+      ev.preventDefault();
+      raise.click(); // nothing while it is off
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || ev.repeat) return;
+      const typed = ev.target === input && input.value !== offered ? input.value || "empty" : "";
+      const act = QuestionCard.escapeAction({ boxText: typed, composing: ev.isComposing });
+      if (act === "none") return;
+      ev.preventDefault();
+      if (act === "clear") {
+        ev.stopPropagation();
+        input.value = offered; // an empty field would mean no limit
+        el._fail("");
+      } else if (this.busy) this.cancel();
+    });
+    this.limitEl = el;
+    el._show(card);
+    this.append(el);
+    this.openCard(el);
+    const here = document.activeElement;
+    const focused = here === this.input ? "composer" : !here || here === document.body ? "none" : "other";
+    if (!QuestionCard.takesFocus({ active: activeId === this.sessionId, draft: this.input.value, focused })) return;
+    (field.hidden ? el : input).focus({ preventScroll: !this.follow });
+    if (!field.hidden) input.select();
+  }
+
+  /** The open card becomes its line. */
+  finishLimitCard(line) {
+    const el = this.limitEl;
+    this.limitEl = null;
+    const hadFocus = el.contains(document.activeElement);
+    el.classList.add("done");
+    el.replaceChildren(h("span", {}, line));
+    this.closeCard(el);
+    if (hadFocus && activeId === this.sessionId && !this.dead) this.input.focus();
+  }
+
+  /** The session's Copilot is gone, and main's card with it. */
+  dropLimitCard() {
+    this.limitCard = null;
+    if (!this.limitEl) return;
+    this.closeCard(this.limitEl);
+    this.limitEl.remove();
+    this.limitEl = null;
+  }
+
+  /** The card's main button: the new limit first (unless raised already), then, for a turn that was cut, `Continue.`.
+   *  An error at any step stays on the card, and nothing is sent. */
+  async raiseLimit() {
+    const el = this.limitEl;
+    const { kind, raised, used } = el._card;
+    const { value, error } = raised ? {} : CreditLimit.parse(el._input.value, used);
+    if (error) return el._fail(error);
+    this.limitClicked(el);
+    try {
+      if (!raised) this.limitAnswer(await api.setCreditLimit(this.sessionId, value));
+      if (kind !== "cut") return this.limitAnswered(el);
+      // something else started meanwhile: the card, now raised, asks to continue
+      const free = this.limitEl === el && views.get(this.sessionId) === this && !this.busy && !this.runtimeTurn && !this.historyOp && !this.deleting;
+      if (!free) return this.limitAnswered(el);
+      if (!(await this.continueAtLimit(el))) this.limitAnswered(el, CreditLimit.NOT_CONTINUED);
+    } catch (e) {
+      this.limitAnswered(el, e.message);
+    }
+  }
+
+  /** Main takes the card away and the work goes on with `Continue.`, sent before the hold is lifted (main's view after
+   *  the answer, applied last): the queue follows it. False when main did not take the answer: nothing is sent. */
+  async continueAtLimit(el) {
+    this.setBusy(true); // nothing else starts between main's answer and the prompt
+    let taken = false;
+    try {
+      taken = await api.limitAnswer(this.sessionId, "continue");
+    } finally {
+      if (!taken && !this.dead) this.setBusy(false);
+    }
+    if (!taken) return false;
+    if (this.limitEl !== el || views.get(this.sessionId) !== this) return true; // its Copilot ended, or you closed it
+    const line = { action: this.deleting ? "raised" : "continued", limit: this.creditLimit };
+    this.finishLimitCard(CreditLimit.doneLine(line));
+    try {
+      if (!this.deleting) {
+        this.fbSeq ??= el._card.chain; // a view built again after a reload
+        void this.runPrompt(CreditLimit.CONTINUE, this.userBubble(CreditLimit.CONTINUE), "app", null, { resume: true });
+      }
+    } finally {
+      this.setLimit(taken); // also when it could not start: main has no card any more
+    }
+    return true;
+  }
+
+  /** Stop here: nothing is sent, and the chain of a turn that was cut ends without a forward (main ends its own). The
+   *  queue stays held until the limit is raised (main's card is then "stopped"), unless it was raised already. */
+  async stopAtLimit() {
+    const el = this.limitEl;
+    const { kind, raised, limit, from } = el._card;
+    const cut = kind === "cut";
+    this.limitClicked(el);
+    let taken;
+    try {
+      taken = await api.limitAnswer(this.sessionId, "stop");
+    } catch (e) {
+      return this.limitAnswered(el, e.message);
+    }
+    if (!taken || this.limitEl !== el || views.get(this.sessionId) !== this) return this.limitAnswered(el);
+    this.limitAnswer(taken);
+    if (cut) this.fbSeq = null;
+    this.finishLimitCard(CreditLimit.doneLine({ action: "stopped", limit: raised ? null : limit, from: cut ? from : null }));
+    this.limitHoldChanged();
+  }
+
+  limitClicked(el) {
+    el._answering = true;
+    el._fail("");
+    el._refresh();
+  }
+
+  /** A click on the card is over: the card as main has it now, with the error if there was one. */
+  limitAnswered(el, error = "") {
+    if (this.limitEl !== el || views.get(this.sessionId) !== this) return;
+    el._answering = false;
+    this.drawLimitCard();
+    if (this.limitEl === el) {
+      el._refresh();
+      el._fail(error);
+    }
+    this.limitHoldChanged();
   }
 
   /** A plan-mode exit request (design 5.2): the plan Copilot wants to implement, a button for each way out of plan
@@ -3906,7 +4127,7 @@ class SessionView {
       const command = SlashCommands.isCommandPrompt(text);
       // the steering setting: plain text of yours goes to Copilot's own queue at once, past the app's queue and the
       // hold of your messages; a command still waits as below
-      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.steerBlocked(), command: Boolean(cmd || rename || command) };
+      const steer = { enabled: steerMidTurn, prompting: this.prompting, blocked: this.chain.steerBlocked(), command: Boolean(cmd || rename || command), limitHold: this.limitHold };
       if (MessageQueue.canSteer({ ...steer, edit: this.edit, historyOp: this.historyOp, deleting: this.deleting, dead: this.dead })) {
         this.takeInput();
         this.runPrompt(text, this.userBubble(text), "app", null, { steer: true });
@@ -3954,6 +4175,11 @@ class SessionView {
     }
     if (rename) {
       this.applyRename(rename.name);
+      return;
+    }
+    if (this.limitEl) {
+      // the credit limit's card is open: the message waits for its answer (Copilot would block it), whatever the queue setting
+      this.enqueue({ kind: "app", text, prompt: text, command: SlashCommands.isCommandPrompt(text) });
       return;
     }
     this.followUp.userPrompt(); // you take over: a task waiting for its continue prompt is dropped
@@ -4081,16 +4307,17 @@ class SessionView {
    *   item: the queue item sent (its sender is the reply fallback's origin).
    *   steer: a message you typed while a prompt of this view runs, with the steering setting on (MessageQueue.canSteer):
    *   it goes to Copilot's own queue at once, interrupts nothing and joins the turn's chain; its bubble says so.
+   *   resume: the `Continue.` of a raised credit limit: it goes on with the running chain, as the continue prompt does.
    */
-  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null, steer = false } = {}) {
+  async runPrompt(text, bubble, source, delivery = null, { midTurn = false, answer = midTurn, more = false, item = null, steer = false, resume = false } = {}) {
     this.flush();
     // CLI commands (/context ...) are not recorded in events.jsonl; compare the recorded count to tell
     const isCmd = SlashCommands.isCommandPrompt(text);
-    const isContinue = MessageQueue.isContinuePrompt(text);
+    const isContinue = resume || MessageQueue.isContinuePrompt(text);
     let body = text;
     let notes = []; // the pending notes this prompt took
     // not on a command: text in front of it would turn it into an ordinary prompt, the notes wait for the next one;
-    // nor on the continue prompt: it is recognised on replay by its exact text
+    // nor on a continue prompt: it is recognised on replay by its exact text, and a credit limit's is only `Continue.`
     if (this.pendingNotes.length && !isCmd && !isContinue) {
       notes = this.pendingNotes;
       body = notes.join("\n\n") + "\n\n" + text;
@@ -4192,9 +4419,23 @@ class SessionView {
       const after = await api.userMessages(this.sessionId).catch(() => null);
       if (after === before) this.dropTurn(bubble);
     }
+    // the prompt's answer can overtake the event of a limit reached in the turn: asked while the view is still busy, so
+    // that neither the queue nor the end of the chain goes past the card
+    if (!this.dead) this.limitAnswer(await api.getCreditLimit(this.sessionId).catch(() => null));
+    if (views.get(this.sessionId) !== this) return this.endFallbackChain(); // closed during an await
     if (this.chain.active()) return; // a new chain started during the await: it ends the turn itself
     if (!this.dead) this.setBusy(false);
     if (!this.deleting) scheduleRefresh(); // a delete refreshes the list itself
+    // over the credit limit: what follows the turn waits (pump runs it once the hold is lifted). A turn that was cut
+    // leaves the chain open for its `Continue.`; a finished one's reply goes its way, unless a task still waits
+    this.turnEndDue = this.limitHold && !stopped && !failed;
+    if (!this.turnEndDue) return this.afterChain({ stopped, failed });
+    const limitCut = this.limitCard?.status === "open" && this.limitCard.kind === "cut";
+    if (Fallback.chainEnds({ afterTurn: "none", answerDue: this.followUp.answerDue(), stopped, failed, limitCut })) this.endFallbackChain();
+  }
+
+  /** What follows the end of a chain: the continue prompt of a task that waits, the end of the reply fallback's chain. */
+  afterChain({ stopped = false, failed = false } = {}) {
     // after the last answer to queued messages the interrupted task goes on; "pump": the next queued item is answered
     // first (setBusy(false) has scheduled it)
     const { paused, dead, deleting } = this;
@@ -4375,6 +4616,7 @@ class SessionView {
     this.settleGroups(); // no ● and no "N subagents running" in a dead view
     this.clearEdit(); // the text stays in the box
     this.dismissPermissions();
+    this.dropLimitCard();
     for (const card of [...this.openCards]) card._gone?.(); // main dropped their requests with the session
     if (this.modelQuestion?.open) this.modelQuestion.close("cancel"); // a model switch's question: the handle's close answered it
     this.renderHeld(); // Approve is off in a dead view; Discard stays

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const require = createRequire(import.meta.url);
-const { cardView, CONTINUE, doneLine, figure, parse, tooltip } = require("../renderer/credit-limit.js");
+const { cardView, CONTINUE, doneLine, figure, isCurrent, parse, tooltip } = require("../renderer/credit-limit.js");
 
 test("a figure has at most two decimals and no trailing zeros; the continue message", () => {
   assert.deepEqual([47.2649, 50, 50.5, 8.4].map(figure), ["47.26", "50", "50.5", "8.4"]);
@@ -33,7 +33,9 @@ test("card view", () => {
     title: "Credit limit reached", line: "Limit 30 AI credits · used 47.26", note: "Soft cap: one model call can go over it.",
     waiting: "A message from Anna is waiting for this reply.", field: { value: "78" }, primary: "Raise and continue", stop: "Stop here",
   });
-  assert.equal(cardView({ ...card, kind: "finished" }).primary, "Raise limit");
+  // a finished reply went its way: nobody waits for it
+  const finished = cardView({ ...card, kind: "finished" });
+  assert.deepEqual([finished.primary, finished.waiting], ["Raise limit", null]);
   const raised = cardView({ ...card, raised: true, limit: 80 });
   assert.deepEqual([raised.field, raised.primary, raised.line], [null, "Continue", "Limit is now 80 AI credits · used 47.26"]);
   assert.equal(cardView({ ...card, raised: true, limit: null }).line, "No limit now · used 47.26");
@@ -41,6 +43,16 @@ test("card view", () => {
 test("card view without used", () => {
   const v = cardView({ status: "open", kind: "cut", limit: 30, used: null, raised: false, from: null, chain: null });
   assert.deepEqual([v.line, v.field.value, v.waiting], ["Limit 30 AI credits", "60", null]); // twice the limit
+});
+test("a view older than the last one applied is ignored: answers overtake events", () => {
+  // the window's rule over a run of arrivals: what it shows at the end
+  const show = (views) => views.reduce((at, view) => (isCurrent(view, at.rev) ? view : at), { rev: 0, card: null });
+  const reached = { rev: 4, limit: 30, card: { status: "open", raised: false } };
+  const raised = { rev: 5, limit: 80, card: { status: "open", raised: true } };
+  const continued = { rev: 6, limit: 80, card: null };
+  assert.equal(show([reached, continued, raised]), continued, "a late raise does not open the card again");
+  assert.equal(show([reached, raised, continued]), continued);
+  assert.equal(show([reached, { ...reached }]).rev, 4); // an answer with what an event brought
 });
 test("done lines", () => {
   assert.equal(doneLine({ action: "raised", limit: 80 }), "Limit raised to 80 AI credits.");

@@ -5,7 +5,11 @@
 /** The error of a cache keeper turn the limit stopped; main says it in a notice of its own. */
 export const KEEPER_LIMIT_ERROR = "credit limit reached";
 
+// one count for the app's run: the state of a session whose Copilot started again is newer than the one before it
+let revisions = 0;
+
 export function createLimitState() {
+  let rev = ++revisions; // the view's: the window ignores one older than the last it applied
   let limit = null;
   let card = null; // { status, kind, limit, used, raised, from, chain }
   let reachedLimit = null; // the limit the card was opened for: `card.limit` follows the changes
@@ -18,6 +22,7 @@ export function createLimitState() {
     /** The session is over its limit. It comes twice (the handle's `limitReached`): at once with `used` null, then with
      *  the figure when it could be read. */
     reached({ kind, limit: at, used, from, chain }) {
+      rev = ++revisions;
       if (used !== null && card?.status === "stopped") {
         card = { ...card, used }; // the late figure of a card answered meanwhile
         return;
@@ -29,6 +34,7 @@ export function createLimitState() {
     },
     /** The limit is another one, whoever changed it. */
     changed(value) {
+      rev = ++revisions;
       limit = value;
       if (!card) return;
       const lifted = lifts(value);
@@ -40,11 +46,12 @@ export function createLimitState() {
     answered(answer) {
       if (card?.status !== "open") return false;
       if (answer === "continue" && !card.raised) return false;
+      rev = ++revisions;
       // stopped after a raise: nothing is left to hold
       card = answer === "stop" && !card.raised ? { ...card, status: "stopped" } : null;
       return true;
     },
-    view: () => ({ limit, card }),
+    view: () => ({ rev, limit, card }),
     /** Whether the session waits for an answer or a raise: its queue and the cache keeper do nothing. */
     blocked: () => card !== null,
   };

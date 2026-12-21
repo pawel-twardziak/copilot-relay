@@ -15,12 +15,17 @@ function reachedState(extra = {}) {
   return s;
 }
 const card = (s) => s.view().card;
+/** The view without its revision. */
+const shown = (s) => {
+  const { rev, ...view } = s.view();
+  return view;
+};
 
 test("without a reached limit there is no card, only the limit", () => {
   const s = createLimitState();
-  assert.deepEqual(s.view(), { limit: null, card: null });
+  assert.deepEqual(shown(s), { limit: null, card: null });
   s.changed(50);
-  assert.deepEqual(s.view(), { limit: 50, card: null });
+  assert.deepEqual(shown(s), { limit: 50, card: null });
   assert.equal(s.blocked(), false);
 });
 
@@ -28,7 +33,7 @@ test("reached opens a card; the figure replaces it, a word without one keeps the
   const s = createLimitState();
   s.changed(30);
   s.reached(REACHED);
-  assert.deepEqual(s.view(), { limit: 30, card: CARD });
+  assert.deepEqual(shown(s), { limit: 30, card: CARD });
   assert.equal(s.blocked(), true);
   s.reached({ ...REACHED, used: 47.26 });
   assert.deepEqual(card(s), { ...CARD, used: 47.26 });
@@ -44,12 +49,12 @@ test("the card says who waits and which chain", () => {
 test("a raise from elsewhere: a cut card waits for Continue, and follows the limit", () => {
   const s = reachedState();
   s.changed(80);
-  assert.deepEqual(s.view(), { limit: 80, card: { ...CARD, used: 47.26, raised: true, limit: 80 } });
+  assert.deepEqual(shown(s), { limit: 80, card: { ...CARD, used: 47.26, raised: true, limit: 80 } });
   assert.equal(s.blocked(), true, "until it is answered");
   s.changed(null);
-  assert.deepEqual(s.view(), { limit: null, card: { ...CARD, used: 47.26, raised: true, limit: null } });
+  assert.deepEqual(shown(s), { limit: null, card: { ...CARD, used: 47.26, raised: true, limit: null } });
   s.changed(40); // not above the credits used
-  assert.deepEqual(s.view(), { limit: 40, card: { ...CARD, used: 47.26, raised: false, limit: 40 } });
+  assert.deepEqual(shown(s), { limit: 40, card: { ...CARD, used: 47.26, raised: false, limit: 40 } });
 });
 
 test("a raise from elsewhere ends a finished card", () => {
@@ -57,7 +62,7 @@ test("a raise from elsewhere ends a finished card", () => {
   s.changed(40);
   assert.deepEqual(card(s), { ...CARD, kind: "finished", used: 47.26, limit: 40 });
   s.changed(80);
-  assert.deepEqual(s.view(), { limit: 80, card: null });
+  assert.deepEqual(shown(s), { limit: 80, card: null });
   assert.equal(s.blocked(), false);
 });
 
@@ -77,7 +82,7 @@ test("Stop here keeps a stopped card, which holds until the limit is raised", ()
   assert.equal(s.blocked(), true);
   assert.equal(s.answered("stop"), false, "answered already");
   s.changed(80);
-  assert.deepEqual(s.view(), { limit: 80, card: null });
+  assert.deepEqual(shown(s), { limit: 80, card: null });
   assert.equal(s.blocked(), false);
 });
 
@@ -85,7 +90,7 @@ test("Stop here on a card whose limit was raised already holds nothing", () => {
   const s = reachedState();
   s.changed(80);
   assert.equal(s.answered("stop"), true);
-  assert.deepEqual(s.view(), { limit: 80, card: null });
+  assert.deepEqual(shown(s), { limit: 80, card: null });
 });
 
 test("Continue needs the raise", () => {
@@ -94,7 +99,7 @@ test("Continue needs the raise", () => {
   assert.deepEqual(card(s), { ...CARD, used: 47.26 });
   s.changed(80);
   assert.equal(s.answered("continue"), true);
-  assert.deepEqual(s.view(), { limit: 80, card: null });
+  assert.deepEqual(shown(s), { limit: 80, card: null });
   assert.equal(s.blocked(), false);
 });
 
@@ -119,4 +124,28 @@ test("an answer without a card is false", () => {
   const s = createLimitState();
   assert.equal(s.answered("stop"), false);
   assert.equal(s.answered("continue"), false);
+});
+
+test("every change of any session's state raises the revision, in one count for the app's run", () => {
+  const revs = [];
+  const step = (state, what) => {
+    what?.(state);
+    assert.equal(state.view().rev, state.view().rev, "reading it changes nothing");
+    revs.push(state.view().rev);
+  };
+  const a = createLimitState();
+  step(a);
+  step(a, (s) => s.changed(30));
+  step(a, (s) => s.reached(REACHED));
+  step(a, (s) => s.reached({ ...REACHED, used: 47.26 }));
+  step(a, (s) => s.changed(80));
+  step(a, (s) => assert.equal(s.answered("continue"), true));
+  step(a, (s) => s.reached(REACHED));
+  step(a, (s) => assert.equal(s.answered("stop"), true));
+  step(createLimitState()); // the session's Copilot started again: a fresh state is newer than the old one
+  step(a, (s) => s.changed(90));
+  for (let i = 1; i < revs.length; i++) assert.ok(revs[i] > revs[i - 1], revs.join(", "));
+  const before = a.view().rev;
+  assert.equal(a.answered("stop"), false);
+  assert.equal(a.view().rev, before, "a refused answer changes nothing");
 });

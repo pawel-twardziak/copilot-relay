@@ -62,7 +62,7 @@ test("the window: a message typed while its prompt runs is asked of canSteer fir
   const busy = send.slice(send.indexOf("if (this.busy) {"));
   const check = busy.indexOf("MessageQueue.canSteer(");
   assert.ok(check > 0 && check < busy.indexOf("const holdIt = this.holdsTyped();"), "before the queue and the hold");
-  assert.match(busy, /const steer = \{ enabled: steerMidTurn, prompting: this\.prompting, blocked: this\.chain\.steerBlocked\(\), command: Boolean\(cmd \|\| rename \|\| command\) \};/);
+  assert.match(busy, /const steer = \{ enabled: steerMidTurn, prompting: this\.prompting, blocked: this\.chain\.steerBlocked\(\), command: Boolean\(cmd \|\| rename \|\| command\), limitHold: this\.limitHold \};/);
   assert.match(
     busy,
     /\n\s+if \(MessageQueue\.canSteer\(\{ \.\.\.steer, edit: this\.edit, historyOp: this\.historyOp, deleting: this\.deleting, dead: this\.dead \}\)\) \{\n\s+this\.takeInput\(\);\n\s+this\.runPrompt\(text, this\.userBubble\(text\), "app", null, \{ steer: true \}\);\n\s+return;\n\s+\}/,

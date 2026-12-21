@@ -66,11 +66,13 @@ contextBridge.exposeInMainWorld("api", {
   // a plan-mode exit request: decision { approved: true, selectedAction } or { approved: false, feedback? }, or null to
   // cancel it; false when it is no longer open
   answerPlanExit: (sessionId, reqId, decision) => call("planExit:answer", sessionId, reqId, decision),
-  // the session's credit limit: a number, or null for none → { limit } as the runtime has it; rejects with its refusal
+  // the session's credit limit and its card as they are now: the view of session:limit, { rev, limit, card }
+  getCreditLimit: (sessionId) => call("limit:get", sessionId),
+  // the session's credit limit: a number, or null for none → the view after it; rejects with the runtime's refusal
   setCreditLimit: (sessionId, value) => call("limit:set", sessionId, value),
-  // the answer to the card of a reached limit: "continue" (only after a raise) or "stop"; false when none is open.
-  // After "stop" session:limit comes with the stopped card, or with none when the limit was raised already; "continue"
-  // sends none: the window starts `Continue.` first, then lifts its hold itself
+  // the answer to the card of a reached limit: "continue" (only after a raise) or "stop" → the view after it, or
+  // false when none is open. After "stop" it has the stopped card, or none when the limit was raised already, and
+  // session:limit comes with it too; "continue" sends no event: the window starts `Continue.` first, then applies it
   limitAnswer: (sessionId, answer) => call("limit:answer", sessionId, answer),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
@@ -197,8 +199,9 @@ contextBridge.exposeInMainWorld("api", {
   onNotice: on("session:notice"),
   // a session's turns wait for its local model, or run again { sessionId, held, modelId, name }
   onHold: on("session:hold"),
-  // the session's credit limit and the card of a reached one { sessionId, limit, card: null | { status ("open" |
-  // "stopped"), kind ("cut" | "finished"), limit, used, raised, from, chain } }, see electron/credit-limit.mjs
+  // the session's credit limit and the card of a reached one { sessionId, rev, limit, card: null | { status
+  // ("open" | "stopped"), kind ("cut" | "finished"), limit, used, raised, from, chain } }, see electron/credit-limit.mjs.
+  // rev grows with every change: a view older than one already applied is to be ignored
   onLimit: on("session:limit"),
   onRelayMessage: on("relay:message"),
   onRelayStatus: on("relay:status"),

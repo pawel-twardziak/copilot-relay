@@ -30,6 +30,9 @@ const SCENARIO = scenarioFile(`{ prompts: (text, n) => {
   return [chunk("Answer."), { end: "end_turn" }];
 } }`);
 
+/** A view without its revision. */
+const noRev = ({ rev, ...view }) => (assert.equal(typeof rev, "number"), view);
+
 const RELAY = { human() {} }; // a relay client, for what the chains need of it
 
 /** Main's credit limit code around one open session of the double. */
@@ -60,13 +63,15 @@ async function mainWith(t, { relay = null } = {}) {
   };
   const code = [
     "function getOpen(", "function changeLimit(", "function watchLimit(", "function recipientName(", "function chainPrompt(", "async function keeperRun(",
-    "async function resumeSession(", 'handle("limit:set"', 'handle("limit:answer"', 'handle("sessions:prompt"',
+    "async function resumeSession(", 'handle("limit:get"', 'handle("limit:set"', 'handle("limit:answer"',
+    'handle("sessions:prompt"',
   ].map(source).join("\n");
   const fns = new Function(...Object.keys(deps), `${code}\nreturn { watchLimit, keeperRun, resumeSession };`)(...Object.values(deps));
   const entry = { handle: session, cwd: "/w", relay, chain: createChainState(), limit: createLimitState(), get configOptions() { return session.configOptions; } };
   open.set(sessionId, entry);
   fns.watchLimit(sessionId, entry);
-  const limits = () => log.filter(([what]) => what === "session:limit").map(([, p]) => p);
+  const views = () => log.filter(([what]) => what === "session:limit").map(([, p]) => p);
+  const limits = () => views().map(noRev);
   const count = (what) => log.filter(([w]) => w === what).length;
   const call = (channel, ...args) => handlers[channel](sessionId, ...args);
   /** A crossing of the limit of 30, with its figure read. */
@@ -75,7 +80,7 @@ async function mainWith(t, { relay = null } = {}) {
     await call("sessions:prompt", "big", "app");
     await until(() => limits().at(-1).card?.used === 47.26, 5000, "the credits used");
   };
-  return { session, sessionId, entry, open, log, limits, count, call, cross, ...fns };
+  return { session, sessionId, entry, open, log, views, limits, count, call, cross, ...fns };
 }
 
 const card = (extra = {}) => ({ status: "open", kind: "cut", limit: 30, used: null, raised: false, from: null, chain: null, ...extra });
@@ -83,9 +88,9 @@ const card = (extra = {}) => ({ status: "open", kind: "cut", limit: 30, used: nu
 test("an attached session tells its limit once, and every change of it", async (t) => {
   const m = await mainWith(t);
   assert.deepEqual(m.limits(), [{ sessionId: m.sessionId, limit: null, card: null }]);
-  assert.deepEqual(await m.call("limit:set", 50), { limit: 50 });
+  assert.deepEqual(noRev(await m.call("limit:set", 50)), { limit: 50, card: null });
   assert.deepEqual(m.limits().slice(1), [{ sessionId: m.sessionId, limit: 50, card: null }]);
-  assert.deepEqual(await m.call("limit:set", null), { limit: null });
+  assert.deepEqual(noRev(await m.call("limit:set", null)), { limit: null, card: null });
   assert.deepEqual(m.limits().at(-1), { sessionId: m.sessionId, limit: null, card: null });
   assert.equal(m.count("replan"), 0, "no card came or went");
   assert.match(source("function attach("), /\n    limit: createLimitState\(\),\n[^]*\n  open\.set\(sessionId, entry\);[^]*\n  watchLimit\(sessionId, entry\);\n/);
@@ -132,7 +137,7 @@ test("Stop here keeps a stopped card and ends a cut chain without a forward", as
   assert.deepEqual(m.limits().at(-1).card, card({ used: 47.26, from: "Bob", chain: { id: "c1", origin: m.entry.chain.snapshot().origin } }));
   assert.equal(m.entry.chain.snapshot().seq, "c1", "the blocked turn left the chain open");
   assert.equal(await m.call("limit:answer", "continue"), false, "not raised");
-  assert.equal(await m.call("limit:answer", "stop"), true);
+  assert.ok(await m.call("limit:answer", "stop"));
   assert.equal(m.entry.chain.snapshot().seq, null);
   await m.resumeSession(m.sessionId, "/w");
   assert.equal(m.limits().at(-1).card.status, "stopped");
@@ -144,16 +149,44 @@ test("Stop here sends the card as it is after it: stopped, or none when the limi
   await m.cross();
   await m.call("sessions:prompt", "more", "app");
   let before = m.log.length;
-  assert.equal(await m.call("limit:answer", "stop"), true);
-  assert.deepEqual(m.log.slice(before), [["session:limit", { sessionId: m.sessionId, limit: 30, card: card({ used: 47.26, status: "stopped" }) }]]);
+  assert.ok(await m.call("limit:answer", "stop"));
+  assert.deepEqual(m.log.slice(before).map(([w, p]) => [w, noRev(p)]), [["session:limit", { sessionId: m.sessionId, limit: 30, card: card({ used: 47.26, status: "stopped" }) }]]);
   before = m.log.length;
   assert.equal(await m.call("limit:answer", "stop"), false);
   assert.deepEqual(m.log.slice(before), [], "a refused answer sends nothing");
   await m.call("sessions:prompt", "more", "app"); // opens the card again
   await m.call("limit:set", 80);
   before = m.log.length;
-  assert.equal(await m.call("limit:answer", "stop"), true);
-  assert.deepEqual(m.log.slice(before), [["replan", m.sessionId], ["session:limit", { sessionId: m.sessionId, limit: 80, card: null }]]);
+  assert.ok(await m.call("limit:answer", "stop"));
+  assert.deepEqual(m.log.slice(before).map(([w]) => w), ["replan", "session:limit"]);
+  assert.deepEqual(m.limits().at(-1), { sessionId: m.sessionId, limit: 80, card: null });
+});
+
+test("the calls answer with the view the window was last sent; a continue, of which nothing is sent, with a newer one", async (t) => {
+  const m = await mainWith(t);
+  const sent = () => {
+    const { sessionId, ...view } = m.views().at(-1);
+    return view;
+  };
+  assert.deepEqual(await m.call("limit:set", 50), sent());
+  await m.cross();
+  await m.call("sessions:prompt", "more", "app"); // a cut turn's card
+  assert.deepEqual(await m.call("limit:get"), sent());
+  assert.equal(sent().card.status, "open");
+  assert.deepEqual(await m.call("limit:set", 80), sent());
+  assert.equal(sent().card.raised, true);
+  const continued = await m.call("limit:answer", "continue");
+  assert.ok(continued.rev > sent().rev && continued.card === null, JSON.stringify(continued));
+  assert.deepEqual(await m.call("limit:get"), continued);
+  await m.call("sessions:prompt", "big", "app");
+  assert.deepEqual(await m.call("limit:answer", "stop"), sent());
+  assert.equal(sent().card.status, "stopped");
+  const revs = m.views().map((v) => v.rev);
+  for (let i = 1; i < revs.length; i++) assert.ok(revs[i] > revs[i - 1], revs.join(", "));
+  // attached again (a restart in place): newer than all before it
+  m.entry.limit = createLimitState();
+  m.watchLimit(m.sessionId, m.entry);
+  assert.ok(m.views().at(-1).rev > revs.at(-1));
 });
 
 test("a chain of the owner has no sender waiting", async (t) => {
@@ -173,7 +206,7 @@ test("a raise and Continue: the chain goes on; no session:limit and no keeper pl
   assert.equal(m.limits().at(-1).card.raised, true);
   assert.equal(m.count("replan"), 1, "still blocked");
   const before = m.log.length;
-  assert.equal(await m.call("limit:answer", "continue"), true);
+  assert.deepEqual(noRev(await m.call("limit:answer", "continue")), { limit: 80, card: null });
   assert.deepEqual(m.log.slice(before), [], "nothing sent, and no paid ping or compaction can start");
   assert.equal(m.entry.limit.blocked(), false);
   assert.equal(m.entry.chain.snapshot().seq, "c1");
@@ -221,6 +254,7 @@ test("what a handle that is no longer the session's says is not told", async (t)
 test("the preload passes the limit's calls and its event", () => {
   const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
   assert.match(preload, /setCreditLimit: \(sessionId, value\) => call\("limit:set", sessionId, value\),/);
+  assert.match(preload, /getCreditLimit: \(sessionId\) => call\("limit:get", sessionId\),/);
   assert.match(preload, /limitAnswer: \(sessionId, answer\) => call\("limit:answer", sessionId, answer\),/);
   assert.match(preload, /onLimit: on\("session:limit"\),/);
 });

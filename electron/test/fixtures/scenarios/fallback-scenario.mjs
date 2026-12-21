@@ -19,12 +19,15 @@ const RELAY_TOOL = /(?:^|\n\n)(adopt_session|release_session|send_message|report
 
 let said = 0;
 const say = (text) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: `fb-${++said}`, content: { type: "text", text } } });
-const waitForPermission = [
-  { u: { sessionUpdate: "tool_call", toolCallId: "fb1", title: "ls", kind: "execute", status: "pending" } },
-  { perm: { toolCallId: "fb1", title: "ls", kind: "execute", status: "pending" } },
-  { u: { sessionUpdate: "tool_call_update", toolCallId: "fb1", status: "completed" } },
-  { wait: 400 },
-];
+const waitForPermission = () => {
+  const toolCallId = `fb-tool-${++said}`; // one of its own: the task can run twice in a session
+  return [
+    { u: { sessionUpdate: "tool_call", toolCallId, title: "ls", kind: "execute", status: "pending" } },
+    { perm: { toolCallId, title: "ls", kind: "execute", status: "pending" } },
+    { u: { sessionUpdate: "tool_call_update", toolCallId, status: "completed" } },
+    { wait: 400 },
+  ];
+};
 
 export default {
   agentTools: { limited: ["read"] },
@@ -45,7 +48,7 @@ export default {
     if (RELAY_TOOL.test(text)) return [{ relay: "prompt" }];
     if (text.startsWith(CONTINUE)) return [say(FINAL)];
     if (text.startsWith(MID_TURN)) return [say(ANSWER)];
-    if (text.includes(TASK_WAIT)) return [...waitForPermission, say(RESULT)];
+    if (text.includes(TASK_WAIT)) return [...waitForPermission(), say(RESULT)];
     if (text.includes(TASK)) return [say(RESULT)];
     return [];
   },

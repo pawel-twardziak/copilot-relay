@@ -246,11 +246,12 @@ function createFollowUp() {
 
 // `asking`: a question of the agent waits for its answer (design 5.1 of the SDK migration). Its tool is in flight
 // when the runtime shows one, but the request may come before it: the interrupt of a mid-turn delivery must not run
-// while Copilot waits for the answer.
+// while Copilot waits for the answer. `limitHold`: the session is over its credit limit (its card waits for an answer, or
+// you stopped there): nothing goes out before the limit is raised, in canDeliverIdle and canSteer too.
 const canDeliverMidTurn = (s) =>
-  !!(s.enabled && !s.paused && s.prompting && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && !s.asking && s.inFlight === 0 && s.head && !s.head.command);
+  !!(s.enabled && !s.paused && s.prompting && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && !s.asking && !s.limitHold && s.inFlight === 0 && s.head && !s.head.command);
 
-const canDeliverIdle = (s) => !!(!s.busy && !s.paused && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && s.queued > 0);
+const canDeliverIdle = (s) => !!(!s.busy && !s.paused && !s.edit && !s.historyOp && !s.holdInbox && !s.deleting && !s.dead && !s.limitHold && s.queued > 0);
 
 const pauseOnStop = ({ enabled, queued }) => !!(enabled && queued > 0);
 
@@ -266,14 +267,16 @@ const STEER_UNREAD = "sent during the turn · still waiting when the turn was st
  * messages while busy): the option is on (`enabled`: also on the SDK path only), a prompt of this view runs, and it is
  * plain text of yours (`command`: a slash command, /agent or /rename, waits as before). Not during an edit or a
  * fork/delete, nor while a mid-turn send of the app's queue waits for its switch point or after your Stop
- * (`blocked`: chain.steerBlocked()), nor in a dead or deleting view.
+ * (`blocked`: chain.steerBlocked()), nor in a dead or deleting view, nor over the
+ * credit limit.
  */
-const canSteer = (s) => !!(s.enabled && s.prompting && !s.blocked && !s.command && !s.edit && !s.historyOp && !s.deleting && !s.dead);
+const canSteer = (s) => !!(s.enabled && s.prompting && !s.blocked && !s.command && !s.edit && !s.historyOp && !s.deleting && !s.dead && !s.limitHold);
 
-function statusText({ busy, dead, deleting, queued = 0, paused, held = 0, agents = 0 }) {
+function statusText({ busy, dead, deleting, queued = 0, paused, held = 0, agents = 0, limit = false }) {
   if (deleting) return "Deleting session…";
   if (busy) return `Working…${queued > 0 ? ` (${queued} queued)` : ""}${paused ? " (queue paused)" : ""}`;
   if (dead) return "Copilot process ended";
+  if (limit) return `Credit limit reached${queued > 0 ? ` (${queued} queued)` : ""}`;
   if (queued > 0) return paused ? `Queue paused (${queued})` : `${queued} message(s) waiting`;
   if (held > 0) return held === 1 ? "1 message waiting for approval" : `${held} messages waiting for approval`;
   if (agents > 0) return "Waiting for subagents…";

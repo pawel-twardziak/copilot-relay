@@ -19,6 +19,7 @@ import { REMINDER } from "../../electron/delegation.mjs";
 import { KEEPALIVE_MARKER } from "../../electron/cache-keeper.mjs";
 import { NOTE_MARK, fallbackNote } from "../../electron/relay-tools.mjs";
 import * as FB from "../../electron/test/fixtures/scenarios/fallback-scenario.mjs";
+import * as LC from "../../electron/test/fixtures/scenarios/limit-card-scenario.mjs";
 import { gitIn } from "../../electron/test/git-helper.mjs";
 import { createConverter } from "../../electron/test/fixtures/sdk/from-update.mjs";
 import { RUNTIME_COMMAND, RUNTIME_PATH, launch, until } from "./driver.mjs";
@@ -1888,6 +1889,322 @@ const fallbackChecks = [
       assert.deepEqual(await forwardCards(app, child), [], "no card");
       assert.equal(await app.ev(`${VC(child)}.fallbackSwitch.checked`), false, "the child's switch follows the setting");
       await assertNoted(app, s);
+    },
+  },
+];
+
+// ---------- the card of a reached credit limit (docs/superpowers/specs/2026-12-21-credit-limit-design.md) ----------
+const LIMIT_CARD_SCENARIO = path.join(SCENARIOS, "limit-card-scenario.mjs");
+const VH = `views.get(${JSON.stringify(HISTORY_ID)})`;
+/** The view's open limit card. */
+const limitCard = (view) => `${view}.log.querySelector(".perm.limit:not(.done)")`;
+/** What the open card shows: its lines, the field's value (null without one), the buttons that show, the error. */
+const limitCardState = (app, view) => app.ev(`(() => {
+  const c = ${limitCard(view)};
+  if (!c) return null;
+  const shown = (sel) => [...c.querySelectorAll(sel)].filter((e) => e.checkVisibility()).map((e) => e.textContent);
+  const f = c.querySelector("input");
+  return { title: shown("b")[0], lines: shown(".limit-line"), field: f.checkVisibility() ? f.value : null, buttons: shown("button"), error: shown(".err")[0] ?? null };
+})()`);
+/** The lines of the cards that were answered, oldest first. */
+const limitDone = (app, view) => app.ev(`[...${view}.log.querySelectorAll(".perm.limit.done")].map((c) => c.textContent)`);
+/** The view is idle and shows a card one can answer, with the credits used on it. */
+const limitCardReady = (app, view) => app.check(`!${view}.busy && !${view}.runtimeTurn && ${view}.limitCard?.used > 0 && ${limitCard(view)}?.querySelector("button").disabled === false`, "a limit card to answer");
+const typeOnLimitCard = (app, view, text) => app.ev(`(() => { const f = ${limitCard(view)}.querySelector("input"); f.focus(); f.value = ${JSON.stringify(text)}; f.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+/** Clicks (twice, as an impatient user does) the card's button `label`. */
+const clickLimitCard = (app, view, label) => app.ev(`(() => { const b = [...${limitCard(view)}.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(label)} && b.checkVisibility()); b.click(); b.click(); })()`);
+/** The limit typed into the header's field and committed. */
+async function limitInHeader(app, view, value) {
+  await app.ev(`(() => { const f = ${view}.limitField; f.focus(); f.value = ${JSON.stringify(String(value))}; f.blur(); })()`);
+  await app.check(`${view}.creditLimit === ${value}`, `the limit ${value}`);
+}
+/** Types text into the view's message box and presses Enter, whatever becomes of it. */
+const typeAndEnter = (app, view, text) => app.ev(`(() => { const v = ${view}; v.input.value = ${JSON.stringify(text)}; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+/** What the runtime took for the session, in order: the prompts' texts and the limits set (numbers, null: none). */
+const promptsAndLimits = (app, id) =>
+  storedEvents(app, id)
+    .filter((e) => !e.agentId && (e.type === "user.message" || e.type === "session.session_limits_changed"))
+    .map((e) => (e.type === "user.message" ? e.data.content : (e.data.sessionLimits?.maxAiCredits ?? null)));
+const queuedTexts = (app, view) => app.ev(`${view}.queue.map((i) => i.text)`);
+const statusOf = (app, view) => app.ev(`${view}.statusEl.textContent`);
+const userBubbles = (app, view) => app.ev(`[...${view}.log.querySelectorAll(":scope > .msg.user .body")].map((e) => e.textContent)`);
+const SOFT_CAP = "Soft cap: one model call can go over it.";
+const RAISED_80 = "Limit raised to 80 AI credits.";
+
+const limitCardChecks = [
+  {
+    // a turn the limit cuts: the card; what you type waits (also with the queue setting off); a refused value stays on the
+    // card; Raise and continue sets the limit, sends `Continue.` once and then the queue. Stop here holds the queue until
+    // the limit is raised in the header
+    name: "limit-card",
+    scenario: LIMIT_CARD_SCENARIO,
+    modes: ["off"],
+    settings: { queueMidTurn: false },
+    sessionId: HISTORY_ID,
+    async run(app) {
+      const id = HISTORY_ID;
+      await app.newSession();
+      assert.equal(await app.ev("queueMidTurn"), false);
+      await limitInHeader(app, VH, 30);
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      assert.deepEqual(await limitCardState(app, VH), {
+        title: "Credit limit reached", lines: ["Limit 30 AI credits · used 47.26", SOFT_CAP], field: "78", buttons: ["Raise and continue", "Stop here"], error: null,
+      });
+      assert.equal(await app.ev(`${VH}.log.lastElementChild === ${limitCard(VH)}`), true, "at the end of the conversation");
+      assert.equal(await app.ev(`document.activeElement === ${limitCard(VH)}.querySelector("input")`), true, "the field has the focus");
+      assert.deepEqual(await app.ev(`${VH}.pendingCards.map((c) => c.kind)`), ["limit"]);
+      assert.equal(await statusOf(app, VH), "Credit limit reached");
+
+      // typed in the composer: it waits
+      await typeAndEnter(app, VH, "And the docs?");
+      assert.deepEqual([await queuedTexts(app, VH), await statusOf(app, VH), await app.ev(`${VH}.input.value`)], [["And the docs?"], "Credit limit reached (1 queued)", ""]);
+
+      // refused by the check; Escape takes the typed value back, and nothing is sent
+      await typeOnLimitCard(app, VH, "40");
+      await clickLimitCard(app, VH, "Raise and continue");
+      assert.equal((await limitCardState(app, VH)).error, "Already used 47.26 AI credits: enter more.");
+      await app.pressEscape();
+      assert.deepEqual([(await limitCardState(app, VH)).field, (await limitCardState(app, VH)).error], ["78", null], "Escape");
+      await settle();
+      assert.deepEqual([promptsOf(app, id), await app.ev(`${VH}.creditLimit`)], [[LC.CUT], 30], "nothing sent");
+
+      await typeOnLimitCard(app, VH, "80");
+      await clickLimitCard(app, VH, "Raise and continue");
+      await until(async () => promptsOf(app, id).length === 3, "Continue. and the queued message");
+      await app.idle();
+      assert.deepEqual(promptsAndLimits(app, id).slice(-4), [LC.CUT, 80, "Continue.", "And the docs?"], "the order");
+      assert.deepEqual(await userBubbles(app, VH), [LC.CUT, "Continue.", "And the docs?"]);
+      assert.deepEqual(await limitDone(app, VH), [`${RAISED_80} Continuing.`]);
+      assert.deepEqual([await queuedTexts(app, VH), await app.ev(`${VH}.pendingCards.length`), await statusOf(app, VH)], [[], 0, ""]);
+
+      // over it again, and Stop here: the queue stays
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      assert.equal((await limitCardState(app, VH)).lines[0], "Limit 80 AI credits · used 94.52");
+      await typeAndEnter(app, VH, "Later.");
+      await clickLimitCard(app, VH, "Stop here");
+      await app.check(`!${limitCard(VH)}`, "the card answered");
+      await settle();
+      assert.equal((await limitDone(app, VH)).at(-1), "Stopped at the credit limit (80 AI credits).");
+      assert.equal(promptsOf(app, id).length, 4, "no further prompt");
+      assert.deepEqual([await queuedTexts(app, VH), await statusOf(app, VH)], [["Later."], "Credit limit reached (1 queued)"]);
+
+      // stopped, a message goes out as usual; Copilot blocks it, and the card is there again
+      await app.send("Really?");
+      await limitCardReady(app, VH);
+      assert.deepEqual([promptsOf(app, id).at(-1), await queuedTexts(app, VH), (await limitCardState(app, VH)).buttons[0]], ["Really?", ["Later."], "Raise and continue"]);
+      await clickLimitCard(app, VH, "Stop here");
+      await app.check(`!${limitCard(VH)}`, "the card answered");
+
+      await limitInHeader(app, VH, 200);
+      await until(async () => promptsOf(app, id).length === 6, "the held message");
+      await app.idle();
+      assert.deepEqual(promptsAndLimits(app, id).slice(-3), ["Really?", 200, "Later."]);
+      assert.equal((await limitDone(app, VH)).length, 3);
+    },
+  },
+  {
+    // the limit raised in the header while the card is open. A cut turn's card then only asks to continue; a finished
+    // turn's is done, and only what was queued goes out
+    name: "limit-card-header",
+    scenario: LIMIT_CARD_SCENARIO,
+    modes: ["off"],
+    sessionId: HISTORY_ID,
+    async run(app) {
+      const id = HISTORY_ID;
+      await app.newSession();
+      await limitInHeader(app, VH, 30);
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      await typeAndEnter(app, VH, "Next.");
+      await limitInHeader(app, VH, 80);
+      await app.check(`${limitCard(VH)}.querySelector("button").textContent === "Continue"`, "the raised card");
+      assert.deepEqual(await limitCardState(app, VH), {
+        title: "Credit limit reached", lines: ["Limit is now 80 AI credits · used 47.26", SOFT_CAP], field: null, buttons: ["Continue", "Stop here"], error: null,
+      });
+      await settle();
+      assert.deepEqual([promptsOf(app, id), await queuedTexts(app, VH)], [[LC.CUT], ["Next."]], "nothing was sent");
+      await clickLimitCard(app, VH, "Continue");
+      await until(async () => promptsOf(app, id).length === 3, "Continue. and the queued message");
+      await app.idle();
+      assert.deepEqual(promptsOf(app, id), [LC.CUT, "Continue.", "Next."]);
+      assert.deepEqual(await limitDone(app, VH), [`${RAISED_80} Continuing.`]);
+
+      // finished
+      await app.send(LC.FINISHED);
+      await limitCardReady(app, VH);
+      assert.deepEqual([(await limitCardState(app, VH)).buttons, (await limitCardState(app, VH)).field], [["Raise limit", "Stop here"], "175"]);
+      await limitInHeader(app, VH, 120);
+      await app.check(`!${limitCard(VH)}`, "the card answered");
+      await settle();
+      assert.equal((await limitDone(app, VH)).at(-1), "Limit raised to 120 AI credits.");
+      assert.equal(promptsOf(app, id).length, 4, "no prompt");
+
+      // finished, raised on the card: only the queue goes out
+      await app.send(LC.FINISHED);
+      await limitCardReady(app, VH);
+      await typeAndEnter(app, VH, "One more.");
+      await typeOnLimitCard(app, VH, "180");
+      await clickLimitCard(app, VH, "Raise limit");
+      await until(async () => promptsOf(app, id).length === 6, "the queued message");
+      await app.idle();
+      assert.deepEqual(promptsAndLimits(app, id).slice(-3), [LC.FINISHED, 180, "One more."]);
+      assert.equal((await limitDone(app, VH)).at(-1), "Limit raised to 180 AI credits.");
+
+      // a cut turn's card, raised in the header and then stopped: nothing is left to hold, only the queue goes out
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      await typeAndEnter(app, VH, "The last one.");
+      await limitInHeader(app, VH, 300);
+      await app.check(`${limitCard(VH)}.querySelector("button").textContent === "Continue"`, "the raised card");
+      await clickLimitCard(app, VH, "Stop here");
+      await until(async () => promptsOf(app, id).length === 8, "the queued message");
+      await app.idle();
+      assert.deepEqual(promptsAndLimits(app, id).slice(-3), [LC.CUT, 300, "The last one."]);
+      assert.equal((await limitDone(app, VH)).at(-1), "Stopped at the credit limit.");
+    },
+  },
+  {
+    // a queued message delivered during a task crosses the limit: the interrupted task's continue prompt (a paid one)
+    // waits for the limit too, behind `Continue.` when the message's own turn was cut
+    name: "limit-card-task",
+    scenario: LIMIT_CARD_SCENARIO,
+    modes: ["off"],
+    settings: { queueMidTurn: true },
+    sessionId: HISTORY_ID,
+    async run(app) {
+      const id = HISTORY_ID;
+      const task = async (message) => {
+        await app.send(FB.TASK_WAIT);
+        await app.check(`!!${VH}.el.querySelector(".perm:not(.done) .opts button.primary") && ${VH}.prompting`, "the task waiting for its permission");
+        await typeAndEnter(app, VH, message);
+        await app.answerPermission();
+        await limitCardReady(app, VH);
+        await settle();
+        assert.ok(promptsOf(app, id).at(-1).startsWith("[queued message, delivered during your work]\n"), `the message, and no continue prompt yet: ${JSON.stringify(promptsOf(app, id))}`);
+      };
+      const isContinue = (text) => text.startsWith("[continue after queued messages]\n");
+      await app.newSession();
+      await app.ev(`${VH}.holdOn.user = false`); // what you type during a turn is queued, not held
+      await limitInHeader(app, VH, 30);
+      await task(LC.FINISHED);
+      await typeOnLimitCard(app, VH, "80");
+      await clickLimitCard(app, VH, "Raise limit");
+      await until(async () => promptsOf(app, id).length === 3, "the task's continue prompt");
+      await app.idle();
+      assert.ok(isContinue(promptsOf(app, id)[2]), promptsOf(app, id)[2]);
+
+      await task(LC.CUT);
+      await typeOnLimitCard(app, VH, "200");
+      await clickLimitCard(app, VH, "Raise and continue");
+      await until(async () => promptsOf(app, id).length === 7, "Continue. and the task's continue prompt");
+      await app.idle();
+      await settle();
+      const last = promptsOf(app, id).slice(5);
+      assert.ok(last.length === 2 && last[0] === "Continue." && isContinue(last[1]), JSON.stringify(last));
+
+      // queued before the turn that crosses the limit has ended: it does not go out at that turn's end
+      await limitInHeader(app, VH, 100);
+      await app.ev(`(() => { const v = ${VH}; for (const t of ${JSON.stringify([LC.FINISHED, "Early."])}) { v.input.value = t; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); } })()`);
+      await limitCardReady(app, VH);
+      await settle();
+      assert.deepEqual([promptsOf(app, id).at(-1), await queuedTexts(app, VH)], [LC.FINISHED, ["Early."]]);
+      await limitInHeader(app, VH, 200);
+      await until(async () => promptsOf(app, id).at(-1) === "Early.", "the queued message after the raise");
+      await app.idle();
+    },
+  },
+  {
+    // the window reloads with the card open: the session opened again shows the same card, and it still works. When the
+    // session's Copilot ends, the card goes
+    name: "limit-card-reload",
+    scenario: LIMIT_CARD_SCENARIO,
+    modes: ["off"],
+    sessionId: HISTORY_ID,
+    async run(app) {
+      await app.newSession();
+      await limitInHeader(app, VH, 30);
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      const before = await limitCardState(app, VH);
+      await reloadWindow(app, HISTORY_ID);
+      await limitCardReady(app, VH);
+      assert.deepEqual(await limitCardState(app, VH), before);
+      await typeOnLimitCard(app, VH, "80");
+      await clickLimitCard(app, VH, "Raise and continue");
+      await until(async () => promptsOf(app, HISTORY_ID).length === 2, "Continue.");
+      await app.idle();
+      assert.deepEqual(promptsAndLimits(app, HISTORY_ID).slice(-2), [80, "Continue."]);
+
+      await app.send(LC.CUT);
+      await limitCardReady(app, VH);
+      for (const pid of app.runtimes()) process.kill(pid, "SIGKILL");
+      await app.check(`${VH}.dead`, "the view to be dead");
+      assert.deepEqual(await app.ev(`[!!${limitCard(VH)}, ${VH}.limitHold, ${VH}.openCards.size, ${VH}.pendingCards.length]`), [false, false, 0, 0]);
+    },
+  },
+  {
+    // a relay message whose turn the limit cuts, in a session without relay tools: nothing is forwarded until the reply
+    // is there. Raise and continue resumes the chain, so the sender gets it; Stop here ends it without a forward
+    name: "limit-relay",
+    scenario: LIMIT_CARD_SCENARIO,
+    modes: ["off"],
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const s = await fallbackChild(app);
+      const { parent, child, parentName } = s;
+      const view = VC(child);
+      await app.check(`!${view}.busy && ${view}.el.querySelectorAll(".fallback-card").length === 1`, "the child's report");
+      await sendForward(app, s, FB.RESULT);
+      await app.ev(`${view}.fallbackSwitch.click()`); // from now on a reply is forwarded at once
+      await app.check(`${view}.fbApproval === false`, "the switch off");
+      await activate(app, child);
+      await limitInHeader(app, view, 30);
+      const childName = await app.ev(`${view}.relayName`);
+      const ask = async () => {
+        await commsSend(app, parent, `send_message ${childName} ${LC.CUT}`);
+        const approve = `${view}.el.querySelector('.held-group[data-kind="parent"] .held-approve')`;
+        await app.check(`!!${approve}`, "the parent's message held in the child");
+        await app.ev(`${approve}.click()`);
+        await limitCardReady(app, view);
+        assert.equal((await limitCardState(app, view)).lines.at(-1), `A message from ${parentName} is waiting for this reply.`);
+        await settle();
+      };
+      const forwarded = async () => (await systemLines(app, child)).filter((t) => t.startsWith("Sent this reply"));
+
+      await ask();
+      assert.equal((await forwarded()).length, 1, "nothing forwarded but the report");
+      assert.deepEqual(await forwardCards(app, child), []);
+      await typeOnLimitCard(app, view, "80");
+      await clickLimitCard(app, view, "Raise and continue");
+      await until(async () => (await childReplies(app, parent)).some((t) => t.includes(LC.WENT_ON)), "the reply in the parent");
+      await until(async () => (await forwarded()).length === 2, "the sent line in the child");
+      assert.equal(promptsIn(app, child).at(-1), "Continue.");
+      const replies = await childReplies(app, parent);
+
+      await ask();
+      const prompts = promptsIn(app, child).length;
+      await clickLimitCard(app, view, "Stop here");
+      await app.check(`!${limitCard(view)}`, "the card answered");
+      await settle();
+      assert.equal((await limitDone(app, view)).at(-1), `Stopped at the credit limit (80 AI credits). No reply was sent to ${parentName}.`);
+      assert.deepEqual([(await forwarded()).length, promptsIn(app, child).length, await forwardCards(app, child)], [2, prompts, []]);
+      assert.deepEqual(await childReplies(app, parent), replies);
+      assert.equal(await app.ev(`${view}.fbSeq`), null, "the chain is over");
+
+      // the window reloads with the card open: the new view goes on with main's chain
+      await limitInHeader(app, view, 120);
+      await ask();
+      const parentCwd = await app.ev(`${VC(parent)}.cwd`);
+      await reloadWindow(app, child);
+      await app.ev(`openSession(${J({ sessionId: parent, cwd: parentCwd })}, { activate: false })`);
+      await limitCardReady(app, view);
+      await typeOnLimitCard(app, view, "200");
+      await clickLimitCard(app, view, "Raise and continue");
+      await until(async () => (await childReplies(app, parent)).length === replies.length + 1, "the second reply in the parent");
+      assert.ok((await forwarded()).length === 1 && promptsIn(app, child).at(-1) === "Continue.", "forwarded from the new view");
     },
   },
 ];
@@ -7841,11 +8158,11 @@ export const checks = [
       // the reason goes with its cause: another limit in force
       const reason = () => app.ev(`${V}.limitError`);
       assert.equal(await reason(), minimum);
-      await app.ev(`${V}.setLimit({ limit: 70, card: null })`);
+      await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: 70, card: null })`);
       assert.equal(await reason(), minimum, "the same limit");
-      await app.ev(`${V}.setLimit({ limit: 71, card: null })`);
+      await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: 71, card: null })`);
       assert.equal(await reason(), null, "another limit");
-      await app.ev(`${V}.setLimit({ limit: 70, card: null })`);
+      await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: 70, card: null })`);
 
       // refused by the runtime, which knows of more credits used than the app
       await app.send("Two.");
@@ -7870,11 +8187,11 @@ export const checks = [
       await onlySent(before, "a window without the focus commits nothing");
       assert.deepEqual([await value(), await focused()], ["5", true]);
       // a limit that comes while the field has the focus: kept, the text stays
-      await app.ev(`${V}.setLimit({ limit: 90, card: null })`);
+      await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: 90, card: null })`);
       assert.deepEqual([await value(), await app.ev(`${V}.creditLimit`)], ["5", 90]);
       await app.pressEscape();
       assert.equal(await value(), "90");
-      await app.ev(`${V}.setLimit({ limit: null, card: null })`);
+      await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: null, card: null })`);
       assert.equal(await value(), "");
 
       // the tooltip: after a delay, below the field, inside the window (also a narrow one); on keyboard focus too
@@ -8025,4 +8342,5 @@ export const checks = [
   },
   ...commsChecks,
   ...fallbackChecks,
+  ...limitCardChecks,
 ];

@@ -139,6 +139,13 @@ test("promptMeta: a command or a sender-less message starts no chain", () => {
   assert.deepEqual(meta({ source: "human", item: { kind: "relay", from: "user" } }), none);
 });
 
+test("chainEnds: a turn the credit limit cut leaves the chain open, except after a Stop or an error", () => {
+  const cut = { afterTurn: "none", answerDue: false, stopped: false, failed: false, limitCut: true };
+  assert.equal(Fallback.chainEnds(cut), false);
+  assert.equal(Fallback.chainEnds({ ...cut, stopped: true }), true);
+  assert.equal(Fallback.chainEnds({ ...cut, failed: true }), true);
+});
+
 test("chainEnds: the chain stays open for the continue prompt and while answers are due", () => {
   assert.equal(Fallback.chainEnds({ afterTurn: "continue", answerDue: false, stopped: false, failed: false }), false);
   assert.equal(Fallback.chainEnds({ afterTurn: "pump", answerDue: true, stopped: false, failed: false }), false);

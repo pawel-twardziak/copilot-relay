@@ -59,7 +59,7 @@
       title: "Credit limit reached",
       line: withUsed(raised ? now : reached, used),
       note: "Soft cap: one model call can go over it.",
-      waiting: from ? `A message from ${from} is waiting for this reply.` : null,
+      waiting: from && kind === "cut" ? `A message from ${from} is waiting for this reply.` : null,
       field: raised ? null : { value: String(offered(card)) },
       primary: raised ? "Continue" : kind === "finished" ? "Raise limit" : "Raise and continue",
       stop: "Stop here",
@@ -75,7 +75,14 @@
     return "The session was reopened.";
   }
 
-  const CreditLimit = { CONTINUE, FIELD, parse, figure, tooltip, cardView, doneLine };
+  const NEW_LIMIT = "New limit"; // the card's field
+  const NOT_CONTINUED = "Not continued: the session is still over its limit."; // on a card whose Continue main refused
+
+  /** Whether main's view of the limit may be applied after the one of revision `rev`: not an older one, as an answer
+   *  can overtake the events sent before it. */
+  const isCurrent = (view, rev) => view.rev >= rev;
+
+  const CreditLimit = { CONTINUE, NEW_LIMIT, NOT_CONTINUED, FIELD, parse, figure, tooltip, cardView, doneLine, isCurrent };
   globalThis.CreditLimit = CreditLimit;
   if (typeof module !== "undefined") module.exports = CreditLimit;
 })();
