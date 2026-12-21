@@ -144,6 +144,55 @@ test("credits read after the limit changed are not told", async (t) => {
   assert.deepEqual(reached, [{ kind: "finished", limit: 30, used: null }]);
 });
 
+for (const [name, metrics] of [
+  ["no total", { totalNanoAiu: null, modelMetrics: {} }],
+  ["a total that is only a part", { totalNanoAiu: 12e9, aiCreditsStatus: "partial", modelMetrics: {} }],
+]) {
+  test(`credits used with ${name} are not told`, async (t) => {
+    const calls = [];
+    const s = await setup(t, { wrap: { raw: [], session: { rpc: spyRpc(calls, { "usage.getMetrics": () => Promise.resolve(metrics) }) } } });
+    const { handle } = await created(t, s);
+    await handle.setCreditLimit(30);
+    const { reached } = limits(handle);
+    await handle.prompt(say("big"));
+    await until(() => calls.some(([path]) => path === "usage.getMetrics"), 5000, "the read");
+    await sleep(20);
+    assert.deepEqual(reached, [{ kind: "finished", limit: 30, used: null }]);
+  });
+}
+
+test("credits used with a complete total are told", async (t) => {
+  const metrics = { totalNanoAiu: 47.26e9, aiCreditsStatus: "complete", modelMetrics: {} };
+  const s = await setup(t, { wrap: { raw: [], session: { rpc: spyRpc([], { "usage.getMetrics": () => Promise.resolve(metrics) }) } } });
+  const { handle } = await created(t, s);
+  await handle.setCreditLimit(30);
+  const { reached } = limits(handle);
+  await handle.prompt(say("big"));
+  await until(() => reached.length === 2, 5000, "the credits used");
+  assert.deepEqual(reached[1], { kind: "finished", limit: 30, used: 47.26 });
+});
+
+test("credits read late for an older word are not told after a newer one", async (t) => {
+  const answers = [];
+  const read = () => new Promise((r) => answers.push(r));
+  const s = await setup(t, { wrap: { raw: [], session: { rpc: spyRpc([], { "usage.getMetrics": read }) } } });
+  const { handle } = await created(t, s);
+  await handle.setCreditLimit(30);
+  const { reached } = limits(handle);
+  await handle.prompt(say("big"));
+  await handle.prompt(say("more"));
+  await until(() => answers.length === 2, 5000, "both reads");
+  answers[1]({ totalNanoAiu: 47.26e9, modelMetrics: {} });
+  await until(() => reached.length === 3, 5000, "the newer word's figure");
+  answers[0]({ totalNanoAiu: 40e9, modelMetrics: {} });
+  await sleep(20);
+  assert.deepEqual(reached, [
+    { kind: "finished", limit: 30, used: null },
+    { kind: "cut", limit: 30, used: null },
+    { kind: "cut", limit: 30, used: 47.26 },
+  ]);
+});
+
 test("a compaction over the limit is refused and told", async (t) => {
   const s = await setup(t);
   const { handle } = await created(t, s);
@@ -190,4 +239,26 @@ test("a limit that cannot be set again after a reopen is a notice", async (t) =>
   await again.start();
   assert.equal(again.creditLimit, null);
   assert.deepEqual(rec.of("notice"), [{ text: "Copilot did not set the credit limit of 50 AI credits again after the restart: nope" }]);
+});
+
+test("a limit cleared after it could not be set again is not carried to the next reopen", async (t) => {
+  let refuse = false;
+  const s = await setup(t, {
+    wrap: { raw: [], session: { rpc: spyRpc([], { "options.update": (p, original) => (refuse && p.execution ? Promise.reject(new Error("nope")) : original(p)) }) } },
+  });
+  const params = s.params();
+  const handle = await s.backend.createSession(params);
+  await handle.start();
+  await handle.setCreditLimit(50);
+  const { sessionId } = handle;
+  await handle.close();
+  refuse = true;
+  const again = await s.backend.openSession({ ...params, sessionId });
+  await again.start();
+  refuse = false;
+  await again.setCreditLimit(null);
+  await again.close();
+  const last = await s.backend.openSession({ ...params, sessionId });
+  await last.start();
+  assert.equal(last.creditLimit, null);
 });

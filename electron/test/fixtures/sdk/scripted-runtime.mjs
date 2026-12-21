@@ -93,12 +93,15 @@
 //                        as any model's. Without the option getCatalog answers { providers: [] }, the other calls fail
 // The session's credit limit, `execution.limits.maxAiCredits` (measured by the probe of 2026-12-21, see
 // docs/superpowers/specs/2026-12-21-credit-limit-design.md). The limit and the credits used are the session's
-// (scripted-runtime.json), so a resume has them, and session.start (the create's `sessionLimits`) and session.resume
+// (scripted-runtime.json), so a resume has them, and session.start (the create's `execution.limits`) and session.resume
 // carry `sessionLimits` when a limit is set. options.update refuses a limit below 30 and one not above the credits
 // used, in the runtime's words, else it stores it (null: none) and sends session.session_limits_changed.
 // usage.getMetrics answers { totalNanoAiu, modelMetrics: {} }, and a { checkpoint } has that figure too. While the
 // credits used are not below the limit, a prompt plays no steps and uses up no scenario entry: user.message,
 // assistant.turn_start, session.info "session_limits", the turn's end and idle; and history.compact is refused.
+// Which steps a prompt has is decided when it is sent, whether it is blocked when it starts: one queued before the
+// crossing and blocked at its start has used its scenario entry, and one sent while over the limit plays an empty turn
+// if the limit is raised before it starts.
 //
 // Steps, as SDK events (the conversion is from-update.mjs):
 //   { u: update }        the events of a session update (from-update.mjs). Root content after a root tool's
@@ -422,7 +425,7 @@ function newRecord(id, cwd, options) {
     sessionId: id, cwd, name: options.name ?? null, summary: null, clientName: options.clientName ?? null, startTime: now(),
     prompts: 0, configOptions: optionsFor(cwd), model: { contextTier: options.inference?.contextTier ?? null, reasoningEffort: options.inference?.reasoningEffort ?? null },
     mode: null, permissionMode: null, todos: [], commands: [], starts: [],
-    limit: options.sessionLimits?.maxAiCredits ?? null, credits: 0, // the credit limit and the credits used
+    limit: options.execution?.limits?.maxAiCredits ?? null, credits: 0, // the credit limit and the credits used
     // not stored before its first turn; named at the create: stored at its disconnect (see the header)
     stored: false, storeAtDetach: Boolean(options.name),
   };

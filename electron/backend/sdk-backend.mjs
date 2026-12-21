@@ -695,8 +695,10 @@ class SdkSession extends EventEmitter {
     Promise.resolve()
       .then(() => this.#session.rpc.usage.getMetrics())
       .then((metrics) => {
-        const used = metrics?.totalNanoAiu / 1e9;
-        if (Number.isFinite(used) && told === this.#limitTold && limit === this.#limit) this.#emit("limitReached", { kind, limit, used });
+        const total = metrics?.totalNanoAiu;
+        const status = metrics?.aiCreditsStatus; // "partial" or "unavailable": the total is not what was used
+        if (typeof total !== "number" || (status != null && status !== "complete")) return;
+        if (told === this.#limitTold && limit === this.#limit) this.#emit("limitReached", { kind, limit, used: total / 1e9 });
       })
       .catch((e) => {
         if (this.#gone) return;
@@ -2054,6 +2056,7 @@ class SdkSession extends EventEmitter {
     }
     if (result?.success === false) throw new Error("Copilot did not set the credit limit.");
     if (this.#gone) throw new Error(CLOSED_TEXT);
+    this.#carry.limit = value ?? null; // also when the tracked limit is this already: one carried but not set again goes
     this.#setLimit(value ?? null);
     return { limit: this.#limit };
   }
