@@ -66,6 +66,11 @@ contextBridge.exposeInMainWorld("api", {
   // a plan-mode exit request: decision { approved: true, selectedAction } or { approved: false, feedback? }, or null to
   // cancel it; false when it is no longer open
   answerPlanExit: (sessionId, reqId, decision) => call("planExit:answer", sessionId, reqId, decision),
+  // the session's credit limit: a number, or null for none → { limit } as the runtime has it; rejects with its refusal
+  setCreditLimit: (sessionId, value) => call("limit:set", sessionId, value),
+  // the answer to the card of a reached limit: "continue" (only after a raise) or "stop"; false when none is open.
+  // No session:limit follows an answer
+  limitAnswer: (sessionId, answer) => call("limit:answer", sessionId, answer),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"
   relayAck: (sessionId, id, outcome) => call("relay:ack", sessionId, id, outcome),
@@ -191,6 +196,9 @@ contextBridge.exposeInMainWorld("api", {
   onNotice: on("session:notice"),
   // a session's turns wait for its local model, or run again { sessionId, held, modelId, name }
   onHold: on("session:hold"),
+  // the session's credit limit and the card of a reached one { sessionId, limit, card: null | { status ("open" |
+  // "stopped"), kind ("cut" | "finished"), limit, used, raised, from, chain } }, see electron/credit-limit.mjs
+  onLimit: on("session:limit"),
   onRelayMessage: on("relay:message"),
   onRelayStatus: on("relay:status"),
   // a forward waiting for approval { sessionId, id, toName, kind, text, old?, error? }; one sent { sessionId, toName, kind, result }

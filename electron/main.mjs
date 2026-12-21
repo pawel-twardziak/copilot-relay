@@ -22,6 +22,7 @@ import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
 import { createQuotaService, createUsagePusher, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
 import { autopilotOn, createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
 import { TURN_CONTENT } from "./session-updates.mjs";
+import { createLimitState, KEEPER_LIMIT_ERROR } from "./credit-limit.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
@@ -530,6 +531,11 @@ async function keeperRun(sessionId, text, kind) {
   const said = turn.text || (kind === "compact" && typeof compacted?.text === "string" ? compacted.text : "");
   // Copilot did not confirm the compaction: its reply says why (e.g. too little to compact)
   if (!error && kind === "compact" && !compacted?.success) error = said.trim().slice(0, 300) || "Copilot did not confirm it.";
+  // the credit limit stopped it (watchLimit): the runner ends the pause, and the keeper stays off while the card is there
+  if (turn.limited) {
+    error = KEEPER_LIMIT_ERROR;
+    if (open.get(sessionId) === entry) send("session:notice", { sessionId, text: `Keep cache: ${KEEPER_LIMIT_ERROR}` });
+  }
   return { text: said, toolCalled: turn.toolCalled, error };
 }
 
@@ -539,8 +545,9 @@ const keeperOn = (sessionId) => normalizeKeeperSettings(loadSettings().cacheKeep
 
 const keeper = createKeeperRunner({
   settings: () => normalizeKeeperSettings(loadSettings().cacheKeeper),
-  // a session pinned to a local model counts as opted out: no premium cache to keep (see keeperOn)
-  optedOut: (sessionId) => keeperOptOut.get(sessionId) || Boolean(pins.get(sessionId)),
+  // a session pinned to a local model counts as opted out: no premium cache to keep (see keeperOn); so does one over
+  // its credit limit, whose pings and compactions Copilot would refuse
+  optedOut: (sessionId) => keeperOptOut.get(sessionId) || Boolean(pins.get(sessionId)) || Boolean(open.get(sessionId)?.limit.blocked()),
   facts: keeperFacts,
   readExpiry: (sessionId, modelId) => readCacheExpiry(sessionId, { modelId }),
   run: keeperRun,
@@ -570,6 +577,44 @@ function reportActivity(sessionId, entry, change) {
   if (change && !agents.length) keeper.replan(sessionId);
 }
 
+/** A step of the session's credit limit state; the keeper is planned again when the session gets or stops being blocked. */
+function changeLimit(sessionId, entry, step) {
+  const was = entry.limit.blocked();
+  const result = step(entry.limit);
+  if (entry.limit.blocked() !== was) keeper.replan(sessionId);
+  return result;
+}
+
+/** The session's credit limit and the card of a reached one, to the window (session:limit): once now, as a view the
+ *  window keeps (a restart in place) may show those of the handle before it, then at every change. */
+function watchLimit(sessionId, entry) {
+  const { handle } = entry;
+  const tell = (step) => {
+    if (open.get(sessionId) !== entry) return;
+    changeLimit(sessionId, entry, step);
+    send("session:limit", { sessionId, ...entry.limit.view() });
+  };
+  tell((state) => state.changed(handle.creditLimit));
+  handle.on("creditLimit", ({ limit }) => tell((state) => state.changed(limit)));
+  // it comes at once with `used` null, before the prompt's answer, and again with the figure, which may be read after
+  // the turn: what the first word said of its turn holds for both
+  let word = null;
+  handle.on("limitReached", ({ kind, limit, used }) => {
+    if (open.get(sessionId) !== entry) return;
+    if (used === null) {
+      const turn = entry.keeping;
+      if (turn) turn.limited = true;
+      const { seq, origin } = entry.chain.snapshot();
+      // nothing waits for a keeper turn, and it is in no chain
+      word = turn
+        ? { kind: "finished", from: null, chain: null }
+        : { kind, from: origin?.kind === "relay" ? recipientName(entry, origin) : null, chain: seq === null ? null : { id: seq, origin } };
+    }
+    tell((state) => state.reached({ ...word, limit, used }));
+    if (used === null) notifyIfUnfocused("A session reached its credit limit", "Open Copilot Sessions to raise it or stop.");
+  });
+}
+
 /** Wire a session's handle to the window. The caller calls handle.start() after this. */
 function attach(sessionId, handle, cwd, relay, link) {
   if (cwd) knownFolders.add(cwd);
@@ -580,6 +625,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     autonomous: false,
     relay: relayStart(sessionId, cwd, relay, link),
     chain: createChainState(),
+    limit: createLimitState(),
     get configOptions() {
       return handle.configOptions; // Copilot's own, without the Context select
     },
@@ -646,6 +692,7 @@ function attach(sessionId, handle, cwd, relay, link) {
   // A new handle starts unheld: a view the window keeps (a restart in place) drops the line of the handle before it
   send("session:hold", { sessionId, held: false });
   handle.on("hold", (h) => send("session:hold", { sessionId, ...h }));
+  watchLimit(sessionId, entry);
   handle.on("permission", (card) => {
     const { reqId, toolCall, options } = card;
     // the relay's own tools run without asking, as with the terminal extension (adopt_session and release_session
@@ -926,6 +973,8 @@ async function resumeSession(sessionId, cwd, { inPlace = false, retry = false } 
     if (mcp) send("session:update", { sessionId, update: mcp });
     // the hold comes only when it changes: the new view gets the line of a session still waiting for its local model
     if (handle.localHold) send("session:hold", { sessionId, held: true, ...handle.localHold });
+    // the credit limit too comes only when it changes, and its card waits for an answer
+    send("session:limit", { sessionId, ...open.get(sessionId).limit.view() });
     reportActivity(sessionId, open.get(sessionId));
     // and the header as it is (the options come only when they change): a held session's owner can pick another model
     return { sessionId, cwd, configOptions: viewConfig(sessionId, open.get(sessionId).configOptions), alreadyOpen: true };
@@ -2324,6 +2373,24 @@ handle("permission:answer", async (sessionId, reqId, optionId, feedback) => {
 handle("question:answer", async (sessionId, reqId, answer) => {
   const { handle: session } = getOpen(sessionId);
   return session.answerQuestion(String(reqId), answer ?? null);
+});
+
+// the session's credit limit from the window: null for none. { limit }: the runtime's; its refusal is the error
+handle("limit:set", async (sessionId, value) => {
+  const { handle: session } = getOpen(sessionId);
+  if (value !== null && !(Number.isFinite(value) && value > 0)) throw new Error("The credit limit must be a positive number.");
+  return session.setCreditLimit(value);
+});
+
+// the window's answer to the card of a reached limit: "continue" (the window then sends `Continue.`) or "stop". false:
+// no card is open, or the limit was not raised
+handle("limit:answer", async (sessionId, answer) => {
+  if (answer !== "continue" && answer !== "stop") throw new Error("Bad answer to the credit limit card.");
+  const entry = getOpen(sessionId);
+  const cut = entry.limit.view().card?.kind === "cut";
+  if (!changeLimit(sessionId, entry, (state) => state.answered(answer))) return false;
+  if (answer === "stop" && cut) entry.chain.start(); // the blocked turn's chain ends, and nothing is forwarded
+  return true;
 });
 
 // the window's decision on a plan-mode exit request (design 5.2): { approved: true, selectedAction }, { approved:
