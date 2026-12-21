@@ -3001,10 +3001,11 @@ class SessionView {
     const card = this.limitCard?.status === "open" ? this.limitCard : null;
     if (card) return this.limitEl ? this.limitEl._show(card) : this.limitReached(card);
     if (!this.limitEl) return;
-    const { kind, limit } = this.limitEl._card;
+    const { kind, limit, raised: waited } = this.limitEl._card;
     // a raise takes only a finished turn's card away. A restart in place (busy without a prompt) takes any, and the new
     // Copilot's limit is not known yet
     const raised = kind === "finished" && this.creditLimit !== limit && !(this.busy && !this.prompting);
+    if (kind === "cut" && waited) this.holdAfterLimitStop(); // it still asked to continue: nothing goes out without you
     const action = !raised ? "reopened" : this.creditLimit === null ? "removed" : "raised";
     this.finishLimitCard(CreditLimit.doneLine({ action, limit: this.creditLimit }));
   }
@@ -3153,8 +3154,9 @@ class SessionView {
     return true;
   }
 
-  /** You stopped at a limit that is raised already, so nothing holds the queue any more: it is paused, or without one
-   *  the interrupted task is given up, as an ordinary Stop does. Only you start the next prompt. */
+  /** Nothing holds the queue any more, but you did not say to go on (you stopped at a limit that is raised already, or a
+   *  raised card went unanswered): it is paused, or without one the interrupted task is given up, as an ordinary Stop
+   *  does. Only you start the next prompt. */
   holdAfterLimitStop() {
     if (this.queue.length) {
       this.paused = true;
@@ -3178,7 +3180,11 @@ class SessionView {
     }
     if (this.limitEl !== el || views.get(this.sessionId) !== this) return;
     if (!taken) {
-      if (!this.limitCard) this.holdAfterLimitStop(); // a raise took the card away under the click
+      // a raise took the card away under the click; its event may still be on the way
+      const view = await api.getCreditLimit(this.sessionId).catch(() => null);
+      if (this.limitEl !== el || views.get(this.sessionId) !== this) return;
+      this.applyLimitAnswer(view);
+      if (!this.limitCard) this.holdAfterLimitStop();
       return this.limitAnswered(el);
     }
     this.applyLimitAnswer(taken);
@@ -4909,14 +4915,18 @@ function dropView(id) {
 }
 
 /** Rebuild a closed session's view from its files (after its history changed or a delete failed); queued items
- *  that were waiting in the old view move to the new one, paused if they were (only ▶ or emptying the queue ends a
- *  pause). keepFollowUp: the history is unchanged, so a task waiting to be continued after the answers (paused by
- *  your Stop, or held by the credit limit's card) still waits; false when the history was cut (the task may be gone
- *  with it). */
+ *  that were waiting in the old view move to the new one, paused if they were or a raised credit limit's card waited
+ *  for your Continue (only ▶ or emptying the queue ends a pause). keepFollowUp: the history is unchanged, so a task
+ *  waiting to be continued after the answers (paused by your Stop, or held by the credit limit's card) still waits;
+ *  false when the history was cut (the task may be gone with it). */
 async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true, restart = false } = {}) {
   const { sessionId, cwd, title, queue, paused, parentSessionId, seenDeliveries, pendingNotes, held, discarded } = old;
   const followUpDue = keepFollowUp && old.followUp.answerDue();
-  const taskHeld = followUpDue && old.turnEndDue; // by the credit limit: its continue prompt is due without a queue too
+  // a raised card you had not answered: main's new state has none, and what it held must not go out without you
+  const card = old.limitCard;
+  const raisedCut = card?.status === "open" && card.kind === "cut" && card.raised;
+  // held by the credit limit: its continue prompt is due without a queue too (given up when nothing would hold it)
+  const taskHeld = followUpDue && old.turnEndDue && !(raisedCut && !queue.length);
   typed ??= old.recallEl ? old.draft : old.input.value; // what you typed (not a recalled earlier message)
   if (views.get(sessionId) === old) views.delete(sessionId);
   old.el.remove();
@@ -4941,7 +4951,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   }
   if ((queue.length || taskHeld) && !v.dead) {
     v.queue.push(...queue);
-    v.paused = paused && v.queue.length > 0;
+    v.paused = (paused || raisedCut) && v.queue.length > 0;
     if (followUpDue) v.followUp.interrupted(); // before the pump below: the items still go as answers
     v.turnEndDue = taskHeld;
     v.renderQueue();
