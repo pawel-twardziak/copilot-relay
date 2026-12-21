@@ -37,7 +37,10 @@
 // backend handle event "creditLimit"
 { limit: number | null }
 // main -> window, channel "session:limit"
-{ sessionId, limit: number | null, card: null | {
+// rev: grows in main with every change of any session's state (one counter for the app's run). An invoke's answer can
+// overtake the events sent before it, so the window ignores a view whose rev is below the last one it applied.
+// `limit:get`, `limit:set` and `limit:answer` answer with the same view (limit:answer: false when nothing was answered).
+{ sessionId, rev: number, limit: number | null, card: null | {
     status: "open" | "stopped", kind: "cut" | "finished",
     limit: number | null,   // the limit that was reached, unless raised
     used: number | null,
