@@ -6,17 +6,15 @@ Line numbers are those of the branch when this file was written; `app.js` is `el
 
 ## A. Worth doing first
 
-- **A rebuilt view with a raised, unanswered cut card sends paid work without a click** (`app.js` `reopenView`
-  ~4916, ~4919, ~4946). After a raise from the header the card of a cut turn offers **Continue**. A delete that fails,
-  or a restart in place, rebuilds the view: main's new state has no card, so nothing holds, and the queued messages and
-  the interrupted task's continue prompt (`taskHeld`) go out at once. The limit is raised, so Copilot runs them.
-  Proposal: when `old.limitCard` is open and raised, rebuild with the queue paused (the "▶ resume" button), and drop
-  the held task when there is no queue, as `holdAfterLimitStop` does.
-- **Stop here on a finished card racing a raise lets the queue go** (`app.js` `stopAtLimit` ~3168-3186). When the
-  limit is raised elsewhere under the click, main answers `false`, and that answer can overtake the `session:limit`
-  event. `this.limitCard` is then still set, no pause is put on the queue, and the event that follows releases it: a
-  queued message is sent although you clicked Stop here. Proposal: on `false`, read `limit:get`, apply the view, then
-  call `holdAfterLimitStop` if the card is gone.
+- **A session whose Copilot ended with a raised, unanswered cut card delivers its queue when it is opened again**
+  (`app.js` `goDead` ~4657, `openSession` ~4776). The dead view drops the card, and a click on the session in the list
+  moves the queue to the new view unpaused, as for any dead session. The limit is raised, so Copilot runs it. Read in
+  the code, not seen in a run. Proposal: call `holdAfterLimitStop` in `goDead` for such a card, and carry `paused` over
+  in `openSession`.
+- **A view built again while the limit is not raised loses the chain of the cut turn** (`app.js` `reopenView` ~4922).
+  Main's new state has no card, so the head of the queue goes out; Copilot blocks it for free and the card opens again.
+  The cut chain is gone from main's new entry: after **Raise and continue** the first sender gets no forward. Proposal:
+  keep the card and the chain in main over a restart of the same session.
 - **The card can say a sender waits for a reply that cannot reach them.** Two paths:
   - main's card keeps `from` and `chain` of a chain ended by Stop or by an error (`main.mjs`
     `fallback:chainEnded` ~1910, `credit-limit.mjs` `createLimitState`). The window strips them
@@ -33,7 +31,7 @@ Line numbers are those of the branch when this file was written; `app.js` is `el
   - the corporate PC (Windows, VS Code shim, Claude models): the `session.info` type `session_limits`, the refusal
     messages and the minimum of 30;
   - Windows and macOS (nothing was run there), and a packaged build.
-- **Open questions about Copilot.** Answering them needs a crossed limit, which costs more than the live check's
+- **Open questions about Copilot.** All but the fork need a crossed limit, which costs more than the live check's
   budget:
   - does a `history.compact` that **succeeds** while crossing the cap also give the `session_limits` info (the keeper
     would then end without `Keep cache: credit limit reached`, or a card would open for a compaction);
@@ -42,6 +40,7 @@ Line numbers are those of the branch when this file was written; `app.js` is `el
     check `isLimitError` there as `compact()` does (~2175);
   - whether sub-agent calls count against the cap, and whether the runtime checks it between the calls of a long tool
     loop;
+  - which limit and credits used a fork cut at an earlier message has;
   - runtime 1.0.126 and later: whether `session_limits_exhausted.requested` reaches SDK clients. If it does, the card
     should answer it with `ui.handlePendingSessionLimitsExhausted`.
 
@@ -49,7 +48,7 @@ Line numbers are those of the branch when this file was written; `app.js` is `el
 
 - The tooltip is **below** the field, not above as asked: the header is the window's top edge (ruling R12, spec
   amendment). The owner has not confirmed it yet.
-- The card's focus rule is now written a third time (`app.js` `limitReached` ~3076, beside ~2989 and ~3309).
+- The card's focus rule is now written a third time (`app.js` `limitReached` ~3076, beside ~2987 and ~3313).
   Proposal: one helper.
 - The field stays enabled while a live session's Copilot restarts in place; main refuses the value with "not open"
   (`app.js` `updateLimitField` ~2030).
@@ -72,42 +71,52 @@ Known behaviour, by ruling or accepted:
 - The queue and the interrupted task's state live only in the window: closing the session or reloading the window
   drops them.
 - A rebuilt view has no card; a kept task's continue prompt goes out at once, is blocked while the session is still
-  over its limit, and the card opens again (see A for the raised case).
+  over its limit, and the card opens again. When the lost card was raised and unanswered, the queue is paused and a task
+  without a queue is given up instead.
 - A delete refused by main during a click on the card leaves the limit raised and the queue going, and `Continue.` not
   sent.
 - After a limit could not be set again on a recreated (turnless) session, it stays carried and is tried again at the
   next recreate (`sdk-backend.mjs`, `#carry`, `#setCarried`).
+- Every turn's end awaits `limit:get` (`app.js` `chainEnded`) with the view still busy. In that gap of milliseconds,
+  with steering on and the queue off, Enter shows "Wait until Copilot finishes this turn." and the text stays.
+- An approved close or delete of a session waits while the limit holds queued messages (`app.js` `checkIdle` ~1623,
+  its caller ~3606).
 
 Measured by the live check:
 
-- A fork takes the limit **and the credits used** of its source: a fork of a session near its limit starts near it.
+- A fork of the whole history takes the limit **and the credits used** of its source: a fork of a session near its limit
+  starts near it. A fork cut at an earlier message was not measured (see the open questions in A).
 
 ## D. Tests and housekeeping
 
 - No runner test with a switchable `optedOut` (a session blocked in its own ping or compaction, then released).
-- No behavioural test of a restart in place with an open card.
+- A restart in place is checked only with a raised cut card (`limit-card-lost`), not with one that is not raised or a
+  finished one.
 - `limit-field` asserts the disabled field only for a dead view, not while deleting or resuming.
-- No UI check for: a raise landing under a **Stop here** click, a crossing turn that ends with an error (only the Stop
-  path of the same code is checked), a context-window reopen, a delete of the session during the click, and the
-  crossing of a turn nobody prompted.
+- No UI check for: a crossing turn that ends with an error (only the Stop path of the same code is checked), a
+  context-window reopen, a delete that succeeds during the click (a refused one is checked), and the crossing of a turn
+  nobody prompted.
 - Full UI-check run of 2026-12-21 (Linux): 184 ok, 3 failed, also alone, all three known on `main`:
   `log-keeps-place [all]`, `action-card [off]`, `comms-narrow [off]`. `settings-page` passed.
 - The scripted runtime: `session.start` carries `sessionLimits` only when the create options name it, which the app
   never does and no test covers; a prompt queued before the crossing and started after it is blocked but has already
   used up its scenario entry.
-- `sdk-backend-limits-live.test.mjs` is switched on by `COPILOT_LIVE_TEST=1`, as the plan says, but it spends AI
-  credits, unlike the other test with that switch (`sdk-backend-live.test.mjs`, "no model requests"). Proposal: move
-  it to `COPILOT_LIVE_TURNS=1`.
+- `continueAtLimit` (`app.js` ~3125) leaves the view busy if `runPrompt` throws before its first await (no such case is
+  known). Fix: a `.catch` on the call.
+- `fallback:chainEnded` (`main.mjs` ~1910) could return early while the card is open and `cut`; today only the window
+  keeps that chain open.
 
 ## Live check (2026-12-21, Linux, runtime 1.0.118-1, `@microsoft/copilot-sdk` 2.0.1)
 
-`COPILOT_LIVE_TEST=1 node --test electron/test/sdk-backend-limits-live.test.mjs`, model claude-haiku-5.5, the limit
-never crossed. Passed. It was run twice (the second time with the limit set before the model, to see its effect alone):
-0.42 and 0.20 AI credits, 0.62 together.
+`COPILOT_LIVE_TURNS=1 node --test electron/test/sdk-backend-limits-live.test.mjs` (this file alone), model
+claude-haiku-5.5, the limit never crossed. Passed. It was run twice (the second time with the limit
+set before the model, to see its effect alone): 0.42 and 0.20 AI credits, 0.62 together. The switch was
+`COPILOT_LIVE_TEST=1` then; the test has not been run since the switch changed and two assertions were added (the
+fork's id, the reopen as a resume).
 
 - A limit of 30, a turn, close and open: the handle reports 30, so the live `session.resume` reaches `observeLimit`.
 - Clearing gives no limit; a set of 10 is refused with "Minimum session limit is 30".
-- A fork of a session limited to 30: limit 30, the same credits used.
+- A fork of the whole history of a session limited to 30: limit 30, the same credits used.
 - A limit set before the first turn does **not** store the session: in a separate probe without a turn, with a limit of
   30 and without one alike, it was not listed and its resume was refused. Its event journal does read
   `session.session_limits_changed` while it is open.

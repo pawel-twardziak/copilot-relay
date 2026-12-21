@@ -1,7 +1,9 @@
 // Live test of the session's credit limit (design 2026-12-21-credit-limit) on the real Copilot CLI, through the backend
-// of the build. Skipped unless COPILOT_LIVE_TEST=1, the switch of sdk-backend-live.test.mjs.
+// of the build. Skipped unless COPILOT_LIVE_TURNS=1. Run this file alone: sdk-backend-live-turns.test.mjs has the same
+// switch and costs more.
+//   COPILOT_LIVE_TURNS=1 node --test electron/test/sdk-backend-limits-live.test.mjs
 //
-// UNLIKE THE OTHER LIVE SMOKE TESTS IT SPENDS AI CREDITS: one turn on claude-haiku-5.5 ("Reply with the single word
+// IT SPENDS AI CREDITS: one turn on claude-haiku-5.5 ("Reply with the single word
 // OK."), measured under 2 credits. The limit is never crossed (30 is the runtime's minimum, far above one such turn).
 // A model call on another model stops the turn. Only the sessions this test created are changed or deleted.
 //
@@ -19,7 +21,7 @@ import { createBackend } from "../backend/index.mjs";
 import { resolveCommand } from "../copilot-command.mjs";
 import { createCopilotRuntime } from "../copilot-runtime.mjs";
 
-const LIVE = process.env.COPILOT_LIVE_TEST === "1";
+const LIVE = process.env.COPILOT_LIVE_TURNS === "1";
 const MODEL = "claude-haiku-5.5";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /** true once pred() holds, false after `ms`. */
@@ -33,12 +35,13 @@ async function waitFor(pred, ms) {
 }
 const folderOf = (id) => path.join(process.env.COPILOT_HOME || path.join(os.homedir(), ".copilot"), "session-state", id);
 
-test("live: the session's credit limit on the real Copilot CLI (spends AI credits: one turn)", { skip: LIVE ? false : "set COPILOT_LIVE_TEST=1 to run it: it spends AI credits", timeout: 300_000 }, async (t) => {
+test("live: the session's credit limit on the real Copilot CLI (spends AI credits: one turn)", { skip: LIVE ? false : "set COPILOT_LIVE_TURNS=1 to run it (this file alone): it spends AI credits", timeout: 300_000 }, async (t) => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "sdk-backend-limits-live-"));
   const cwd = path.join(tmp, "work");
   mkdirSync(cwd);
   const rt = createCopilotRuntime();
   const created = new Set(); // ids of the sessions this test made
+  const resumed = []; // ids of the sessions resumed, in order
   const sdkSessions = new Map(); // id -> the SDK session of its last create or resume
   let client = null;
   let active = null;
@@ -68,7 +71,12 @@ test("live: the session's credit limit on the real Copilot CLI (spends AI credit
               created.add(session.sessionId);
               return keep(session);
             };
-          if (key === "resumeSession") return async (id, options) => keep(await target.resumeSession(id, tee(options)));
+          if (key === "resumeSession")
+            return async (id, options) => {
+              const session = await target.resumeSession(id, tee(options));
+              resumed.push(id);
+              return keep(session);
+            };
           const v = target[key];
           return typeof v === "function" ? v.bind(target) : v;
         },
@@ -124,12 +132,14 @@ test("live: the session's credit limit on the real Copilot CLI (spends AI credit
   const reopen = async (sessionId) => start(await backend.openSession({ sessionId, cwd, command: settings }));
   await handle.close();
   handle = await reopen(id);
+  assert.deepEqual(resumed, [id], "the reopen was a resume");
   await waitFor(() => handle.creditLimit === 30, 10_000);
   assert.equal(handle.creditLimit, 30, `after the resume; the snapshot says ${JSON.stringify(await snapshotLimit(id))}`);
   t.diagnostic(`credits used after the resume: ${await credits(id)}`);
 
   // a fork of the limited session (free: no turn)
   const fork = await client.rpc.sessions.fork({ sessionId: id, name: "Fork of the credit limit live test" });
+  assert.ok(fork?.sessionId, "the fork has an id");
   created.add(fork.sessionId);
   const forked = await reopen(fork.sessionId);
   await waitFor(() => forked.creditLimit !== null, 5000);

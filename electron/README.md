@@ -140,16 +140,17 @@ It runs on Windows, macOS and Linux.
 - **Credit limit**: the field marked `limit` in the header caps the AI credits of this session. Type a number and press
   Enter or leave the field (Esc puts the old value back); an empty field means no limit. The minimum is 30, and the new
   limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used
-  and the rules, or why a value was refused. Copilot enforces the limit and keeps it with the session (a fork gets the
-  same limit and the same credits used). It is a **soft cap**: Copilot checks it between model calls, so one call can go
-  well over it.
+  and the rules, or why a value was refused. Copilot enforces the limit and keeps it with the session. A fork of the
+  whole conversation gets the same limit and the same credits used (a fork cut at an earlier message was not measured).
+  It is a **soft cap**: Copilot checks it between model calls, so one call can go well over it.
 - **Credit limit reached**: a card at the end of the chat shows the limit, the credits used and a **New limit** field.
   When the limit cut the work off, **Raise and continue** sets the new limit and sends `Continue.`; when the answer
   was already complete, **Raise limit** only sets it. After raising it in the header, the card of a cut turn offers
-  **Continue**. Only **Raise and continue** and **Continue** send a message. If a message from another session is
-  waiting, the card names it, and the reply reaches it after you continue. While the card is open, the session's queue
-  delivers nothing (what you send waits there) and the cache keeper does nothing. **Stop here** sends nothing (the
-  waiting sender gets no reply) and keeps the queue held until you raise or remove the limit in the header; if the
+  **Continue**. Only **Raise and continue** and **Continue** send a message of their own. If a message from another
+  session is waiting, the card names it, and the reply reaches it after you continue. While the card is open, the
+  session's queue delivers nothing (what you send waits there) and the cache keeper does nothing. The queue delivers
+  again once the limit is raised or removed; when the work was cut off, after `Continue.`. **Stop here** sends nothing
+  (the waiting sender gets no reply) and keeps the queue held until you raise or remove the limit in the header; if the
   limit is raised already, the queue is paused instead and **▶ resume** delivers it. The queue lives only in the
   window: closing the session or reloading the window drops it. A reopened session shows a reached limit as a plain
   line, and the card again with the next message if it is still over.
