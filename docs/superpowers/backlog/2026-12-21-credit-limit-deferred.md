@@ -9,8 +9,11 @@ Line numbers are those of the branch when this file was written; `app.js` is `el
 - **A session whose Copilot ended with a raised, unanswered cut card delivers its queue when it is opened again**
   (`app.js` `goDead` ~4657, `openSession` ~4776). The dead view drops the card, and a click on the session in the list
   moves the queue to the new view unpaused, as for any dead session. The limit is raised, so Copilot runs it. Read in
-  the code, not seen in a run. Proposal: call `holdAfterLimitStop` in `goDead` for such a card, and carry `paused` over
-  in `openSession`.
+  the code, not seen in a run. Setup on the dead view is a second way in (`restarted`, `reopenView`): there a held task
+  without a queue goes out too. Proposal, about 3 lines for both: in `goDead`, before `dropLimitCard`, call
+  `holdAfterLimitStop` for an open, cut and raised card; in `openSession`, carry `paused` over with the queue. The
+  second line also keeps a queue paused by an ordinary Stop paused after a dead session is opened again (today it is
+  released, and the comment at ~4768 says so): decide that on purpose and update the comment.
 - **A view built again while the limit is not raised loses the chain of the cut turn** (`app.js` `reopenView` ~4922).
   Main's new state has no card, so the head of the queue goes out; Copilot blocks it for free and the card opens again.
   The cut chain is gone from main's new entry: after **Raise and continue** the first sender gets no forward. Proposal:
