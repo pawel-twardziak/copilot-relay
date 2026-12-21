@@ -1,6 +1,6 @@
 # Session credit limit: a per-session AI-credit cap set in the header, a chat card when it is reached
 
-Design (project), written 2026-12-21 after a brainstorm with the owner. Status: awaiting the owner's approval.
+Design (project), approved by the owner 2026-12-21.
 
 ## Intent
 
