@@ -137,6 +137,22 @@ It runs on Windows, macOS and Linux.
   or needs a sign-in. Click it for the list with each server's status and **Reload** (not during a turn). The servers
   of a session you opened start with its first prompt, or with Reload.
 - The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session; hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
+- **Credit limit**: the field marked `limit` in the header caps the AI credits of this session. Type a number and press
+  Enter or leave the field (Esc puts the old value back); an empty field means no limit. The minimum is 30, and the new
+  limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used
+  and the rules, or why a value was refused. Copilot enforces the limit and keeps it with the session (a fork gets the
+  same limit and the same credits used). It is a **soft cap**: Copilot checks it between model calls, so one call can go
+  well over it.
+- **Credit limit reached**: a card at the end of the chat shows the limit, the credits used and a **New limit** field.
+  When the limit cut the work off, **Raise and continue** sets the new limit and sends `Continue.`; when the answer
+  was already complete, **Raise limit** only sets it. After raising it in the header, the card of a cut turn offers
+  **Continue**. Only **Raise and continue** and **Continue** send a message. If a message from another session is
+  waiting, the card names it, and the reply reaches it after you continue. While the card is open, the session's queue
+  delivers nothing (what you send waits there) and the cache keeper does nothing. **Stop here** sends nothing (the
+  waiting sender gets no reply) and keeps the queue held until you raise or remove the limit in the header; if the
+  limit is raised already, the queue is paused instead and **▶ resume** delivers it. The queue lives only in the
+  window: closing the session or reloading the window drops it. A reopened session shows a reached limit as a plain
+  line, and the card again with the next message if it is still over.
 - Several sessions can be open at once. Sessions with the same Copilot command share one headless `copilot`
   process; each session has its own folder as working directory, so the repo's `.github` agents, skills and MCP
   config apply as in the terminal.
