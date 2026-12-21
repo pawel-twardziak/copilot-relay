@@ -506,7 +506,7 @@ function stopKeeperTurn(sessionId, entry, turn) {
 async function keeperRun(sessionId, text, kind) {
   const entry = open.get(sessionId);
   if (!entry) return { text: "", toolCalled: false, error: "The session is not open." };
-  const turn = { kind, text: "", toolCalled: false, stopped: false };
+  const turn = { kind, text: "", toolCalled: false, stopped: false, limited: false };
   entry.keeping = turn;
   // work Copilot does by itself after this turn (the handle's `busy`) is nobody's turn: it starts no new pause
   // (see attach) until a prompt of the window or the relay runs
@@ -577,7 +577,8 @@ function reportActivity(sessionId, entry, change) {
   if (change && !agents.length) keeper.replan(sessionId);
 }
 
-/** A step of the session's credit limit state; the keeper is planned again when the session gets or stops being blocked. */
+/** A step of the session's credit limit state; the keeper is planned again when the session gets or stops being blocked
+ *  (not for a "continue" answer, see limit:answer). */
 function changeLimit(sessionId, entry, step) {
   const was = entry.limit.blocked();
   const result = step(entry.limit);
@@ -2383,13 +2384,18 @@ handle("limit:set", async (sessionId, value) => {
 });
 
 // the window's answer to the card of a reached limit: "continue" (the window then sends `Continue.`) or "stop". false:
-// no card is open, or the limit was not raised
+// no card is open, or the limit was not raised. After "stop" session:limit says whether the queue is still held (a
+// stopped card) or not (none: the limit was raised already). "continue" sends nothing, as the window starts `Continue.`
+// before it lifts its hold, and leaves the keeper alone: a ping or compaction must not start before that prompt, which
+// ends the keeper's pause anyway
 handle("limit:answer", async (sessionId, answer) => {
   if (answer !== "continue" && answer !== "stop") throw new Error("Bad answer to the credit limit card.");
   const entry = getOpen(sessionId);
+  if (answer === "continue") return entry.limit.answered(answer);
   const cut = entry.limit.view().card?.kind === "cut";
   if (!changeLimit(sessionId, entry, (state) => state.answered(answer))) return false;
-  if (answer === "stop" && cut) entry.chain.start(); // the blocked turn's chain ends, and nothing is forwarded
+  if (cut) entry.chain.start(); // the blocked turn's chain ends, and nothing is forwarded
+  send("session:limit", { sessionId, ...entry.limit.view() });
   return true;
 });
 

@@ -69,7 +69,8 @@ contextBridge.exposeInMainWorld("api", {
   // the session's credit limit: a number, or null for none → { limit } as the runtime has it; rejects with its refusal
   setCreditLimit: (sessionId, value) => call("limit:set", sessionId, value),
   // the answer to the card of a reached limit: "continue" (only after a raise) or "stop"; false when none is open.
-  // No session:limit follows an answer
+  // After "stop" session:limit comes with the stopped card, or with none when the limit was raised already; "continue"
+  // sends none: the window starts `Continue.` first, then lifts its hold itself
   limitAnswer: (sessionId, answer) => call("limit:answer", sessionId, answer),
   // a delivered report or notice has started its prompt: the broker may forget it
   // outcome: "discarded" when the app drops it, absent = "taken"

@@ -139,6 +139,23 @@ test("Stop here keeps a stopped card and ends a cut chain without a forward", as
   await assert.rejects(m.call("limit:answer", "maybe"));
 });
 
+test("Stop here sends the card as it is after it: stopped, or none when the limit was raised already", async (t) => {
+  const m = await mainWith(t);
+  await m.cross();
+  await m.call("sessions:prompt", "more", "app");
+  let before = m.log.length;
+  assert.equal(await m.call("limit:answer", "stop"), true);
+  assert.deepEqual(m.log.slice(before), [["session:limit", { sessionId: m.sessionId, limit: 30, card: card({ used: 47.26, status: "stopped" }) }]]);
+  before = m.log.length;
+  assert.equal(await m.call("limit:answer", "stop"), false);
+  assert.deepEqual(m.log.slice(before), [], "a refused answer sends nothing");
+  await m.call("sessions:prompt", "more", "app"); // opens the card again
+  await m.call("limit:set", 80);
+  before = m.log.length;
+  assert.equal(await m.call("limit:answer", "stop"), true);
+  assert.deepEqual(m.log.slice(before), [["replan", m.sessionId], ["session:limit", { sessionId: m.sessionId, limit: 80, card: null }]]);
+});
+
 test("a chain of the owner has no sender waiting", async (t) => {
   const m = await mainWith(t, { relay: RELAY });
   await m.cross();
@@ -148,15 +165,16 @@ test("a chain of the owner has no sender waiting", async (t) => {
   assert.equal(chain.id, "c1");
 });
 
-test("a raise and Continue: the chain goes on, and the keeper may act again", async (t) => {
+test("a raise and Continue: the chain goes on; no session:limit and no keeper plan before the window's Continue.", async (t) => {
   const m = await mainWith(t, { relay: RELAY });
   await m.cross();
   await m.call("sessions:prompt", "more", "relay", { seq: "c1", first: true, origin: { kind: "relay", fromKey: "cli:x", fromName: "Bob" } });
   await m.call("limit:set", 80);
   assert.equal(m.limits().at(-1).card.raised, true);
   assert.equal(m.count("replan"), 1, "still blocked");
+  const before = m.log.length;
   assert.equal(await m.call("limit:answer", "continue"), true);
-  assert.equal(m.count("replan"), 2);
+  assert.deepEqual(m.log.slice(before), [], "nothing sent, and no paid ping or compaction can start");
   assert.equal(m.entry.limit.blocked(), false);
   assert.equal(m.entry.chain.snapshot().seq, "c1");
 });
