@@ -256,15 +256,15 @@ test("done lines", () => {
   - The field has the placeholder `limit`, no label, an `aria-label` `Session limit in AI credits`, and follows the usage chip in `.head`.
   - `50` + blur: the runtime record's last `update` has `execution.limits.maxAiCredits` 50, and the field shows `50`. A second blur sends nothing.
   - `60` + Escape: shows `50`, nothing sent. `70` + Enter: 70 set and the field no longer has the focus.
-  - `10` + blur: nothing sent, shows `70`, the tooltip's first line is `The minimum is 30 AI credits.`.
+  - `10` + blur: nothing sent, shows `70`, the tooltip opens at once, without a hover, with the first line `The minimum is 30 AI credits.`. It goes after 4 s, on the next input, or on mouse leave.
   - Empty + blur: `limits: null` sent.
   - Half-typed `5` and a `blur` event while `document.activeElement` is still the field (the window lost the focus): nothing sent, text still `5`.
-  - Hover: no tooltip after 100 ms, a visible one after 700 ms, whose bottom edge is above the field's top edge and which lies inside the window. It goes on mouse leave. It also shows on keyboard focus.
+  - Hover: no tooltip after 100 ms, a visible one after 700 ms, whose top edge is below the field's bottom edge and which lies inside the window. It goes on mouse leave. It also shows on keyboard focus.
   - The session closed and opened again shows its limit.
 
 - [ ] **Step 4: Run it, expect FAIL:** `node scripts/ui-check/run.mjs limit-field`
 
-- [ ] **Step 5: Implement the field.** `<input type="text" inputmode="decimal">`, not `type="number"`, because of the comma. The tooltip opens after 400 ms, is one `role="tooltip"` element positioned with fixed coordinates above the field so `.head` cannot clip it, and is linked by `aria-describedby`. A `session:limit` that arrives while the field has the focus updates the stored value, not the text. The error clears on the next input. The field is disabled when the view is dead, deleting or still opening, not during a turn.
+- [ ] **Step 5: Implement the field.** `<input type="text" inputmode="decimal">`, not `type="number"`, because of the comma. The tooltip opens after 400 ms, is one `role="tooltip"` element positioned with fixed coordinates below the field so `.head` cannot clip it, and is linked by `aria-describedby`. A `session:limit` that arrives while the field has the focus updates the stored value, not the text. The error clears on the next input. The field is disabled when the view is dead, deleting or still opening, not during a turn.
 
 - [ ] **Step 6: Run, expect PASS**, with `header`-related checks (`grep -n 'name: ".*header' scripts/ui-check/checks.mjs`). Commit: `feat(desktop): a credit limit field in the session header`
 

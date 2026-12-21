@@ -60,7 +60,7 @@ crossing call followed by the info was seen); runtime 1.0.126; Windows and the c
    - **When the field is disabled:** while the session is not open (a dead session, while it starts). A running
      turn does **not** disable it: the runtime takes the new value for its next call.
 2. **The field's tooltip.**
-   - **The tooltip itself:** a small custom tooltip, shown **above** the field after about 400 ms of hover, and
+   - **The tooltip itself:** a small custom tooltip, shown **below** the field (see the amendment) after about 400 ms of hover, and
      also on keyboard focus. The app's tooltips today are native `title`s, which cannot be placed or timed, so
      this one is new.
    - **Its content:**
@@ -221,6 +221,10 @@ crossing call followed by the info was seen); runtime 1.0.126; Windows and the c
 - An empty field means no limit. Enter commits like blur, Esc reverts.
 - The renderer pre-checks (minimum 30, above what is used) so the reason shows at once.
 - The tooltip delay is about 400 ms, and the tooltip also shows on keyboard focus.
+- **Amendment during the build (2026-12-21), for the owner to confirm:** the owner asked for the tooltip above the
+  field. The header is the window's top edge (the field starts about 10 px from it), so nothing fits above it. The
+  tooltip is shown right below the field, drawn on top of the chat.
+- After a refused value the tooltip opens at once, without the delay, so the reason is seen without hovering.
 - The card's default new limit is used + the current limit, rounded up.
 - The continue message is `Continue.`, shown as a normal user bubble.
 - In a reopened history the limit shows as a line, not a card.
