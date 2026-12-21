@@ -7804,6 +7804,16 @@ export const checks = [
       await app.check(`${V}.creditLimit === 70`, "the limit 70");
       assert.deepEqual([sent(), await value()], [[50, 70], "70"]);
 
+      // committed again before the answer: compared with the value on its way, not with the limit in force
+      const commits = (...values) => app.ev(`(() => { const f = ${field}; for (const v of ${JSON.stringify(values)}) { f.focus(); if (v !== null) f.value = v; f.blur(); } })()`);
+      await commits("75", "70");
+      await onlySent([50, 70, 75, 70], "75, then 70 again");
+      assert.deepEqual([await app.ev(`${V}.creditLimit`), await value()], [70, "70"]);
+      await commits("75", null); // left once more, unchanged
+      await onlySent([50, 70, 75, 70, 75], "75 is sent once");
+      await commits("70");
+      await onlySent([50, 70, 75, 70, 75, 70], "70 again");
+
       // refused by the check, on blur: at once and without a hover; it goes after 4 s
       const minimum = "The minimum is 30 AI credits.";
       await type("10");
@@ -7827,7 +7837,15 @@ export const checks = [
       assert.equal((await tipLines())?.[0], minimum, "refused under the pointer");
       await pointer(false);
       assert.equal(await tipLines(), null, "gone on mouse leave");
-      await onlySent([50, 70], "refused values are not sent");
+      await onlySent([50, 70, 75, 70, 75, 70], "refused values are not sent");
+      // the reason goes with its cause: another limit in force
+      const reason = () => app.ev(`${V}.limitError`);
+      assert.equal(await reason(), minimum);
+      await app.ev(`${V}.setLimit({ limit: 70, card: null })`);
+      assert.equal(await reason(), minimum, "the same limit");
+      await app.ev(`${V}.setLimit({ limit: 71, card: null })`);
+      assert.equal(await reason(), null, "another limit");
+      await app.ev(`${V}.setLimit({ limit: 70, card: null })`);
 
       // refused by the runtime, which knows of more credits used than the app
       await app.send("Two.");
@@ -7894,9 +7912,13 @@ export const checks = [
       await app.check(`${field}.value === "80.5" && !${field}.disabled`, "the limit of the reopened session");
 
       // a dead session: the field is off
+      await type("10");
+      await blur();
+      assert.equal(await reason(), minimum);
       for (const pid of app.runtimes()) process.kill(pid, "SIGKILL");
       await app.check(`${V}.dead`, "the view to be dead");
       assert.equal(await app.ev(`${field}.disabled`), true, "off in a dead view");
+      assert.equal(await reason(), null, "no reason on a field that is off");
     },
   },
   {

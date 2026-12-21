@@ -452,6 +452,7 @@ class SessionView {
     this.usageChip = h("span", { class: "usage-chip" }, h("span", { class: "meter" }, this.usageFill), this.usageLabel);
     // the session's credit limit (CreditLimit): the field right after the usage chip, and its tooltip
     this.creditLimit = null; // the limit in force, as main last said; null: none
+    this.limitSent = null; // { value }: the last committed limit while Copilot has not answered it
     this.limitCard = null; // main's card of a reached limit
     this.creditsUsed = null; // the usage view's figure
     this.limitError = null; // why the last value was refused, until the next input
@@ -1920,40 +1921,52 @@ class SessionView {
     field.addEventListener("mouseleave", () => this.hideLimitTip());
   }
 
-  /** The field shows the limit in force. */
+  /** The field shows the limit in force, or the one on its way to Copilot. */
   showLimit() {
-    this.limitField.value = this.creditLimit === null ? "" : CreditLimit.figure(this.creditLimit);
+    this.limitField.value = this.limitText();
+  }
+
+  limitText() {
+    const limit = this.limitSent ? this.limitSent.value : this.creditLimit;
+    return limit === null ? "" : CreditLimit.figure(limit);
   }
 
   /** Main's word of the session's limit and of the card of a reached one (session:limit). What you are typing stays. */
   setLimit({ limit, card }) {
+    if (limit !== this.creditLimit) this.limitError = null; // it was about the limit before
     this.creditLimit = limit;
     this.limitCard = card;
     if (document.activeElement !== this.limitField) this.showLimit();
     this.renderLimitTip();
   }
 
-  /** The field was left: a changed value goes to Copilot; a refused one (here or there) goes back to the limit in
+  /** The field was left: a value other than the last one sent goes to Copilot; a refused one (here or there) goes back to the limit in
    *  force, and the tooltip says why. */
   async commitLimit() {
     const text = this.limitField.value.trim();
-    if (text === (this.creditLimit === null ? "" : CreditLimit.figure(this.creditLimit))) return this.showLimit();
+    if (text === this.limitText()) return this.showLimit();
     const { value, error } = CreditLimit.parse(text, this.creditsUsed);
     if (error) return this.refuseLimit(error);
-    if (value === this.creditLimit) return this.showLimit();
+    if (value === (this.limitSent ? this.limitSent.value : this.creditLimit)) return this.showLimit();
+    const sent = (this.limitSent = { value });
+    const answered = () => {
+      if (this.limitSent === sent) this.limitSent = null; // else a later value is on its way
+    };
     try {
       const { limit } = await api.setCreditLimit(this.sessionId, value);
+      answered();
       this.setLimit({ limit, card: this.limitCard });
     } catch (e) {
+      answered();
       this.refuseLimit(e.message);
     }
   }
 
   refuseLimit(reason) {
     if (document.activeElement !== this.limitField) this.showLimit();
+    if (this.limitField.disabled) return; // the session ended meanwhile: the chat says so
     this.limitError = reason;
     this.renderLimitTip();
-    if (this.limitField.disabled) return; // the session ended meanwhile: the chat says so
     this.openLimitTip();
     this.limitTimer = setTimeout(() => this.hideLimitTip(), LIMIT_REFUSED_MS);
   }
@@ -1986,6 +1999,8 @@ class SessionView {
     const off = Boolean(this.dead || this.deleting || this.resuming);
     this.limitField.disabled = off;
     if (!off) return;
+    this.limitError = null;
+    this.renderLimitTip();
     this.hideLimitTip(); // a disabled field gets no mouseleave or blur
     this.showLimit();
   }
