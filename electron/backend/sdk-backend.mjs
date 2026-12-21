@@ -23,6 +23,8 @@
 // answer an open one as cancelled. Both go through one machinery (ASKS, #ask).
 // A model switch Copilot asks to confirm (4.1, design 4.5): the question goes to the window as a dialog, its answer
 // (compact, long context, cancel) back through the handle's switches (confirmModelSwitch).
+// The credit limit (design 2026-12-21-credit-limit, sdk-limits.mjs): the handle tracks it (`creditLimit`), sets it
+// (setCreditLimit) and says when the session is over it (`limitReached`: a turn's session.info, a refused compaction).
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { isNotFoundExit, startFailureText } from "../copilot-command.mjs";
@@ -47,6 +49,7 @@ import {
   tierEvent,
   tokensText,
 } from "./sdk-config.mjs";
+import { isLimitError, limitPatch, observeLimit } from "./sdk-limits.mjs";
 import { compactedText, invokeOutcome, isBuiltin, offeredCommands, refusedText } from "./sdk-commands.mjs";
 import { commandsUpdate, createTranslator, planUpdate } from "./sdk-events.mjs";
 import { discoverLocalModels, holdText, isLocalModelId, LOCAL_RETRY_MS, localName } from "./sdk-local.mjs";
@@ -185,10 +188,10 @@ const ASK_EVENTS = { "user_input.requested": "question", "user_input.completed":
  * Whether Copilot stores the session (design 4.6, `#stored`): one opened with a replay or created with a name is
  * stored; a new one from its first turn on (its first root user.message, or a send() the runtime took, which brings
  * it). Until then it is turnless: its close deletes it, and the backend creates it again with the same id when it is
- * opened in the same run, with what the handle carries (`#carry`: the name and the selects the app set). A send()
- * that went out and was not answered (Stop gave up on it, or it failed) makes it "maybe stored" (`#maybeStored`): the
- * runtime may have taken the message before the answer was lost, so the close neither deletes it nor remembers it,
- * and its next open is a resume.
+ * opened in the same run, with what the handle carries (`#carry`: the name and the selects the app set, the credit
+ * limit). A send() that went out and was not answered (Stop gave up on it, or it failed) makes it "maybe stored"
+ * (`#maybeStored`): the runtime may have taken the message before the answer was lost, so the close neither deletes it
+ * nor remembers it, and its next open is a resume.
  */
 class SdkSession extends EventEmitter {
   #shared;
@@ -323,10 +326,13 @@ class SdkSession extends EventEmitter {
   #stored; // Copilot stores this session (see the class comment); false: turnless
   #maybeStored = false; // a send() went out and was not answered: Copilot may store the session (class comment)
   #turned; // a root user.message or an answered send() was seen, or the session was resumed (hadTurn)
-  // what a recreate sets again (design 4.6): the name rename() set, and the selects setConfigOption() set, by option id
-  // in the order of their last change (a model before its effort, an agent after a model the user chose before it)
-  #carry = { name: null, sets: new Map() };
+  // what a recreate sets again (design 4.6): the name rename() set, the selects setConfigOption() set, by option id
+  // in the order of their last change (a model before its effort, an agent after a model the user chose before it),
+  // and the credit limit as it was last tracked
+  #carry = { name: null, sets: new Map(), limit: null };
   #recreated; // created again from a turnless close: start() sets what was carried first
+  #limit = null; // the session's credit limit (sdk-limits.mjs), null: none known
+  #limitTold = 0; // counts the `limitReached` words: the credits of an older one are not told
 
   constructor(shared, lease, { cwd, promptDir, relayOn, replay, stored = false, carry = null, tier = null, tierOf = null, localPin = null }) {
     super();
@@ -341,7 +347,7 @@ class SdkSession extends EventEmitter {
     this.#stored = Boolean(replay || stored);
     this.#turned = Boolean(replay);
     this.#recreated = Boolean(carry);
-    if (carry) this.#carry = { name: carry.name ?? null, sets: new Map(carry.sets ?? []) };
+    if (carry) this.#carry = { name: carry.name ?? null, sets: new Map(carry.sets ?? []), limit: carry.limit ?? null };
     this.cwd = cwd;
     this.sessionId = null;
     this.configOptions = []; // Copilot's own options, as the window reads them (sdk-config.mjs); main adds the Context select
@@ -558,6 +564,11 @@ class SdkSession extends EventEmitter {
     return [...this.#agents];
   }
 
+  /** The session's credit limit (`maxAiCredits`), null: none known. */
+  get creditLimit() {
+    return this.#limit;
+  }
+
   /** A turn runs, or Copilot compacts the conversation for a model switch (confirmModelSwitch; also after a Stop
    *  ended the wait for it): main refuses a cut meanwhile. */
   get busy() {
@@ -627,6 +638,7 @@ class SdkSession extends EventEmitter {
       else if (s.type === "error") console.warn(`[sdk] could not translate ${event?.type}: ${s.error?.message ?? s.error}`);
       else if (s.type === "commands") this.#readCommands();
       else if (s.type === "mcp") this.#showMcp(this.#mcp.event(event));
+      else if (s.type === "limit") this.#limitReached(s.kind);
       // the runtime is starting an opened session's servers (a prompt, a turn from elsewhere): the list says how that
       // went (it answers once the load is done)
       if (!this.#mcpListed && (s.type === "mcp" || (s.type === "turn" && event.type === "user.message"))) this.#readMcp();
@@ -640,6 +652,7 @@ class SdkSession extends EventEmitter {
   #track(event) {
     const c = this.#cfg;
     c.tracked = observe(c.tracked, event);
+    this.#setLimit(observeLimit(this.#limit, event));
     const queued = c.pending;
     c.pending = pendingSeen(c.pending, event);
     // the drain of the owner's deferred choice of a non-local model (pendingSeen counted it) leaves a local model;
@@ -663,6 +676,33 @@ class SdkSession extends EventEmitter {
       this.#knownTier = tier;
       this.#emit("tier", { tier });
     }
+  }
+
+  /** The tracked limit: told when it changes, and carried to a recreate. */
+  #setLimit(limit) {
+    if (limit === this.#limit) return;
+    this.#limit = this.#carry.limit = limit;
+    this.#emit("creditLimit", { limit });
+  }
+
+  /** The session is over its limit (`kind`: the translator's). Told at once, so it is in the window before the
+   *  prompt's answer, and once more with the credits used when they can be read; not then when the limit changed or a
+   *  newer word went out meanwhile. */
+  #limitReached(kind) {
+    const limit = this.#limit;
+    const told = ++this.#limitTold;
+    this.#emit("limitReached", { kind, limit, used: null });
+    Promise.resolve()
+      .then(() => this.#session.rpc.usage.getMetrics())
+      .then((metrics) => {
+        const used = metrics?.totalNanoAiu / 1e9;
+        if (Number.isFinite(used) && told === this.#limitTold && limit === this.#limit) this.#emit("limitReached", { kind, limit, used });
+      })
+      .catch((e) => {
+        if (this.#gone) return;
+        this.#lostIf(e);
+        console.warn(`[sdk] could not read the credits used: ${e?.message ?? e}`);
+      });
   }
 
   #sessionEvent(event) {
@@ -760,11 +800,20 @@ class SdkSession extends EventEmitter {
     return { configOptions: this.configOptions };
   }
 
-  /** A session created again after a turnless close (design 4.6): the selects the app had set are set again, in the
-   *  order they were set, through setConfigOption (one that fails is a notice: the header shows what runs), then the
-   *  name, by name.set (a name at create would make Copilot store the session: it stays turnless). */
+  /** A session created again after a turnless close (design 4.6): the credit limit is set again, then the selects the
+   *  app had set, in the order they were set, through setConfigOption (a limit or a select that fails is a notice: the
+   *  header shows what runs), then the name, by name.set (a name at create would make Copilot store the session: it
+   *  stays turnless). */
   async #setCarried() {
-    const { name, sets } = this.#carry;
+    const { name, sets, limit } = this.#carry;
+    if (limit != null) {
+      try {
+        await this.setCreditLimit(limit);
+      } catch (e) {
+        if (this.#gone) return;
+        this.#emit("notice", { text: `Copilot did not set the credit limit of ${limit} AI credits again after the restart: ${e?.message ?? e}` });
+      }
+    }
     if (sets.size) await this.#refresh(); // a set is built from the options as they are (setCall)
     for (const [id, value] of [...sets]) {
       if (this.#gone) return;
@@ -1989,6 +2038,26 @@ class SdkSession extends EventEmitter {
     return { applied: true };
   }
 
+  /**
+   * The session's credit limit, live (null: none): `options.update`. Resolves { limit }, the tracked limit; rejects
+   * with the runtime's refusal (below its minimum, not above the credits used, a runtime without limits), and the
+   * tracked limit stays.
+   */
+  async setCreditLimit(value) {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    let result;
+    try {
+      result = await this.#session.rpc.options.update(limitPatch(value));
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+    if (result?.success === false) throw new Error("Copilot did not set the credit limit.");
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    this.#setLimit(value ?? null);
+    return { limit: this.#limit };
+  }
+
   /** `call()`, or the handle's end error when the handle ends first (close, the runtime's end): for the calls that wait
    *  outside the send chain, whose answer a close would otherwise leave pending for ever (a compaction, a command). */
   #untilEnd(call) {
@@ -2099,6 +2168,8 @@ class SdkSession extends EventEmitter {
       result = await this.#untilEnd(() => this.#session.rpc.history.compact(params));
     } catch (e) {
       this.#lostIf(e);
+      // refused over the credit limit: no turn says so (session.info), so this does
+      if (isLimitError(e)) this.#limitReached("finished");
       throw e;
     }
     const success = result?.success === true;
@@ -2481,7 +2552,7 @@ export function createSdkBackend({
       return done ? bounded(done.catch(() => {}), deadline, START_TIMEOUT_TEXT) : Promise.resolve();
     },
     rememberTurnless(sessionId, carry, deleting = Promise.resolve(false)) {
-      shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets] }, deleting });
+      shared.turnless.set(sessionId, { carry: { name: carry.name, sets: [...carry.sets], limit: carry.limit }, deleting });
     },
     /** A turnless handle was closed: its session is deleted on the handle's own lease (the deleteSession of `delete`).
      *  Settles true or false, never rejects: a failure is logged. The close remembered the id already (rememberTurnless,
