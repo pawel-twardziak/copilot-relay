@@ -267,8 +267,7 @@ const STEER_UNREAD = "sent during the turn · still waiting when the turn was st
  * messages while busy): the option is on (`enabled`: also on the SDK path only), a prompt of this view runs, and it is
  * plain text of yours (`command`: a slash command, /agent or /rename, waits as before). Not during an edit or a
  * fork/delete, nor while a mid-turn send of the app's queue waits for its switch point or after your Stop
- * (`blocked`: chain.steerBlocked()), nor in a dead or deleting view, nor over the
- * credit limit.
+ * (`blocked`: chain.steerBlocked()), nor in a dead or deleting view, nor over the credit limit (`limitHold`).
  */
 const canSteer = (s) => !!(s.enabled && s.prompting && !s.blocked && !s.command && !s.edit && !s.historyOp && !s.deleting && !s.dead && !s.limitHold);
 

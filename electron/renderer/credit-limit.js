@@ -82,7 +82,10 @@
    *  can overtake the events sent before it. */
   const isCurrent = (view, rev) => view.rev >= rev;
 
-  const CreditLimit = { CONTINUE, NEW_LIMIT, NOT_CONTINUED, FIELD, parse, figure, tooltip, cardView, doneLine, isCurrent };
+  /** Main's card, without the sender who waits and the chain once that chain (`ended`: its id) is over in the window. */
+  const withoutChain = (card, ended) => (card?.chain && card.chain.id === ended ? { ...card, from: null, chain: null } : card);
+
+  const CreditLimit = { CONTINUE, NEW_LIMIT, NOT_CONTINUED, FIELD, parse, figure, tooltip, cardView, doneLine, isCurrent, withoutChain };
   globalThis.CreditLimit = CreditLimit;
   if (typeof module !== "undefined") module.exports = CreditLimit;
 })();

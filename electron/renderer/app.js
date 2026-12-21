@@ -407,6 +407,7 @@ class SessionView {
     // its last one, the continue prompt included), the forwards waiting for your approval { id, toName, kind, text,
     // line, busy }, whether main gave this view's prompts a note (its agent cannot answer), the "fallback" switch
     this.fbSeq = null;
+    this.fbEnded = null; // the id of the last chain that ended: what main's limit card says of it is out of date
     this.forwards = [];
     this.fbCannot = false;
     this.fbApproval = true; // on until api.getFallbackApproval answers
@@ -456,6 +457,7 @@ class SessionView {
     this.limitSent = null; // { value }: the last committed limit while Copilot has not answered it
     this.limitCard = null; // main's card of a reached limit: open, or stopped (you answered Stop here)
     this.limitEl = null; // the open one in the log (limitReached)
+    this.limitContinue = null; // { stopped }: Continue was clicked, `Continue.` not sent yet (continueAtLimit)
     this.turnEndDue = false; // a chain ended over the limit: what follows its end (afterChain) waits for the hold
     this.creditsUsed = null; // the usage view's figure
     this.limitError = null; // why the last value was refused, until the next input
@@ -1952,7 +1954,7 @@ class SessionView {
     const held = this.limitHold;
     if (limit !== this.creditLimit) this.limitError = null; // it was about the limit before
     this.creditLimit = limit;
-    this.limitCard = card;
+    this.limitCard = CreditLimit.withoutChain(card, this.fbEnded);
     if (document.activeElement !== this.limitField) this.showLimit();
     this.renderLimitTip();
     if (!this.limitEl?._answering) this.drawLimitCard();
@@ -1960,7 +1962,7 @@ class SessionView {
   }
 
   /** The view a call answered with. A view that is dead or closed by now takes none: main's card went with the session. */
-  limitAnswer(view) {
+  applyLimitAnswer(view) {
     if (view && !this.dead && views.get(this.sessionId) === this) this.setLimit(view);
   }
 
@@ -1970,8 +1972,8 @@ class SessionView {
     this.showQueueStatus();
   }
 
-  /** The field was left: a value other than the last one sent goes to Copilot; a refused one (here or there) goes back to the limit in
-   *  force, and the tooltip says why. */
+  /** The field was left: a value other than the last one sent goes to Copilot; a refused one (here or there) goes back
+   *  to the limit in force, and the tooltip says why. */
   async commitLimit() {
     const text = this.limitField.value.trim();
     if (text === this.limitText()) return this.showLimit();
@@ -1985,7 +1987,7 @@ class SessionView {
     try {
       const view = await api.setCreditLimit(this.sessionId, value);
       answered();
-      this.limitAnswer(view);
+      this.applyLimitAnswer(view);
     } catch (e) {
       answered();
       this.refuseLimit(e.message);
@@ -3105,7 +3107,7 @@ class SessionView {
     if (error) return el._fail(error);
     this.limitClicked(el);
     try {
-      if (!raised) this.limitAnswer(await api.setCreditLimit(this.sessionId, value));
+      if (!raised) this.applyLimitAnswer(await api.setCreditLimit(this.sessionId, value));
       if (kind !== "cut") return this.limitAnswered(el);
       // something else started meanwhile: the card, now raised, asks to continue
       const free = this.limitEl === el && views.get(this.sessionId) === this && !this.busy && !this.runtimeTurn && !this.historyOp && !this.deleting;
@@ -3117,32 +3119,52 @@ class SessionView {
   }
 
   /** Main takes the card away and the work goes on with `Continue.`, sent before the hold is lifted (main's view after
-   *  the answer, applied last): the queue follows it. False when main did not take the answer: nothing is sent. */
+   *  the answer, applied last): the queue follows it. Not sent when you pressed Stop or deleted the session meanwhile.
+   *  False when main did not take the answer: nothing is sent. */
   async continueAtLimit(el) {
+    const click = (this.limitContinue = { stopped: false }); // a Stop until the prompt starts (cancel)
     this.setBusy(true); // nothing else starts between main's answer and the prompt
     let taken = false;
     try {
       taken = await api.limitAnswer(this.sessionId, "continue");
     } finally {
+      this.limitContinue = null;
       if (!taken && !this.dead) this.setBusy(false);
     }
     if (!taken) return false;
     if (this.limitEl !== el || views.get(this.sessionId) !== this) return true; // its Copilot ended, or you closed it
-    const line = { action: this.deleting ? "raised" : "continued", limit: this.creditLimit };
+    const { from, chain } = el._card;
+    const going = !click.stopped && !this.deleting;
+    const line = click.stopped ? { action: "stopped", limit: null, from } : { action: going ? "continued" : "raised", limit: this.creditLimit };
     this.finishLimitCard(CreditLimit.doneLine(line));
+    if (click.stopped) {
+      this.forgetFallbackChain(this.fbSeq ?? chain); // no reply goes to its sender, as after Stop here
+      this.holdAfterLimitStop();
+    }
     try {
-      if (!this.deleting) {
-        this.fbSeq ??= el._card.chain; // a view built again after a reload
+      if (going) {
+        this.fbSeq ??= chain; // a view built again after a reload
         void this.runPrompt(CreditLimit.CONTINUE, this.userBubble(CreditLimit.CONTINUE), "app", null, { resume: true });
       }
     } finally {
-      this.setLimit(taken); // also when it could not start: main has no card any more
+      this.applyLimitAnswer(taken); // also when it could not start: main has no card any more
     }
+    if (!going) this.setBusy(false); // also under a delete, which main may refuse
     return true;
   }
 
+  /** You stopped at a limit that is raised already, so nothing holds the queue any more: it is paused, or without one
+   *  the interrupted task is given up, as an ordinary Stop does. Only you start the next prompt. */
+  holdAfterLimitStop() {
+    if (this.queue.length) {
+      this.paused = true;
+      this.renderQueue();
+    } else this.followUp.drop();
+  }
+
   /** Stop here: nothing is sent, and the chain of a turn that was cut ends without a forward (main ends its own). The
-   *  queue stays held until the limit is raised (main's card is then "stopped"), unless it was raised already. */
+   *  queue stays held until the limit is raised (main's card is then "stopped"); if it was raised already, the queue is
+   *  paused. */
   async stopAtLimit() {
     const el = this.limitEl;
     const { kind, raised, limit, from } = el._card;
@@ -3154,9 +3176,14 @@ class SessionView {
     } catch (e) {
       return this.limitAnswered(el, e.message);
     }
-    if (!taken || this.limitEl !== el || views.get(this.sessionId) !== this) return this.limitAnswered(el);
-    this.limitAnswer(taken);
+    if (this.limitEl !== el || views.get(this.sessionId) !== this) return;
+    if (!taken) {
+      if (!this.limitCard) this.holdAfterLimitStop(); // a raise took the card away under the click
+      return this.limitAnswered(el);
+    }
+    this.applyLimitAnswer(taken);
     if (cut) this.fbSeq = null;
+    if (!this.limitCard) this.holdAfterLimitStop();
     this.finishLimitCard(CreditLimit.doneLine({ action: "stopped", limit: raised ? null : limit, from: cut ? from : null }));
     this.limitHoldChanged();
   }
@@ -4421,7 +4448,7 @@ class SessionView {
     }
     // the prompt's answer can overtake the event of a limit reached in the turn: asked while the view is still busy, so
     // that neither the queue nor the end of the chain goes past the card
-    if (!this.dead) this.limitAnswer(await api.getCreditLimit(this.sessionId).catch(() => null));
+    if (!this.dead) this.applyLimitAnswer(await api.getCreditLimit(this.sessionId).catch(() => null));
     if (views.get(this.sessionId) !== this) return this.endFallbackChain(); // closed during an await
     if (this.chain.active()) return; // a new chain started during the await: it ends the turn itself
     if (!this.dead) this.setBusy(false);
@@ -4460,11 +4487,24 @@ class SessionView {
   endFallbackChain() {
     if (!this.fbSeq) return;
     api.fallbackChainEnded(this.sessionId, this.fbSeq.id).catch(() => {});
+    this.forgetFallbackChain(this.fbSeq);
+  }
+
+  /** The chain is over here: a card of the credit limit no longer says that its sender waits (main's card still does). */
+  forgetFallbackChain(chain) {
     this.fbSeq = null;
+    if (!chain) return;
+    this.fbEnded = chain.id;
+    this.limitCard = CreditLimit.withoutChain(this.limitCard, chain.id);
+    if (this.limitEl && !this.limitEl._answering) this.drawLimitCard();
   }
 
   cancel() {
     if (!this.busy) return;
+    if (this.limitContinue) {
+      this.limitContinue.stopped = true; // nothing runs yet, and nothing will start
+      return;
+    }
     this.chain.stop(); // no mid-turn send while Copilot winds the chain down
     // Stop with items queued pauses the queue (setting on): nothing is delivered until you resume it
     if (this.prompting && MessageQueue.pauseOnStop({ enabled: queueMidTurn, queued: this.queue.length })) {
@@ -4871,10 +4911,12 @@ function dropView(id) {
 /** Rebuild a closed session's view from its files (after its history changed or a delete failed); queued items
  *  that were waiting in the old view move to the new one, paused if they were (only ▶ or emptying the queue ends a
  *  pause). keepFollowUp: the history is unchanged, so a task waiting to be continued after the answers (paused by
- *  your Stop) still waits; false when the history was cut (the task may be gone with it). */
+ *  your Stop, or held by the credit limit's card) still waits; false when the history was cut (the task may be gone
+ *  with it). */
 async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp = true, restart = false } = {}) {
   const { sessionId, cwd, title, queue, paused, parentSessionId, seenDeliveries, pendingNotes, held, discarded } = old;
   const followUpDue = keepFollowUp && old.followUp.answerDue();
+  const taskHeld = followUpDue && old.turnEndDue; // by the credit limit: its continue prompt is due without a queue too
   typed ??= old.recallEl ? old.draft : old.input.value; // what you typed (not a recalled earlier message)
   if (views.get(sessionId) === old) views.delete(sessionId);
   old.el.remove();
@@ -4897,10 +4939,11 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
     v.input.value = typed;
     v.autosize();
   }
-  if (queue.length && !v.dead) {
+  if ((queue.length || taskHeld) && !v.dead) {
     v.queue.push(...queue);
     v.paused = paused && v.queue.length > 0;
     if (followUpDue) v.followUp.interrupted(); // before the pump below: the items still go as answers
+    v.turnEndDue = taskHeld;
     v.renderQueue();
     v.showQueueStatus();
     v.pump();

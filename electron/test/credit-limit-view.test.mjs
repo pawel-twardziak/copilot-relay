@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const require = createRequire(import.meta.url);
-const { cardView, CONTINUE, doneLine, figure, isCurrent, parse, tooltip } = require("../renderer/credit-limit.js");
+const { cardView, CONTINUE, doneLine, figure, isCurrent, parse, tooltip, withoutChain } = require("../renderer/credit-limit.js");
 
 test("a figure has at most two decimals and no trailing zeros; the continue message", () => {
   assert.deepEqual([47.2649, 50, 50.5, 8.4].map(figure), ["47.26", "50", "50.5", "8.4"]);
@@ -53,6 +53,16 @@ test("a view older than the last one applied is ignored: answers overtake events
   assert.equal(show([reached, continued, raised]), continued, "a late raise does not open the card again");
   assert.equal(show([reached, raised, continued]), continued);
   assert.equal(show([reached, { ...reached }]).rev, 4); // an answer with what an event brought
+});
+test("a card whose reply chain has ended waits for nobody", () => {
+  const card = { status: "open", kind: "cut", limit: 30, used: 47.26, raised: false, from: "Bob", chain: { id: "c1", origin: {} } };
+  assert.deepEqual(withoutChain(card, "c1"), { ...card, from: null, chain: null });
+  assert.equal(cardView(withoutChain(card, "c1")).waiting, null);
+  assert.equal(withoutChain(card, "c0"), card);
+  assert.equal(withoutChain(card, null), card);
+  const alone = { ...card, from: null, chain: null };
+  assert.equal(withoutChain(alone, null), alone);
+  assert.equal(withoutChain(null, "c1"), null);
 });
 test("done lines", () => {
   assert.equal(doneLine({ action: "raised", limit: 80 }), "Limit raised to 80 AI credits.");
