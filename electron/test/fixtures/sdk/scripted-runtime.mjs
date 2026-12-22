@@ -120,7 +120,9 @@
 //   { error: message }   the turn fails: session.error { originatingMessageId } and idle. As the first step the
 //                        prompt never starts (no user.message), as fixture `error` shows
 //   { credits: n }       the turn's model call costs n AI credits. When that takes the session over its limit, the
-//                        session.info "session_limits" follows what was said so far
+//                        session.info "session_limits" follows what was said so far; when it takes it past 50, 75 or
+//                        90% of the limit, a session.info of the same type reports the credits used (`copilot help
+//                        limits`; no run recorded one)
 //   { checkpoint }       a session.usage_checkpoint with the cache entry (stored, so it reaches events.jsonl)
 //   { switch: change }   Copilot changes the session's model state by itself ({ modelId?, contextTier?,
 //                        reasoningEffort?, source = "automatic" }; what is left out stays): the state is set and a
@@ -534,6 +536,14 @@ const nanoAiu = (s) => Math.round(usedCredits(s) * 1e9);
 /** The `sessionLimits` of session.start and session.resume: left out without a limit. */
 const limitsOf = (record) => (record.limit != null ? { sessionLimits: { maxAiCredits: record.limit } } : {});
 const sayLimit = (s) => emit(s, { type: "session.info", data: { infoType: "session_limits", message: LIMIT_TEXT } });
+/** The report of the credits used, once per call however many steps it passed. */
+function sayUsed(s, before) {
+  const { limit } = s.record;
+  const used = usedCredits(s);
+  if (![0.5, 0.75, 0.9].some((step) => before < step * limit && used >= step * limit)) return;
+  const last = used >= 0.9 * limit ? " If this session continues, the next model call is final; tools will be disabled." : "";
+  emit(s, { type: "session.info", data: { infoType: "session_limits", message: `Session limits: ${Number(used.toFixed(2))}/${limit} AI credits used.${last}` } });
+}
 
 function setLimit(s, value) {
   if (value != null) {
@@ -549,9 +559,11 @@ function setLimit(s, value) {
 /** { credits }: what a model call cost. The call that crosses the limit is followed by the session.info. */
 function spend(s, credits) {
   const over = overLimit(s);
+  const before = usedCredits(s);
   s.record.credits = usedCredits(s) + credits;
   save(s);
   if (!over && overLimit(s)) sayLimit(s);
+  else if (!over && s.record.limit != null) sayUsed(s, before);
 }
 
 // ---- turns -----------------------------------------------------------------------------------------------------

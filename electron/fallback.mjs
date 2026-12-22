@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { jsonFileMap } from "./json-file-map.mjs";
 import { ownerOf } from "./session-updates.mjs";
+import { isLimitNotice } from "./backend/sdk-limits.mjs";
 
 const ABORT_TEXT = "Info: Operation cancelled by user"; // the chunk Copilot writes for a cancelled turn
 const topLevel = (u) => !ownerOf(u); // a subagent's updates carry its agent id
@@ -105,7 +106,7 @@ export function createChainState() {
       if (u?.sessionUpdate === "tool_call") {
         text = "";
         if (u.title) titles.push(u.title);
-      } else if (u?.sessionUpdate === "agent_message_chunk" && typeof u.content?.text === "string" && u.content.text !== ABORT_TEXT) {
+      } else if (u?.sessionUpdate === "agent_message_chunk" && typeof u.content?.text === "string" && u.content.text !== ABORT_TEXT && !isLimitNotice(u.content.text)) {
         text += u.content.text;
       }
     },

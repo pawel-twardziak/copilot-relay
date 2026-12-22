@@ -3,7 +3,7 @@
 // The translator is pure: it holds only the small state section 3 names, so the tests run it on the fixture files of
 // test/fixtures/sdk/events. The updates are the app's own contract (session-updates.mjs); the signals are for the
 // backend only (refresh a list, a turn event, a permission), never for the window.
-import { limitLine, observeLimit } from "./sdk-limits.mjs";
+import { isLimitReached, limitLine, limitNotice, observeLimit } from "./sdk-limits.mjs";
 import { describeTool, toolResult } from "./sdk-tools.mjs";
 
 /** The chunk a Stop shows and the switch point of a mid-turn send (renderer/message-queue.js, ABORT_TEXT). */
@@ -33,9 +33,10 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
  * - `mcp`: an MCP server's status, tools or removal, or the summary of all (section 3.7): the backend keeps the
  *   session's servers (sdk-mcp.mjs) and sends `mcp_servers_update` when they changed. Every MCP event is ephemeral, so
  *   a replay has none;
- * - `limit`: the session is over its credit limit (a root `session.info` of type "session_limits"), with `kind`:
- *   "finished" when the root's last reply asked for no tools, else "cut". The translator decides it, not SIGNALS:
- *   the type of the event does not say it.
+ * - `limit`: the session is over its credit limit (a root `session.info` of type "session_limits" that says it is
+ *   reached; the reports of the credits used have that type too and are only shown), with `kind`: "finished" when the
+ *   root's last reply asked for no tools, else "cut". The translator decides it, not SIGNALS: the type of the event
+ *   does not say it.
  * A thrown error in the translator becomes the signal `error` with the event, next to the event's own signals, and no
  * updates.
  */
@@ -232,11 +233,12 @@ export function createTranslator() {
       case "session.info":
         // every abort is followed by one: the line a Stop shows, and the marker of a mid-turn send (section 4.2)
         if (!owner && d.infoType === "cancellation") out.updates.push(chunk("agent_message_chunk", CANCELLED_TEXT, null, null));
+        if (owner || d.infoType !== "session_limits" || !d.message) return;
+        // a report of the credits used: a line of its own, and the session goes on
+        if (!isLimitReached(d.message)) out.updates.push(chunk("agent_message_chunk", limitNotice(d.message), e.id, null));
         // over the credit limit: live the backend shows its card, a history gets a line, a bubble of its own
-        if (!owner && d.infoType === "session_limits") {
-          if (replay) out.updates.push(chunk("agent_message_chunk", limitLine(limit), e.id, null));
-          else out.signals.push({ type: "limit", kind: reply === "answer" ? "finished" : "cut", event: e });
-        }
+        else if (replay) out.updates.push(chunk("agent_message_chunk", limitLine(limit), e.id, null));
+        else out.signals.push({ type: "limit", kind: reply === "answer" ? "finished" : "cut", event: e });
         return;
       case "abort":
         // live the session.info above shows it; a history has only the abort. Its line is drawn for every reason but
