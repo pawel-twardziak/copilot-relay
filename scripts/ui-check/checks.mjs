@@ -358,7 +358,7 @@ async function panelHeadButton(app, v = V) {
   await frames(app);
 }
 async function activityButton(app, v = V) {
-  assert.equal(await shown(app, `${v}.activityBtn`), true, "the Activity button shows");
+  assert.equal(await app.ev(`${v}.activityBtn.hidden`), false, "Activity is in the Panel menu");
   await app.ev(`${v}.activityBtn.click()`);
   await frames(app);
 }
@@ -615,9 +615,9 @@ const fpCommitsOf = (rel) => `(() => { const b = ${fpRow(rel)}?.nextElementSibli
 const fpCommits = (app, rel) => app.ev(`[...(${fpCommitsOf(rel)}?.querySelectorAll(".fp-commit") ?? [])].map((c) => ({ label: c.textContent, active: c.classList.contains("active") }))`);
 const fpDiffTypes = (app) => app.ev(`[...${FP}.querySelectorAll(".fp-diff .dv-line")].map((l) => l.className.replace("dv-line ", ""))`);
 const fpListed = (app) => app.check(`!${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && ${FP}.querySelectorAll(".fp-row").length > 0`, "the list of changes");
-/** The header's Changes button of the view `v` (an expression): it switches the slot to Changes, or hides / shows it. */
+/** The Changes item of the header's Panel menu in the view `v` (an expression): it switches the slot to Changes, or hides / shows it. */
 const changesBtn = (v = V) => `[...${v}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes")`;
-/** The view's Changes panel on screen (its header button, clicked only while the panel is not, since it toggles), and
+/** The view's Changes panel on screen (its menu item, clicked only while the panel is not, since it toggles), and
  *  the list read. */
 async function fpOpen(app) {
   await app.ev(`(${FP}.hidden || !${V}.row.contains(${FP})) && ${changesBtn()}.click()`);
@@ -1035,7 +1035,7 @@ async function commsTree(app, names) {
 
 const commsChecks = [
   {
-    // the Communication button only while the session belongs to a tree; the two header buttons switch the slot and
+    // the Communication item only while the session belongs to a tree; the Panel menu's items switch the slot and
     // exactly one of the two panels shows; the shown one's button collapses it; the choice is stored and comes back
     // after a relaunch (also over Activity, which the session has too)
     name: "comms-switch",
@@ -3415,7 +3415,7 @@ export const checks = [
       await firstTurn(app);
       const closed = await drawerState(app);
       assert.deepStrictEqual(closed, { narrow: true, shown: false, hidden: false, logWidth: 600, rowWidth: 600 }, "the narrow layout, drawer closed");
-      assert.equal(await shown(app, `${V}.activityBtn`), true, "the Activity button shows");
+      assert.equal(await app.ev(`${V}.activityBtn.hidden`), false, "Activity is in the Panel menu");
       await headerClick(app);
       const open = await drawerState(app);
       assert.deepStrictEqual(open, { ...closed, shown: true }, "a header click opens the drawer, the log keeps its width");
@@ -3468,12 +3468,17 @@ export const checks = [
       await app.ev(`(() => { const v = ${V}, stop = v.cancel; window.__stops = 0; v.cancel = function () { __stops++; return stop.call(this); }; })()`);
       const esc = (target) => app.ev(`(() => { const t = ${target}; t.focus(); t.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); })()`);
       const state = () => app.ev(`({ open: ${V}.panel.checkVisibility(), busy: ${V}.busy, stops: __stops })`);
+      // Esc in the Panel menu closes the menu only
+      await app.click(".session-view.active .panel-btn");
+      await app.pressEscape();
+      assert.equal(await app.ev(`${V}.panelMenuEl.hidden`), true, "Esc closes the Panel menu");
+      assert.deepStrictEqual(await state(), { open: false, busy: true, stops: 0 }, "the turn runs on");
       await headerClick(app);
       assert.deepStrictEqual(await state(), { open: true, busy: true, stops: 0 }, "the drawer open while the turn runs");
       await esc(`${V}.panel.querySelector(".panel-entry > summary")`);
       await frames(app);
       assert.deepStrictEqual(await state(), { open: false, busy: true, stops: 0 }, "Esc inside the drawer closes it, the turn runs on");
-      assert.equal(await app.ev(`document.activeElement === ${V}.activityBtn`), true, "the focus back on the Activity button");
+      assert.equal(await app.ev(`document.activeElement === ${V}.panelBtn`), true, "the focus back on the Panel button");
       // a double Esc: the second one lands where the focus went, and must not stop the turn
       await esc("document.activeElement");
       await frames(app);
@@ -5532,11 +5537,11 @@ export const checks = [
       await key(`${bar}.querySelector("input")`, "Escape");
       await app.check(`${bar}.hidden && !${FP}.hidden`, "Esc closes the find bar");
 
-      // Esc in the panel: it hides, the focus goes to the header's Changes (not the message box: Esc there stops)
+      // Esc in the panel: it hides, the focus goes to the header's Panel button (not the message box: Esc there stops)
       await key(`${FP}.querySelector(".fp-diff")`, "Escape");
       await frames(app);
       assert.deepStrictEqual(
-        await app.ev(`({ collapsed: ${V}.row.classList.contains("collapsed"), hidden: ${FP}.hidden, host: filePreview.host === null, focus: document.activeElement === ${changesBtn()} })`),
+        await app.ev(`({ collapsed: ${V}.row.classList.contains("collapsed"), hidden: ${FP}.hidden, host: filePreview.host === null, focus: document.activeElement === ${V}.panelBtn })`),
         { collapsed: true, hidden: true, host: true, focus: true },
         "Esc in the panel hides it",
       );
@@ -7789,6 +7794,109 @@ export const checks = [
       await app.ev(`[...${V}.moreMenu.querySelectorAll("button")].find((b) => b.textContent === "Copy thread").click()`);
       assert.equal(await open(), false, "an item closes it");
       await app.check(`${V}.statusEl.textContent === "Thread copied to the clipboard as Markdown."`, "the copy note");
+    },
+  },
+  {
+    // the header's Panel menu: its label and tick follow the panel on screen, only available panels are listed; an item
+    // shows its panel, the ticked one and "Hide panel" hide it; the focus goes to the button; the keyboard as in ⋯
+    name: "header-panel-menu",
+    modes: ["all"],
+    scenario: COMMS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const parent = await commsSession(app);
+      await commsSend(app, parent, "work");
+      await app.check(`!!${VC(parent)}.panelBody.firstElementChild`, "an Activity entry");
+      const kid = await commsChild(app, parent, "helper", "Help.");
+      await activate(app, parent);
+      await frames(app);
+      const P = VC(parent), BTN = ".session-view.active .panel-btn";
+      const state = () => app.ev(`(() => {
+        const v = ${P}, menu = v.panelMenuEl, on = (e) => e.checkVisibility();
+        return { label: v.panelBtn.textContent, open: on(menu) && v.panelBtn.getAttribute("aria-expanded") === "true",
+          ticked: [v.changesBtn, v.activityBtn, v.commsBtn].filter((b) => b.getAttribute("aria-checked") === "true").map((b) => b.textContent),
+          hide: !v.panelHideBtn.hidden };
+      })()`);
+      const listed = () => app.ev(`[...${P}.panelMenuEl.querySelectorAll("button")].filter((b) => b.checkVisibility()).map((b) => b.textContent)`);
+      const focusOnButton = () => app.ev(`document.activeElement === ${P}.panelBtn`);
+      const pick = async (name) => {
+        await app.click(BTN);
+        await app.ev(`(() => { const b = ${P}.${name}; if (!b.checkVisibility()) throw new Error("${name} is not listed"); b.click(); })()`);
+        await frames(app);
+      };
+      const hidden = { label: "Panel ▾", open: false, ticked: [], hide: false };
+
+      // Activity on screen
+      assert.ok(await app.ev(`!!document.querySelector(${J(BTN)})`), "the Panel button in the header");
+      await app.click(BTN);
+      assert.deepEqual(await state(), { label: "Panel: Activity ▾", open: true, ticked: ["Activity"], hide: true }, "opened");
+      assert.deepEqual(await listed(), ["Changes", "Activity", "Communication", "Hide panel"]);
+      assert.equal(await app.ev(`document.activeElement === ${P}.changesBtn`), true, "the focus on the first item");
+      await app.pressEscape();
+      assert.equal((await state()).open, false, "Esc closes it");
+      assert.equal(await focusOnButton(), true, "the focus back on the button");
+      await app.click(BTN);
+      await app.click(".session-view.active .log");
+      assert.equal((await state()).open, false, "a click outside closes it");
+      await app.click(BTN);
+      await app.click(BTN);
+      assert.equal((await state()).open, false, "a second click on the button closes it");
+
+      // an item shows its panel; the ticked item and "Hide panel" hide it
+      const comms = { label: "Panel: Communication ▾", open: false, ticked: ["Communication"], hide: true };
+      await pick("commsBtn");
+      assert.deepEqual(await slotOf(app, parent), { kind: "comms", activity: false, comms: true, activityBtn: true, commsBtn: true }, "Communication shown");
+      assert.deepEqual(await state(), comms);
+      assert.equal(await focusOnButton(), true, "the focus on the button after a pick");
+      await pick("commsBtn");
+      assert.equal((await slotOf(app, parent)).comms, false, "the ticked item hides the panel");
+      assert.deepEqual(await state(), hidden);
+      await pick("commsBtn");
+      assert.deepEqual(await state(), comms, "shown again");
+      await pick("panelHideBtn");
+      assert.equal((await slotOf(app, parent)).comms, false, "Hide panel hides it");
+      assert.deepEqual(await state(), hidden);
+      assert.equal(await focusOnButton(), true, "the focus on the button after Hide panel");
+      await pick("commsBtn");
+      await app.ev(`${P}.commsClose.click()`);
+      await frames(app);
+      assert.deepEqual(await state(), hidden, "hidden with the panel's own »");
+
+      // another session activated: the menu closes
+      await app.click(BTN);
+      await activate(app, kid);
+      assert.equal(await app.ev(`${P}.panelMenuEl.hidden`), true, "a hidden view's menu is closed");
+      await activate(app, parent);
+
+      // the focused item goes while the menu is open: the focus stays in the menu, Esc still closes it
+      const kidName = await app.ev(`${VC(kid)}.relayName`);
+      await commsSend(app, parent, `release_session ${kidName}`, { idle: false });
+      const card = `${P}.el.querySelector(".perm.link:not(.done) .opts button.primary")`;
+      await app.check(`!!${card}`, "the release card");
+      await app.click(BTN);
+      await app.ev(`(${P}.commsBtn.focus(), ${card}.click())`);
+      await app.check(`tree.parentOf.get(${J(kid)}) == null && ${P}.commsBtn.hidden`, "Communication gone from the menu");
+      assert.deepEqual(await listed(), ["Changes", "Activity"]);
+      assert.equal(await app.ev(`document.activeElement === ${P}.changesBtn`), true, "the focus on an item still listed");
+      await app.pressEscape();
+      assert.equal((await state()).open, false, "Esc closes the menu");
+      await app.check(`!${P}.busy`, "the turn to end");
+
+      // narrow: the label follows the drawer
+      await app.resize(620, 520);
+      await frames(app);
+      assert.deepEqual(await state(), hidden, "the drawer closed");
+      await app.click(BTN);
+      const box = await app.ev(`(() => { const r = ${P}.panelMenuEl.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; })()`);
+      assert.equal(box, true, "the menu inside a narrow window");
+      await app.pressEscape();
+      await pick("activityBtn");
+      assert.equal((await slotOf(app, parent)).activity, true, "the drawer open");
+      assert.equal((await state()).label, "Panel: Activity ▾");
+      await app.ev(`${P}.panelClose.click()`);
+      await frames(app);
+      assert.deepEqual(await state(), hidden, "the drawer closed again");
     },
   },
   {

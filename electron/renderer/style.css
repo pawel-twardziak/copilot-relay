@@ -175,15 +175,18 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .head-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; margin-left: auto; }
 .more { position: relative; display: flex; }
 .head .more-btn { width: 30px; padding: 0; font-size: 16px; line-height: 1; letter-spacing: 1px; }
-.head .more-btn.open { border-color: var(--muted); background: var(--bg); }
+.head .more-btn.open, .head .panel-btn.open { border-color: var(--muted); background: var(--bg); }
 .more-menu {
   position: absolute; right: 0; top: calc(100% + 4px); z-index: 50; min-width: 210px; display: flex; flex-direction: column;
   padding: 4px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px var(--shadow);
 }
-.more-menu[hidden], .more-menu button[hidden] { display: none; }
+.more-menu[hidden], .more-menu button[hidden], .more-menu hr[hidden] { display: none; }
 .head .more-menu button { height: auto; padding: 6px 10px; border: none; border-radius: 5px; background: none; text-align: left; font-size: 13px; }
 .head .more-menu button:hover:not(:disabled), .more-menu button:focus-visible { background: var(--bg); outline: none; }
 .more-menu hr { width: 100%; margin: 4px 0; border: none; border-top: 1px solid var(--border); }
+/* the Panel menu: a gutter for the tick of the panel on screen */
+.head .panel-menu button { position: relative; padding-left: 26px; }
+.panel-menu [aria-checked="true"]::before { content: "✓"; position: absolute; left: 9px; }
 .composer .agent-picker { align-self: flex-end; max-width: 150px; }
 .head button { white-space: nowrap; flex-shrink: 0; }
 /* relation bar: Parent / Sub-sessions of this session */
