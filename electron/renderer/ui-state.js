@@ -330,6 +330,18 @@ function slotPanel(choice, activityAvailable, commsAvailable) {
   return ok[other] ? other : null;
 }
 
+const PANEL_NAMES = { changes: "Changes", activity: "Activity", comms: "Communication" };
+/** What the header's Panel button and its menu show. kind: the slot's panel (or null); shown: it is on screen;
+ *  activity / comms: available. -> { label, checked (the panel on screen, or null), hidden (per item; hide: "Hide panel") } */
+function panelMenu({ kind, shown, activity, comms }) {
+  const checked = shown && kind ? kind : null;
+  return {
+    label: checked ? `Panel: ${PANEL_NAMES[checked]} ▾` : "Panel ▾",
+    checked,
+    hidden: { changes: false, activity: !activity, comms: !comms, hide: !checked },
+  };
+}
+
 /** The Communication panel's graph/log split (the graph's share of `total` px): 0.5 when unset or when the two parts
  *  cannot both keep `min` px, else the ratio kept within [min / total, 1 - min / total]. */
 function clampSplit(ratio, total, min = 120) {
@@ -368,6 +380,6 @@ function buildInfoView(info, fmt = localStamp) {
   };
 }
 
-const UiState = { buildInfoView, SIDEBAR, sidebarWidth, keys, folderName, slotPanel, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { buildInfoView, SIDEBAR, sidebarWidth, keys, folderName, slotPanel, panelMenu, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;

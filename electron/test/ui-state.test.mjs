@@ -629,6 +629,18 @@ test("panelLayout: changes is narrow below 840 px and its drawer takes the row",
   assert.deepEqual(UiState.panelLayout(839, 500, "changes"), { narrow: true, width: 799 });
 });
 
+test("panelMenu: the label and tick follow the panel on screen, items their availability", () => {
+  const { panelMenu } = UiState;
+  assert.deepEqual(panelMenu({ kind: "changes", shown: true, activity: false, comms: false }), {
+    label: "Panel: Changes ▾", checked: "changes", hidden: { changes: false, activity: true, comms: true, hide: false },
+  });
+  assert.equal(panelMenu({ kind: "activity", shown: true, activity: true, comms: true }).label, "Panel: Activity ▾");
+  assert.equal(panelMenu({ kind: "comms", shown: true, activity: true, comms: true }).label, "Panel: Communication ▾");
+  const closed = { label: "Panel ▾", checked: null, hidden: { changes: false, activity: false, comms: false, hide: true } };
+  assert.deepEqual(panelMenu({ kind: "comms", shown: false, activity: true, comms: true }), closed, "hidden");
+  assert.deepEqual(panelMenu({ kind: null, shown: true, activity: true, comms: true }), closed, "an empty slot shows nothing");
+});
+
 test("slotPanel: changes when chosen, never as a fallback", () => {
   const { slotPanel } = UiState;
   assert.equal(slotPanel("changes", false, false), "changes");
