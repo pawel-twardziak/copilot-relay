@@ -46,12 +46,12 @@ It runs on Windows, macOS and Linux.
   a turn runs. Each group keeps its one-line header in the chat (mark, ⏸, Fork/Delete); a click on it, or on
   "N subagents running", opens the group in the panel. Permission cards stay in the chat. The panel appears with its
   first group and follows its output while you are at its bottom; opening an entry or scrolling up stops that.
-  Drag its left edge to resize it, » hides it and **Activity** in the header brings it back; the width is kept for
+  Drag its left edge to resize it, » hides it and **Panel ▾** in the header brings it back; the width is kept for
   all sessions. The same panel also shows the Communication graph and the changes browser; which of the three it
   shows, and whether it is hidden, is remembered per session. A session without its own choice follows the last
-  choice made with the header buttons or by hiding. In a view narrower than 760 px the panel is a drawer over the
-  chat, opened by **Activity** or a header click and closed by ✕, `Esc` inside it, or a permission card. While you
-  edit a message, the panel entries of the groups after it are dimmed with them.
+  choice made in the **Panel** menu or by hiding. In a view narrower than 760 px the panel is a drawer over the
+  chat, opened from the **Panel** menu or by a click on a group's header and closed by ✕, `Esc` inside it, or a
+  permission card. While you edit a message, the panel entries of the groups after it are dimmed with them.
 - Links are clickable. Web and `mailto:` links open in your browser or mail app. File links and file paths in
   tool calls and diffs open in the app's preview (see "File links and preview" below); a file that is not text goes
   to the default app. Relative paths resolve against the session folder. In the default app `:line` / `#L12`
@@ -233,7 +233,7 @@ A click opens the file in the changes browser, in the panel beside the chat inst
 
 - Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer ↗ (open in the system app).
   Markdown can be switched between rendered and source. A `:42` suffix marks that line and scrolls to it.
-- **Changes** in the session header shows the browser on the session's changes in the right-hand panel beside the
+- **Panel ▾ → Changes** in the session header shows the browser on the session's changes in the right-hand panel beside the
   chat (the Activity and Communication tenant's place); the message box and the status bar stay usable. The panel has
   its own width (drag the handle) and below an 840-px row it is a drawer. Its list is read again each time it opens
   (with a loader) and with ⟳; it does not refresh in the background.

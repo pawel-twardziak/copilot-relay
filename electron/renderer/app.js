@@ -170,7 +170,7 @@ globalThis.AppUi = { h, md, copyBtn };
 
 // The changes browser (file-preview.js): one for the whole window, the Changes tenant of the active view's panel slot
 // (syncChangesHost). A file link puts Changes on screen in its view's slot (reveal: stored for the session, not as the
-// default); Esc in it or its » / ✕ hides the panel as the other tenants' do, the focus on the header's Changes button.
+// default); Esc in it or its » / ✕ hides the panel as the other tenants' do, the focus on the header's Panel button.
 // It keeps its column's fold, ⤢ and what it showed when it left the screen (selection, a file shown alone, filter) in
 // the session's PanelMemory record (memory); layoutPanel applies ⤢ to the row.
 const filePreviewEl = $("#file-preview");
@@ -188,7 +188,7 @@ const filePreview = createFilePreview({
   },
   hide(v) {
     v.hidePanel();
-    v.changesBtn.focus();
+    v.panelBtn.focus();
   },
   memory: { get: (id) => panelMemory.get(id) ?? {}, set: setPanelRecord },
 });
@@ -364,6 +364,61 @@ function isEditableBubble(el) {
 // the credit limit field's tooltip: how long the pointer rests on the field first, and how long a refusal stays
 const LIMIT_TIP_DELAY_MS = 400;
 const LIMIT_REFUSED_MS = 4000;
+
+/** A menu under a header button (⋯, Panel). toggle(open): opens or closes it; open, the focus goes to its first item.
+ *  An item click closes it; Esc closes it (the focus back on the button), Tab closes it, arrows, Home and End walk the
+ *  items; a press outside the menu and the button closes it. afterItem() -> what gets the focus after an item click.
+ *  items(): the items that can be used now (shown, enabled). */
+function headerMenu({ btn, menu, afterItem }) {
+  const items = () => [...menu.querySelectorAll("button")].filter((b) => !b.hidden && !b.disabled);
+  const onOutside = (e) => {
+    if (!menu.contains(e.target) && !btn.contains(e.target)) toggle(false);
+  };
+  function toggle(open = menu.hidden) {
+    menu.hidden = !open;
+    btn.setAttribute("aria-expanded", String(open));
+    btn.classList.toggle("open", open);
+    if (open) {
+      items()[0]?.focus();
+      document.addEventListener("pointerdown", onOutside, true);
+    } else document.removeEventListener("pointerdown", onOutside, true);
+  }
+  btn.addEventListener("click", () => toggle());
+  menu.addEventListener("click", (e) => {
+    if (!e.target.closest("button")) return;
+    toggle(false);
+    // the focus leaves the hidden item (a dialog an item opens takes it from there)
+    if (menu.contains(document.activeElement) || document.activeElement === document.body) afterItem().focus();
+  });
+  // the focus leaving the menu and its button (Tab, a click elsewhere that takes focus) closes it; a click on the
+  // menu's padding moves no focus out, and Esc / arrows keep working from the menu itself
+  menu.addEventListener("pointerdown", (e) => {
+    if (!e.target.closest("button")) e.preventDefault();
+  });
+  menu.addEventListener("focusout", (e) => {
+    if (!menu.hidden && e.relatedTarget && !menu.contains(e.relatedTarget) && e.relatedTarget !== btn) toggle(false);
+  });
+  menu.addEventListener("keydown", (e) => {
+    const list = items();
+    const at = list.indexOf(document.activeElement);
+    if (e.key === "Escape") {
+      toggle(false);
+      btn.focus();
+    } else if (e.key === "Tab") {
+      toggle(false);
+      btn.focus();
+      return; // the focus moves on from the button as usual
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const down = e.key === "ArrowDown";
+      const next = at < 0 ? (down ? 0 : list.length - 1) : (at + (down ? 1 : -1) + list.length) % list.length;
+      list[next]?.focus();
+    } else if (e.key === "Home" || e.key === "End") list[e.key === "Home" ? 0 : list.length - 1]?.focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation(); // Esc here does not also stop the turn
+  });
+  return { toggle, items };
+}
 
 class SessionView {
   constructor({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }) {
@@ -568,12 +623,16 @@ class SessionView {
     this.cmdMatches = [];
     this.cmdIndex = 0;
     this.cmdToken = null;
-    // always shown: the changes in the session's repositories, a slot tenant like the two below
-    this.changesBtn = h("button", { title: "Show or hide the changes in this session's repositories", onclick: () => this.switchPanel("changes") }, "Changes");
-    // shown while the view has a panel entry: shows or hides the panel (wide layout) or the drawer (narrow)
-    this.activityBtn = h("button", { title: "Show or hide the activity panel", hidden: true, onclick: () => this.switchPanel("activity") }, "Activity");
-    // shown while the session belongs to a tree (a parent or sub-sessions)
-    this.commsBtn = h("button", { title: "Show or hide the communication panel", hidden: true, onclick: () => this.switchPanel("comms") }, "Communication");
+    // the Panel menu (drawPanelMenu): the slot's tenants, the one on screen ticked; hidden = not available
+    const panelItem = (kind, name, title) => h("button", { role: "menuitemradio", "aria-checked": "false", title, onclick: () => this.switchPanel(kind) }, name);
+    this.changesBtn = panelItem("changes", "Changes", "Show or hide the changes in this session's repositories"); // always available
+    this.activityBtn = panelItem("activity", "Activity", "Show or hide the activity panel"); // while the view has a panel entry
+    this.commsBtn = panelItem("comms", "Communication", "Show or hide the communication panel"); // while the session belongs to a tree
+    this.panelHideLine = h("hr", { role: "separator" });
+    this.panelHideBtn = h("button", { role: "menuitem", title: "Hide the side panel", onclick: () => this.hidePanel() }, "Hide panel");
+    this.panelMenuEl = h("div", { class: "more-menu panel-menu", role: "menu", hidden: true }, this.changesBtn, this.activityBtn, this.commsBtn, this.panelHideLine, this.panelHideBtn);
+    this.panelBtn = h("button", { class: "panel-btn", title: "Show, switch or hide the side panel", "aria-haspopup": "menu", "aria-expanded": "false" }, "Panel ▾");
+    this.panelMenu = headerMenu({ btn: this.panelBtn, menu: this.panelMenuEl, afterItem: () => this.panelBtn });
     this.updatePanelShown(); // a session that already belongs to a tree
     this.cmdPopup = h("div", { class: "cmd-popup", role: "listbox", hidden: true, onmousedown: (e) => e.preventDefault() });
     this.editText = h("span");
@@ -605,8 +664,9 @@ class SessionView {
       h("button", { class: "danger", title: "Delete this whole session from disk", onclick: () => deleteSessionFlow({ sessionId: this.sessionId, cwd: this.cwd, title: this.title }) }, "Delete"),
     );
     for (const b of this.moreMenu.querySelectorAll("button")) b.setAttribute("role", "menuitem");
-    this.moreBtn = h("button", { class: "more-btn", title: "More actions", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => this.toggleMore() }, "⋯");
-    this.bindMoreMenu();
+    this.moreBtn = h("button", { class: "more-btn", title: "More actions", "aria-haspopup": "menu", "aria-expanded": "false" }, "⋯");
+    // after an item, the message box
+    this.more = headerMenu({ btn: this.moreBtn, menu: this.moreMenu, afterItem: () => (this.dead ? this.moreBtn : this.input) });
     // the session id beside the folder: a click (or Enter/Space) copies it
     this.idEl = h(
       "span",
@@ -645,9 +705,7 @@ class SessionView {
         h(
           "div",
           { class: "head-actions" },
-          this.changesBtn,
-          this.activityBtn,
-          this.commsBtn,
+          h("div", { class: "more" }, this.panelBtn, this.panelMenuEl),
           h("div", { class: "more" }, this.moreBtn, this.moreMenu),
         ),
       ),
@@ -2509,8 +2567,6 @@ class SessionView {
    *  classes on the row. Changes has its own geometry and width (ui.changesWidth); the browser follows: it also
    *  decides whether the changes browser is attached (it ends in syncChangesHost, which may attach it and read the list). */
   layoutPanel() {
-    this.activityBtn.hidden = !this.activityAvailable;
-    this.commsBtn.hidden = !this.commsAvailable;
     const viewWidth = this.row.clientWidth;
     // not shown: laid out when it shows (the row's ResizeObserver)
     if (viewWidth) {
@@ -2527,6 +2583,7 @@ class SessionView {
       this.panelClose.title = narrow ? "Close (Esc)" : "Hide the activity panel";
       this.commsClose.title = narrow ? "Close (Esc)" : "Hide the communication panel";
     }
+    this.drawPanelMenu(); // the narrow layout is known now
     syncChangesHost();
     if (filePreview.host === this) {
       if (this.changesWidth) filePreviewEl.style.width = `${this.changesWidth}px`;
@@ -2554,10 +2611,9 @@ class SessionView {
     if (open) commsRefresh(); // a Communication panel back on screen retries a failed load (drawComms)
     // the focus leaves the drawer it was in for the button that opens it again (not the message box, where the next
     // Esc would stop the turn)
-    if (closing) ({ comms: this.commsBtn, changes: this.changesBtn }[this.panelKind] ?? this.activityBtn).focus();
+    if (closing) this.panelBtn.focus();
   }
-  /** A header button ("Changes" / "Activity" / "Communication"): the other panel's button switches the slot to its panel and
-   *  reveals it; the shown panel's button hides or shows it. */
+  /** An item of the Panel menu: another panel's switches the slot to it and reveals it; the slot's own hides or shows it. */
   switchPanel(kind) {
     if (this.panelKind === kind) this.togglePanel();
     else this.showPanel(kind);
@@ -2567,12 +2623,12 @@ class SessionView {
     this.setSlot({ tenant: kind, hidden: false }, { asDefault: true });
     if (this.isNarrow()) this.setDrawer(true);
   }
-  /** The shown panel's button. */
+  /** The menu item of the slot's panel. */
   togglePanel() {
     if (this.isNarrow()) this.setDrawer(!this.drawerOpen);
     else this.setSlot({ hidden: !this.slot().hidden }, { asDefault: true });
   }
-  /** The panel head's button. */
+  /** The panel head's button, and the menu's "Hide panel". */
   hidePanel() {
     if (this.isNarrow()) this.setDrawer(false);
     else this.setSlot({ hidden: true }, { asDefault: true });
@@ -3997,61 +4053,32 @@ class SessionView {
 
   // --- the header's ⋯ menu
 
-  /** Opens or closes the ⋯ menu; open, the focus goes to its first item. */
-  toggleMore(open = this.moreMenu.hidden) {
-    this.moreMenu.hidden = !open;
-    this.moreBtn.setAttribute("aria-expanded", String(open));
-    this.moreBtn.classList.toggle("open", open);
-    if (open) {
-      this.moreItems()[0]?.focus();
-      document.addEventListener("pointerdown", this.onMoreOutside, true);
-    } else document.removeEventListener("pointerdown", this.onMoreOutside, true);
+  toggleMore(open) {
+    this.more.toggle(open);
   }
-
-  /** The menu's items that can be used now (shown, enabled). */
   moreItems() {
-    return [...this.moreMenu.querySelectorAll("button")].filter((b) => !b.hidden && !b.disabled);
+    return this.more.items();
   }
 
-  /** An item click closes the menu; Esc closes it (the focus back on ⋯), Tab closes it, arrows walk the items; a
-   *  press outside the menu and the button closes it. */
-  bindMoreMenu() {
-    this.onMoreOutside = (e) => {
-      if (!this.moreMenu.contains(e.target) && !this.moreBtn.contains(e.target)) this.toggleMore(false);
-    };
-    this.moreMenu.addEventListener("click", (e) => {
-      if (!e.target.closest("button")) return;
-      this.toggleMore(false);
-      // the focus leaves the hidden item: back to the message box (a dialog an item opens takes it from there)
-      if (this.moreMenu.contains(document.activeElement) || document.activeElement === document.body) (this.dead ? this.moreBtn : this.input).focus();
-    });
-    // the focus leaving the menu and its button (Tab, a click elsewhere that takes focus) closes it; a click on the
-    // menu's padding moves no focus out, and Esc / arrows keep working from the menu itself
-    this.moreMenu.addEventListener("pointerdown", (e) => {
-      if (!e.target.closest("button")) e.preventDefault();
-    });
-    this.moreMenu.addEventListener("focusout", (e) => {
-      if (!this.moreMenu.hidden && e.relatedTarget && !this.moreMenu.contains(e.relatedTarget) && e.relatedTarget !== this.moreBtn) this.toggleMore(false);
-    });
-    this.moreMenu.addEventListener("keydown", (e) => {
-      const items = this.moreItems();
-      const at = items.indexOf(document.activeElement);
-      if (e.key === "Escape") {
-        this.toggleMore(false);
-        this.moreBtn.focus();
-      } else if (e.key === "Tab") {
-        this.toggleMore(false);
-        this.moreBtn.focus();
-        return; // the focus moves on from ⋯ as usual
-      } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const down = e.key === "ArrowDown";
-        const next = at < 0 ? (down ? 0 : items.length - 1) : (at + (down ? 1 : -1) + items.length) % items.length;
-        items[next]?.focus();
-      } else if (e.key === "Home" || e.key === "End") items[e.key === "Home" ? 0 : items.length - 1]?.focus();
-      else return;
-      e.preventDefault();
-      e.stopPropagation(); // Esc here does not also stop the turn
-    });
+  // --- the header's Panel menu
+
+  togglePanelMenu(open) {
+    this.panelMenu.toggle(open);
+  }
+
+  /** The Panel button and its menu as the slot is now (UiState.panelMenu). A focused item that goes hands the focus to
+   *  the first one left: Esc must not reach the page from an open menu. */
+  drawPanelMenu() {
+    const shown = this.isNarrow() ? this.drawerOpen : !this.slot().hidden;
+    const m = UiState.panelMenu({ kind: this.panelKind, shown, activity: this.activityAvailable, comms: this.commsAvailable });
+    const focused = this.panelMenuEl.contains(document.activeElement) && document.activeElement;
+    this.panelBtn.textContent = m.label;
+    for (const [kind, b] of Object.entries({ changes: this.changesBtn, activity: this.activityBtn, comms: this.commsBtn })) {
+      b.hidden = m.hidden[kind];
+      b.setAttribute("aria-checked", String(m.checked === kind));
+    }
+    this.panelHideBtn.hidden = this.panelHideLine.hidden = m.hidden.hide;
+    if (focused && focused.hidden) this.panelMenu.items()[0]?.focus();
   }
 
   // --- the header's MCP servers (mcp-status.js)
@@ -4720,7 +4747,8 @@ function activate(id, { keepSchedules = false } = {}) {
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
     if (sid !== id) {
-      v.toggleMore(false); // a hidden view's ⋯ menu closes, and its MCP list
+      v.toggleMore(false); // a hidden view's menus close, and its MCP list
+      v.togglePanelMenu(false);
       v.toggleMcp(false);
     }
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
@@ -4901,6 +4929,7 @@ function dropView(id) {
   const v = views.get(id);
   v?.stopKeeper();
   v?.toggleMore(false); // its document listener goes with it
+  v?.togglePanelMenu(false);
   v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
@@ -4932,6 +4961,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.el.remove();
   old.stopKeeper();
   old.toggleMore(false);
+  old.togglePanelMenu(false);
   old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
