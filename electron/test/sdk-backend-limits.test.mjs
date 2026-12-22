@@ -62,6 +62,21 @@ test("a refusal keeps the tracked limit", async (t) => {
   assert.deepEqual(told, []);
 });
 
+test("usageMetrics: the runtime's figures, also after a reopen; null once the handle is closed", async (t) => {
+  const s = await setup(t);
+  const params = s.params();
+  const handle = await s.backend.createSession(params);
+  await handle.start();
+  await handle.prompt(say("big"));
+  assert.equal((await handle.usageMetrics()).totalNanoAiu, 47.26e9);
+  const { sessionId } = handle;
+  await handle.close();
+  assert.equal(await handle.usageMetrics(), null);
+  const reopened = await s.backend.openSession({ ...params, sessionId });
+  await reopened.start();
+  assert.equal((await reopened.usageMetrics()).totalNanoAiu, 47.26e9);
+});
+
 test("a runtime without limits: the set fails and the session goes on", async (t) => {
   const s = await setup(t, { scenario: NO_LIMITS });
   const { handle } = await created(t, s);

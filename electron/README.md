@@ -136,7 +136,7 @@ It runs on Windows, macOS and Linux.
 - **MCP servers**: the header shows `MCP n/m` (servers connected, of those not turned off), marked when one failed
   or needs a sign-in. Click it for the list with each server's status and **Reload** (not during a turn). The servers
   of a session you opened start with its first prompt, or with Reload.
-- The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session; hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
+- The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session, asked from Copilot itself (from the session's file when it does not say); hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
 - **Credit limit**: the field marked `limit` in the header caps the AI credits of this session. Type a number and press
   Enter or leave the field (Esc puts the old value back); an empty field means no limit. The minimum is 30, and the new
   limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createQuotaService, createUsagePusher, formatTokens, pickPool, quotaLine, quotaView, readCacheExpiry, readLastContext, readLiveQuota, readQuota, readSessionUsage, summarize } from "../usage.mjs";
+import { createQuotaService, createUsagePusher, formatTokens, liveUsageReader, pickPool, quotaLine, quotaView, readCacheExpiry, readLastContext, readLiveQuota, readQuota, readSessionUsage, summarize, usageOfMetrics } from "../usage.mjs";
 
 const FIX = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "usage");
 let root;
@@ -507,6 +507,63 @@ describe("summarize", () => {
   test("the credits used are given unrounded, for the credit limit", () => {
     assert.equal(summarize({ session: { ...session, aiCredits: 8.4216 } }).creditsUsed, 8.4216);
     assert.equal(summarize({ session: { ...session, aiCredits: null } }).creditsUsed, null);
+  });
+});
+
+// usage.getMetrics of the SDK, as the runtime answers it
+const METRICS = {
+  totalNanoAiu: 2900.5e9, aiCreditsStatus: "complete", totalPremiumRequestCost: 7,
+  codeChanges: { linesAdded: 12, linesRemoved: 3, filesModifiedCount: 1, filesModified: ["a"] },
+  modelMetrics: {
+    a: { usage: { inputTokens: 100, outputTokens: 10, cacheReadTokens: 50, cacheWriteTokens: 5 } },
+    b: { usage: { inputTokens: 200, outputTokens: 20, cacheReadTokens: 60, cacheWriteTokens: 6, reasoningTokens: 2 } },
+  },
+};
+
+describe("usageOfMetrics", () => {
+  test("the figures of the SDK in the shape of the session file's", () => {
+    assert.deepEqual(usageOfMetrics(METRICS), {
+      aiCredits: 2900.5, premiumRequests: 7,
+      tokens: { input: 300, output: 30, cacheRead: 110, cacheWrite: 11, reasoning: 2 },
+      linesAdded: 12, linesRemoved: 3,
+    });
+  });
+  test("credits that are not the whole sum, or zero, are not known; no model, no tokens", () => {
+    assert.equal(usageOfMetrics({ ...METRICS, aiCreditsStatus: "partial" }).aiCredits, null);
+    assert.equal(usageOfMetrics({ ...METRICS, aiCreditsStatus: "unavailable", totalNanoAiu: 0 }).aiCredits, null);
+    assert.equal(usageOfMetrics({ ...METRICS, aiCreditsStatus: undefined }).aiCredits, 2900.5);
+    assert.equal(usageOfMetrics({ ...METRICS, totalNanoAiu: 0 }).aiCredits, null);
+    assert.equal(usageOfMetrics({ ...METRICS, totalNanoAiu: undefined }).aiCredits, null);
+    assert.equal(usageOfMetrics({ ...METRICS, modelMetrics: {} }).tokens, null);
+    assert.equal(usageOfMetrics(null), null);
+  });
+});
+
+describe("liveUsageReader", () => {
+  const FILE = { aiCredits: 5, premiumRequests: 1, tokens: null, linesAdded: null, linesRemoved: null };
+  function reader(live, { file = FILE, timeoutMs = 1000 } = {}) {
+    const reads = [];
+    return { reads, read: liveUsageReader({ live, file: async (id) => (reads.push(id), file), timeoutMs }) };
+  }
+  test("the SDK's credits are used, and the file is not read", async () => {
+    const { reads, read } = reader(async () => METRICS);
+    assert.equal((await read("s1")).aiCredits, 2900.5);
+    assert.deepEqual(reads, []);
+  });
+  test("without the SDK's credits the file gives them; the SDK's other figures stay", async () => {
+    const { reads, read } = reader(async () => ({ ...METRICS, totalNanoAiu: undefined }));
+    const u = await read("s1");
+    assert.deepEqual([u.aiCredits, u.premiumRequests, u.tokens.input], [5, 7, 300]);
+    assert.deepEqual(reads, ["s1"]);
+  });
+  test("no open session, a failed read or one that does not answer: the file", async () => {
+    assert.deepEqual(await reader(async () => null).read("s1"), FILE);
+    assert.deepEqual(await reader(() => { throw new Error("closed"); }).read("s1"), FILE);
+    assert.deepEqual(await reader(() => new Promise(() => {}), { timeoutMs: 20 }).read("s1"), FILE);
+  });
+  test("neither source knows: null, or the SDK's figures without credits", async () => {
+    assert.equal(await reader(async () => null, { file: null }).read("s1"), null);
+    assert.equal((await reader(async () => ({ ...METRICS, totalNanoAiu: 0 }), { file: null }).read("s1")).aiCredits, null);
   });
 });
 

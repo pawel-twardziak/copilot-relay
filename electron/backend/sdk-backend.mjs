@@ -2061,6 +2061,17 @@ class SdkSession extends EventEmitter {
     return { limit: this.#limit };
   }
 
+  /** The session's usage so far, as the runtime counts it (usage.getMetrics); null when it cannot be read. */
+  async usageMetrics() {
+    if (this.#gone) return null;
+    try {
+      return await this.#session.rpc.usage.getMetrics();
+    } catch (e) {
+      if (!this.#gone) this.#lostIf(e);
+      return null;
+    }
+  }
+
   /** `call()`, or the handle's end error when the handle ends first (close, the runtime's end): for the calls that wait
    *  outside the send chain, whose answer a close would otherwise leave pending for ever (a compaction, a command). */
   #untilEnd(call) {

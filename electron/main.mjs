@@ -19,7 +19,7 @@ import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreate
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
-import { createQuotaService, createUsagePusher, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
+import { createQuotaService, createUsagePusher, liveUsageReader, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
 import { autopilotOn, createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
 import { TURN_CONTENT } from "./session-updates.mjs";
 import { createLimitState, KEEPER_LIMIT_ERROR } from "./credit-limit.mjs";
@@ -445,7 +445,11 @@ const quota = createQuotaService({
   readLive: () => readLiveQuota({ runtime, command: settingsCommand().command }),
   onChange: (state) => send("quota:update", quotaView(state)),
 });
-const usage = createUsagePusher({ send: (sessionId, view) => send("usage:update", { sessionId, view }), quota: () => quota.get() });
+const usage = createUsagePusher({
+  send: (sessionId, view) => send("usage:update", { sessionId, view }),
+  readSession: liveUsageReader({ live: (sessionId) => open.get(sessionId)?.handle.usageMetrics() ?? null }),
+  quota: () => quota.get(),
+});
 
 // Session folders seen so far: together with the home folder the only places a file mention is checked without a click
 const knownFolders = new Set();
