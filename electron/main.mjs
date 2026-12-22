@@ -22,6 +22,7 @@ import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
 import { createQuotaService, createUsagePusher, liveUsageReader, quotaView, readCacheExpiry, readLiveQuota } from "./usage.mjs";
 import { autopilotOn, createReplayFilter, normalizeKeeperSettings } from "./cache-keeper.mjs";
 import { TURN_CONTENT } from "./session-updates.mjs";
+import { isLimitNotice } from "./backend/sdk-limits.mjs";
 import { createLimitState, KEEPER_LIMIT_ERROR } from "./credit-limit.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
 import { JobScheduler } from "./scheduler.mjs";
@@ -654,7 +655,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     // and a tool call stops it. Session state (config, commands, title) still reaches the window.
     const turn = entry.keeping;
     if (turn) {
-      if (u?.sessionUpdate === "agent_message_chunk" && typeof u.content?.text === "string") turn.text += u.content.text;
+      if (u?.sessionUpdate === "agent_message_chunk" && typeof u.content?.text === "string" && !isLimitNotice(u.content.text)) turn.text += u.content.text;
       if (u?.sessionUpdate === "tool_call") stopKeeperTurn(sessionId, entry, turn);
       if (!TURN_CONTENT.has(u?.sessionUpdate)) send("session:update", { sessionId, update: u });
       return;

@@ -118,6 +118,9 @@ crossing call followed by the info was seen); runtime 1.0.126; Windows and the c
    - **In the translator:** `sdk-events.mjs` (the `session.info` case, ~221) recognises a root `session.info`
      with `infoType: "session_limits"` in a live turn and gives main a signal carrying the limit and the credits
      used.
+   - **Amendment 2026-12-22:** the same type also reports the credits used near 50, 75 and 90% of the limit
+     (`Session limits: 15/30 AI credits used.`). Only the text `Session limit reached` is the signal; a report is a
+     line in the conversation, live and in a reopened session, and is left out of a reply that is forwarded.
    - **The figures:** the limit is the backend's tracked one (goal 5). The used credits come from
      `usage.getMetrics()` at that moment, so they do not wait for the file checkpoint.
    - **The kind:** the signal also says whether the turn was cut or finished (goal 3).

@@ -10,6 +10,7 @@ import { created, record, scenarioFile, setup as setupWith, sleep, spyRpc, textO
 const PROMPTS = `(text, n) => {
   const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
   if (text === "elsewhere") return [{ e: { type: "session.session_limits_changed", data: { sessionLimits: { maxAiCredits: 80 } } } }];
+  if (text === "half") return [chunk("Halfway."), { credits: 18.92 }, { end: "end_turn" }];
   if (text === "big") return [chunk("Done."), { credits: 47.26 }, { checkpoint: { ttlMs: 60000, model: "m" } }, { end: "end_turn" }];
   return [chunk("Answer to " + text + "."), { end: "end_turn" }];
 }`;
@@ -112,6 +113,17 @@ test("the limit crossed by a finished answer: told before the prompt settles, th
   assert.deepEqual(reached[1], { kind: "finished", limit: 30, used: 47.26 });
   // the double's usage checkpoint has the same figure, for what reads it from the history
   assert.equal(s.w.raw.find((e) => e.type === "session.usage_checkpoint").data.totalNanoAiu, 47.26e9);
+});
+
+test("a report of the credits used is shown and is not the limit reached", async (t) => {
+  const s = await setup(t);
+  const { handle, rec } = await created(t, s);
+  await handle.setCreditLimit(30);
+  const { reached } = limits(handle);
+  assert.equal(await handle.prompt(say("half")), "end_turn");
+  assert.equal(textOf(rec.updates()), "Halfway.Info: Session limits: 18.92/30 AI credits used.");
+  await sleep(50); // the figures of a wrong word would be in
+  assert.deepEqual(reached, []);
 });
 
 test("a blocked turn has no reply and is told as cut", async (t) => {

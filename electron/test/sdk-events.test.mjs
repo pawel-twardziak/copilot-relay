@@ -1365,6 +1365,26 @@ describe("the credit limit", () => {
     assert.deepEqual(kinds([user("u1"), answer("m1", []), sub, INFO]), ["finished"]);
   });
 
+  test("a report of the credits used is a line of its own, live and in a replay, and no signal", () => {
+    for (const message of [
+      "Session limits: 15/30 AI credits used.",
+      "Session limits: 28/30 AI credits used. If this session continues, the next model call is final; tools will be disabled.",
+    ]) {
+      const notice = { ...INFO, data: { infoType: "session_limits", message } };
+      for (const replay of [false, true]) {
+        const { updates, signals } = run([notice], { replay });
+        assert.deepEqual(signals, []);
+        assert.deepEqual(updates.map(brief), [[AGENT, `Info: ${message}`, "e9", null]]);
+      }
+      assert.deepEqual(run([{ ...notice, agentId: "a1" }]).updates, []);
+    }
+  });
+
+  test("a session_limits info without a text gives nothing", () => {
+    const { updates, signals } = run([{ ...INFO, data: { infoType: "session_limits" } }]);
+    assert.deepEqual([updates, signals], [[], []]);
+  });
+
   test("an unknown session.info type gives nothing", () => {
     const t = createTranslator();
     assert.deepEqual(t.push({ type: "session.info", data: { infoType: "something_new", message: "x" } }), { updates: [], signals: [] });

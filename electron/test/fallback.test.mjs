@@ -50,12 +50,13 @@ test("a subagent's chunk and tool call are ignored", () => {
   assert.deepEqual(c.snapshot().titles, []);
 });
 
-test("the abort marker is ignored", () => {
+test("the abort marker and a report of the credits used are ignored", () => {
   const c = createChainState();
   c.start({ seq: "s1", origin: fromParent });
   c.prompt();
   c.update(chunk("partial"));
   c.update(chunk("Info: Operation cancelled by user"));
+  c.update(chunk("Info: Session limits: 15/30 AI credits used."));
   assert.equal(c.snapshot().text, "partial");
 });
 

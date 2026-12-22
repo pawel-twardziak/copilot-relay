@@ -1,7 +1,7 @@
 // Tests for the credit limit's rules (electron/backend/sdk-limits.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLimitError, limitLine, limitPatch, observeLimit } from "../backend/sdk-limits.mjs";
+import { isLimitError, isLimitNotice, isLimitReached, limitLine, limitNotice, limitPatch, observeLimit } from "../backend/sdk-limits.mjs";
 
 const start = (d) => ({ type: "session.start", data: d });
 
@@ -17,6 +17,21 @@ test("observeLimit skips sub-agents, replay checkpoints and other events", () =>
   assert.equal(observeLimit(50, { ...start({}), agentId: "a" }), 50);
   assert.equal(observeLimit(50, { ...start({}), checkpoint: true }), 50);
   assert.equal(observeLimit(50, { type: "session.idle", data: {} }), 50);
+});
+
+test("isLimitReached: only the info of a reached limit, not the reports of what is used", () => {
+  assert.equal(isLimitReached("Session limit reached. Increase or unset the session limit to continue."), true);
+  assert.equal(isLimitReached("Session limits: 15/30 AI credits used."), false);
+  assert.equal(isLimitReached("Session limits: 28/30 AI credits used. If this session continues, the next model call is final; tools will be disabled."), false);
+  assert.equal(isLimitReached(undefined), false);
+});
+
+test("limitNotice is known again by isLimitNotice", () => {
+  const line = limitNotice("Session limits: 15/30 AI credits used.");
+  assert.equal(line, "Info: Session limits: 15/30 AI credits used.");
+  assert.equal(isLimitNotice(line), true);
+  assert.equal(isLimitNotice("Session limits are set in the header."), false);
+  assert.equal(isLimitNotice(undefined), false);
 });
 
 test("limitPatch, isLimitError, limitLine", () => {
