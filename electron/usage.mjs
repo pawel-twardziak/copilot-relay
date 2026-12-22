@@ -1,5 +1,5 @@
-// Reads Copilot CLI usage figures (session credits/tokens, premium quota) from session-state/<id>/events.jsonl
-// and formats them for display. Pure Node built-ins, no Electron.
+// Reads Copilot CLI usage figures and formats them for display: an open session's credits and tokens from the SDK
+// (usage.getMetrics), else from session-state/<id>/events.jsonl, as the premium quota. Pure Node built-ins, no Electron.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { copilotHome as copilotHomeDefault, isSessionId } from "./history.mjs";
@@ -61,20 +61,23 @@ async function scan(file, marker, pick, { tailOnly = false } = {}) {
 
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
-function toSessionUsage(data) {
-  const metrics = data.accountingSnapshot?.modelMetrics;
-  let tokens = null;
-  if (metrics && typeof metrics === "object") {
-    tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
-    for (const m of Object.values(metrics)) {
-      const u = m?.usage ?? {};
-      tokens.input += num(u.inputTokens) ?? 0;
-      tokens.output += num(u.outputTokens) ?? 0;
-      tokens.cacheRead += num(u.cacheReadTokens) ?? 0;
-      tokens.cacheWrite += num(u.cacheWriteTokens) ?? 0;
-      tokens.reasoning += num(u.reasoningTokens) ?? 0;
-    }
+/** The tokens of all models together (`modelMetrics`, of a checkpoint or of the SDK); null without that part. */
+function sumTokens(metrics) {
+  if (!metrics || typeof metrics !== "object") return null;
+  const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+  for (const m of Object.values(metrics)) {
+    const u = m?.usage ?? {};
+    tokens.input += num(u.inputTokens) ?? 0;
+    tokens.output += num(u.outputTokens) ?? 0;
+    tokens.cacheRead += num(u.cacheReadTokens) ?? 0;
+    tokens.cacheWrite += num(u.cacheWriteTokens) ?? 0;
+    tokens.reasoning += num(u.reasoningTokens) ?? 0;
   }
+  return tokens;
+}
+
+function toSessionUsage(data) {
+  const tokens = sumTokens(data.accountingSnapshot?.modelMetrics);
   const changes = data.accountingSnapshot?.codeChanges;
   const nano = num(data.totalNanoAiu);
   return {
@@ -83,6 +86,40 @@ function toSessionUsage(data) {
     tokens,
     linesAdded: num(changes?.linesAdded),
     linesRemoved: num(changes?.linesRemoved),
+  };
+}
+
+/** The SDK's usage.getMetrics in the shape of readSessionUsage; null without an answer. The credits are null when they
+ *  are not the whole sum, and at zero, which a runtime also answers when it does not know them. */
+export function usageOfMetrics(metrics) {
+  if (!metrics || typeof metrics !== "object") return null;
+  const nano = num(metrics.totalNanoAiu);
+  const whole = metrics.aiCreditsStatus == null || metrics.aiCreditsStatus === "complete";
+  return {
+    aiCredits: nano && whole ? nano / 1e9 : null,
+    premiumRequests: num(metrics.totalPremiumRequestCost),
+    tokens: Object.keys(metrics.modelMetrics ?? {}).length ? sumTokens(metrics.modelMetrics) : null,
+    linesAdded: num(metrics.codeChanges?.linesAdded),
+    linesRemoved: num(metrics.codeChanges?.linesRemoved),
+  };
+}
+
+/** Reads a session's usage: `live(sessionId)`, the SDK's metrics (null when it is not open), and for what they do not
+ *  say `file(sessionId)`, read only when they have no credits. A live read that fails or takes longer than `timeoutMs`
+ *  counts as none, so it never holds up the header. */
+export function liveUsageReader({ live, file = readSessionUsage, timeoutMs = 3000 }) {
+  return async (sessionId) => {
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs, null);
+    });
+    const metrics = await Promise.race([Promise.resolve().then(() => live(sessionId)).catch(() => null), late]);
+    clearTimeout(timer);
+    const usage = usageOfMetrics(metrics);
+    if (usage && usage.aiCredits !== null) return usage;
+    const stored = await file(sessionId);
+    if (!usage || !stored) return usage ?? stored;
+    return Object.fromEntries(Object.entries(usage).map(([k, v]) => [k, v ?? stored[k]]));
   };
 }
 

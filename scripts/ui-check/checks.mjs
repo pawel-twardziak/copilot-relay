@@ -8331,7 +8331,7 @@ export const checks = [
     name: "limit-field",
     scenario: LIMIT_SCENARIO,
     modes: ["off"],
-    sessionId: HISTORY_ID, // the credits used are read from the history files of a UUID session only
+    sessionId: HISTORY_ID,
     async run(app) {
       const V = `views.get(${JSON.stringify(HISTORY_ID)})`;
       const field = `${V}.el.querySelector(".head .limit-field")`;
@@ -8423,9 +8423,13 @@ export const checks = [
       assert.equal(await reason(), null, "another limit");
       await app.ev(`${V}.setLimit({ rev: ${V}.limitRev, limit: 70, card: null })`);
 
-      // refused by the runtime, which knows of more credits used than the app
+      // the header's figure is the runtime's: this turn wrote no usage checkpoint
       await app.send("Two.");
       await app.idle();
+      await app.check(`${V}.usageLabel.textContent.endsWith(" · 38.42 AI credits")`, "the credits in the header");
+
+      // refused by the runtime, which knows of more credits used than the app
+      await app.ev(`${V}.creditsUsed = 8.42`);
       const refused = /already used 38\.42 AI credits/;
       for (const commit of [blur, () => app.pressEnter()]) {
         await type("35");
@@ -8434,6 +8438,7 @@ export const checks = [
         assert.match((await tipLines())[0], refused);
         assert.equal(await value(), "70", "the limit in force");
       }
+      await app.ev(`${V}.creditsUsed = 38.42`);
       await type("");
       await blur();
       await app.check(`${V}.creditLimit === null`, "no limit");
@@ -8463,7 +8468,7 @@ export const checks = [
         await pause(100);
         assert.equal(await tipLines(), null, "not at once");
         await pause(600);
-        assert.deepEqual(await tipLines(), ["No limit · used 8.42", ...rules]);
+        assert.deepEqual(await tipLines(), ["No limit · used 38.42", ...rules]);
         assert.equal(
           await app.ev(`(() => { const t = ${tip}.getBoundingClientRect(), f = ${field}.getBoundingClientRect(); return t.top > f.bottom && t.left >= 0 && t.right <= innerWidth && t.bottom <= innerHeight; })()`),
           true,
@@ -8476,7 +8481,7 @@ export const checks = [
       await app.ev(`(() => { const c = ${V}.usageChip; c.tabIndex = -1; c.focus(); })()`); // Tab goes on from the element before it
       await app.pressTab();
       assert.equal(await focused(), true, "Tab reaches the field");
-      assert.equal((await tipLines())?.[0], "No limit · used 8.42", "the tooltip on keyboard focus");
+      assert.equal((await tipLines())?.[0], "No limit · used 38.42", "the tooltip on keyboard focus");
       await blur();
       assert.equal(await tipLines(), null, "gone with the focus");
 
