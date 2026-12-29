@@ -252,3 +252,15 @@ test("a session whose root is not known yet (undefined) takes the changes of eve
   reloader.changed("/r");
   assert.deepEqual(calls, ["a"]);
 });
+
+test("due(id) marks one session: at once when idle, else when its turn ends", () => {
+  const s = setup();
+  s.reloader.due("a");
+  assert.deepEqual(s.calls, ["a"]);
+  s.busy.add("b");
+  s.reloader.due("b");
+  assert.deepEqual(s.calls, ["a"]);
+  s.busy.delete("b");
+  s.reloader.sessionIdle("b");
+  assert.deepEqual(s.calls, ["a", "b"]);
+});

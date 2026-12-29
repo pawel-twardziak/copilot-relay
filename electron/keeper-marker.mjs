@@ -4,7 +4,7 @@
 import { lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-const ID = /^[A-Za-z0-9_-]+$/;
+const isId = (id) => typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id);
 
 /** `copilotHome` is asked at each call. */
 export function createKeeperMarker({ copilotHome }) {
@@ -17,7 +17,7 @@ export function createKeeperMarker({ copilotHome }) {
     }
   };
   const fileOf = (sessionId) => {
-    if (typeof sessionId !== "string" || !ID.test(sessionId)) throw new Error(`not a file name: ${JSON.stringify(sessionId)}`);
+    if (!isId(sessionId)) throw new Error(`not a file name: ${JSON.stringify(sessionId)}`);
     return path.join(dir(), sessionId);
   };
   return {
@@ -29,6 +29,7 @@ export function createKeeperMarker({ copilotHome }) {
       });
     },
     clear(sessionId) {
+      if (!isId(sessionId)) return; // it got no marker, and `set` said so
       safely("the marker could not be removed", () => rmSync(fileOf(sessionId), { force: true }));
     },
     /** The markers a crash left: they would switch the hooks of their sessions off for good. */

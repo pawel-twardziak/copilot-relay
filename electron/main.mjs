@@ -641,6 +641,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     cwd,
     working: false,
     autonomous: false,
+    stops: 0, // the user's Stops (sessions:cancel): a prompt that still waits compares them
     relay: relayStart(sessionId, cwd, relay, link),
     chain: createChainState(),
     limit: createLimitState(),
@@ -866,6 +867,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
   command = typed.command;
   const prompt = promptFor(null, { own, isChild: Boolean(link.parentKey) });
   let relay = null; // prepared once the process has started
+  const writes = hookWrites;
   const handle = await backend.createSession({
     cwd,
     deadline,
@@ -883,6 +885,7 @@ async function createSession(cwd, link = {}, deadline, tier = null, own = "", co
     commands.set(handle.sessionId, command);
     if (localPin) pins.set(handle.sessionId, localPin);
     const entry = attach(handle.sessionId, handle, cwd, relay, link);
+    if (hookWrites !== writes) hookReloader.due(handle.sessionId);
     // the agent may send updates (available_commands_update…) before the create answers: start() plays them
     await handle.start();
     checkAgent(handle.sessionId, entry);
@@ -1025,6 +1028,7 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
   requireDir(cwd);
   let relay = null; // prepared once the process has started
   const closes = closedWhileOpening.get(sessionId) ?? 0;
+  const writes = hookWrites;
   const handle = await backend.openSession({ cwd, sessionId, tier: sessionTier(sessionId), tierOf: sessionTier, promptText: promptFor(sessionId), command: commandFor(sessionId), localPin: pins.get(sessionId), relay: () => (relay = relayPrepare()).server, retry });
   if ((closedWhileOpening.get(sessionId) ?? 0) !== closes) {
     stopHandle(handle); // not attached: no relay client, no entry; the next open's session stays (see closedWhileOpening)
@@ -1032,6 +1036,7 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
   }
   // start() replays the history as updates before it resolves
   const entry = attach(sessionId, handle, cwd, relay);
+  if (hookWrites !== writes) hookReloader.due(sessionId);
   entry.replaying = true; // until the load settles, also when it fails (see attach: the changes tracker)
   entry.replayFilter = inPlace ? STATE_ONLY : createReplayFilter(); // one per replay, used only while it runs
   try {
@@ -1250,6 +1255,8 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // took it out of Copilot's queue, or it never went out): the window takes its bubble out of the turn count
   // Images are only ever attached for "app": the broker can't prove who is behind a relay message, and reading
   // local files must never be triggered from outside this window.
+  const asked = open.get(sessionId);
+  const stops = asked?.stops;
   await keeper.whenIdle(sessionId); // a running ping or compaction finishes first (Goal 10 of the cache keeper)
   keeper.activity(sessionId); // a prompt of any source ends the keeper's pause
   const entry = getOpen(sessionId);
@@ -1275,6 +1282,11 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // the running turn is not held
   if (!(steer && turnRunning(entry))) await hookReloader.settled(sessionId);
   const chainN = chainPrompt(entry, meta);
+  // a Stop during the waits found no prompt to cancel: this one does not go out, and its chain ends as a stopped one
+  if (entry === asked && entry.stops !== stops) {
+    if (chainN) entry.chain.stopped("cancelled", chainN);
+    return "unread";
+  }
   entry.afterKeeper = false; // a turn of the window or the relay: the keeper follows the turns after it again
   // fork/truncate refuse while a turn is running: the agent is still writing the history
   if (beginPrompt(entry)) reportActivity(sessionId, entry);
@@ -1351,6 +1363,7 @@ function cancelTurn(sessionId, e) {
 
 handle("sessions:cancel", async (sessionId) => {
   cancelTurn(sessionId, getOpen(sessionId)); // answered at once, as before: the window does not wait for the cancel
+  getOpen(sessionId).stops += 1; // for a prompt that has not gone out yet
 });
 
 /** Close an open session; returns its handle (undefined if it wasn't open). */
@@ -2497,6 +2510,9 @@ const hookStore = createHookStore({ copilotHome, home: os.homedir(), platform: p
 const hookGit = createGit(runProgram, { timeoutMs: 5000 });
 /** The git roots of the last hooks:scopes answer: the only repositories the window may name. */
 let hookScopes = new Set();
+/** Counts the writes: a session that was starting during one may have read the files before it, and is not in `open`
+ *  yet for `changed` (createSession, openSession). */
+let hookWrites = 0;
 
 const hookReloader = createHookReloader({
   sessions: () => [...open].map(([id, entry]) => ({ id, root: entry.gitRoot })),
@@ -2542,12 +2558,18 @@ function writeHooks(root, write) {
     if (e.code === "HOOKS_CHANGED") return { changed: true, message: e.message };
     throw e;
   }
+  hookWrites++;
   hookReloader.changed(root);
   return result;
 }
 
 handle("hooks:scopes", async () => {
-  const roots = await Promise.all([...knownFolders].map(gitRootOf));
+  const dirs = [...knownFolders];
+  const roots = [];
+  const lookUp = async () => {
+    while (dirs.length) roots.push(await gitRootOf(dirs.shift()));
+  };
+  await Promise.all(Array.from({ length: 8 }, lookUp)); // at most 8 gits at a time
   hookScopes = new Set(roots.filter(Boolean));
   return [...hookScopes].sort();
 });

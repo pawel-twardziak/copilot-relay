@@ -58,14 +58,20 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
     }
   }
 
+  function due(id) {
+    if (!entries.has(id)) entries.set(id, { due: false, done: null, release: null, run: null, timer: null });
+    entries.get(id).due = true;
+    pump(id);
+  }
+
   return {
+    /** One session may have read the files before a change. */
+    due,
     /** Hook files changed: `root` is the repository's git root, null for the user's hooks (every session). */
     changed(root) {
       for (const s of sessions()) {
         if (root !== null && s.root !== undefined && s.root !== root) continue;
-        if (!entries.has(s.id)) entries.set(s.id, { due: false, done: null, release: null, run: null, timer: null });
-        entries.get(s.id).due = true;
-        pump(s.id);
+        due(s.id);
       }
     },
     sessionIdle: pump,

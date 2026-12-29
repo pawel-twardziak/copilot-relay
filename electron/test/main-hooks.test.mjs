@@ -10,11 +10,11 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isLimitNotice } from "../backend/sdk-limits.mjs";
 import { commandNames } from "../backend/sdk-commands.mjs";
-import { autopilotOn } from "../cache-keeper.mjs";
+import { autopilotOn, createReplayFilter } from "../cache-keeper.mjs";
 import { createKeeperRunner } from "../cache-keeper-runner.mjs";
 import { createLimitState, KEEPER_LIMIT_ERROR } from "../credit-limit.mjs";
 import { findModelOption } from "../delegation.mjs";
-import { createChainState } from "../fallback.mjs";
+import { createChainState, decideForward, originOf } from "../fallback.mjs";
 import { heldKind } from "../held-replies.mjs";
 import { copilotHome } from "../history.mjs";
 import { EVENTS } from "../hook-file.mjs";
@@ -92,19 +92,25 @@ async function mainWith(t, { reload = async () => ({}), discover = async () => (
     // what attach, the prompt and the keeper's turn need besides
     relayStart: () => null, createChainState, createLimitState, commandNames, isLimitNotice, TURN_CONTENT, beginPrompt, endPrompt,
     usage: { context: quiet, refresh: quiet, forget: quiet },
-    checkAgent: quiet, viewConfig: (_id, o) => o, followNativeTier: quiet, watchLimit: quiet, cancelTurn: (_id, e) => e.handle.cancel(),
+    checkAgent: quiet, viewConfig: (_id, o) => o, followNativeTier: quiet, watchLimit: quiet,
     tracker: { update: quiet, closed: quiet, permission: quiet }, pins: none,
     dropReopenCards: quiet, dropLinkCards: quiet, pendingRequests: { dropForParent: quiet, hasParent: () => false },
     heldCache: { drop: quiet, list: () => [] }, heldKind,
-    commandCall: () => null, promptBlocks: async (text) => ({ blocks: [{ type: "text", text }], notes: [] }), chainPrompt: () => null,
+    commandCall: () => null, promptBlocks: async (text) => ({ blocks: [{ type: "text", text }], notes: [] }), originOf,
+    // what a create and an open need besides
+    requireDir: quiet, normalizeCommand: () => ({ command: "" }), promptFor: () => "", commandFor: () => s.settings, resolveCommand: () => s.settings,
+    loadSettings: () => ({}), effectiveTier: () => "default", sessionTier: () => "default", relayPrepare: () => ({ server: null }),
+    prompts: { set: quiet }, commands: { set: quiet }, closedWhileOpening: new Map(), createReplayFilter, STATE_ONLY: { pass: () => false }, stopHandle: (h) => h.close(),
+    backend: { createSession: (o) => s.backend.createSession(o), openSession: (o) => s.backend.openSession(o) },
     KEEPER_LIMIT_ERROR, findModelOption, autopilotOn, historyBusy: new Set(), reopenCards: none, linkCards: none, actionCards: none,
   };
   const code = [
     "function attach(", "function getOpen(", "function reportActivity(", "function stopKeeperTurn(", "function keeperFacts(",
-    "async function keeperRun(", "async function closeEntry(", 'handle("sessions:prompt"', 'handle("dialog:pickFile"',
+    "async function keeperRun(", "async function closeEntry(", "function chainPrompt(", "function cancelTurn(",
+    "async function createSession(", "function dropFailedStart(", "async function openSession(", 'handle("sessions:cancel"', 'handle("sessions:prompt"', 'handle("dialog:pickFile"',
   ].map(source).join("\n");
   const lines = ["const turnRunning = ", "const waitsForUser ="].map((l) => main.slice(main.indexOf(`\n${l}`)).split(";\n")[0] + ";").join("");
-  const fns = new Function(...Object.keys(deps), `${lines}\n${hooksSection()}\n${code}\nreturn { attach, keeperRun, keeperFacts, closeEntry };`)(...Object.values(deps));
+  const fns = new Function(...Object.keys(deps), `${lines}\n${hooksSection()}\n${code}\nreturn { attach, keeperRun, keeperFacts, closeEntry, createSession, openSession };`)(...Object.values(deps));
   /** A session open in `cwd`, its repository looked up. */
   const session = async (cwd) => {
     const session = await s.backend.createSession(s.params({ cwd }));
@@ -123,6 +129,12 @@ const markers = (home) => {
   const dir = path.join(home, "copilot-relay", "pings");
   return existsSync(dir) ? readdirSync(dir) : [];
 };
+/** The console's warnings, kept out of the output: their texts. */
+const warnings = (t) => {
+  const warned = [];
+  t.mock.method(console, "warn", (...a) => warned.push(a.join(" ")));
+  return warned;
+};
 const deferred = () => {
   const d = {};
   d.promise = new Promise((resolve, reject) => Object.assign(d, { resolve, reject }));
@@ -138,6 +150,7 @@ test("scopes are the git roots of the known folders, once each and sorted; a fol
 });
 
 test("a folder git fails on does not fail the scopes, and git's time is bounded", async (t) => {
+  const warned = warnings(t);
   const limits = [];
   const git = (_run, options) => {
     limits.push(options.timeoutMs);
@@ -147,6 +160,23 @@ test("a folder git fails on does not fail the scopes, and git's time is bounded"
   for (const dir of ["/bad", "/good"]) m.deps.knownFolders.add(dir);
   assert.deepEqual(await m.call("hooks:scopes"), ["/good"]);
   assert.deepEqual(limits, [5000]);
+  assert.deepEqual(warned, ["[hooks] no git root for /bad: no answer"]);
+});
+
+test("the scopes run at most 8 gits at a time, over every folder", async (t) => {
+  let running = 0;
+  let most = 0;
+  const where = async (dir) => {
+    most = Math.max(most, ++running);
+    await sleep(2);
+    running--;
+    return { root: dir, prefix: "" };
+  };
+  const m = await mainWith(t, { git: () => ({ where }) });
+  const dirs = Array.from({ length: 30 }, (_, i) => `/r${i}`);
+  for (const dir of dirs) m.deps.knownFolders.add(dir);
+  assert.deepEqual(await m.call("hooks:scopes"), dirs.sort());
+  assert.equal(most, 8);
 });
 
 test("a root that is not in the last scopes is refused by every call", async (t) => {
@@ -292,13 +322,113 @@ test("a session closed while its prompt waits for the reload: the prompt fails a
   await assert.rejects(turn, /The session was closed\./);
 });
 
-test("a failed reload is told to the window; the save is done", async (t) => {
+for (const how of ["create", "open"]) {
+  test(`a save while a session starts (${how}) reloads that session once it is attached; a start without one reloads nothing`, async (t) => {
+    const m = await mainWith(t);
+    const cwd = fresh();
+    const { id, session } = await m.session(cwd);
+    await session.prompt([{ type: "text", text: "hello" }]); // a session without a turn is not kept
+    const start = (id) => (how === "create" ? m.createSession(cwd) : m.openSession(id, cwd));
+    const name = how === "create" ? "createSession" : "openSession";
+    // a restart in place is this close and this open
+    await m.closeEntry(id);
+    const { sessionId } = await start(id);
+    await sleep(30);
+    assert.equal(m.reloads(), 0);
+    await m.closeEntry(sessionId);
+    const other = await m.session(fresh());
+    const real = m.deps.backend[name];
+    m.deps.backend[name] = async (o) => {
+      const handle = await real(o); // Copilot has read the files
+      await m.save(null, script());
+      return handle;
+    };
+    const again = await start(id);
+    await until(() => m.reloads() === 2, 5000, "the reloads of the open session and the started one");
+    await sleep(30);
+    assert.equal(m.reloads(), 2);
+    assert.ok(m.open.has(again.sessionId) && m.open.has(other.id));
+  });
+}
+
+test("Stop while a prompt waits, for the keeper or a reload: it never goes out and answers \"unread\"", async (t) => {
+  const running = deferred();
+  const m = await mainWith(t, { reload: () => running.promise });
+  const { id, entry, session } = await m.session(fresh());
+  const taken = [];
+  session.prompt = async (blocks) => (taken.push(blocks[0].text), "end_turn");
+  session.cancel = async () => {}; // no turn runs
+  const idle = deferred();
+  m.deps.keeper.whenIdle = () => idle.promise;
+  const first = m.call("sessions:prompt", id, "one", "app");
+  await m.call("sessions:cancel", id);
+  idle.resolve();
+  assert.equal(await first, "unread");
+  await m.save(null, script());
+  await until(() => m.reloads() === 1);
+  const second = m.call("sessions:prompt", id, "two", "app");
+  await sleep(20);
+  await m.call("sessions:cancel", id);
+  running.resolve({});
+  assert.equal(await second, "unread");
+  assert.deepEqual(taken, []);
+  assert.ok(!entry.prompting);
+  assert.equal(await m.call("sessions:prompt", id, "three", "app"), "end_turn", "an earlier Stop does not hold it");
+  assert.deepEqual(taken, ["three"]);
+});
+
+test("Stop while a prompt of a reply chain waits: the chain hears of it, and its end forwards nothing", async (t) => {
+  const m = await mainWith(t);
+  const { id, entry, session } = await m.session(fresh());
+  session.cancel = async () => {}; // no turn runs
+  entry.relay = { human() {}, state() {}, stop() {} };
+  const origin = { kind: "relay", fromKey: "cli:x", fromName: "Bob" };
+  const forward = () => decideForward({ snapshot: entry.chain.snapshot(), tools: { send_message: false }, parentKey: null, reported: false });
+  const ask = async (meta) => {
+    const idle = deferred();
+    m.deps.keeper.whenIdle = () => idle.promise;
+    const turn = m.call("sessions:prompt", id, "x", "relay", meta);
+    await m.call("sessions:cancel", id);
+    idle.resolve();
+    return turn;
+  };
+  assert.equal(await m.call("sessions:prompt", id, "x", "relay", { seq: "c1", first: true, origin }), "end_turn");
+  assert.ok(forward(), "a chain that ended by itself is forwarded");
+  // a later prompt of the same chain, then the first one of a new chain
+  assert.equal(await ask({ seq: "c1", first: false, origin }), "unread");
+  assert.equal(entry.chain.snapshot().lastStop, "cancelled");
+  assert.equal(forward(), null);
+  assert.equal(await ask({ seq: "c2", first: true, origin }), "unread");
+  // the seq the window's fallback:chainEnded names, so main ends this chain
+  assert.deepEqual([entry.chain.snapshot().seq, entry.chain.snapshot().lastStop], ["c2", "cancelled"]);
+  assert.equal(forward(), null);
+});
+
+test("a keeper turn stopped by main, while a prompt waits for it, does not stop the prompt", async (t) => {
+  const m = await mainWith(t);
+  const { id, entry, session } = await m.session(fresh());
+  const ping = deferred();
+  const { prompt, cancel } = session;
+  session.prompt = () => ping.promise;
+  session.cancel = async () => ping.resolve("cancelled");
+  const turn = m.keeperRun(id, "x", "ping");
+  m.deps.keeper.whenIdle = () => turn;
+  const waiting = m.call("sessions:prompt", id, "hello", "app");
+  entry.update({ sessionUpdate: "tool_call", toolCallId: "1" });
+  await turn;
+  Object.assign(session, { prompt, cancel });
+  assert.equal(await waiting, "end_turn");
+});
+
+test("a failed reload is told to the window and logged; the save is done", async (t) => {
+  const warned = warnings(t);
   const m = await mainWith(t, { reload: async () => { throw new Error("no reload here"); } });
   const { id } = await m.session(fresh());
   assert.ok((await m.save(null, script())).id);
   await until(() => m.sent.some(([c]) => c === "hooks:reloadFailed"));
   assert.deepEqual(m.sent.filter(([c]) => c === "hooks:reloadFailed").map(([, p]) => p.sessionId), [id]);
   assert.match(m.sent.find(([c]) => c === "hooks:reloadFailed")[1].message, /no reload here/);
+  assert.deepEqual(warned, [`[hooks] session ${id} did not read the changed hooks: no reload here`]);
 });
 
 test("every place that ends the keeper's state of a session ends its reloads", () => {
@@ -368,11 +498,13 @@ test("the marker is there while a keeper turn runs and gone before the session i
   assert.deepEqual(markers(m.home), []);
 });
 
-test("a marker that cannot be written: the ping is sent all the same", async (t) => {
+test("a marker that cannot be written is logged; the ping is sent all the same", async (t) => {
+  const warned = warnings(t);
   const m = await mainWith(t);
   const { id } = await m.session(fresh());
   writeFileSync(path.join(m.home, "copilot-relay"), "a file where the folder should be");
   assert.deepEqual(await m.keeperRun(id, "x", "ping"), { text: ".", toolCalled: false, error: null });
+  assert.match(warned[0], /^\[cache-keeper\] the marker could not be written, hooks run in this turn: /);
 });
 
 test("with an agentStop prompt on, the keeper still pings", async (t) => {
@@ -397,7 +529,8 @@ test("with an agentStop prompt on, the keeper still pings", async (t) => {
   assert.deepEqual(runs, ["ping"]);
 });
 
-test("the markers: an unsafe id gets none; clearAll takes what a crash left, only inside pings/", () => {
+test("the markers: an unsafe id gets none; clearAll takes what a crash left, only inside pings/", (t) => {
+  const warned = warnings(t);
   const home = fresh("home");
   const marker = createKeeperMarker({ copilotHome: () => home });
   marker.clearAll(); // nothing there
@@ -407,6 +540,8 @@ test("the markers: an unsafe id gets none; clearAll takes what a crash left, onl
     marker.clear(id);
   }
   assert.ok(!existsSync(path.join(home, "copilot-relay")));
+  assert.equal(warned.length, 6, "one line per turn");
+  assert.match(warned[0], /not a file name: "..\/x"/);
   marker.set("a-1");
   marker.set("b_2");
   assert.equal(readFileSync(path.join(home, "copilot-relay", "pings", "a-1"), "utf8"), "");
