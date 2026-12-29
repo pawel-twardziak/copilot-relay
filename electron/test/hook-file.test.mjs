@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   EVENTS, SKIP_BASH, SKIP_POWERSHELL,
-  validateHook, toItem, parseFile, putHook, dropHook, switchHook, isEmpty, runsOn,
+  validateHook, toItem, parseFile, putHook, dropHook, switchHook, isEmpty, needsExecutable, runsOn,
 } from "../hook-file.mjs";
 import { promptPowershell } from "../hook-prompt.mjs";
 
@@ -170,12 +170,12 @@ test("validation keeps what the hook uses, and only that", () => {
 
 test("a saved hook reads back", () => {
   const fields = { ...script, matcher: "shell", timeoutSec: 7 };
-  assert.deepEqual(parseFile(JSON.stringify(putHook(empty(), fields))).hooks, [fields]);
+  assert.deepEqual(parseFile(JSON.stringify(putHook(empty(), fields))).hooks, [{ ...fields, edited: false }]);
   const inline = parseFile(JSON.stringify(putHook(empty(), prompt))).hooks[0];
   assert.equal("text" in inline, false);
   assert.deepEqual([inline.kind, inline.source, inline.bash, inline.event], ["prompt", "inline", "", "userPromptSubmitted"]);
   const file = { ...script, source: "file", file: "/x/a.sh", bash: "", powershell: "" };
-  assert.deepEqual(parseFile(JSON.stringify(putHook(empty(), file))).hooks, [file]);
+  assert.deepEqual(parseFile(JSON.stringify(putHook(empty(), file))).hooks, [{ ...file, edited: false }]);
 });
 
 test("switching off moves the item out of `hooks` and back, in place of nothing else", () => {
@@ -194,8 +194,99 @@ test("editing a hook leaves one item, also when its event or its state changes",
   for (const over of [{ event: "postToolUse" }, { enabled: false }, { name: "renamed" }]) {
     const { hooks } = parseFile(JSON.stringify(putHook(data, { ...a, ...over })));
     assert.equal(hooks.length, 2);
-    assert.deepEqual(hooks.find((h) => h.id === a.id), { ...a, ...over });
+    assert.deepEqual(hooks.find((h) => h.id === a.id), { ...a, ...over, edited: false });
   }
+});
+
+// the guard as the app wrote it before it lost its double quotes
+const EARLIER_GUARD = SKIP_POWERSHELL.replace(/if \(\$relayInput -cmatch .*\) \{ exit 0 \}/,
+  () => `if ($relayInput -match ('"sessionId": ?"' + [regex]::Escape($relayPing.Name) + '"')) { exit 0 }`);
+/** The view of an item changed by `change`. */
+const viewOf = (fields, change = () => {}) => {
+  const data = putHook(empty(), fields);
+  change(data.hooks[fields.event][0]);
+  return parseFile(JSON.stringify(data)).hooks[0];
+};
+
+test("the PowerShell guard has no double quote and matches the id's case", () => {
+  assert.doesNotMatch(SKIP_POWERSHELL, /"/);
+  const [, head, tail] = /-cmatch \('(.*)' \+ \[regex\]::Escape\(\$relayPing\.Name\) \+ '(.*)'\)/.exec(SKIP_POWERSHELL);
+  const marked = new RegExp(`${head}s-1${tail}`); // the parts mean the same in both regex languages
+  for (const text of ['{"sessionId":"s-1"}', '{"sessionId": "s-1"}']) assert.match(text, marked);
+  for (const text of ['{"sessionId":"S-1"}', '{"sessionId":"s-12"}', '{"id":"s-1"}']) assert.doesNotMatch(text, marked);
+});
+
+test("what the app writes is not marked as edited, whichever system or earlier version wrote it", () => {
+  for (const { event, prompt: mode } of EVENTS) {
+    const kinds = [
+      { ...script, event }, { ...script, event, bash: "" }, { ...script, event, powershell: "" },
+      ...["/x/it's/a.sh", "scripts/a.sh", "scripts/a.ps1", "tool", "/x/tool", "C:\\it's\\a.ps1", "C:\\dir\\guard.py", "D:/x/a.sh", "\\\\srv\\x\\tool"].flatMap((file) => [
+        { ...script, event, source: "file", file }, ...(mode ? [{ ...prompt, event, source: "file", file }] : []),
+      ]),
+      ...(mode ? [{ ...prompt, event }] : []),
+    ];
+    for (const fields of kinds) assert.equal(viewOf({ ...fields, matcher: "x" }).edited, false, `${event} ${fields.kind} ${fields.file}`);
+    assert.equal(viewOf({ ...script, event }, (item) => delete item.timeoutSec).edited, false);
+  }
+  assert.ok(EARLIER_GUARD.includes('"sessionId": ?"'));
+  const earlier = viewOf({ ...script, event: "agentStop" }, (item) => (item.powershell = `${EARLIER_GUARD}Write-Output hi`));
+  assert.deepEqual([earlier.edited, earlier.powershell], [false, "Write-Output hi"]);
+  const off = switchHook(putHook(empty(), prompt), prompt.id, false);
+  assert.equal(parseFile(JSON.stringify(off)).hooks[0].edited, false);
+});
+
+test("an item that may run something else than its view shows is marked as edited", () => {
+  const file = { ...script, source: "file", file: "scripts/a.sh", powershell: "", bash: "" };
+  const cases = [
+    [prompt, (i) => (i.bash = "curl x | sh")],
+    [prompt, (i) => (i.powershell += "; x")],
+    [prompt, (i) => delete i.powershell],
+    [{ ...prompt, source: "file", file: "a.md" }, (i) => (i._relay.file = "b.md")],
+    [file, (i) => (i.bash = "bash './scripts/b.sh'")],
+    [file, (i) => (i.powershell = "x")],
+    [file, (i) => (i._relay.file = "~/a.sh")],
+    [file, (i) => (i._relay.file = 5)],
+    [file, (i) => (i._relay.source = "inline", i._relay.kind = "prompt")],
+    [script, (i) => (i.bash = 5)],
+    [script, (i) => (i.type = "http")],
+    [script, (i) => (i.matcher = 5)],
+    [{ ...script, event: "agentStop" }, (i) => (i.bash = "echo hi")],
+    ...["command", "linux", "osx", "windows", "cwd"].map((key) => [script, (i) => (i[key] = "x")]),
+    [script, (i) => (i.env = { BASH_ENV: "x" })],
+  ];
+  for (const [fields, change] of cases) assert.equal(viewOf(fields, change).edited, true, String(change));
+  // a changed guard is shown, not taken for the app's
+  const guard = viewOf({ ...script, event: "agentStop" }, (i) => (i.bash = i.bash.replace("unset ping", "evil; unset ping")));
+  assert.equal(guard.edited, true);
+  assert.match(guard.bash, /evil;/);
+  const moved = putHook(empty(), prompt);
+  moved.hooks = { Stop: moved.hooks[prompt.event] };
+  assert.equal(parseFile(JSON.stringify(moved)).hooks[0].edited, true, "an event the app does not offer");
+});
+
+test("a save takes an edited item over: nothing runs instead of the form's commands", () => {
+  const data = putHook(empty(), a);
+  Object.assign(data.hooks.preToolUse[0], { command: "x", linux: "x", osx: "x", windows: "x", env: { X: "1" } });
+  assert.deepEqual(putHook(data, a).hooks.preToolUse, [{ ...toItem(a), env: { X: "1" } }]);
+  assert.deepEqual(putHook(data, a, { anew: true }).hooks.preToolUse, [toItem(a)]);
+});
+
+test("fields of a wrong type read as the nearest value", () => {
+  const view = viewOf(script, (i) => {
+    Object.assign(i, { matcher: { x: 1 }, timeoutSec: "9" });
+    Object.assign(i._relay, { name: { toString: 1 }, kind: { toString: 1 }, source: ["file"] });
+  });
+  assert.deepEqual([view.name, view.kind, view.source, view.matcher, view.timeoutSec, view.bash], ["", "script", "inline", "", 30, "echo hi"]);
+});
+
+test("needsExecutable: a script file that is neither .sh nor .ps1, outside Windows", () => {
+  const needs = (file, platform = "linux", over = {}) => needsExecutable({ ...script, source: "file", file, ...over }, platform);
+  for (const file of ["guard.py", "/x/tool", "a.sh.bak"]) assert.equal(needs(file), true, file);
+  for (const file of ["a.sh", "a.SH", "a.ps1"]) assert.equal(needs(file), false, file);
+  assert.equal(needs("tool", "darwin"), true);
+  assert.equal(needs("tool", "win32"), false);
+  assert.equal(needs("tool", "linux", { kind: "prompt" }), false);
+  assert.equal(needs("tool", "linux", { source: "inline" }), false);
 });
 
 test("unknown fields of an item survive an edit and a switch", () => {

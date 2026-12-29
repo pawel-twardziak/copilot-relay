@@ -7,6 +7,7 @@
   const ALL = "All repositories";
   const ONLY_POWERSHELL = "This script has only PowerShell. In a repository it blocks the tools of people on Linux and macOS.";
   const OUTSIDE = "This file is outside the repository. Others will not have it.";
+  const OUTSIDE_BLOCKS = "This file is outside the repository. Others will not have it, and the hook would block their tool calls.";
   const COMMIT_HINT = "These files are meant to be committed. The app does not commit them.";
   const RELOAD_HINT = "Open sessions take changes when they are idle. Sessions in the relay's web page take them when they start again.";
   const RELOAD_FAILED = "Not applied to an open session: it applies to new sessions.";
@@ -79,7 +80,7 @@
     const onlyPowershell = f.kind === "script" && (f.source === "file" ? /\.ps1$/i.test(file) : !f.bash.trim() && Boolean(f.powershell.trim()));
     return [
       f.event === "preToolUse" && onlyPowershell && ONLY_POWERSHELL,
-      file && isOutside(file, root, platform) && OUTSIDE,
+      file && isOutside(file, root, platform) && (f.event === "preToolUse" && f.kind === "script" ? OUTSIDE_BLOCKS : OUTSIDE),
     ].filter(Boolean);
   }
 
@@ -89,7 +90,9 @@
       ? ` It blocks every tool call${hook.matcher ? " the matcher fits" : ""}.` : "";
     return [
       hook.missing && (hook.kind === "script" ? `The script file is missing.${blocks}` : "The prompt's file is missing: no text is added."),
+      hook.notExecutable && `The script file is not executable, so it cannot run (chmod +x makes it so).${blocks}`,
       !hook.runsHere && `This script has only PowerShell and does not run on this system.${blocks}`,
+      hook.edited && "Edited outside the app: it may run something else than what is shown here.",
     ].filter(Boolean);
   }
 
@@ -377,8 +380,8 @@
         } catch (e) { err.textContent = e.message; }
       } }, "Browse…");
       return h("div", { class: "sch-field" }, h("label", { for: "hk-file" }, "File"), h("div", { class: "sch-inline" }, path, browse),
-        h("p", { class: "hint" }, f.kind === "prompt" ? "Read each time the hook runs: an edit of the file needs no save here."
-          : "A .sh file runs in bash, a .ps1 file in PowerShell, any other file directly."));
+        h("p", { class: "hint" }, f.kind === "prompt" ? "A text file in UTF-8. Read each time the hook runs: an edit of the file needs no save here."
+          : "A .sh file runs in bash, a .ps1 file in PowerShell, any other file directly: outside Windows it must be executable."));
     }
     /** What depends on the event, the kind and the source; what was typed is in f. */
     function draw() {

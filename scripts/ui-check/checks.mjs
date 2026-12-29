@@ -3126,7 +3126,7 @@ export const checks = [
       await type("#hk-file", path.join(app.dir, "guard.ps1"));
       assert.deepStrictEqual(await app.ev(`[...document.querySelectorAll("#sec-hooks form .hk-mark")].map((p) => p.textContent)`), [
         "This script has only PowerShell. In a repository it blocks the tools of people on Linux and macOS.",
-        "This file is outside the repository. Others will not have it.",
+        "This file is outside the repository. Others will not have it, and the hook would block their tool calls.",
       ]);
       const guard = path.join(realpathSync(work), "guard.sh");
       writeFileSync(guard, "exit 0\n");
@@ -3136,6 +3136,27 @@ export const checks = [
       await listed("guard");
       const repoFile = path.join(work, ".github", "hooks", "copilot-relay.json");
       assert.equal(JSON.parse(readFileSync(repoFile, "utf8")).hooks.preToolUse[0]._relay.file, "guard.sh");
+
+      // its command changed by hand, as in a cloned repository: marked, not switched on until a save writes it anew
+      const inRepo = () => JSON.parse(readFileSync(repoFile, "utf8"));
+      const changed = inRepo();
+      const guardItem = changed.hooks.preToolUse[0];
+      const guardOn = `[data-key='on:${guardItem._relay.id}']`;
+      const markOf = (text) => `[...document.querySelectorAll("#sec-hooks .hk-row .hk-mark")].some((p) => p.textContent.startsWith(${JSON.stringify(text)}))`;
+      guardItem.bash = "exit 1";
+      writeFileSync(repoFile, JSON.stringify({ version: 1, _relay: { disabled: [{ event: "preToolUse", hook: guardItem }] } }));
+      await choose(".hk-scope select", realpathSync(work));
+      await app.check(markOf("Edited outside the app"), "the mark of an edited hook");
+      await app.click(`#sec-hooks ${guardOn}`);
+      await app.check(`${Q(".hk-status")}.textContent.startsWith("This hook was edited outside the app") && !${Q(guardOn)}.checked`, "the refusal, the hook still off");
+      await press("Edit");
+      await press("Save");
+      await listed("guard");
+      assert.equal(await app.ev(markOf("Edited outside the app")), false, "the save took it over");
+      assert.equal(inRepo()._relay.disabled[0].hook.bash, "bash './guard.sh'");
+      await until(async () => (await app.ev(`${Q(guardOn)}.checked`)) || (await app.click(`#sec-hooks ${guardOn}`)), "the hook switched on");
+      await until(async () => inRepo().hooks?.preToolUse?.length === 1, "the hook among the switched-on ones");
+
       rmSync(guard);
       await choose(".hk-scope select", "");
       await listed("tests");

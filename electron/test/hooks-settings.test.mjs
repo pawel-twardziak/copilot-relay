@@ -10,9 +10,9 @@ const H = createRequire(import.meta.url)("../renderer/hooks-settings.js");
 // a hook as hooksList gives it
 const hook = (over = {}) => ({
   id: "h1", event: "preToolUse", name: "guard", kind: "script", source: "inline", bash: "", powershell: "", text: "", file: "",
-  matcher: "bash", timeoutSec: 45, enabled: true, missing: false, runsHere: true, ...over,
+  matcher: "bash", timeoutSec: 45, enabled: true, edited: false, missing: false, notExecutable: false, runsHere: true, ...over,
 });
-const saved = ({ missing, runsHere, ...fields }) => fields;
+const saved = ({ edited, missing, notExecutable, runsHere, ...fields }) => fields;
 
 test("form and back: every kind and source saves as it was, also a switched-off hook", () => {
   for (const over of [
@@ -82,8 +82,11 @@ test("warning: only PowerShell on preToolUse in a repository", () => {
 
 test("warning: a file outside the repository", () => {
   const text = "This file is outside the repository. Others will not have it.";
-  const warns = (file, root = "/home/me/r", platform = "linux", over = {}) =>
-    H.formWarnings(H.formFromHook(hook({ source: "file", file, ...over }), platform), { root, events: EVENTS, platform }).includes(text);
+  const warnings = (file, root, platform, over) => H.formWarnings(H.formFromHook(hook({ source: "file", file, ...over }), platform), { root, events: EVENTS, platform });
+  const warns = (file, root = "/home/me/r", platform = "linux", over = {}) => warnings(file, root, platform, { event: "agentStop", ...over }).includes(text);
+  // a preToolUse script that others lack denies their tools; a prompt does not
+  assert.deepEqual(warnings("/x/a.sh", "/home/me/r", "linux", {}), ["This file is outside the repository. Others will not have it, and the hook would block their tool calls."]);
+  assert.deepEqual(warnings("/x/a.md", "/home/me/r", "linux", { kind: "prompt" }), [text]);
   for (const file of ["/x/a.sh", "/home/me/r2/a.sh", "../a.sh", "a/../../a.sh", "~/a.sh", "/home/me/r/../a.sh"]) assert.equal(warns(file), true, file);
   for (const file of ["", "a.sh", "./a/b.sh", "a/../b.sh", "/home/me/r/a.sh", "~/r/a.sh", "..a.sh"]) assert.equal(warns(file), false, file);
   assert.equal(warns("/x/a.sh", null), false);
@@ -105,5 +108,10 @@ test("marks: a missing file, a script that does not run here, and what preToolUs
   assert.match(missing({ kind: "prompt" }), /prompt.*missing/);
   assert.doesNotMatch(missing({ kind: "prompt" }), /block/);
   assert.match(H.hookMarks(hook({ powershell: "x", runsHere: false, matcher: "" })).join("|"), /only PowerShell.*blocks every tool call/i);
+  const direct = (over) => H.hookMarks(hook({ source: "file", file: "guard.py", notExecutable: true, matcher: "", ...over })).join("|");
+  assert.match(direct(), /not executable.*blocks every tool call/);
+  assert.match(direct({ event: "agentStop" }), /not executable/);
+  assert.doesNotMatch(direct({ event: "agentStop" }), /block/);
+  assert.match(H.hookMarks(hook({ edited: true })).join("|"), /^Edited outside the app/);
   assert.equal(H.hookMarks(hook({ source: "file", file: "a.ps1", missing: true, runsHere: false })).length, 2);
 });

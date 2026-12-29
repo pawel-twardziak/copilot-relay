@@ -3074,6 +3074,7 @@ function killAll() {
     relay?.stop();
     stopHandle(handle);
     keeper.closed(sessionId);
+    keeperMarker.clear(sessionId); // of a ping that runs now: its own end may come after the app's
     hookReloader.closed(sessionId);
   }
   open.clear();

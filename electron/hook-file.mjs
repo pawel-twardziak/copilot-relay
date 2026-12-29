@@ -44,18 +44,25 @@ unset ping relay_input
 ${SKIP_END}`;
 
 // Windows PowerShell 5.1. Without a marker stdin is not touched; after reading it, it is handed back as [Console]::In.
-export const SKIP_POWERSHELL = `${SKIP_HEADER}${PS_RELAY_HOME}
+const skipPowershell = (isMarked) => `${SKIP_HEADER}${PS_RELAY_HOME}
 $relayDir = Join-Path $relayHome 'copilot-relay/pings'
 $relayPings = @(if (Test-Path -LiteralPath $relayDir) { Get-ChildItem -LiteralPath $relayDir })
 if ($relayPings.Count) {
   $relayInput = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false)).ReadToEnd()
   foreach ($relayPing in $relayPings) {
-    if ($relayInput -match ('"sessionId": ?"' + [regex]::Escape($relayPing.Name) + '"')) { exit 0 }
+    if (${isMarked}) { exit 0 }
   }
   [Console]::SetIn([IO.StringReader]::new($relayInput))
 }
 Remove-Variable relayHome, relayDir, relayPings, relayInput, relayPing -ErrorAction SilentlyContinue
 ${SKIP_END}`;
+// no double quotes, which a command line can lose: without them the guard would never match
+export const SKIP_POWERSHELL = skipPowershell(
+  String.raw`$relayInput -cmatch ('\x22sessionId\x22\s*:\s*\x22' + [regex]::Escape($relayPing.Name) + '\x22')`);
+// The guard as the app wrote it before; files with it are still the app's. A guard that changes again goes here too:
+// its old text must not read as edited by hand.
+const EARLIER_SKIP_POWERSHELL = skipPowershell(
+  `$relayInput -match ('"sessionId": ?"' + [regex]::Escape($relayPing.Name) + '"')`);
 
 const eventOf = (name) => EVENTS.find((e) => e.event === name);
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -149,24 +156,48 @@ export function toItem(fields) {
   return item;
 }
 
+const GUARDS = [SKIP_BASH, SKIP_POWERSHELL, EARLIER_SKIP_POWERSHELL];
+
 const isOurs = (item) => typeof item._relay?.id === "string" && ID.test(item._relay.id);
 
 const textOf = (value) => (typeof value === "string" ? value : "");
 
+// Only a guard the app wrote: in one changed by hand, the form shows everything.
 function withoutSkip(value) {
   const command = textOf(value);
-  const end = command.indexOf(SKIP_END);
-  return command.startsWith(SKIP_HEADER) && end >= 0 ? command.slice(end + SKIP_END.length) : command;
+  return command.slice(GUARDS.find((guard) => command.startsWith(guard))?.length ?? 0);
 }
 
+/** Whether the item is not what the app writes for its view, so it may run something else than the section shows. Any
+ *  field the app does not write counts (`linux` replaces `bash`, `env` and `cwd` change what a command does), except
+ *  Copilot's `_` ones. `toItem` gives the same on every system, so a file from another one compares well. */
+function isEdited(item, view) {
+  let own;
+  try {
+    own = toItem(view);
+  } catch {
+    return true; // an unknown event, or a path the app would not write
+  }
+  const { type = "command", timeoutSec = own.timeoutSec, _relay, ...rest } = item;
+  const { bash } = rest;
+  let { powershell } = rest;
+  if (textOf(powershell).startsWith(EARLIER_SKIP_POWERSHELL)) powershell = SKIP_POWERSHELL + powershell.slice(EARLIER_SKIP_POWERSHELL.length);
+  const given = { ...rest, type, timeoutSec, bash, powershell };
+  return Object.keys(given).some((key) => !key.startsWith("_") && (given[key] ?? "") !== (own[key] ?? ""));
+}
+
+// Wrong types (a file edited by hand) become the nearest value, so they cannot break the window.
 function toView(event, item, enabled) {
-  const { id, name, kind, source, file } = item._relay;
-  const view = { id, event, name, kind, source, bash: "", powershell: "", text: "", file: textOf(file),
-    matcher: item.matcher ?? "", timeoutSec: item.timeoutSec ?? DEFAULT_TIMEOUT_SEC, enabled };
+  const { id, name, file } = item._relay;
+  const kind = item._relay.kind === "prompt" ? "prompt" : "script";
+  const source = item._relay.source === "file" ? "file" : "inline";
+  const view = { id, event, name: textOf(name), kind, source, bash: "", powershell: "", text: "", file: textOf(file),
+    matcher: textOf(item.matcher), timeoutSec: Number.isFinite(item.timeoutSec) ? item.timeoutSec : DEFAULT_TIMEOUT_SEC, enabled };
   if (kind === "script" && source === "inline") {
     view.bash = withoutSkip(item.bash);
     view.powershell = withoutSkip(item.powershell);
   }
+  view.edited = isEdited(item, view);
   // the text of an inline prompt is in its own file: the store adds it
   if (kind === "prompt" && source === "inline") delete view.text;
   return view;
@@ -222,20 +253,22 @@ function add(data, event, item, enabled) {
   else ((data._relay ??= {}).disabled ??= []).push({ event, hook: item });
 }
 
-// The edited item keeps what the app does not write itself, e.g. an `env` added by hand.
+// The edited item keeps what the app does not write itself, e.g. an `env` added by hand; not the fields that would run
+// instead of the form's commands.
 function merge(old, item) {
-  const { type, bash, powershell, matcher, timeoutSec, _relay, ...rest } = old;
+  const { type, bash, powershell, command, windows, linux, osx, matcher, timeoutSec, _relay, ...rest } = old;
   return { ...rest, ...item, _relay: { ..._relay, ...item._relay } };
 }
 
-/** `data` with the hook added or replaced; the same place when its event and state stay. */
-export function putHook(data, fields) {
+/** `data` with the hook added or replaced; the same place when its event and state stay. `anew`: nothing of the item it
+ *  replaces is kept, so what is written is only what the form shows. */
+export function putHook(data, fields, { anew = false } = {}) {
   // without a valid id the item would read back as one added by hand
   if (typeof fields.id !== "string" || !ID.test(fields.id)) throw new Error("The hook has an invalid id.");
   const next = structuredClone(data);
   next.version ??= 1;
   const found = find(next, fields.id);
-  const item = found ? merge(found.item, toItem(fields)) : toItem(fields);
+  const item = found && !anew ? merge(found.item, toItem(fields)) : toItem(fields);
   if (found && found.event === fields.event && found.enabled === fields.enabled) {
     if (found.enabled) found.list[found.index] = item;
     else found.list[found.index].hook = item;
@@ -275,4 +308,9 @@ export function isEmpty(data) {
 export function runsOn({ kind, source, file, bash, powershell }, platform) {
   if (platform === "win32" || kind !== "script") return true;
   return source === "file" ? !isPs1(file) : Boolean(bash) || !powershell;
+}
+
+/** True for a script file the shell starts by itself (neither `.sh` nor `.ps1`): outside Windows it must be executable. */
+export function needsExecutable({ kind, source, file }, platform) {
+  return platform !== "win32" && kind === "script" && source === "file" && !/\.sh$/i.test(file) && !isPs1(file);
 }

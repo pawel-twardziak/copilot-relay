@@ -81,7 +81,8 @@ async function mainWith(t, { reload = async () => ({}), discover = async () => (
     knownFolders: new Set(),
     handle: (channel, fn) => (handlers[channel] = fn),
     send: (channel, payload) => sent.push([channel, payload]),
-    runtime: { withClient: async (opts, fn) => fn({ rpc: { hooks: { discover: async (p) => (asked.push([opts, p]), discover(p)) } } }) },
+    runtimeStopping: Promise.resolve(), runtimeStopPending: false,
+    runtime: { stopAll: async () => {}, withClient: async (opts, fn) => fn({ rpc: { hooks: { discover: async (p) => (asked.push([opts, p]), discover(p)) } } }) },
     settingsCommand: () => ({ command: "copilot" }),
     friendly: (e) => e.message,
     dialog: { showOpenDialog: async (_win, options) => (dialogs.push(options), { canceled: dialogs.length > 1, filePaths: ["/picked"] }) },
@@ -101,16 +102,16 @@ async function mainWith(t, { reload = async () => ({}), discover = async () => (
     requireDir: quiet, normalizeCommand: () => ({ command: "" }), promptFor: () => "", commandFor: () => s.settings, resolveCommand: () => s.settings,
     loadSettings: () => ({}), effectiveTier: () => "default", sessionTier: () => "default", relayPrepare: () => ({ server: null }),
     prompts: { set: quiet }, commands: { set: quiet }, closedWhileOpening: new Map(), createReplayFilter, STATE_ONLY: { pass: () => false }, stopHandle: (h) => h.close(),
-    backend: { createSession: (o) => s.backend.createSession(o), openSession: (o) => s.backend.openSession(o) },
+    backend: { createSession: (o) => s.backend.createSession(o), openSession: (o) => s.backend.openSession(o), stopAll: async () => {} },
     KEEPER_LIMIT_ERROR, findModelOption, autopilotOn, historyBusy: new Set(), reopenCards: none, linkCards: none, actionCards: none,
   };
   const code = [
     "function attach(", "function getOpen(", "function reportActivity(", "function stopKeeperTurn(", "function keeperFacts(",
     "async function keeperRun(", "async function closeEntry(", "function chainPrompt(", "function cancelTurn(",
-    "async function createSession(", "function dropFailedStart(", "async function openSession(", 'handle("sessions:cancel"', 'handle("sessions:prompt"', 'handle("dialog:pickFile"',
+    "async function createSession(", "function dropFailedStart(", "function killAll(", "async function openSession(", 'handle("sessions:cancel"', 'handle("sessions:prompt"', 'handle("dialog:pickFile"',
   ].map(source).join("\n");
   const lines = ["const turnRunning = ", "const waitsForUser ="].map((l) => main.slice(main.indexOf(`\n${l}`)).split(";\n")[0] + ";").join("");
-  const fns = new Function(...Object.keys(deps), `${lines}\n${hooksSection()}\n${code}\nreturn { attach, keeperRun, keeperFacts, closeEntry, createSession, openSession };`)(...Object.values(deps));
+  const fns = new Function(...Object.keys(deps), `${lines}\n${hooksSection()}\n${code}\nreturn { attach, keeperRun, keeperFacts, closeEntry, createSession, openSession, killAll };`)(...Object.values(deps));
   /** A session open in `cwd`, its repository looked up. */
   const session = async (cwd) => {
     const session = await s.backend.createSession(s.params({ cwd }));
@@ -496,6 +497,32 @@ test("the marker is there while a keeper turn runs and gone before the session i
   assert.deepEqual(during, [[id], [id], [id], [id]]);
   assert.deepEqual(atEnd, [[], [], [], []]);
   assert.deepEqual(markers(m.home), []);
+});
+
+test("a quit during a ping takes the session's marker away at once, and leaves another app's", async (t) => {
+  const warned = warnings(t);
+  const m = await mainWith(t);
+  const { id, session } = await m.session(fresh());
+  const ping = deferred();
+  session.prompt = () => ping.promise;
+  const turn = m.keeperRun(id, "x", "ping");
+  writeFileSync(path.join(m.home, "copilot-relay", "pings", "other"), "");
+  assert.deepEqual(markers(m.home).sort(), [id, "other"].sort());
+  m.killAll();
+  assert.deepEqual(markers(m.home), ["other"]);
+  ping.resolve("cancelled");
+  await turn;
+  assert.deepEqual(warned, []);
+});
+
+test("a marker that cannot be removed does not fail the quit", async (t) => {
+  const warned = warnings(t);
+  const m = await mainWith(t);
+  const { id } = await m.session(fresh());
+  mkdirSync(path.join(m.home, "copilot-relay", "pings", id), { recursive: true }); // rmSync refuses a folder
+  m.killAll();
+  assert.equal(m.open.size, 0);
+  assert.match(warned[0], /^\[cache-keeper\] the marker could not be removed: /);
 });
 
 test("a marker that cannot be written is logged; the ping is sent all the same", async (t) => {

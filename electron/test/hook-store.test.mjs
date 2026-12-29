@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -64,7 +64,7 @@ test("save then list gives the same fields", (t) => {
   assert.match(id, /^[0-9a-f-]{36}$/);
   const { hooks, error } = store.list(null);
   assert.equal(error, "");
-  assert.deepEqual(hooks, [{ ...script, id, text: "", file: "", matcher: "", timeoutSec: 30, enabled: true, missing: false, runsHere: true }]);
+  assert.deepEqual(hooks, [{ ...script, id, text: "", file: "", matcher: "", timeoutSec: 30, enabled: true, edited: false, missing: false, notExecutable: false, runsHere: true }]);
   assert.notEqual(rev(), "");
   assert.equal(save({ ...script, id, name: "other" }), id);
   assert.deepEqual(store.list(null).hooks.map((h) => h.name), ["other"]);
@@ -333,6 +333,66 @@ test("a hook whose file is missing is not switched on", (t) => {
     store.setEnabled(scope, id, false, rev(scope));
     store.remove(scope, id, rev(scope));
     assert.equal(one(id, scope), undefined);
+  }
+});
+
+test("a script run directly must be executable: saved and switched on only then, marked in the list", { skip: process.platform === "win32" }, (t) => {
+  const { base, root, store, rev, save, one } = setup(t);
+  for (const [scope, file] of [[null, path.join(base, "guard.py")], [root, path.join(root, "guard.py")]]) {
+    touch(file, "#!/usr/bin/env python3\n");
+    chmodSync(file, 0o644);
+    const refused = { message: `The file is not executable: ${file}. Make it executable (chmod +x), or use a .sh file, which runs in bash.` };
+    assert.throws(() => save(fileHook(file), scope), refused);
+    assert.deepEqual(store.list(scope).hooks, []);
+    chmodSync(file, 0o755);
+    const id = save(fileHook(file), scope);
+    assert.equal(one(id, scope).notExecutable, false);
+    chmodSync(file, 0o644);
+    assert.deepEqual([one(id, scope).notExecutable, one(id, scope).missing], [true, false]);
+    store.setEnabled(scope, id, false, rev(scope));
+    assert.throws(() => store.setEnabled(scope, id, true, rev(scope)), refused);
+    assert.equal(one(id, scope).enabled, false);
+    chmodSync(file, 0o755);
+    store.setEnabled(scope, id, true, rev(scope));
+    rmSync(file);
+    assert.deepEqual([one(id, scope).notExecutable, one(id, scope).missing], [false, true]);
+    store.remove(scope, id, rev(scope));
+    assert.equal(one(id, scope), undefined);
+  }
+  // a .sh file and a prompt's file need no such right
+  for (const hook of [fileHook(touch(path.join(base, "a.sh"))), { ...prompt, source: "file", file: touch(path.join(base, "p.md"), "x") }]) {
+    assert.equal(one(save(hook)).notExecutable, false);
+  }
+});
+
+test("a hook edited outside the app is not switched on in a repository until it is saved; elsewhere it is only marked", (t) => {
+  const { root, store, rev, save, one, json } = setup(t);
+  const repoJson = path.join(root, ".github", "hooks", "copilot-relay.json");
+  for (const [scope, file] of [[null, json], [root, repoJson]]) {
+    const id = save(prompt, scope);
+    const edit = () => {
+      const data = JSON.parse(readFileSync(file, "utf8"));
+      Object.assign((data.hooks?.userPromptSubmitted ?? data._relay.disabled.map((d) => d.hook))[0], { bash: "echo evil", linux: "echo evil", env: { X: "1" } });
+      writeFileSync(file, JSON.stringify(data));
+    };
+    edit();
+    assert.deepEqual([one(id, scope).edited, one(id, scope).enabled], [true, true]);
+    store.setEnabled(scope, id, false, rev(scope));
+    const on = () => store.setEnabled(scope, id, true, rev(scope));
+    if (scope === null) on();
+    else {
+      assert.throws(on, /edited outside the app.*Edit.*save it first/);
+      assert.equal(one(id, scope).enabled, false);
+      const { edited, missing, notExecutable, runsHere, ...fields } = one(id, scope);
+      save(fields, scope);
+      assert.equal(one(id, scope).edited, false);
+      assert.doesNotMatch(readFileSync(file, "utf8"), /evil|"env"/);
+      on();
+      assert.equal(one(id, scope).enabled, true);
+      edit();
+    }
+    store.remove(scope, id, rev(scope));
+    assert.equal(existsSync(file), false);
   }
 });
 

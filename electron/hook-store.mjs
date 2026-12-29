@@ -2,11 +2,12 @@
 // `copilot-relay/` beside it. No other hook file is read or written. The rules of the content are in hook-file.mjs.
 import { createHash, randomUUID } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync,
+  writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { dropHook, isEmpty, parseFile, putHook, runsOn, switchHook, validateHook } from "./hook-file.mjs";
+import { dropHook, isEmpty, needsExecutable, parseFile, putHook, runsOn, switchHook, validateHook } from "./hook-file.mjs";
 import { PROMPT_SH } from "./hook-prompt.mjs";
 import { isInside } from "./paths.mjs";
 
@@ -25,6 +26,15 @@ const readText = (file) => {
 const isFile = (file) => {
   try {
     return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+
+const isExecutable = (file) => {
+  try {
+    accessSync(file, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -193,15 +203,19 @@ export function createHookStore({ copilotHome, home, platform }) {
   // Where a hook's file is: a relative one is in the repository.
   const fileOf = (root, file) => rules.resolve(root ?? home, fromHome(file));
 
-  function checkFile(full) {
+  // on preToolUse a script that cannot run blocks every tool
+  function checkFile(full, hook) {
     if (!isFile(full)) throw new Error(`The file does not exist: ${full}`);
+    if (needsExecutable(hook, platform) && !isExecutable(full)) {
+      throw new Error(`The file is not executable: ${full}. Make it executable (chmod +x), or use a .sh file, which runs in bash.`);
+    }
   }
 
   // The form's file as it is stored: `~` expanded, relative when it is inside the repository.
-  function storedFile(root, input) {
-    const file = fromHome(input);
+  function storedFile(root, hook) {
+    const file = fromHome(hook.file);
     const full = root === null ? file : rules.resolve(root, file);
-    checkFile(full);
+    checkFile(full, hook);
     if (root === null || !rules.isAbsolute(file)) return file;
     // as written first, so a link inside the repository stays; then the real paths, for a linked repository
     for (const [child, parent] of [[full, rules.resolve(root)], [realpathSync(full), realpathSync(root)]]) {
@@ -222,7 +236,11 @@ export function createHookStore({ copilotHome, home, platform }) {
       file: at.file,
       rev,
       error,
-      hooks: hooks.map((h) => ({ ...h, ...(inlinePrompt(h) ? { text: h.text ?? "" } : {}), missing: isMissing(h), runsHere: runsOn(h, platform) })),
+      hooks: hooks.map((h) => {
+        const missing = isMissing(h);
+        const notExecutable = !missing && needsExecutable(h, platform) && !isExecutable(fileOf(root, h.file));
+        return { ...h, ...(inlinePrompt(h) ? { text: h.text ?? "" } : {}), missing, notExecutable, runsHere: runsOn(h, platform) };
+      }),
       foreign,
     };
   }
@@ -230,9 +248,10 @@ export function createHookStore({ copilotHome, home, platform }) {
   function save(root, input, rev) {
     const { at, now } = readForWrite(root, rev);
     const fields = validateHook(input, { scope: root === null ? "user" : "repo", platform });
-    if (fields.source === "file") fields.file = storedFile(root, fields.file);
+    if (fields.source === "file") fields.file = storedFile(root, fields);
     fields.id ||= randomUUID();
-    write(at, now.hooks, putHook(now.data, fields), fields);
+    // a repository's file may come from anyone: a save leaves nothing in the item that the form does not show
+    write(at, now.hooks, putHook(now.data, fields, { anew: root !== null }), fields);
     return fields.id;
   }
 
@@ -245,8 +264,10 @@ export function createHookStore({ copilotHome, home, platform }) {
     const { at, now } = readForWrite(root, rev);
     const hook = now.hooks.find((h) => h.id === id && h.enabled !== on);
     if (!hook) return;
-    // a missing script on preToolUse blocks every tool
-    if (on && hook.source === "file") checkFile(fileOf(root, hook.file));
+    if (on && root !== null && hook.edited) {
+      throw new Error("This hook was edited outside the app and may run something else than what is shown here. To switch it on, open it with Edit, check it and save it first.");
+    }
+    if (on && hook.source === "file") checkFile(fileOf(root, hook.file), hook);
     write(at, now.hooks, switchHook(now.data, id, on));
   }
 
