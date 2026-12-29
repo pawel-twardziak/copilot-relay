@@ -3,6 +3,7 @@
 // (the switched-off hooks); the rest is read back from the item itself. Pure: no files, no Electron.
 
 import path from "node:path";
+import { promptPowershell } from "./hook-prompt.mjs";
 
 const MAY_IGNORE = "Models may ignore instructions given here.";
 const SUBAGENTS = "Runs in subagents too.";
@@ -119,10 +120,17 @@ function scriptCommands({ source, file, bash, powershell }) {
   return { bash: bashQuote(file), powershell: `& ${psQuote(file)}` };
 }
 
-// The helper checks the keeper's marker itself. Its PowerShell form (`powershell`) is added here.
+// The helpers check the keeper's marker themselves.
 function promptCommands({ id, event, source, file }) {
-  const text = source === "file" ? bashQuote(file) : `"$COPILOT_HOOK_DIR/copilot-relay/${id}.md"`;
-  return { bash: `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" ${eventOf(event).prompt} ${text}` };
+  const mode = eventOf(event).prompt;
+  const inline = `copilot-relay/${id}.md`;
+  const [bashText, psText] = source === "file"
+    ? [bashQuote(file), psQuote(file)]
+    : [`"$COPILOT_HOOK_DIR/${inline}"`, `(Join-Path $env:COPILOT_HOOK_DIR '${inline}')`];
+  return {
+    bash: `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" ${mode} ${bashText}`,
+    powershell: promptPowershell(mode, psText),
+  };
 }
 
 /** The Copilot hook item of validated fields; where it goes (event, switched off) is up to `putHook`. */

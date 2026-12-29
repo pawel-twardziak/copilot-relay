@@ -8,6 +8,7 @@ import {
   EVENTS, SKIP_BASH, SKIP_POWERSHELL,
   validateHook, toItem, parseFile, putHook, dropHook, switchHook, isEmpty, runsOn,
 } from "../hook-file.mjs";
+import { promptPowershell } from "../hook-prompt.mjs";
 
 const script = {
   id: "s1", event: "preToolUse", name: "guard", kind: "script", source: "inline",
@@ -77,6 +78,9 @@ test("prompt items call the helper with the mode and the text file", () => {
   assert.equal(toItem({ ...prompt, event: "agentStop", source: "file", file: "rules/it's.md" }).bash,
     `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" block './rules/it'\\''s.md'`);
   assert.match(toItem({ ...prompt, event: "sessionStart" }).bash, /prompt\.sh" start /);
+  assert.equal(toItem(prompt).powershell, promptPowershell("context", "(Join-Path $env:COPILOT_HOOK_DIR 'copilot-relay/p1.md')"));
+  assert.equal(toItem({ ...prompt, event: "agentStop", source: "file", file: "rules/it's.md" }).powershell,
+    promptPowershell("block", "'./rules/it''s.md'"));
 });
 
 test("the skip guard: only on the four events, and invisible to the form", () => {
