@@ -2161,6 +2161,17 @@ class SdkSession extends EventEmitter {
     }
     await this.#readMcp();
   }
+  /** The hook files read again (hooks-settings design goal 4): `plugins.reload` with the other parts off. An open
+   *  session sees a changed hook file only after it. Rejects with the reload's error. */
+  async reloadHooks() {
+    if (this.#gone) throw new Error(CLOSED_TEXT);
+    try {
+      await this.#session.rpc.plugins.reload({ reloadHooks: true, reloadMcp: false, reloadCustomAgents: false, reloadExtensions: false });
+    } catch (e) {
+      this.#lostIf(e);
+      throw e;
+    }
+  }
   /**
    * The keeper's compaction (design 4.4): history.compact with the keeper's instructions as its customInstructions
    * (no `/compact ` in front: no command is typed). Resolves { success, text }: `success` as the runtime answers it

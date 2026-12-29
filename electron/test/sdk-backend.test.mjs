@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 import { IN_USE_TEXT, LOGIN_HINT, needsLogin } from "../backend/sdk-backend.mjs";
 import { CANCELLED_TEXT, createTranslator } from "../backend/sdk-events.mjs";
 import { SESSION_STATE, TURN_CONTENT } from "../session-updates.mjs";
-import { alive, command, created, fresh, record, scenarioFile, settledState, setup as setupWith, sleep, textOf, tmp, until } from "./sdk-backend-helper.mjs";
+import { alive, command, created, fresh, record, scenarioFile, settledState, setup as setupWith, sleep, spyRpc, textOf, tmp, until } from "./sdk-backend-helper.mjs";
 
 // The prompts by their text (the n-th send of a session plays prompts(text, n)):
 //   "wait"       a chunk, a long pause, a chunk (for Stop and close during a turn)
@@ -993,4 +993,22 @@ test("every member is built: the capabilities left and main's delete is not refu
   assert.deepEqual(await handle.setContextTier("long_context"), { configOptions: handle.configOptions });
   assert.equal(handle.liveTier, "long_context");
   assert.equal(s.backend.unbuilt, undefined, "no refusal of main's delete");
+});
+
+// ---- hooks -----------------------------------------------------------------------------------------------------
+
+test("reloadHooks: plugins.reload with the hooks only; its error rejects; a closed handle refuses", async (t) => {
+  const calls = [];
+  let fail = false;
+  const reload = async () => {
+    if (fail) throw new Error("no reload");
+  };
+  const s = await setup(t, { wrap: { session: { rpc: spyRpc(calls, { "plugins.reload": reload }) } } });
+  const { handle } = await created(t, s);
+  await handle.reloadHooks();
+  assert.deepEqual(calls.filter(([p]) => p.startsWith("plugins.")), [["plugins.reload", { reloadHooks: true, reloadMcp: false, reloadCustomAgents: false, reloadExtensions: false }]]);
+  fail = true;
+  await assert.rejects(handle.reloadHooks(), /no reload/);
+  await handle.close();
+  await assert.rejects(handle.reloadHooks(), /The session was closed\./);
 });
