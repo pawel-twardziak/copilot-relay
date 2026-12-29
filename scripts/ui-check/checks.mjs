@@ -8254,6 +8254,19 @@ export const checks = [
       assert.equal(await app.ev(`${P}.childrenBusy.checkVisibility() && ${P}.childrenBusy.textContent`), "1");
       await app.ev(`(${K}.setBusy(false), true)`);
       assert.equal(await label(), "1 sub-session");
+
+      // the child waits for your answer: on the button and on its row, until the card is answered
+      const ask = () => app.ev(`({ button: ${P}.childrenAsk.checkVisibility() && ${P}.childrenAsk.textContent, row: ${P}.childrenMenuEl.firstElementChild.querySelector(".attention")?.textContent ?? null })`);
+      assert.deepEqual(await ask(), { button: false, row: null });
+      await app.ev(`(window.__card = document.createElement("div"), ${K}.append(__card), ${K}.openCard(__card), true)`);
+      assert.deepEqual(await ask(), { button: "! 1", row: "!" });
+      assert.equal(await label(), "1 sub-session, 1 waiting for your answer");
+      await app.ev(`(${K}.closeCard(__card), true)`);
+      assert.deepEqual(await ask(), { button: false, row: null });
+
+      // a closed relative's dot is hollow
+      const hollow = await app.ev(`(() => { const d = document.createElement("span"); d.className = "dot off"; ${P}.parentEl.append(d); const c = getComputedStyle(d); const r = { bg: c.backgroundColor, ring: c.boxShadow !== "none" }; d.remove(); return r; })()`);
+      assert.deepEqual(hollow, { bg: "rgba(0, 0, 0, 0)", ring: true });
       await app.click(".session-view.active .rel-children");
       await app.click(".session-view.active .rel-row");
       await app.check(`activeId === ${J(kid)}`, "the child shown");

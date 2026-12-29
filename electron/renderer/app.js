@@ -622,7 +622,8 @@ class SessionView {
     this.parentEl = h("span", { class: "rel", hidden: true });
     this.childrenCount = h("span");
     this.childrenBusy = h("span", { class: "rel-busy", hidden: true });
-    this.childrenBtn = h("button", { class: "rel-children", hidden: true, "aria-haspopup": "menu", "aria-expanded": "false" }, branchIcon(), this.childrenCount, this.childrenBusy, "▾");
+    this.childrenAsk = h("span", { class: "attention", hidden: true });
+    this.childrenBtn = h("button", { class: "rel-children", hidden: true, "aria-haspopup": "menu", "aria-expanded": "false" }, branchIcon(), this.childrenCount, this.childrenBusy, this.childrenAsk, "▾");
     this.childrenMenuEl = h("div", { class: "more-menu rel-menu", role: "menu", "aria-label": "Sub-sessions", hidden: true });
     this.childRows = new Map(); // sub-session id -> its row
     this.relationsEl = h("div", { class: "relations", hidden: true }, this.parentEl, this.childrenBtn, this.childrenMenuEl);
@@ -3715,7 +3716,7 @@ class SessionView {
   }
 
   /** The bar under the header, from the link tree: this session's parent, and the button of its sub-session list with
-   *  how many there are and how many work. Runs on every list redraw, so an open list keeps its rows (focus, scroll). */
+   *  how many there are, work and wait for your answer. Runs on every list redraw, so an open list keeps its rows (focus, scroll). */
   renderRelations() {
     const rel = SessionTree.relation(tree, this.sessionId);
     const parent = rel.parent === this.sessionId ? null : rel.parent;
@@ -3732,13 +3733,16 @@ class SessionView {
   renderChildren(children) {
     const total = children.length;
     const working = children.filter((c) => relationState(c.id) === "working").length;
-    const label = `${total} sub-session${total === 1 ? "" : "s"}${working ? `, ${working} working` : ""}`;
+    const waiting = children.filter((c) => views.get(c.id)?.needsAttention).length;
+    const label = `${total} sub-session${total === 1 ? "" : "s"}${working ? `, ${working} working` : ""}${waiting ? `, ${waiting} waiting for your answer` : ""}`;
     this.childrenBtn.title = label;
     this.childrenBtn.setAttribute("aria-label", label);
     this.childrenBtn.hidden = !total;
     this.childrenCount.textContent = String(total);
     this.childrenBusy.replaceChildren(h("span", { class: "dot busy" }), String(working));
     this.childrenBusy.hidden = !working;
+    this.childrenAsk.textContent = `! ${waiting}`; // as on a folded row of the sidebar
+    this.childrenAsk.hidden = !waiting;
 
     const rows = [...this.childrenMenuEl.children];
     const focusedAt = rows.indexOf(document.activeElement);
@@ -5219,15 +5223,17 @@ function relationState(id) {
   return !v ? "closed" : v.dead ? "ended" : v.working ? "working" : "open";
 }
 
-/** Fills a relation button: dot as in the sidebar (hollow when closed), name; for a child ✓ once it reported, +N
- *  sub-sessions. The words are in its tooltip and its accessible name. */
+/** Fills a relation button: dot as in the sidebar (hollow when closed), name; for a child ! while it waits for
+ *  your answer, ✓ once it reported, +N sub-sessions. The words are in its tooltip and its accessible name. */
 function fillRelation(btn, id, { child = false, grandchildren = 0 } = {}) {
   const state = relationState(id);
   const name = parentLabel(id);
   const reported = child && tree.link.get(id)?.reported;
+  const waiting = child && views.get(id)?.needsAttention;
   const words = [
     child ? name : `Parent: ${name}`,
     state === "ended" ? "its Copilot process ended" : state,
+    waiting && "waiting for your answer",
     reported && "reported its result",
     grandchildren > 0 && `${grandchildren} sub-session${grandchildren === 1 ? "" : "s"}`,
   ].filter(Boolean).join(", ");
@@ -5236,6 +5242,7 @@ function fillRelation(btn, id, { child = false, grandchildren = 0 } = {}) {
   btn.replaceChildren(
     h("span", { class: "dot" + { ended: " dead", closed: " off", working: " busy", open: "" }[state] }),
     h("span", { class: "name" }, name),
+    ...(waiting ? [h("span", { class: "attention" }, "!")] : []),
     ...(reported ? [h("span", { class: "rel-done" }, "✓")] : []),
     ...(grandchildren > 0 ? [h("span", { class: "count" }, `+${grandchildren}`)] : []),
   );
