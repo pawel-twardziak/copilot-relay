@@ -507,8 +507,8 @@ ends without it gets its parent the "ended without reporting" notice, and the qu
 
 ## Schedules
 
-**⏰ Schedules** in the sidebar opens a page where you define jobs: a command line that runs on a schedule. Sessions
-keep running while the page is open. Jobs run **only while the app is open**: there is no background service, and
+**⏰** in the sidebar opens **⚙ Settings → Schedules**, where you define jobs: a command line that runs on a schedule.
+Sessions keep running while the window is open. Jobs run **only while the app is open**: there is no background service, and
 runs that fall in a time the app was closed are skipped, not caught up later.
 
 - **A job** is a name, a schedule, a command line, a folder, environment variables, a timeout and a notify mode.
@@ -713,6 +713,9 @@ itself shows its own message, and that is where to look first.
 On Linux and macOS, when the app stops a Copilot process (once nothing has used it for 5 minutes, or when the app
 quits) it ends Copilot's whole process group, so a process one of its tools left running in that group (a
 dev server put in the background) stops then, not when its own session closes.
+
+**⚙ Settings** lists its sections on the left. Each change is saved at once, a typed text when you leave its field or close
+the window; there is no Cancel.
 
 Settings are stored in Electron's `userData` folder:
 `%APPDATA%\copilot-relay-desktop` on Windows, `~/Library/Application Support/copilot-relay-desktop` on macOS,

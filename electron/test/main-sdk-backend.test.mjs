@@ -780,7 +780,7 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   const get = main.slice(main.indexOf('handle("settings:get"'), main.indexOf('handle("settings:set"'));
   assert.match(get, /localModels: normalizeLocalModels\(loadSettings\(\)\.localModels\),/);
   assert.match(get, /localDiscovery: discovery\.get\(\),/);
-  assert.match(body('handle("settings:set"'), /if \(s\.localModels !== undefined\) next\.localModels = normalizeLocalModels\(s\.localModels\);/);
+  assert.match(body('handle("settings:set"'), /saveSettings\(applySettings\(loadSettings\(\), s\)\);/);
 });
 
 test("a create_session for a local model that is not available is refused to the parent, with no card", () => {

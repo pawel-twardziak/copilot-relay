@@ -4,6 +4,7 @@
 // main.mjs, preload.cjs, app.js and index.html (neither main nor the window loads without Electron; see
 // main-sdk-backend.test.mjs). The rules themselves are tested in message-queue.test.mjs (canSteer, the chain),
 // sdk-backend-orders.test.mjs and sdk-backend-midturn.test.mjs (the backend), scripted-runtime.test.mjs (the double).
+import { applySettings } from "../settings-patch.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -37,22 +38,21 @@ test("the setting is off by default: a settings file without it, or a form that 
   const get = body(main, 'handle("settings:get"');
   assert.match(get, /\n  steerMidTurn: loadSettings\(\)\.steerMidTurn === true,\n/);
   assert.match(get, /\n  steerAvailable: backend\.steering === true,\n/, "the window learns whether the backend has Copilot's queue");
-  const set = body(main, 'handle("settings:set"');
-  assert.match(set, /\n  next\.steerMidTurn = s\.steerMidTurn === true;/);
-  assert.ok(set.indexOf("next.steerMidTurn =") < set.indexOf("saveSettings("), "set before the save");
+  assert.equal(applySettings({}, { queueMidTurn: true }).steerMidTurn, undefined);
+  assert.equal(applySettings({}, { steerMidTurn: true }).steerMidTurn, true);
   // the SDK backend has it
   assert.match(backend, /\n    steering: true,\n/);
 });
 
 test("the dialog: an unchecked box with its hint, read from and saved to the settings; the window applies it only where the backend has it", () => {
-  assert.match(html, /<input id="set-steer" type="checkbox" \/> Send messages during a turn to Copilot at once \(steering\)/);
+  assert.match(html, /<input id="set-steer" data-setting="steerMidTurn" type="checkbox" \/> Send messages during a turn to Copilot at once \(steering\)/);
   assert.doesNotMatch(html, /id="set-steer"[^>]*checked/, "not checked by default");
   assert.match(html, /The app's queue \(edit, reorder, delete before sending\) is not used for it\./);
-  const open = body(appJs, "async function openSettings(");
+  const open = body(appJs, "function renderSettings(");
   assert.match(open, /\$\("#set-steer"\)\.checked = s\.steerMidTurn === true;/);
   assert.match(open, /\$\("#set-steer"\)\.disabled = !steerAvailable;/);
-  assert.match(appJs, /\n    steerMidTurn: \$\("#set-steer"\)\.checked,/);
-  assert.match(appJs, /\n  steerMidTurn = \$\("#set-steer"\)\.checked && steerAvailable;\n/);
+  assert.match(appJs, /\n  steerMidTurn: \(\) => \$\("#set-steer"\)\.checked,/);
+  assert.match(appJs, /\n  if \(key === "steerMidTurn"\) steerMidTurn = value && steerAvailable;\n/);
   assert.match(appJs, /\n    steerMidTurn = s\.steerMidTurn === true && steerAvailable;\n/);
   assert.match(appJs, /\nlet steerMidTurn = false;\n/);
 });

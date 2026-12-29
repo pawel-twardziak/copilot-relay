@@ -11,6 +11,10 @@ None of these blocked the merge. Line numbers were taken at the review and may d
 image viewer open, invisible under the modal Schedules page, with its keys (`+ = - _ 0 f F`, Tab, Escape) still
 captured; it now closes the viewer (check `schedules-page`).
 
+**2026-12-29, `feat/settings-sections`:** Settings now has a list of sections, Schedules is one of them, and each change
+is saved at once. This closes 2 (Enter saves the field), 3 (focus on the section's tab), 6 (no `returnValue`), 7 and 8
+(one window). Still open: 1, 4, 5, 9, 10 and the platform checks in 12.
+
 ## A. Worth doing first
 
 1. **A session waiting for an answer is invisible while Schedules (or Settings) is open.**
