@@ -428,8 +428,10 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   either session; reports and relay notices are charged to nothing. It is `maxAgentMessagesPerPair` in the broker's
   `relay.config.json`.
 - **The tree.** In the list, a child sits indented under its parent when both are in the same folder group, otherwise
-  it shows "child of …". A session view has a relation bar with its parent and its children (a dot when open, ✓ once
-  a child has reported, +N for its own children); a click opens one. Names are unique and permanent:
+  it shows "child of …". A session view has a relation bar with its parent (`↑`) and a button with
+  the number of its children and of those working now. The button opens the list of children over the chat (a dot for
+  the state, ✓ once a child has reported, +N for its own children); a click on a name opens that session, and a click
+  outside the list, Esc or the button closes the list. Names are unique and permanent:
   `<base>-<6 hex>`, the suffix derived from the session, so an old name never points to another session.
 - **Closing.** Closing a session closes its open children with it, at every depth; **Close all sub-sessions** in the
   header closes only the children. They all stay resumable and nothing closes by itself. Reopening a parent does not

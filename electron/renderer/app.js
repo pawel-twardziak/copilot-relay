@@ -365,7 +365,7 @@ function isEditableBubble(el) {
 const LIMIT_TIP_DELAY_MS = 400;
 const LIMIT_REFUSED_MS = 4000;
 
-/** A menu under a header button (⋯, Panel). toggle(open): opens or closes it; open, the focus goes to its first item.
+/** A menu under a header button (⋯, Panel, the sub-session list). toggle(open): opens or closes it; open, the focus goes to its first item.
  *  An item click closes it; Esc closes it (the focus back on the button), Tab closes it, arrows, Home and End walk the
  *  items; a press outside the menu and the button closes it. afterItem() -> what gets the focus after an item click.
  *  items(): the items that can be used now (shown, enabled). */
@@ -582,6 +582,7 @@ class SessionView {
     new ResizeObserver(() => {
       this.layoutPanel(); // the layout follows the view's width
       if (!this.limitTip.hidden) this.placeLimitTip(); // the header wrapped, or not any more
+      this.placeChildrenMenu();
     }).observe(this.row);
     this.follow = true; // follow streamed output: off once you scroll up, on again near the bottom
     this.lastTop = 0;
@@ -617,7 +618,16 @@ class SessionView {
       { class: "danger", hidden: true, title: "Close every sub-session of this one (they stay resumable)", onclick: () => closeViews(openDescendants(this.sessionId)) },
       "Close all sub-sessions",
     );
-    this.relationsEl = h("div", { class: "relations", hidden: true });
+    // the relation bar (renderRelations): the parent, then the button of the sub-session list, a menu over the chat
+    this.parentEl = h("span", { class: "rel", hidden: true });
+    this.childrenCount = h("span");
+    this.childrenBusy = h("span", { class: "rel-busy", hidden: true });
+    this.childrenBtn = h("button", { class: "rel-children", hidden: true, "aria-haspopup": "menu", "aria-expanded": "false" }, branchIcon(), this.childrenCount, this.childrenBusy, "▾");
+    this.childrenMenuEl = h("div", { class: "more-menu rel-menu", role: "menu", "aria-label": "Sub-sessions", hidden: true });
+    this.childRows = new Map(); // sub-session id -> its row
+    this.relationsEl = h("div", { class: "relations", hidden: true }, this.parentEl, this.childrenBtn, this.childrenMenuEl);
+    this.childrenMenu = headerMenu({ btn: this.childrenBtn, menu: this.childrenMenuEl, afterItem: () => this.childrenBtn });
+    this.childrenBtn.addEventListener("click", () => this.placeChildrenMenu());
     this.agentOption = undefined; // latest "agent" config option
     this.agentPicker = h("select", { class: "agent-picker", hidden: true });
     this.agentPicker.addEventListener("change", () => this.chooseAgent(this.agentPicker.value));
@@ -3704,20 +3714,62 @@ class SessionView {
     this.openCard(card);
   }
 
-  /** The bar under the header: this session's parent and sub-sessions from the link tree. */
+  /** The bar under the header, from the link tree: this session's parent, and the button of its sub-session list with
+   *  how many there are and how many work. Runs on every list redraw, so an open list keeps its rows (focus, scroll). */
   renderRelations() {
     const rel = SessionTree.relation(tree, this.sessionId);
     const parent = rel.parent === this.sessionId ? null : rel.parent;
-    const parts = [];
-    if (parent) parts.push(h("span", { class: "rel" }, h("span", { class: "rel-label" }, "Parent:"), relationChip(parent)));
-    else if (rel.parentDeleted) parts.push(h("span", { class: "rel" }, h("span", { class: "rel-label" }, "Parent:"), h("span", { class: "rel-gone" }, "deleted")));
-    if (rel.children.length) {
-      parts.push(h("span", { class: "rel" }, h("span", { class: "rel-label" }, "Sub-sessions:"), rel.children.map((c) => relationChip(c.id, { child: true, grandchildren: c.grandchildren }))));
-    }
-    this.relationsEl.replaceChildren(...parts);
-    this.relationsEl.hidden = !parts.length;
+    if (parent) this.parentEl.replaceChildren(h("span", { class: "rel-label", "aria-hidden": "true" }, "↑"), relationChip(parent));
+    else if (rel.parentDeleted) this.parentEl.replaceChildren(h("span", { class: "rel-gone", title: "Parent: deleted" }, "↑ deleted"));
+    this.parentEl.hidden = !parent && !rel.parentDeleted;
+    this.renderChildren(rel.children);
+    this.relationsEl.hidden = this.parentEl.hidden && !rel.children.length;
+    this.placeChildrenMenu();
     this.closeChildrenBtn.hidden = !openDescendants(this.sessionId).length;
     this.renderHoldSwitches();
+  }
+
+  renderChildren(children) {
+    const total = children.length;
+    const working = children.filter((c) => relationState(c.id) === "working").length;
+    const label = `${total} sub-session${total === 1 ? "" : "s"}${working ? `, ${working} working` : ""}`;
+    this.childrenBtn.title = label;
+    this.childrenBtn.setAttribute("aria-label", label);
+    this.childrenBtn.hidden = !total;
+    this.childrenCount.textContent = String(total);
+    this.childrenBusy.replaceChildren(h("span", { class: "dot busy" }), String(working));
+    this.childrenBusy.hidden = !working;
+
+    const rows = [...this.childrenMenuEl.children];
+    const focusedAt = rows.indexOf(document.activeElement);
+    const ids = new Set(children.map((c) => c.id));
+    for (const [id, row] of this.childRows) {
+      if (ids.has(id)) continue;
+      row.remove();
+      this.childRows.delete(id);
+    }
+    children.forEach((c, i) => {
+      let row = this.childRows.get(c.id);
+      if (!row) this.childRows.set(c.id, (row = h("button", { class: "rel-row", role: "menuitem", onclick: () => openRelative(c.id) })));
+      fillRelation(row, c.id, { child: true, grandchildren: c.grandchildren });
+      const at = this.childrenMenuEl.children[i] ?? null;
+      if (at !== row) moveNode(this.childrenMenuEl, row, at);
+    });
+    if (!total && !this.childrenMenuEl.hidden) this.toggleChildren(false);
+    // the focused row went: its neighbour takes the focus, or the message box after the last one
+    if (focusedAt >= 0 && !rows[focusedAt].isConnected) (this.childrenMenuEl.children[Math.min(focusedAt, total - 1)] ?? this.input).focus();
+  }
+
+  toggleChildren(open) {
+    this.childrenMenu.toggle(open);
+  }
+
+  /** The open sub-session list starts at its button, moved left as far as it needs to stay inside the view. */
+  placeChildrenMenu() {
+    const menu = this.childrenMenuEl;
+    if (menu.hidden) return;
+    const room = this.relationsEl.clientWidth - menu.offsetWidth - 14;
+    menu.style.left = `${Math.max(14, Math.min(this.childrenBtn.offsetLeft, room))}px`;
   }
 
   /** pendingCards changed: the Communication panel marks the waiting cards (comms-view). */
@@ -4763,6 +4815,7 @@ function activate(id, { keepPage = false } = {}) {
     if (sid !== id) {
       v.toggleMore(false); // a hidden view's menus close, and its MCP list
       v.togglePanelMenu(false);
+      v.toggleChildren(false);
       v.toggleMcp(false);
     }
     v.findBar[sid === id ? "show" : "hide"](); // only the shown view's matches are highlighted
@@ -4944,6 +4997,7 @@ function dropView(id) {
   v?.stopKeeper();
   v?.toggleMore(false); // its document listener goes with it
   v?.togglePanelMenu(false);
+  v?.toggleChildren(false);
   v?.toggleMcp(false);
   v?.findBar.close();
   views.delete(id);
@@ -4976,6 +5030,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.stopKeeper();
   old.toggleMore(false);
   old.togglePanelMenu(false);
+  old.toggleChildren(false);
   old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
@@ -5158,20 +5213,51 @@ function parentLabel(id) {
   return title ? shortTitle(title) : (p?.relayName ?? tree.link.get(id)?.name ?? id.slice(0, 8));
 }
 
-/** A relation bar entry: dot as in the sidebar (hollow when closed); for a child ✓ once it reported, +N sub-sessions. */
-function relationChip(id, { child = false, grandchildren = 0 } = {}) {
+/** The state a relation's dot shows. */
+function relationState(id) {
   const v = views.get(id);
-  const open = v && !v.dead;
+  return !v ? "closed" : v.dead ? "ended" : v.working ? "working" : "open";
+}
+
+/** Fills a relation button: dot as in the sidebar (hollow when closed), name; for a child ✓ once it reported, +N
+ *  sub-sessions. The words are in its tooltip and its accessible name. */
+function fillRelation(btn, id, { child = false, grandchildren = 0 } = {}) {
+  const state = relationState(id);
+  const name = parentLabel(id);
   const reported = child && tree.link.get(id)?.reported;
-  const state = v?.dead ? "Its Copilot process ended" : open ? "Open" : "Closed";
-  return h(
-    "button",
-    { class: "rel-chip", title: `${state}${reported ? ", reported its result" : ""}\n${id}`, onclick: () => openRelative(id) },
-    h("span", { class: "dot" + (v?.dead ? " dead" : !open ? " off" : v.working ? " busy" : "") }),
-    h("span", { class: "name" }, parentLabel(id)),
-    reported && h("span", { class: "rel-done" }, "✓"),
-    grandchildren > 0 && h("span", { class: "count", title: `${grandchildren} sub-session(s)` }, `+${grandchildren}`),
+  const words = [
+    child ? name : `Parent: ${name}`,
+    state === "ended" ? "its Copilot process ended" : state,
+    reported && "reported its result",
+    grandchildren > 0 && `${grandchildren} sub-session${grandchildren === 1 ? "" : "s"}`,
+  ].filter(Boolean).join(", ");
+  btn.title = `${words}\n${id}`;
+  btn.setAttribute("aria-label", words);
+  btn.replaceChildren(
+    h("span", { class: "dot" + { ended: " dead", closed: " off", working: " busy", open: "" }[state] }),
+    h("span", { class: "name" }, name),
+    ...(reported ? [h("span", { class: "rel-done" }, "✓")] : []),
+    ...(grandchildren > 0 ? [h("span", { class: "count" }, `+${grandchildren}`)] : []),
   );
+}
+
+/** The parent's button in the relation bar. */
+function relationChip(id) {
+  const btn = h("button", { class: "rel-chip", onclick: () => openRelative(id) });
+  fillRelation(btn, id);
+  return btn;
+}
+
+/** The branch sign of the sub-session button: drawn, as few fonts have the character. */
+function branchIcon() {
+  const el = (tag, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const svg = el("svg", { class: "rel-icon", viewBox: "0 0 12 12", "aria-hidden": "true" });
+  svg.append(el("path", { d: "M6 11V7M2.5 1v2.5Q2.5 7 6 7t3.5-3.5V1", fill: "none", stroke: "currentColor", "stroke-width": "1.5", "stroke-linecap": "round" }));
+  return svg;
 }
 
 /** A relation bar click: show it if open, else resume it as from the sidebar (the click is the approval). */
