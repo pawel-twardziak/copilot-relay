@@ -7935,6 +7935,116 @@ export const checks = [
     },
   },
   {
+    // the context menu of a session row: its items act on the row's session (found by its id when picked), a list
+    // drawn again keeps it, a session that left the list closes it
+    name: "sidebar-menu",
+    modes: ["off"],
+    async run(app) {
+      await app.newSession();
+      const out = await app.ev(`(async () => {
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), stored: localStorage.getItem(UI_KEY), newSession: window.newSession, del: window.deleteSessionFlow };
+        const S = (sessionId, cwd) => ({ sessionId, cwd, title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
+        const row = (id) => document.querySelector('#session-list .item-row[data-id="' + id + '"]');
+        const menu = () => document.querySelector(".row-menu");
+        const open = (id, at = { clientX: 60, clientY: 200 }) => row(id).querySelector(".item").dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, ...at }));
+        const items = () => [...menu().querySelectorAll("button")].map((b) => (b.disabled ? "-" : "") + b.textContent);
+        const pick = (name) => [...menu().querySelectorAll("button")].find((b) => b.textContent === name).click();
+        const key = (k) => (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+        const order = () => [...document.querySelectorAll("#session-list > .item-row")].map((r) => r.dataset.id);
+        const r = { calls: [] };
+        try {
+          window.newSession = (...a) => r.calls.push(["new", ...a]);
+          window.deleteSessionFlow = (s) => r.calls.push(["delete", s.sessionId]);
+          sessions = [S("P", "/x/web-app"), S("C", "/x/web-app"), S("R", "/x/docs")];
+          ui.pinned.clear();
+          ui.shown.clear();
+          ui.shown.add(UiState.keys.closedChildren("P"));
+          setLinks([{ key: "cli:C", parent: "cli:P", createdAt: 1, parentDeleted: false }]);
+          r.prevented = !open("P");
+          r.items = items();
+          r.folder = [menu().querySelector(".rm-path").textContent, menu().querySelector(".rm-path").title];
+          pick("Pin");
+          r.closed = menu() === null;
+          r.pinned = [order()[0], !!row("P").querySelector(".pin-mark")];
+          open("P");
+          pick("Unpin");
+          r.unpinned = [order()[0], ui.pinned.has("P")];
+          open("C");
+          r.child = items();
+          open("R"); // a second menu takes the first one's place
+          r.one = document.querySelectorAll(".row-menu").length;
+          pick("+");
+          open("R");
+          pick("Delete…");
+          open("R");
+          renderList();
+          r.kept = menu() !== null;
+          sessions = sessions.filter((s) => s.sessionId !== "R");
+          renderList();
+          r.gone = menu() === null;
+          open("P");
+          key("ArrowDown");
+          r.focus1 = document.activeElement.textContent;
+          key("End");
+          r.focus2 = document.activeElement.textContent;
+          key("Escape");
+          r.escaped = [menu() === null, document.activeElement === row("P").querySelector(".item")];
+          open("P", { clientX: innerWidth - 2, clientY: innerHeight - 2 });
+          const b = menu().getBoundingClientRect();
+          r.inside = b.right <= innerWidth && b.bottom <= innerHeight;
+          document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          r.outside = menu() === null;
+          // from the keyboard there is no pointer position: under its row
+          open("P", { button: 0, clientX: 0, clientY: 0 });
+          const m = menu().getBoundingClientRect();
+          const p = row("P").getBoundingClientRect();
+          r.keyboard = Math.abs(m.left - p.left) < 30 && Math.abs(m.top - p.bottom) < 30;
+          key("Escape");
+          open("scripted-work");
+          r.open = items();
+          activate(null);
+          pick("Rename…");
+          r.rename = [activeId, document.activeElement?.className];
+          key("Escape");
+          const v = views.get("scripted-work");
+          v.setBusy(true);
+          open("scripted-work");
+          r.busy = items();
+          key("Escape");
+          v.setBusy(false);
+          return r;
+        } finally {
+          window.newSession = keep.newSession;
+          window.deleteSessionFlow = keep.del;
+          sessions = keep.sessions;
+          for (const k of ["pinned", "shown"]) { ui[k].clear(); for (const x of keep[k]) ui[k].add(x); }
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
+          setLinks(keep.links);
+        }
+      })()`);
+      assert.equal(out.prevented, true, "no menu of the browser's own");
+      assert.deepEqual(out.items, ["+", "Pin", "-Rename…", "-New sub-session…", "Delete…"]);
+      assert.deepEqual(out.folder, ["📁 web-app", "/x/web-app"]);
+      assert.equal(out.closed, true, "a choice closes it");
+      assert.deepEqual(out.pinned, ["P", true]);
+      assert.deepEqual(out.unpinned, ["scripted-work", false]);
+      assert.deepEqual(out.child, ["+", "-Rename…", "-New sub-session…", "Delete…"], "a child cannot be pinned");
+      assert.equal(out.one, 1);
+      assert.deepEqual(out.calls, [["new", "/x/docs"], ["delete", "R"]]);
+      assert.equal(out.kept, true, "a list drawn again keeps it");
+      assert.equal(out.gone, true, "its session left the list");
+      assert.deepEqual([out.focus1, out.focus2], ["+", "Delete…"], "arrows and End");
+      assert.deepEqual(out.escaped, [true, true], "Escape closes it and gives the focus back to the row");
+      assert.equal(out.inside, true, "it stays inside the window");
+      assert.equal(out.outside, true, "a click elsewhere closes it");
+      assert.equal(out.keyboard, true, "the Menu key opens it at its row");
+      assert.deepEqual(out.open, ["+", "Pin", "Rename…", "-New sub-session…", "Delete…"]);
+      assert.deepEqual(out.rename, ["scripted-work", "title-rename"], "Rename shows the session and edits its title");
+      assert.equal(out.busy[2], "-Rename…", "not during a turn");
+    },
+  },
+  {
     // the sidebar's width: 300 px by default, dragged by its handle within 300-600 px, stored, reset by a double click;
     // the rows' meta line is quieter and the titles regular
     name: "sidebar-width",

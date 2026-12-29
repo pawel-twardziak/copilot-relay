@@ -5296,7 +5296,7 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
   const meta = parts.flatMap((p, i) => (i ? [" · ", p] : [p]));
   return h(
     "div",
-    { class: "item-row" + (folded ? " folded" : ""), style: depth > 0 ? `--depth: ${depth}` : null },
+    { class: "item-row" + (folded ? " folded" : ""), "data-id": s.sessionId, style: depth > 0 ? `--depth: ${depth}` : null, oncontextmenu: (e) => openRowMenu(e, s.sessionId) },
     h(
       "button",
       {
@@ -5990,6 +5990,57 @@ function commsLinksChanged() {
   commsRefresh();
 }
 
+let rowMenu = null; // { id, menu }: the open context menu of a session row
+let relayOn = false; // the relay is on: the broker can keep a sub-session's link
+
+const rowOf = (id) => [...document.querySelectorAll("#session-list .item-row")].find((r) => r.dataset.id === id);
+
+function closeRowMenu() {
+  rowMenu?.menu.close();
+  rowMenu = null;
+}
+
+/** The context menu of a session row, at the pointer, or under the row when the keyboard asked for it. */
+function openRowMenu(e, id) {
+  e.preventDefault();
+  closeRowMenu();
+  const s = listedSessions().find((x) => x.sessionId === id);
+  if (!s) return;
+  const v = views.get(id);
+  const byPointer = e.button === 2 || e.ctrlKey; // Ctrl+click on macOS
+  const box = e.currentTarget.getBoundingClientRect();
+  const at = byPointer ? { x: e.clientX, y: e.clientY } : { x: box.left + 8, y: box.bottom };
+  const items = RowMenu.rowMenuItems({ cwd: s.cwd, main: isMainSession(id), pinned: ui.pinned.has(id), open: !!v, dead: !!v?.dead, busy: !!v?.busy, deleting: deleting.has(id), relayOn });
+  const menu = RowMenu.openRowMenu({
+    items,
+    ...at,
+    h,
+    onPick: (item) => {
+      rowMenu = null;
+      rowAction(item, id);
+    },
+    onClose: (byKey) => {
+      rowMenu = null;
+      if (byKey) rowOf(id)?.querySelector(".item").focus();
+    },
+  });
+  rowMenu = { id, menu };
+}
+
+/** Does what an item of a row's menu stands for. The session is looked up now: the list may have changed. */
+function rowAction(item, id) {
+  const s = listedSessions().find((x) => x.sessionId === id);
+  if (!s) return;
+  const v = views.get(id);
+  if (item === "folder") newSession(s.cwd);
+  else if (item === "pin") togglePin(id);
+  else if (item === "delete") deleteSessionFlow({ ...s, title: v?.title || s.title });
+  else if (item === "rename" && v) {
+    activate(id);
+    v.renameSession(); // the title editor in its header
+  }
+}
+
 /** The model's rows (UiState.listModel) as sidebar items. */
 function rowItems(rows) {
   return rows.map((r) => {
@@ -6126,7 +6177,9 @@ function renderList() {
 
   for (const v of views.values()) v.renderRelations();
 
-  const out = rowItems(UiState.listModel(listedSessions(), listOptions(q)));
+  const listed = listedSessions();
+  if (rowMenu && !listed.some((s) => s.sessionId === rowMenu.id)) closeRowMenu();
+  const out = rowItems(UiState.listModel(listed, listOptions(q)));
   const content = renderContentResults();
   if (content) out.push(content);
   // No matches: the list model is empty and the message search (once in, if there is one) found nothing either

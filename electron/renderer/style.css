@@ -600,6 +600,18 @@ dialog .del-row label, .perm .del-row label { flex-direction: row; align-items: 
 /* sidebar rows */
 .item-row { position: relative; }
 .item .t .pin-mark { flex: none; font-size: 11px; }
+/* a row's context menu, over everything at the pointer (looks as .more-menu) */
+.row-menu {
+  position: fixed; z-index: 60; min-width: 210px; max-width: 360px; display: flex; flex-direction: column;
+  padding: 4px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px var(--shadow); outline: none;
+}
+.row-menu button { height: auto; padding: 6px 10px; border: none; border-radius: 5px; background: none; text-align: left; font-size: 13px; }
+.row-menu button:hover:not(:disabled), .row-menu button:focus-visible { background: var(--bg); outline: none; }
+.row-menu hr { width: 100%; margin: 4px 0; border: none; border-top: 1px solid var(--border); }
+.row-menu .rm-folder { display: flex; align-items: center; gap: 6px; padding-left: 10px; font-size: 12px; color: var(--muted); }
+.row-menu .rm-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-menu .rm-new { flex: none; font-size: 15px; line-height: 1; }
+.row-menu .rm-delete:not(:disabled) { color: var(--err); }
 /* the fold toggle, over .fold-slot: the .item's border and padding, the indent, and after └ (8px, -2px, gap 6px) */
 .item-row .item-fold {
   position: absolute; top: 8px; left: calc(9px + var(--depth, 0) * 14px + min(var(--depth, 0), 1) * 12px);
