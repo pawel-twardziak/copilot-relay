@@ -3,7 +3,7 @@
 // (the switched-off hooks); the rest is read back from the item itself. Pure: no files, no Electron.
 
 import path from "node:path";
-import { promptPowershell } from "./hook-prompt.mjs";
+import { PS_RELAY_HOME, promptPowershell } from "./hook-prompt.mjs";
 
 const MAY_IGNORE = "Models may ignore instructions given here.";
 const SUBAGENTS = "Runs in subagents too.";
@@ -44,7 +44,7 @@ unset ping relay_input
 ${SKIP_END}`;
 
 // Windows PowerShell 5.1. Without a marker stdin is not touched; after reading it, it is handed back as [Console]::In.
-export const SKIP_POWERSHELL = `${SKIP_HEADER}$relayHome = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $HOME '.copilot' }
+export const SKIP_POWERSHELL = `${SKIP_HEADER}${PS_RELAY_HOME}
 $relayDir = Join-Path $relayHome 'copilot-relay/pings'
 $relayPings = @(if (Test-Path -LiteralPath $relayDir) { Get-ChildItem -LiteralPath $relayDir })
 if ($relayPings.Count) {
