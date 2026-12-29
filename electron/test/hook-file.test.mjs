@@ -256,3 +256,44 @@ test("runsOn: only a powershell-only hook outside Windows cannot run", () => {
   assert.equal(runsOn({ ...script, source: "file", file: "/x/a.sh", bash: "", powershell: "" }, "linux"), true);
   assert.equal(runsOn(prompt, "linux"), true);
 });
+
+test("a missing id never matches the user's own items", () => {
+  const foreign = { type: "command", bash: "echo mine" };
+  const held = { version: 1, hooks: { agentStop: [foreign] }, _relay: { disabled: [{ event: "agentStop", hook: foreign }] } };
+  for (const id of [undefined, ""]) {
+    assert.deepEqual(dropHook(held, id), held);
+    assert.deepEqual(switchHook(held, id, false), held);
+    assert.deepEqual(switchHook(held, id, true), held);
+    assert.throws(() => putHook(held, { ...a, id }), /invalid id/);
+  }
+});
+
+test("a file without a version gets one", () => {
+  assert.equal(putHook(parseFile("{}").data, a).version, 1);
+});
+
+test("a wrong shape gives the hook file error", () => {
+  for (const text of [
+    '{"_relay":null}', '{"_relay":"x"}', '{"_relay":{"disabled":null}}',
+    '{"_relay":{"disabled":[{"hook":{}}]}}', '{"_relay":{"disabled":[{"event":1,"hook":{}}]}}',
+    '{"_relay":{"disabled":[{"event":"","hook":{}}]}}',
+  ]) {
+    assert.throws(() => parseFile(text), /not a Copilot hook file/, text);
+  }
+});
+
+test("a command or a file that is not text reads as empty", () => {
+  const data = putHook(empty(), { ...a, event: "agentStop" });
+  Object.assign(data.hooks.agentStop[0], { bash: null, powershell: 5 });
+  data.hooks.agentStop[0]._relay.file = null;
+  const [view] = parseFile(JSON.stringify(data)).hooks;
+  assert.deepEqual([view.bash, view.powershell, view.file], ["", "", ""]);
+});
+
+test("the home folder is expanded before an item is made; other names with ~ are relative", () => {
+  for (const file of ["~/a.sh", "~\\a.ps1", "~/tool"]) {
+    assert.throws(() => toItem({ ...script, source: "file", file }), /~/);
+    assert.throws(() => toItem({ ...prompt, source: "file", file }), /~/);
+  }
+  assert.equal(toItem({ ...script, source: "file", file: "~x/a.sh" }).bash, "bash './~x/a.sh'");
+});

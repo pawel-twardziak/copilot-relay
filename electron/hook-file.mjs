@@ -103,7 +103,11 @@ export function validateHook(input, { scope, platform }) {
 }
 
 // A relative path is one inside the repository, where the commands run.
-const fromRoot = (file) => (path.win32.isAbsolute(file) || /^(~|\.[\\/])/.test(file) ? file : `./${file}`);
+function fromRoot(file) {
+  // no shell expands a quoted ~, and a command that cannot run blocks the tool on preToolUse
+  if (/^~[\\/]/.test(file)) throw new Error(`The home folder (~) is not expanded in the path: ${file}`);
+  return path.win32.isAbsolute(file) || /^\.[\\/]/.test(file) ? file : `./${file}`;
+}
 const bashQuote = (file) => `'${fromRoot(file).replaceAll("\\", "/").replaceAll("'", "'\\''")}'`;
 // PowerShell takes the typographic single quotes for quotes too
 const psQuote = (file) => `'${fromRoot(file).replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
@@ -137,14 +141,17 @@ export function toItem(fields) {
 
 const isOurs = (item) => typeof item._relay?.id === "string" && ID.test(item._relay.id);
 
-function withoutSkip(command = "") {
+const textOf = (value) => (typeof value === "string" ? value : "");
+
+function withoutSkip(value) {
+  const command = textOf(value);
   const end = command.indexOf(SKIP_END);
   return command.startsWith(SKIP_HEADER) && end >= 0 ? command.slice(end + SKIP_END.length) : command;
 }
 
 function toView(event, item, enabled) {
   const { id, name, kind, source, file } = item._relay;
-  const view = { id, event, name, kind, source, bash: "", powershell: "", text: "", file,
+  const view = { id, event, name, kind, source, bash: "", powershell: "", text: "", file: textOf(file),
     matcher: item.matcher ?? "", timeoutSec: item.timeoutSec ?? DEFAULT_TIMEOUT_SEC, enabled };
   if (kind === "script" && source === "inline") {
     view.bash = withoutSkip(item.bash);
@@ -161,8 +168,9 @@ export function parseFile(text) {
   const check = (ok) => { if (!ok) throw new Error("This is not a Copilot hook file."); };
   check(isObject(data));
   check(data.hooks === undefined || isObject(data.hooks));
-  const disabled = data._relay?.disabled ?? [];
-  check(Array.isArray(disabled) && disabled.every((d) => isObject(d) && isObject(d.hook)));
+  check(data._relay === undefined || isObject(data._relay));
+  const { disabled = [] } = data._relay ?? {};
+  check(Array.isArray(disabled) && disabled.every((d) => isObject(d) && isObject(d.hook) && textOf(d.event)));
 
   const hooks = [];
   const foreign = [];
@@ -177,14 +185,14 @@ export function parseFile(text) {
   return { hooks, foreign, data };
 }
 
-/** Where the app's hook `id` is: its event, its item, and the list that holds it. */
+/** Where the app's hook `id` is: its event, its item, and the list that holds it. Items added by hand never match. */
 function find(data, id) {
   for (const [event, list] of Object.entries(data.hooks ?? {})) {
-    const index = list.findIndex((item) => item._relay?.id === id);
+    const index = list.findIndex((item) => isOurs(item) && item._relay.id === id);
     if (index >= 0) return { event, item: list[index], list, index, enabled: true };
   }
   const list = data._relay?.disabled ?? [];
-  const index = list.findIndex((d) => d.hook._relay?.id === id);
+  const index = list.findIndex((d) => isOurs(d.hook) && d.hook._relay.id === id);
   return index < 0 ? null : { event: list[index].event, item: list[index].hook, list, index, enabled: false };
 }
 
@@ -212,7 +220,10 @@ function merge(old, item) {
 
 /** `data` with the hook added or replaced; the same place when its event and state stay. */
 export function putHook(data, fields) {
+  // without a valid id the item would read back as one added by hand
+  if (typeof fields.id !== "string" || !ID.test(fields.id)) throw new Error("The hook has an invalid id.");
   const next = structuredClone(data);
+  next.version ??= 1;
   const found = find(next, fields.id);
   const item = found ? merge(found.item, toItem(fields)) : toItem(fields);
   if (found && found.event === fields.event && found.enabled === fields.enabled) {
