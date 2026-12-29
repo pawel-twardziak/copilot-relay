@@ -47,6 +47,7 @@
           <button type="button" role="tab" id="tab-sec-copilot" aria-controls="sec-copilot" aria-selected="false" tabindex="-1">Copilot</button>
           <button type="button" role="tab" id="tab-sec-sessions" aria-controls="sec-sessions" aria-selected="false" tabindex="-1">Sessions</button>
           <button type="button" role="tab" id="tab-sec-prompts" aria-controls="sec-prompts" aria-selected="false" tabindex="-1">Prompts</button>
+          <button type="button" role="tab" id="tab-sec-hooks" aria-controls="sec-hooks" aria-selected="false" tabindex="-1">Hooks</button>
           <button type="button" role="tab" id="tab-schedules" aria-controls="schedules" aria-selected="false" tabindex="-1">Schedules</button>
           <button type="button" role="tab" id="tab-sec-keeper" aria-controls="sec-keeper" aria-selected="false" tabindex="-1">Cache keeper</button>
           <button type="button" role="tab" id="tab-sec-local" aria-controls="sec-local" aria-selected="false" tabindex="-1">Local models (Ollama)</button>
@@ -108,6 +109,8 @@
             <p class="hint">A template's text is copied into a session's own part when you pick it in the prompt editor.</p>
             <p class="hint" id="set-prompt-note"></p>
           </section>
+          <!-- hooks-settings.js renders into it -->
+          <section id="sec-hooks" class="set-section" role="tabpanel" aria-labelledby="tab-sec-hooks" tabindex="-1" hidden></section>
           <!-- schedules.js renders into it -->
           <section id="schedules" class="set-section" role="tabpanel" aria-labelledby="tab-schedules" tabindex="-1" hidden></section>
           <section id="sec-keeper" class="set-section" role="tabpanel" aria-labelledby="tab-sec-keeper" hidden>
@@ -298,6 +301,7 @@
     <script src="schedule-form.js"></script>
     <script src="schedule-run.js"></script>
     <script src="schedules.js"></script>
+    <script src="hooks-settings.js"></script>
     <script src="settings-page.js"></script>
     <script src="edit-message.js"></script>
     <script src="view-cut.js"></script>

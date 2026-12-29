@@ -22,6 +22,7 @@ import * as FB from "../../electron/test/fixtures/scenarios/fallback-scenario.mj
 import * as LC from "../../electron/test/fixtures/scenarios/limit-card-scenario.mjs";
 import { gitIn } from "../../electron/test/git-helper.mjs";
 import { createConverter } from "../../electron/test/fixtures/sdk/from-update.mjs";
+import { MARKUP as HOOKS_MARKUP } from "../../electron/test/fixtures/scenarios/hooks-scenario.mjs";
 import { RUNTIME_COMMAND, RUNTIME_PATH, launch, until } from "./driver.mjs";
 
 /** copilot-env-managed: the relay variables of every start of the scripted runtime ($SCRIPTED_ENV_FILE). */
@@ -41,6 +42,7 @@ const MODEL_SWITCH_SCENARIO = path.join(SCENARIOS, "model-switch-scenario.mjs");
 export const PANEL_SCENARIO = path.join(SCENARIOS, "panel-scenario.mjs");
 const QUESTION_SCENARIO = path.join(SCENARIOS, "question-scenario.mjs");
 const LIMIT_SCENARIO = path.join(SCENARIOS, "limit-scenario.mjs");
+const HOOKS_SCENARIO = path.join(SCENARIOS, "hooks-scenario.mjs");
 const PLAN_EXIT_SCENARIO = path.join(SCENARIOS, "plan-exit-scenario.mjs");
 const MD_SANITIZE_SCENARIO = path.join(SCENARIOS, "md-sanitize-scenario.mjs");
 const BASELINE_DIR = path.join(ROOT, "electron", "test", "fixtures", "ui-baseline");
@@ -2891,7 +2893,7 @@ export const checks = [
       assert.deepStrictEqual(r.slice(0, 4), [0, 0, r[4], r[5]], "covers the window");
       assert.deepStrictEqual(
         await app.ev(`[...document.querySelectorAll("#settings [role=tab]")].map((e) => e.textContent)`),
-        ["Copilot", "Sessions", "Prompts", "Schedules", "Cache keeper", "Local models (Ollama)", "Relay", "Files", "About"],
+        ["Copilot", "Sessions", "Prompts", "Hooks", "Schedules", "Cache keeper", "Local models (Ollama)", "Relay", "Files", "About"],
         "the sections, in order",
       );
       assert.deepStrictEqual(await shown(), ["sec-copilot"], "the first section alone");
@@ -2996,6 +2998,169 @@ export const checks = [
       assert.match(await app.ev(`document.querySelector("#about-built").textContent`), /^2026-12-1[78] \d\d:\d\d$/, "the local time");
       await app.pressEscape();
       await app.check(`!document.querySelector("#settings").open`, "Settings closed");
+    },
+  },
+  {
+    // Hooks is a section of Settings: a hook is added, edited, switched off and deleted in the app's own hook file (in
+    // the launch's COPILOT_HOME); a script-only event has no prompt; a typed form survives a close and keeps its scope;
+    // a file changed on disk is not overwritten unasked; a broken one is shown and left alone
+    name: "hooks-section",
+    modes: ["off"],
+    scenario: HOOKS_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      await app.newSession(); // its folder makes the repository a scope
+      const file = path.join(app.dir, "copilot-home", "hooks", "copilot-relay.json");
+      const stored = () => JSON.parse(readFileSync(file, "utf8"));
+      const Q = (s) => `document.querySelector("#sec-hooks ${s}")`;
+      const press = async (text) => {
+        const button = `[...document.querySelectorAll("#sec-hooks button")].find((b) => b.textContent === ${JSON.stringify(text)} && !b.disabled)`;
+        await app.check(`!!${button}`, `the button ${text}`);
+        await app.ev(`(() => { const b = ${button}; b.focus(); b.click(); })()`);
+      };
+      const type = (s, text) => app.ev(`(() => { const i = ${Q(s)}; i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      const choose = (s, value) => app.ev(`(() => { const i = ${Q(s)}; i.value = ${JSON.stringify(value)}; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      const kinds = () => app.ev(`[...${Q(".hk-kind")}.options].map((o) => o.value)`);
+      const listed = (name) => app.check(`[...document.querySelectorAll("#sec-hooks .hk-row b")].map((b) => b.textContent).join() === ${JSON.stringify(name)}`, `the list: ${name || "no hooks"}`);
+      const focused = (key) => app.check(`document.activeElement.dataset.key === ${JSON.stringify(key)}`, `the focus on ${key}`);
+      const gone = () => app.check(`!document.querySelector("#settings").open && !HooksSettings.isOpen()`, "Settings to close");
+      const reopen = async () => {
+        await app.click("#btn-settings"); // ⚙ comes back to Hooks: it has no button of its own
+        await app.check(`document.querySelector("#settings").open && HooksSettings.isOpen()`, "the Hooks section again");
+      };
+      await app.click("#btn-settings");
+      await app.check(`document.querySelector("#settings").open`, "the Settings page");
+      await app.click("#tab-sec-hooks");
+
+      // the hooks of other files: text only, whatever it holds
+      await app.check(`${Q(".hk-others td:nth-child(3)")}?.textContent === ${JSON.stringify(HOOKS_MARKUP)}`, "the other hook's source as text");
+      assert.equal(await app.ev(`!!${Q("img")} || !!window.__injected`), false, "no markup of a hook file is made");
+      assert.deepStrictEqual(await app.ev(`[...document.querySelectorAll("#sec-hooks .hk-others > p")].map((p) => p.textContent)`), ["a warning", "an error"]);
+
+      // add an inline prompt; an event without prompts offers none and switches back to a script
+      await press("+ Add hook");
+      await app.check(`document.activeElement === ${Q(".hk-name")}`, "the form, its name focused");
+      await choose(".hk-event", "agentStop");
+      assert.deepStrictEqual(await kinds(), ["script", "prompt"]);
+      await choose(".hk-kind", "prompt");
+      await choose(".hk-event", "sessionEnd");
+      assert.deepStrictEqual([await kinds(), await app.ev(`${Q(".hk-kind")}.value`)], [["script"], "script"], "no prompt on sessionEnd");
+      await choose(".hk-event", "agentStop");
+      await choose(".hk-kind", "prompt");
+      await type(".hk-name", HOOKS_MARKUP);
+      await type(".hk-content textarea", "Run the tests.");
+      await press("Save");
+      await listed(HOOKS_MARKUP);
+      const item = stored().hooks.agentStop[0];
+      const id = item._relay.id;
+      assert.deepStrictEqual([item._relay.name, item._relay.kind, item._relay.source], [HOOKS_MARKUP, "prompt", "inline"]);
+      assert.equal(readFileSync(path.join(path.dirname(file), "copilot-relay", `${id}.md`), "utf8"), "Run the tests.");
+      await focused(`edit:${id}`);
+      // the open session's runtime has no plugins.reload
+      await app.check(`[...document.querySelectorAll("#sec-hooks .hk-status")].some((p) => p.textContent === "Not applied to an open session: it applies to new sessions.")`, "the failed reload said");
+      assert.equal(await app.ev(`!!${Q("img")} || !!window.__injected`), false, "a name is text");
+
+      // edit the name; the file changes on disk meanwhile: the first Save writes nothing, the second one does
+      await press("Edit");
+      await app.check(`${Q(".hk-content textarea")}?.value === "Run the tests."`, "the form with the prompt's text");
+      await type(".hk-name", "tests");
+      writeFileSync(file, `${JSON.stringify({ ...stored(), note: "by hand" })}\n`);
+      await press("Save");
+      await app.check(`${Q("form .sch-error")}?.textContent.startsWith("The hook file changed on disk.")`, "the change on disk said in the form");
+      assert.equal(await app.ev(`${Q(".hk-name")}.value`), "tests", "the typed name stays");
+      assert.equal(stored().hooks.agentStop[0]._relay.name, HOOKS_MARKUP, "nothing written yet");
+      await press("Save");
+      await listed("tests");
+      assert.deepStrictEqual([stored().hooks.agentStop[0]._relay.name, stored().note], ["tests", "by hand"]);
+      const { note, ...own } = stored();
+      writeFileSync(file, JSON.stringify(own)); // without it the last delete removes the file
+
+      // switched off: the list was read before the write above, so the first click only reads it again
+      const toggle = `[data-key='on:${id}']`;
+      assert.match(await app.ev(`${Q(toggle)}.getAttribute("aria-label")`), /tests/, "the switch is named after the hook");
+      await app.click(`#sec-hooks ${toggle}`);
+      await app.check(`${Q(".hk-status")}.textContent.startsWith("The hook file changed on disk.") && ${Q(toggle)}.checked`, "the change on disk said in the list");
+      await until(async () => !(await app.ev(`${Q(toggle)}.checked`)) || (await app.click(`#sec-hooks ${toggle}`)), "the hook switched off");
+      await until(async () => stored()._relay?.disabled?.length === 1, "the hook among the switched-off ones");
+      assert.deepStrictEqual([stored()._relay.disabled[0].event, stored().hooks?.agentStop], ["agentStop", undefined]);
+
+      // a typed form survives a close and another section, and says its scope
+      await press("+ Add hook");
+      await type(".hk-name", "Typed");
+      await app.pressEscape();
+      await gone();
+      await reopen();
+      assert.equal(await app.ev(`${Q(".hk-name")}?.value`), "Typed", "the typed name after a close");
+      await app.click("#tab-sec-copilot");
+      await app.click("#tab-sec-hooks");
+      assert.equal(await app.ev(`${Q(".hk-name")}?.value`), "Typed", "the typed name after another section");
+      assert.equal(await app.ev(`${Q(".hk-where")}.textContent`), "Scope: All repositories");
+      await press("Cancel");
+      await focused("add");
+
+      // the repository: a script file in it is stored relative, one outside it warns; deleted, its row says so
+      await app.check(`[...${Q(".hk-scope select")}.options].some((o) => o.value === ${JSON.stringify(realpathSync(work))})`, "the repository among the scopes");
+      await choose(".hk-scope select", realpathSync(work));
+      await listed("");
+      await app.check(`${Q(".hk-others")}.textContent.includes("no discovery here")`, "the failed discovery in one line");
+      await press("+ Add hook");
+      assert.equal(await app.ev(`${Q(".hk-where")}.textContent`), `Scope: ${realpathSync(work)}`);
+      assert.equal(await app.ev(`!!${Q(".hk-scope")}`), false, "the form's scope cannot change");
+      await choose(".hk-event", "preToolUse");
+      await choose(".hk-source", "file");
+      await type(".hk-name", "guard");
+      await type("#hk-file", path.join(app.dir, "guard.ps1"));
+      assert.deepStrictEqual(await app.ev(`[...document.querySelectorAll("#sec-hooks form .hk-mark")].map((p) => p.textContent)`), [
+        "This script has only PowerShell. In a repository it blocks the tools of people on Linux and macOS.",
+        "This file is outside the repository. Others will not have it.",
+      ]);
+      const guard = path.join(realpathSync(work), "guard.sh");
+      writeFileSync(guard, "exit 0\n");
+      await type("#hk-file", guard);
+      assert.equal(await app.ev(`!!${Q("form .hk-mark")}`), false, "no warning left");
+      await press("Save");
+      await listed("guard");
+      const repoFile = path.join(work, ".github", "hooks", "copilot-relay.json");
+      assert.equal(JSON.parse(readFileSync(repoFile, "utf8")).hooks.preToolUse[0]._relay.file, "guard.sh");
+      rmSync(guard);
+      await choose(".hk-scope select", "");
+      await listed("tests");
+      await choose(".hk-scope select", realpathSync(work));
+      await app.check(`${Q(".hk-row .hk-mark")}?.textContent.includes("blocks every tool call")`, "the missing script's mark");
+      await press("Delete");
+      await press("Delete");
+      await listed("");
+      assert.equal(existsSync(repoFile), false, "the repository's file gone");
+
+      // a file that does not parse: its error, no writes
+      await choose(".hk-scope select", "");
+      await listed("tests");
+      const good = readFileSync(file, "utf8");
+      writeFileSync(file, "{ broken");
+      await choose(".hk-scope select", "");
+      await app.check(`${Q(".hk-status")}.textContent.startsWith("The hook file cannot be read") && ${Q("[data-key=add]")}.disabled`, "the broken file's error, no Add");
+      writeFileSync(file, good);
+      await choose(".hk-scope select", "");
+
+      // delete, with the confirmation in the row: the focus goes to its Cancel; the file goes with the last hook
+      await listed("tests");
+      await press("Delete");
+      await app.check(`${Q(".hk-row .sch-actions")}.textContent.includes('Delete "tests"?') && document.activeElement.textContent === "Cancel"`, "the confirmation, Cancel focused");
+      await press("Cancel");
+      await focused(`delete:${id}`);
+      assert.equal(existsSync(file), true, "still there");
+      await press("Delete");
+      await press("Delete");
+      await listed("");
+      assert.equal(existsSync(file), false, "the hook file gone");
+
+      // no horizontal scroll in a narrow window, the form included
+      await app.resize(760, 900);
+      await press("+ Add hook");
+      assert.ok(await app.ev(`(() => { const b = document.querySelector("#settings .page-body"); return b.scrollWidth <= b.clientWidth; })()`), "the form fits at 760 px");
+      await press("Cancel");
+      await app.pressEscape();
+      await gone();
     },
   },
   {

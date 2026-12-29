@@ -91,6 +91,8 @@
 //                        session whose model is a local id leaves it on no model, with a root session.model_deselected
 //                        { previousModel, reason: "provider_withdrawn" }. A local model's turn plays the scenario's steps
 //                        as any model's. Without the option getCatalog answers { providers: [] }, the other calls fail
+//   discoverHooks: (params) => result  the answer of hooks.discover, { hooks, warnings, errors } (a throw fails the
+//                        call); without it the method is an unhandled one
 // The session's credit limit, `execution.limits.maxAiCredits` (measured by the probe of 2026-12-21, see
 // docs/superpowers/specs/2026-12-21-credit-limit-design.md). The limit and the credits used are the session's
 // (scripted-runtime.json), so a resume has them, and session.start (the create's `execution.limits`) and session.resume
@@ -252,7 +254,7 @@ const PROTOCOL_VERSION = Number(option("--protocol-version") ?? 4);
 const IDLE_EXIT_MS = Number(option("--idle-exit-ms") ?? 300_000);
 
 const scenario = process.env.SCRIPTED_SCENARIO ? (await import(pathToFileURL(process.env.SCRIPTED_SCENARIO).href)).default : {};
-const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, noLimits = false, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {}, ollama = null } = scenario;
+const { prompts = [], load = {}, uniqueIds = false, configOptions = [], agentTools = {}, refuse = {}, early = [], setDelay = 0, noLimits = false, models = null, sendDelay = 0, startupModel = null, catalogReady = false, overflow = {}, ollama = null, discoverHooks = null } = scenario;
 const mcpOption = scenario.mcp ?? null; // the session's MCP servers (see `mcp` in the header)
 
 // the same files as the scripted agent's: what reached the process through its command line and environment
@@ -1888,6 +1890,10 @@ const serverCalls = {
     const start = p.cursor != null ? Number(p.cursor) : 0;
     const end = Math.min(all.length, start + max);
     return { events: all.slice(start, end), cursor: String(end), hasMore: end < all.length, cursorStatus: "ok" };
+  },
+  "hooks.discover"(p) {
+    if (!discoverHooks) throw wireError("Unhandled method hooks.discover", -32601);
+    return discoverHooks(p);
   },
   "sessions.checkInUse"(p, conn) {
     // only other connections' sessions count: the holder's own call returns none (API notes 6, V16)

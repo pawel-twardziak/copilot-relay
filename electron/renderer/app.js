@@ -6354,7 +6354,7 @@ const settingsPage = SettingsPage.createPage({
     }
   },
   flush: () => settingsSaver.flush(),
-  hooks: { schedules: Schedules },
+  hooks: { "sec-hooks": HooksSettings, schedules: Schedules },
 });
 $("#set-close").addEventListener("click", settingsPage.close);
 

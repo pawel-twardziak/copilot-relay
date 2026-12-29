@@ -63,7 +63,8 @@
 
   /** The modal dialog with its tabs (role=tab, aria-controls: the section's id).
    *  load(): fills the fields before the window opens (it reports its own errors); flush(): saves what is still being
-   *  typed; hooks: { [section id]: { show(arg), hide() } } for a section with a life of its own (Schedules). */
+   *  typed; hooks: { [section id]: { show(arg), hide(), ownButton } } for a section with a life of its own
+   *  (Hooks, Schedules); ownButton: another button opens it, so ⚙ does not come back to it. */
   function createPage({ dialog, load, flush, hooks = {} }) {
     const tabs = [...dialog.querySelectorAll('[role="tab"]')];
     const idOf = (tab) => tab.getAttribute("aria-controls");
@@ -75,7 +76,7 @@
     narrow.addEventListener("change", orient);
     orient();
     let current = null; // the shown section, null while the window is closed
-    let last = idOf(tabs[0]); // what ⚙ opens: the last settings section shown (a hooked one has its own button)
+    let last = idOf(tabs[0]); // what ⚙ opens: the last section shown without a button of its own
     let turn = 0;
 
     function select(id, arg) {
@@ -84,7 +85,7 @@
         body.scrollTop = 0;
       }
       current = id;
-      if (!hooks[id]) last = id;
+      if (!hooks[id]?.ownButton) last = id;
       for (const tab of tabs) {
         const on = idOf(tab) === id;
         tab.setAttribute("aria-selected", String(on));
