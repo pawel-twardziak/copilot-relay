@@ -39,6 +39,17 @@ test("a new hook: no id, on, the default timeout; the current system's script fi
   assert.deepEqual(H.formFromHook(null, "win32").shells, ["powershell", "bash"]);
 });
 
+test("rebase: the next save is based on the list read again, and takes the hook's state from it", () => {
+  const form = { ...H.formFromHook(hook({ enabled: true }), "linux"), rev: "r1", name: "typed" };
+  H.rebase(form, { rev: "r2", hooks: [hook({ id: "other" }), hook({ enabled: false, name: "on disk" })] });
+  assert.deepEqual([form.rev, form.enabled, form.name], ["r2", false, "typed"]);
+  H.rebase(form, { rev: "r3", hooks: [hook({ id: "other" })] });
+  assert.deepEqual([form.rev, form.enabled], ["r3", false], "the hook is gone: as it was");
+  const fresh = { ...H.formFromHook(null, "linux"), rev: "" };
+  H.rebase(fresh, { rev: "r4", hooks: [hook({ id: undefined, enabled: false })] });
+  assert.deepEqual([fresh.rev, fresh.enabled], ["r4", true]);
+});
+
 test("a prompt is offered only where the event takes one, and choosing another event switches to a script", () => {
   const form = H.formFromHook(hook({ event: "agentStop", kind: "prompt", text: "T" }), "linux");
   assert.deepEqual(H.kindsFor("agentStop", EVENTS), ["script", "prompt"]);

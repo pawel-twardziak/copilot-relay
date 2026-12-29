@@ -41,6 +41,13 @@
     if (!kindsFor(event, events).includes(f.kind)) f.kind = "script";
   }
 
+  /** After a refused save: the next one is based on `list`, read again. The form has no field for on/off, so that comes
+   *  from the hook as it is now (a hook that is gone: as it was). */
+  function rebase(f, list) {
+    f.rev = list.rev;
+    f.enabled = (f.id && list.hooks.find((h) => h.id === f.id)?.enabled) ?? f.enabled;
+  }
+
   /** [{ event, hooks }] in the order of `events`; an event the app does not know (a file edited by hand) comes last. */
   function groupByEvent(hooks, events) {
     const names = new Set([...events.map((e) => e.event), ...hooks.map((h) => h.event)]);
@@ -118,7 +125,7 @@
   /** Called when another section is shown or the window closes. */
   function hide() {
     st.visible = false;
-    st.reloadFailed = null; // it was seen; one that comes later waits for the next show
+    if (st.list) st.reloadFailed = null; // it was seen; one that came with the form open waits for the list
   }
 
   function page(title, side, ...body) {
@@ -243,15 +250,15 @@
     const { id, name } = hook;
     const off = Boolean(st.data.error);
     const toggle = h("input", {
-      type: "checkbox", checked: hook.enabled, disabled: off, "data-key": `on:${id}`, "aria-label": `${name}: on`, title: hook.enabled ? "Switch off" : "Switch on",
+      type: "checkbox", checked: hook.enabled, disabled: off, "data-key": `on:${id}`, "aria-label": `Hook ${name}`, title: hook.enabled ? "Switch off" : "Switch on",
       onclick: (e) => (st.busy ? e.preventDefault() : write((root, rev) => api().hooksSetEnabled(root, id, e.target.checked, rev))),
     });
     const ask = (on) => () => ((st.confirm = on ? id : null), drawHooks());
     const actions = st.confirm === id
       ? [
-          h("span", {}, `Delete "${name}"?`),
-          h("button", { class: "danger", disabled: off, onclick: () => write((root, rev) => api().hooksDelete(root, id, rev)) }, "Delete"),
-          h("button", { "data-key": `delete:${id}`, onclick: ask(false) }, "Cancel"),
+          h("span", { id: "hk-ask" }, `Delete "${name}"?`),
+          h("button", { class: "danger", disabled: off, "aria-describedby": "hk-ask", onclick: () => write((root, rev) => api().hooksDelete(root, id, rev)) }, "Delete"),
+          h("button", { "data-key": `delete:${id}`, "aria-describedby": "hk-ask", onclick: ask(false) }, "Cancel"),
         ]
       : [
           h("button", { disabled: off, "data-key": `edit:${id}`, "aria-label": `Edit ${name}`, onclick: () => openForm(hook) }, "Edit"),
@@ -265,16 +272,30 @@
       h("div", { class: "sch-actions" }, actions));
   }
 
+  /** A write's answer. The failed reload it replaces is forgotten only when something was written: otherwise no reload
+   *  runs. (A new failure may come before the answer.) */
+  async function send(call) {
+    const before = st.reloadFailed;
+    st.reloadFailed = null;
+    let written = false;
+    try {
+      const r = await call();
+      written = !r.changed;
+      return r;
+    } finally {
+      if (!written) st.reloadFailed ??= before;
+      drawReloadFailed();
+    }
+  }
+
   /** One write at a time, each based on the list read after the last one. */
   async function write(fn) {
     if (st.busy) return;
     st.busy = true;
-    st.reloadFailed = null;
-    drawReloadFailed();
     say("");
     const { root, list } = st;
     try {
-      const r = await fn(root, st.data.rev);
+      const r = await send(() => fn(root, st.data.rev));
       if (st.list === list && st.root === root) say(r.changed ? r.message : "");
     } catch (e) {
       if (st.list === list && st.root === root) say(e.message, true);
@@ -381,11 +402,10 @@
 
     async function submit() {
       if (f.saving) return;
-      f.saving = save.disabled = true;
+      f.saving = true; // the button stays enabled: disabled, it would lose the focus
       err.textContent = "";
-      st.reloadFailed = null;
       try {
-        const r = await api().hooksSave(f.root, payloadFromForm(f), f.rev);
+        const r = await send(() => api().hooksSave(f.root, payloadFromForm(f), f.rev));
         if (!r.changed) {
           if (st.form === f) closeForm({ ...f, id: r.id });
           else if (st.list && st.root === f.root) readList(); // cancelled meanwhile
@@ -393,12 +413,12 @@
         }
         // nothing was written: the next save is based on the file as it is now
         const now = await api().hooksList(f.root);
-        f.rev = now.rev;
+        rebase(f, now);
         err.textContent = now.error || `${r.message} Your change is not saved yet: save again to write it.`;
       } catch (e) {
         err.textContent = e.message;
       } finally {
-        f.saving = save.disabled = false;
+        f.saving = false;
       }
     }
 
@@ -418,7 +438,7 @@
     name.focus();
   }
 
-  const HooksSettings = { show, hide, isOpen: () => st.visible, formFromHook, payloadFromForm, kindsFor, setEvent, groupByEvent, formWarnings, hookMarks };
+  const HooksSettings = { show, hide, isOpen: () => st.visible, formFromHook, payloadFromForm, kindsFor, setEvent, rebase, groupByEvent, formWarnings, hookMarks };
   globalThis.HooksSettings = HooksSettings;
   if (typeof module !== "undefined") module.exports = HooksSettings;
 })();

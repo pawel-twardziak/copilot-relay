@@ -3057,7 +3057,8 @@ export const checks = [
       assert.equal(readFileSync(path.join(path.dirname(file), "copilot-relay", `${id}.md`), "utf8"), "Run the tests.");
       await focused(`edit:${id}`);
       // the open session's runtime has no plugins.reload
-      await app.check(`[...document.querySelectorAll("#sec-hooks .hk-status")].some((p) => p.textContent === "Not applied to an open session: it applies to new sessions.")`, "the failed reload said");
+      const reloadFailed = `[...document.querySelectorAll("#sec-hooks .hk-status")].some((p) => p.textContent === "Not applied to an open session: it applies to new sessions.")`;
+      await app.check(reloadFailed, "the failed reload said");
       assert.equal(await app.ev(`!!${Q("img")} || !!window.__injected`), false, "a name is text");
 
       // edit the name; the file changes on disk meanwhile: the first Save writes nothing, the second one does
@@ -3068,6 +3069,7 @@ export const checks = [
       await press("Save");
       await app.check(`${Q("form .sch-error")}?.textContent.startsWith("The hook file changed on disk.")`, "the change on disk said in the form");
       assert.equal(await app.ev(`${Q(".hk-name")}.value`), "tests", "the typed name stays");
+      await app.check(`document.activeElement.textContent === "Save"`, "the focus still on Save");
       assert.equal(stored().hooks.agentStop[0]._relay.name, HOOKS_MARKUP, "nothing written yet");
       await press("Save");
       await listed("tests");
@@ -3077,16 +3079,26 @@ export const checks = [
 
       // switched off: the list was read before the write above, so the first click only reads it again
       const toggle = `[data-key='on:${id}']`;
-      assert.match(await app.ev(`${Q(toggle)}.getAttribute("aria-label")`), /tests/, "the switch is named after the hook");
+      assert.equal(await app.ev(`${Q(toggle)}.getAttribute("aria-label")`), "Hook tests", "the switch is named after the hook, without its state");
+      await app.check(reloadFailed, "the failed reload of the last save");
       await app.click(`#sec-hooks ${toggle}`);
       await app.check(`${Q(".hk-status")}.textContent.startsWith("The hook file changed on disk.") && ${Q(toggle)}.checked`, "the change on disk said in the list");
+      assert.equal(await app.ev(reloadFailed), true, "nothing was written: the earlier failed reload is still said");
       await until(async () => !(await app.ev(`${Q(toggle)}.checked`)) || (await app.click(`#sec-hooks ${toggle}`)), "the hook switched off");
       await until(async () => stored()._relay?.disabled?.length === 1, "the hook among the switched-off ones");
       assert.deepStrictEqual([stored()._relay.disabled[0].event, stored().hooks?.agentStop], ["agentStop", undefined]);
 
       // a typed form survives a close and another section, and says its scope
+      await app.check(reloadFailed, "the failed reload of the switch");
+      await app.click("#tab-sec-copilot");
+      await app.click("#tab-sec-hooks");
+      await listed("tests");
+      assert.equal(await app.ev(reloadFailed), false, "a failed reload that was seen is not said again");
       await press("+ Add hook");
       await type(".hk-name", "Typed");
+      // a reload that fails while the form is open is said when the list is back, also after a close
+      await app.ev(`(async () => { for (const on of [true, false]) await api.hooksSetEnabled(null, ${JSON.stringify(id)}, on, (await api.hooksList(null)).rev); })()`);
+      await new Promise((r) => setTimeout(r, 300)); // its failures come after the writes' answers
       await app.pressEscape();
       await gone();
       await reopen();
@@ -3097,6 +3109,7 @@ export const checks = [
       assert.equal(await app.ev(`${Q(".hk-where")}.textContent`), "Scope: All repositories");
       await press("Cancel");
       await focused("add");
+      await app.check(reloadFailed, "the failed reload that came while the form was open");
 
       // the repository: a script file in it is stored relative, one outside it warns; deleted, its row says so
       await app.check(`[...${Q(".hk-scope select")}.options].some((o) => o.value === ${JSON.stringify(realpathSync(work))})`, "the repository among the scopes");
@@ -3146,6 +3159,7 @@ export const checks = [
       await listed("tests");
       await press("Delete");
       await app.check(`${Q(".hk-row .sch-actions")}.textContent.includes('Delete "tests"?') && document.activeElement.textContent === "Cancel"`, "the confirmation, Cancel focused");
+      assert.deepStrictEqual(await app.ev(`[...document.querySelectorAll("#sec-hooks .sch-actions button")].map((b) => document.getElementById(b.getAttribute("aria-describedby"))?.textContent)`), ['Delete "tests"?', 'Delete "tests"?'], "both buttons are described by the question");
       await press("Cancel");
       await focused(`delete:${id}`);
       assert.equal(existsSync(file), true, "still there");
