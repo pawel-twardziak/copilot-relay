@@ -129,7 +129,8 @@ test("texts", () => {
 
 test("settings are normalised", () => {
   assert.deepEqual(normalizeKeeperSettings(undefined), { enabled: false, pings: 6, minContext: 50_000 });
-  assert.equal(normalizeKeeperSettings({ enabled: true, pings: "" }).pings, 0);
+  assert.equal(normalizeKeeperSettings({ enabled: true, pings: "" }).pings, 6); // an emptied field: the default
+  assert.equal(normalizeKeeperSettings({ pings: 0 }).pings, 0);
   assert.equal(normalizeKeeperSettings({ pings: -2 }).pings, 0);
   assert.equal(normalizeKeeperSettings({ pings: 2.7 }).pings, 2);
   assert.equal(normalizeKeeperSettings({ minContext: "abc" }).minContext, 50_000);

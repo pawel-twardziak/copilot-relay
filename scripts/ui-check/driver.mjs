@@ -542,16 +542,16 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         await ev(`openSession({ sessionId: ${JSON.stringify(sessionId)}, cwd: ${JSON.stringify(work)} })`, "the session to reopen");
         await this.idle();
       },
-      /** Sets "Tool and subagent details" in the Settings dialog and saves. Without that select only "off" exists. */
+      /** Sets "Tool and subagent details" in the Settings window (saved as it changes). Without that select only "off" exists. */
       async setMode(mode) {
         if (!(await ev(`!!document.querySelector("#set-activity")`))) {
           if (mode === "off") return;
           throw new Error(`setMode(${JSON.stringify(mode)}): this build has no activity panel setting`);
         }
         await ev(`document.querySelector("#btn-settings").click()`);
-        await check(`document.querySelector("#settings").open`, "the Settings dialog");
-        await ev(`(() => { const s = document.querySelector("#set-activity"); s.value = ${JSON.stringify(mode)}; s.dispatchEvent(new Event("change", { bubbles: true })); document.querySelector("#set-save").click(); })()`);
-        await check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+        await check(`document.querySelector("#settings").open`, "the Settings window");
+        await ev(`(() => { const s = document.querySelector("#set-activity"); s.value = ${JSON.stringify(mode)}; s.dispatchEvent(new Event("change", { bubbles: true })); document.querySelector("#set-close").click(); })()`);
+        await check(`!document.querySelector("#settings").open`, "the Settings window to close");
         await check(`api.getSettings().then((s) => s.activityPanel === ${JSON.stringify(mode)})`, "the mode to be saved");
       },
       /** thread: what Copy thread builds, without its two header lines; log: one row per log child (date lines left out). */

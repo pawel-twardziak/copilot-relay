@@ -38,7 +38,8 @@ import { beginPrompt, endPrompt } from "./prompt-count.mjs";
 import { normalizePanelMode } from "./activity-panel.mjs";
 import { createTierStore, effectiveTier, longContextSwitch, normalizeTier, switchTier, withContextOption } from "./context-tier.mjs";
 import { saveSetup } from "./session-setup.mjs";
-import { CHILD_PART, DEFAULT_PART, applyPromptSettings, clearPromptDirs, composePrompt, createPromptStore, effectiveChildPart, effectiveDefaultPart, migratePromptDefault, normalizeTemplates } from "./session-prompts.mjs";
+import { applySettings } from "./settings-patch.mjs";
+import { CHILD_PART, DEFAULT_PART, clearPromptDirs, composePrompt, createPromptStore, effectiveChildPart, effectiveDefaultPart, migratePromptDefault, normalizeTemplates } from "./session-prompts.mjs";
 import { createRestarter, realEffects, reconnectClients } from "./broker-restart.mjs";
 import { runProgram } from "./run-program.mjs";
 import { createGit } from "./repo-git.mjs";
@@ -1038,7 +1039,7 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
 // The one table of image types the models accept: pasted images are saved in one of these formats, and
 // `@path` mentions of these files are attached to prompts.
 const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
-/** "3.7 MB" / "512 KB": the one byte formatter (notes in the chat and the Settings dialog). */
+/** "3.7 MB" / "512 KB": the one byte formatter (notes in the chat and Settings). */
 const fmtBytes = (b) => (b < 1024 * 1024 ? `${Math.round(b / 1024)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
 
 // mime → file extension for saving pasted images (derived, so the two can't drift apart)
@@ -2459,17 +2460,9 @@ handle("settings:get", async () => ({
   localDiscovery: discovery.get(),
 }));
 handle("settings:set", async (s) => {
-  // a refused command keeps the stored one; the rest of the form is still saved
-  const typed = normalizeCommand(s.copilotCommand ?? "");
-  if (typed.refused) console.warn(`[settings] the Copilot command was not saved: ${typed.refused}`);
-  const next = { ...loadSettings(), ...(typed.refused ? {} : { copilotCommand: typed.command }), relay: s.relay !== false, contextTier: normalizeTier(s.contextTier) ?? "default", queueMidTurn: s.queueMidTurn === true, approveFallback: s.approveFallback !== false, activityPanel: normalizePanelMode(s.activityPanel), brokerRepo: String(s.brokerRepo ?? "").trim() };
-  next.steerMidTurn = s.steerMidTurn === true; // Copilot's own queue (task 4.7): on only when the form says so
-  // the keeper's settings only when sent, as the prompt parts
-  if (s.cacheKeeper !== undefined) next.cacheKeeper = normalizeKeeperSettings(s.cacheKeeper);
-  if (s.localModels !== undefined) next.localModels = normalizeLocalModels(s.localModels);
-  // the prompt parts only when sent (a form without them keeps them); null: back to the built-in text
-  saveSettings(applyPromptSettings(next, s));
-  keeper.replan();
+  // only the sent keys change; a refused value throws, and the window shows why it was not saved
+  saveSettings(applySettings(loadSettings(), s));
+  if (s.cacheKeeper !== undefined) keeper.replan();
   return true;
 });
 
@@ -3040,7 +3033,7 @@ if (!app.requestSingleInstanceLock()) {
     try {
       startScheduler();
     } catch (e) {
-      console.error("Scheduled jobs could not start:", e); // the Schedules page shows the error via jobs:list
+      console.error("Scheduled jobs could not start:", e); // the Schedules section shows the error via jobs:list
     }
     app.on("activate", () => BrowserWindow.getAllWindows().length === 0 && createWindow());
   });

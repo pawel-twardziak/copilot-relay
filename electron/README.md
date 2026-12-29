@@ -180,11 +180,11 @@ Copilot's permission prompt (the ones that change something are approved on the 
   hold the keeper back. When the last subagent finishes, the keeper checks whether there is still time to act.
 - Local models (Ollama): **⚙ Settings → Local models (Ollama)**, on by default. When Ollama runs on this computer, each
   session looks for it as it opens and adds its tool-capable models to the model select as "<name> (local, free)": they
-  cost no premium requests but are slower and weaker. The card shows what the last look found. The **helper model** is
+  cost no premium requests but are slower and weaker. The section shows what the last look found. The **helper model** is
   one local model that sessions are told to give small, self-contained subtasks (`create_session` with that model);
   only one local model fits in memory at a time, so pick one. If a session's local model is gone (Ollama stopped or the
   model removed), its turns are held, not sent to another model: the status bar says so until you pick another model or
-  the local one is back (a Stop does not end the hold). Changes apply to sessions opened after saving. It needs Ollama
+  the local one is back (a Stop does not end the hold). Changes apply to sessions opened afterwards. It needs Ollama
   running on this computer and a Copilot CLI with the built-in Ollama adapter; tested on CLI 1.0.120.
 - Queue: off by default (**⚙ Settings → Deliver queued messages during a turn**). When on, messages and your own
   prompts sent while the session works are queued and delivered after the current tool step (never while a tool
@@ -507,8 +507,8 @@ ends without it gets its parent the "ended without reporting" notice, and the qu
 
 ## Schedules
 
-**⏰ Schedules** in the sidebar opens a page where you define jobs: a command line that runs on a schedule. Sessions
-keep running while the page is open. Jobs run **only while the app is open**: there is no background service, and
+**⏰** in the sidebar opens **⚙ Settings → Schedules**, where you define jobs: a command line that runs on a schedule.
+Sessions keep running while the window is open. Jobs run **only while the app is open**: there is no background service, and
 runs that fall in a time the app was closed are skipped, not caught up later.
 
 - **A job** is a name, a schedule, a command line, a folder, environment variables, a timeout and a notify mode.
@@ -713,6 +713,9 @@ itself shows its own message, and that is where to look first.
 On Linux and macOS, when the app stops a Copilot process (once nothing has used it for 5 minutes, or when the app
 quits) it ends Copilot's whole process group, so a process one of its tools left running in that group (a
 dev server put in the background) stops then, not when its own session closes.
+
+**⚙ Settings** lists its sections on the left. Each change is saved at once, a typed text when you leave its field or close
+the window; there is no Cancel.
 
 Settings are stored in Electron's `userData` folder:
 `%APPDATA%\copilot-relay-desktop` on Windows, `~/Library/Application Support/copilot-relay-desktop` on macOS,

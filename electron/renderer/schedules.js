@@ -1,4 +1,4 @@
-// Schedules page: the job list, the job form with its result-contract help, and a run's summary (schedule-run.js).
+// The Schedules section of Settings: the job list, the job form with its result-contract help, and a run's summary (schedule-run.js).
 // Loaded as a classic <script> after schedule-form.js and schedule-run.js, before app.js (sets globalThis.Schedules);
 // the pure helpers are also loaded via require() in tests. Nothing here touches the DOM, AppUi or window.api at load time.
 "use strict";
@@ -109,31 +109,28 @@
   const root = () => document.getElementById("schedules");
   const when = (iso) => (iso ? new Date(iso).toLocaleString("en-GB") : "—");
 
-  // the page is a modal dialog: Close, hide() and Escape (the dialog's own close) all end in setVisible(false)
-  function setVisible(on) {
-    st.visible = on;
-    if (on && !root().open) root().showModal();
-    if (!on && root().open) root().close();
+  /** Called by the Settings window (settings-page.js) when the section is shown. An open form stays open (with what was
+   *  typed), anything else goes back to the list; with a run ({ jobId, runId }: a notification click) its summary shows
+   *  instead, and an open form is discarded. */
+  function show(run) {
+    st.visible = true;
     clearInterval(st.timer);
-    st.timer = on ? setInterval(() => st.mode === "list" && render(), REFRESH_MS) : null; // the list's "… ago" times
-  }
-
-  /** Show the page; an open form stays open (with what was typed), anything else goes back to the list. */
-  function show() {
-    setVisible(true);
+    st.timer = setInterval(() => st.mode === "list" && render(), REFRESH_MS); // the list's "… ago" times
+    if (run) return openRun(run.jobId, run.runId);
     st.notice = null;
     if (st.mode !== "form") st.mode = "list";
     render();
   }
 
+  /** Called when another section is shown or the window closes. */
   function hide() {
-    if (st.visible) setVisible(false);
+    st.visible = false;
+    clearInterval(st.timer);
+    st.timer = null;
   }
 
-  /** Show the page with a run's summary, from any state: an open form is discarded (a notification click lands here). */
   function openRun(jobId, runId) {
     Object.assign(st, { mode: "run", jobId, runId, form: null, confirm: null, notice: null, open: new Map() });
-    setVisible(true);
     render();
   }
 
@@ -144,11 +141,17 @@
   /** Render the current mode. Async renders that lost the race to a newer one are dropped. */
   async function render() {
     const seq = ++st.seq;
+    // the focus inside the section stays in it: the replaced control is gone (the section list's focus is left alone)
+    const swap = (el) => {
+      const focused = root().contains(document.activeElement);
+      root().replaceChildren(el);
+      if (focused) (el.querySelector(".sch-form input") ?? root()).focus();
+    };
     try {
       const el = st.mode === "form" ? renderForm() : st.mode === "run" ? await renderRun() : await renderList();
-      if (seq === st.seq && el) root().replaceChildren(el);
+      if (seq === st.seq && el) swap(el);
     } catch (e) {
-      if (seq === st.seq) root().replaceChildren(page("Schedules", null, ui().h("p", { class: "sch-error" }, e.message)));
+      if (seq === st.seq) swap(page("Schedules", null, ui().h("p", { class: "sch-error" }, e.message)));
     }
   }
 
@@ -157,8 +160,8 @@
     return h(
       "div",
       { class: "sch-frame" },
-      h("div", { class: "page-head" }, h("h2", {}, title), actions, h("button", { type: "button", class: "sch-close", title: "Close Schedules (Esc)", onclick: hide }, "✕ Close")),
-      h("div", { class: "page-body" }, h("div", { class: "sch-page" }, ...body)),
+      h("div", { class: "set-head" }, h("h3", {}, title), actions),
+      h("div", { class: "sch-page" }, ...body),
     );
   }
 
@@ -249,12 +252,12 @@
   function renderForm() {
     const { h } = ui();
     const f = st.form;
-    const err = h("p", { class: "sch-error", hidden: true });
-    const showErr = (msg) => Object.assign(err, { hidden: !msg, textContent: msg ?? "" });
+    // the save under way and its error live in the form state: the form may be drawn again before the answer comes
+    const err = h("p", { class: "sch-error", hidden: !f.error }, f.error ?? "");
+    const showErr = (msg) => ((f.error = msg ?? null), Object.assign(err, { hidden: !msg, textContent: msg ?? "" }));
     const save = h("button", { class: "primary", type: "submit", disabled: true }, "Save");
     let schedOk = false;
-    let saving = false;
-    const syncSave = () => (save.disabled = !schedOk || saving);
+    const syncSave = () => (save.disabled = !schedOk || f.saving === true);
     const field = (label, ...control) => h("label", {}, label, ...control);
     const bind = (el, key, ev = "input") => (el.addEventListener(ev, () => (f[key] = el.type === "checkbox" ? el.checked : el.value)), el);
 
@@ -368,17 +371,18 @@
         e.preventDefault();
         let input;
         try { input = buildPayload(f); } catch (x) { return showErr(x.message); }
-        saving = true;
+        f.saving = true;
         syncSave();
         showErr(null);
         try {
           await api().jobsSave(input);
-          closeForm();
+          f.saving = false;
+          if (st.form === f) closeForm();
         } catch (x) {
+          f.saving = false;
           showErr(x.message);
-        } finally {
-          saving = false;
           syncSave();
+          if (st.form === f && !err.isConnected) render();
         }
       } },
       field("Name", bind(h("input", { value: f.name, required: true }), "name")),
@@ -423,17 +427,11 @@
 
   /** Called by app.js once window.api is ready. */
   function init() {
-    // Escape closes the dialog itself. Its close event comes late (Chromium: after other tasks; a UI-check probe saw
-    // several script evaluations before it): a page opened again meanwhile (a notification click right after the
-    // Escape) is open, and that event must not close it
-    root().addEventListener("close", () => {
-      if (!root().open) hide();
-    });
     api().onJobsChanged(onChanged);
     api().onJobRunFinished(onChanged);
   }
 
-  const Schedules = { show, hide, openRun, init, isOpen: () => st.visible, schedFromExpr, schedToCron, envRowsFromJob, envToInput, showsStoredSecret, formFromJob, buildPayload, lastRunText };
+  const Schedules = { show, hide, init, isOpen: () => st.visible, schedFromExpr, schedToCron, envRowsFromJob, envToInput, showsStoredSecret, formFromJob, buildPayload, lastRunText };
   globalThis.Schedules = Schedules;
   if (typeof module !== "undefined") module.exports = Schedules;
 })();

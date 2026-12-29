@@ -4740,9 +4740,10 @@ function renderRun(r, final = false) {
 // ---------------------------------------------------------------------------
 // opening / closing
 
-/** keepSchedules: a session closing in the background must not close the Schedules page (it hides every view). */
-function activate(id, { keepSchedules = false } = {}) {
-  if (!keepSchedules) Schedules.hide();
+/** Showing a session closes the Settings window, also when the session was still starting as it was opened (what was
+ *  being typed there is saved). keepPage: a session closing in the background must not close the Settings window (it covers every view). */
+function activate(id, { keepPage = false } = {}) {
+  if (!keepPage) settingsPage.close();
   activeId = id;
   for (const [sid, v] of views) {
     v.el.classList.toggle("active", sid === id);
@@ -4939,7 +4940,7 @@ function dropView(id) {
   lastUsage.delete(id); // a re-opened session must not flash this stale snapshot
   early.delete(id);
   v?.el.remove();
-  if (activeId === id) activate([...views.keys()].pop() ?? null, { keepSchedules: true });
+  if (activeId === id) activate([...views.keys()].pop() ?? null, { keepPage: true });
   commsRefresh(); // its node is closed now
 }
 
@@ -6074,16 +6075,17 @@ function renderList() {
 // ---------------------------------------------------------------------------
 // settings
 
-async function openSettings() {
-  const s = await api.getSettings();
+/** Fills every field from the stored settings; called before the window opens. */
+function renderSettings(s) {
   $("#set-command").value = s.copilotCommand;
   const example = s.platform === "win32" ? "C:\\Users\\you\\AppData\\Roaming\\npm\\copilot.cmd" : "/opt/homebrew/bin/copilot";
-  $("#set-hint").textContent =
-    `Leave empty to use "copilot" from PATH (or $COPILOT_PATH). Currently used: ${s.effective}\n` +
+  settingsHint = (effective) =>
+    `Leave empty to use "copilot" from PATH (or $COPILOT_PATH). Currently used: ${effective}\n` +
     `May carry arguments; the system shell runs it and the app adds --headless --no-auto-update --port 0 at the end.\n` +
     `Quote a path with spaces, or give the path alone, e.g. ${example}\n` +
     (s.platform === "win32" ? `${PromptEditor.WINDOWS_QUOTES}\n` : "") +
     `A session can have its own command in its Setup. Find Copilot with: ${s.platform === "win32" ? "where copilot" : "which copilot"}`;
+  $("#set-hint").textContent = settingsHint(s.effective);
   renderStorage();
   renderAbout();
   $("#set-relay").checked = s.relay;
@@ -6093,22 +6095,25 @@ async function openSettings() {
   $("#set-steer").disabled = !steerAvailable; // a backend without Copilot's own queue: the stored value is kept as it is
   $("#set-fallback").checked = s.approveFallback !== false;
   $("#set-keeper").checked = s.cacheKeeper?.enabled === true;
-  $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
-  $("#set-keeper-min").value = s.cacheKeeper ? s.cacheKeeper.minContext / 1000 : "";
+  renderKeeperNumbers(s);
   renderLocalSettings(s);
   $("#set-context").value = s.contextTier;
   $("#set-activity").value = s.activityPanel ?? "off";
   $("#set-relay").disabled = !s.relayAvailable;
   $("#set-relay-hint").textContent = s.relayAvailable
-    ? `Open sessions can message each other and terminal sessions through the broker at ${s.relayUrl}. Applies to sessions opened after saving.`
+    ? `Open sessions can message each other and terminal sessions through the broker at ${s.relayUrl}. Applies to sessions opened after a change.`
     : "relay-client.mjs is missing from this build, so the relay is not available.";
   brokerRepoDefault = s.brokerRepoDefault;
   $("#set-broker-repo").value = s.brokerRepo || s.brokerRepoDefault;
   $("#set-broker-repo").placeholder = s.brokerRepoDefault;
   renderPromptSettings(s);
-  renderBroker(await api.brokerStatus().catch(() => null));
-  $("#settings").returnValue = ""; // Escape keeps the previous value, which may be the last Save's
-  $("#settings").showModal();
+  api.brokerStatus().then(renderBroker, () => {}); // not waited for: it asks the broker, which may be slow to answer
+}
+let settingsHint = () => ""; // the text under the command field, for the command now used
+/** The keeper's numbers as main keeps them (clamped, an empty one as its default). */
+function renderKeeperNumbers(s) {
+  $("#set-keeper-pings").value = s.cacheKeeper?.pings ?? "";
+  $("#set-keeper-min").value = s.cacheKeeper ? s.cacheKeeper.minContext / 1000 : "";
 }
 // "Prompts" section: the default part and the child part (defaultDefault / childDefault: it shows the built-in text
 // and is saved as none, so a later version's text reaches it), and one row per template (the id stays with its row)
@@ -6139,13 +6144,13 @@ function templateRow({ id, name, text }) {
     "div",
     { class: "tpl-row" },
     h("input", { class: "tpl-name", spellcheck: "false", placeholder: "Name", "aria-label": "Template name" }),
-    h("button", { type: "button", class: "tpl-delete danger", title: "Delete this template", onclick: () => row.remove() }, "Delete"),
+    h("button", { type: "button", class: "tpl-delete danger", title: "Delete this template", onclick: () => deleteTemplate(row) }, "Delete"),
     h("textarea", { class: "tpl-text", rows: "3", spellcheck: "false", placeholder: "The text it puts into a session's own part", "aria-label": "Template text" }),
   );
   row._id = id;
   const nameInput = row.querySelector(".tpl-name");
   nameInput.value = name;
-  // Enter would submit the Settings form through its first button (Cancel) and discard the visit: go to the text
+  // Enter goes on to the text
   nameInput.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.isComposing) return;
     e.preventDefault();
@@ -6154,14 +6159,36 @@ function templateRow({ id, name, text }) {
   row.querySelector(".tpl-text").value = text;
   return row;
 }
+/** Saved at once and with no way back, so a template with a text asks first. */
+function deleteTemplate(row) {
+  const name = row.querySelector(".tpl-name").value.trim();
+  if (row.querySelector(".tpl-text").value.trim() && !confirm(`Delete the template${name ? ` "${name}"` : ""}? Its text cannot be brought back.`)) return;
+  const next = row.nextElementSibling ?? row.previousElementSibling;
+  row.remove();
+  (next?.querySelector(".tpl-name") ?? $("#set-template-add")).focus();
+  settingsSaver.save("promptTemplates");
+}
+/** Restore default asks first when a text of the user's own would be lost. */
+const mayRestore = (area) => !area.value.trim() || confirm("Replace your text with the built-in one? Your text cannot be brought back.");
 const promptTemplatesOfForm = () => [...$("#set-templates").querySelectorAll(".tpl-row")].map((r) => ({ id: r._id, name: r.querySelector(".tpl-name").value, text: r.querySelector(".tpl-text").value }));
 $("#set-prompt-default").addEventListener("input", () => setDefaultPart($("#set-prompt-default").value, false));
-$("#set-prompt-default-restore").addEventListener("click", () => setDefaultPart(defaultPartDefault, true));
+$("#set-prompt-default-restore").addEventListener("click", () => {
+  if (!mayRestore($("#set-prompt-default"))) return;
+  setDefaultPart(defaultPartDefault, true);
+  $("#set-prompt-default").focus(); // the button is disabled now
+  settingsSaver.save("promptDefault");
+});
 $("#set-prompt-child").addEventListener("input", () => setChildPart($("#set-prompt-child").value, false));
-$("#set-prompt-child-restore").addEventListener("click", () => setChildPart(childPartDefault, true));
+$("#set-prompt-child-restore").addEventListener("click", () => {
+  if (!mayRestore($("#set-prompt-child"))) return;
+  setChildPart(childPartDefault, true);
+  $("#set-prompt-child").focus(); // the button is disabled now
+  settingsSaver.save("promptChild");
+});
 $("#set-template-add").addEventListener("click", () => {
   const row = templateRow({ id: crypto.randomUUID(), name: `Template ${$("#set-templates").childElementCount + 1}`, text: "" });
   $("#set-templates").append(row);
+  settingsSaver.save("promptTemplates");
   row.querySelector(".tpl-name").select();
 });
 // "Relay broker" section: one row per step of the restart run, the summary, the button locked while it runs
@@ -6180,7 +6207,9 @@ function renderBroker(st) {
 api.onBrokerRestart(renderBroker);
 $("#set-broker-browse").addEventListener("click", async () => {
   const dir = await api.pickDir("copilot-relay repository").catch(() => null);
-  if (dir) $("#set-broker-repo").value = dir;
+  if (!dir) return;
+  $("#set-broker-repo").value = dir;
+  settingsSaver.save("brokerRepo");
 });
 $("#broker-restart").addEventListener("click", async () => {
   try {
@@ -6245,7 +6274,7 @@ $("#store-clear").addEventListener("click", async (e) => {
   renderStorage(message);
 });
 
-/** The "Local models (Ollama)" card: the switch, the last discovery (only tool-capable models) and the helper select. */
+/** The "Local models (Ollama)" section: the switch, the last discovery (only tool-capable models) and the helper select. */
 function renderLocalSettings(s) {
   const d = s.localDiscovery;
   const time = d ? new Date(d.at).toLocaleTimeString() : "";
@@ -6262,29 +6291,72 @@ function renderLocalSettings(s) {
   $("#set-helper").value = helper ?? "";
 }
 
-$("#settings").addEventListener("close", async () => {
-  if ($("#settings").returnValue !== "save") return;
-  await api.setSettings({
-    copilotCommand: $("#set-command").value,
-    relay: $("#set-relay").checked,
-    contextTier: $("#set-context").value,
-    queueMidTurn: $("#set-queue").checked,
-    steerMidTurn: $("#set-steer").checked, // main saves a missing one as off
-    approveFallback: $("#set-fallback").checked, // main saves a missing one as on
-    cacheKeeper: CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
-    localModels: { enabled: $("#set-local").checked, helperModel: $("#set-helper").value || null },
-    activityPanel: $("#set-activity").value,
-    brokerRepo: $("#set-broker-repo").value.trim() === brokerRepoDefault ? "" : $("#set-broker-repo").value,
-    promptDefault: defaultDefault ? null : $("#set-prompt-default").value, // null: back to the built-in text
-    promptChild: childDefault ? null : $("#set-prompt-child").value, // null: back to the built-in text
-    promptTemplates: promptTemplatesOfForm(),
-  });
-  queueMidTurn = $("#set-queue").checked;
-  steerMidTurn = $("#set-steer").checked && steerAvailable;
-  activityPanel = $("#set-activity").value;
-  for (const v of views.values()) v.settingChanged();
-  refresh();
+// each setting's value as its fields show it (the keys of data-setting in index.html)
+const settingValues = {
+  copilotCommand: () => $("#set-command").value,
+  relay: () => $("#set-relay").checked,
+  contextTier: () => $("#set-context").value,
+  queueMidTurn: () => $("#set-queue").checked,
+  steerMidTurn: () => $("#set-steer").checked,
+  approveFallback: () => $("#set-fallback").checked,
+  cacheKeeper: () => CacheKeeper.settingsOfForm({ enabled: $("#set-keeper").checked, pings: $("#set-keeper-pings").value, minContextK: $("#set-keeper-min").value }),
+  localModels: () => ({ enabled: $("#set-local").checked, helperModel: $("#set-helper").value || null }),
+  activityPanel: () => $("#set-activity").value,
+  brokerRepo: () => ($("#set-broker-repo").value.trim() === brokerRepoDefault ? "" : $("#set-broker-repo").value),
+  promptDefault: () => (defaultDefault ? null : $("#set-prompt-default").value), // null: back to the built-in text
+  promptChild: () => (childDefault ? null : $("#set-prompt-child").value), // null: back to the built-in text
+  promptTemplates: promptTemplatesOfForm,
+};
+/** What the window does with a setting once it is saved. */
+async function settingApplied(key, value) {
+  if (key === "queueMidTurn") queueMidTurn = value;
+  if (key === "steerMidTurn") steerMidTurn = value && steerAvailable;
+  if (key === "activityPanel") activityPanel = value;
+  if (["queueMidTurn", "steerMidTurn", "activityPanel"].includes(key)) for (const v of views.values()) v.settingChanged();
+  if (["copilotCommand", "relay", "approveFallback"].includes(key)) refresh();
+  if (key === "copilotCommand" || key === "cacheKeeper") {
+    const s = await api.getSettings();
+    $("#set-hint").textContent = settingsHint(s.effective);
+    if (!settingsSaver.isTouched("cacheKeeper")) renderKeeperNumbers(s);
+  }
+}
+let savedTimer = null;
+const settingsSaver = SettingsPage.createSaver({
+  read: (key) => settingValues[key](),
+  send: (patch) => api.setSettings(patch),
+  applied: settingApplied,
+  status({ text, error }) {
+    clearTimeout(savedTimer);
+    if (text && !error) savedTimer = setTimeout(() => ($("#set-status").textContent = ""), 2000); // "Saved" is about the last change only
+    $("#set-status").textContent = text;
+    $("#set-status").classList.toggle("error", error);
+    if (error && !$("#settings").open) setStatus(`Settings: ${text}`, true); // the window closed meanwhile
+  },
 });
+const settingOf = (e) => e.target.closest("[data-setting]")?.dataset.setting;
+$("#settings").addEventListener("input", (e) => settingOf(e) && settingsSaver.touch(settingOf(e)));
+$("#settings").addEventListener("change", (e) => settingOf(e) && settingsSaver.save(settingOf(e)));
+window.addEventListener("beforeunload", () => settingsSaver.flush());
+const settingsPage = SettingsPage.createPage({
+  dialog: $("#settings"),
+  async load() {
+    // a value that could not be saved as the window closed is tried again; if it fails again, the fields stay as they
+    // were left, with the reason in the header
+    await settingsSaver.flush();
+    if (settingsSaver.hasFailed()) return;
+    try {
+      const s = await api.getSettings();
+      settingsSaver.reset();
+      renderSettings(s);
+    } catch (e) {
+      $("#set-status").textContent = `Settings could not be read: ${e.message}`;
+      $("#set-status").classList.add("error");
+    }
+  },
+  flush: () => settingsSaver.flush(),
+  hooks: { schedules: Schedules },
+});
+$("#set-close").addEventListener("click", settingsPage.close);
 
 // ---------------------------------------------------------------------------
 // wiring
@@ -6457,15 +6529,15 @@ api.onCommsEvent((event) => {
 $("#btn-new").addEventListener("click", () => newSession());
 $("#btn-new-2").addEventListener("click", () => newSession());
 $("#btn-refresh").addEventListener("click", refresh);
-$("#btn-settings").addEventListener("click", openSettings);
-// the page is a modal dialog over the whole window; activeId stays, so the session is there again when it closes
-$("#btn-schedules").addEventListener("click", () => Schedules.show());
+// a modal dialog over the whole window; activeId stays, so the session is there again when it closes
+$("#btn-settings").addEventListener("click", () => settingsPage.open());
+$("#btn-schedules").addEventListener("click", () => settingsPage.open("schedules"));
 Schedules.init();
 // a notification click: the same path as ⏰, straight to the run (from any state, a session or an open job form too).
 // Registered at load time, so the message main sends after a fresh window's did-finish-load is not missed.
 function openJobRun({ jobId, runId }) {
   if (viewer.isOpen) viewer.close(); // a fixed overlay: the modal page would cover it, its keys would still act
-  Schedules.openRun(jobId, runId);
+  settingsPage.open("schedules", { jobId, runId });
 }
 api.onJobOpenRun(openJobRun);
 $("#search").addEventListener("input", () => {
