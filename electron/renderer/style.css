@@ -189,18 +189,31 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .panel-menu [aria-checked="true"]::before { content: "✓"; position: absolute; left: 9px; }
 .composer .agent-picker { align-self: flex-end; max-width: 150px; }
 .head button { white-space: nowrap; flex-shrink: 0; }
-/* relation bar: Parent / Sub-sessions of this session */
+/* relation bar: the parent and the button of the sub-session list */
 .relations {
+  position: relative;
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 4px 14px;
   border-bottom: 1px solid var(--border); background: var(--panel); font-size: 12px;
 }
-.relations[hidden] { display: none; }
-.relations .rel { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.relations[hidden], .relations .rel[hidden], .relations .rel-children[hidden], .rel-busy[hidden] { display: none; }
+.relations .rel:not([hidden]) { display: flex; align-items: center; gap: 4px 6px; min-width: 0; }
 .relations .rel-label, .relations .rel-gone { color: var(--muted); }
 .rel-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
-.rel-chip .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rel-chip .rel-done { color: var(--ok); }
-.rel-chip .count { flex: none; padding: 0 5px; border-radius: 8px; background: var(--bg); color: var(--muted); font-size: 11px; }
+.rel-chip .name, .rel-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rel-children { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+.rel-children.open { border-color: var(--muted); background: var(--bg); }
+.rel-busy { display: inline-flex; align-items: center; gap: 3px; }
+.rel-icon { width: 11px; height: 11px; flex: none; }
+/* the sub-session list: over the chat, inside the view (placeChildrenMenu) */
+.rel-menu {
+  right: auto; top: 100%; width: max-content; min-width: min(260px, calc(100% - 28px)); max-width: min(420px, calc(100% - 28px));
+  max-height: min(320px, 50vh); overflow-y: auto; overscroll-behavior: contain;
+}
+.rel-row { display: flex; align-items: center; gap: 7px; flex: none; padding: 5px 10px; border: none; border-radius: 5px; background: none; text-align: left; font-size: 13px; }
+.rel-row:hover { background: var(--bg); }
+.rel-row .name { flex: 1; min-width: 0; }
+.rel-row .rel-done { color: var(--ok); }
+.rel-row .count { flex: none; padding: 0 5px; border-radius: 8px; background: var(--bg); color: var(--muted); font-size: 11px; }
 /* the find bar (Ctrl+F) above the log; its matches are highlights (Range objects), not elements */
 .find-bar { display: flex; align-items: center; justify-content: flex-end; gap: 6px; padding: 4px 14px; border-bottom: 1px solid var(--border); background: var(--panel); font-size: 12px; }
 .find-bar[hidden] { display: none; }

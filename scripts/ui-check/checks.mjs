@@ -8162,6 +8162,108 @@ export const checks = [
     },
   },
   {
+    // the relation bar with 30 sub-sessions: one line with a button; its list opens over the chat, scrolls, keeps its
+    // place and focus through a redraw, and closes on a click outside, Esc, the button and a switch of session
+    name: "children-dropdown",
+    modes: ["off"],
+    async run(app) {
+      const id = await app.newSession();
+      const root = `cli:${id}`;
+      const P = VC(id), BTN = ".session-view.active .rel-children", MENU = `${P}.childrenMenuEl`;
+      const link = (n, more = {}) => ({ key: `cli:kid-${n}`, parent: root, name: `kid-${n}`, createdAt: n + 2, ...more });
+      const kids = Array.from({ length: 30 }, (_, n) => link(n, n === 1 ? { reported: true } : {}));
+      const set = (list) => app.ev(`(setLinks({ links: ${J([{ key: root, parent: null, name: "root", createdAt: 1 }, ...list])} }), renderList(), true)`);
+      const open = () => app.ev(`${MENU}.checkVisibility() && ${P}.childrenBtn.getAttribute("aria-expanded") === "true"`);
+      const label = () => app.ev(`${P}.childrenBtn.getAttribute("aria-label")`);
+      const logTop = () => app.ev(`${P}.log.getBoundingClientRect().top`);
+      assert.equal(await app.ev(`${P}.relationsEl.checkVisibility()`), false, "no bar outside a tree");
+
+      await set([...kids, { key: "cli:grandkid", parent: "cli:kid-2", name: "grandkid", createdAt: 99 }]);
+      await frames(app);
+      assert.equal(await open(), false, "collapsed at first");
+      assert.ok((await app.ev(`${P}.relationsEl.offsetHeight`)) < 40, "the bar is one line");
+      assert.equal(await label(), "30 sub-sessions");
+      assert.equal(await app.ev(`${P}.childrenBtn.offsetLeft`), 14, "no gap for the parent a top session lacks");
+      assert.equal(await app.ev(`${P}.childrenBtn.innerText.replace(/\\s+/g, " ").trim()`), "30 ▾");
+
+      const top = await logTop();
+      await app.click(BTN);
+      assert.equal(await open(), true, "opened");
+      assert.equal(await logTop(), top, "the chat does not move");
+      const box = await app.ev(`(() => { const m = ${MENU}, r = m.getBoundingClientRect(); return { w: r.width, h: r.height, left: r.left - ${P}.childrenBtn.getBoundingClientRect().left, scrolls: m.scrollHeight > m.clientHeight, rows: m.children.length }; })()`);
+      assert.ok(box.w >= 260 && box.w <= 420 && box.h <= 320, `the size: ${J(box)}`);
+      assert.ok(Math.abs(box.left) <= 1 && box.scrolls && box.rows === 30, `the place and rows: ${J(box)}`);
+      assert.deepEqual(await app.ev(`[...${MENU}.children].slice(0, 3).map((r) => r.textContent)`), ["kid-0", "kid-1✓", "kid-2+1"]);
+
+      // a redraw while it is open: a row gone, another reported
+      await app.ev(`(${MENU}.children[20].focus(), true)`);
+      const scroll = await app.ev(`${MENU}.scrollTop`);
+      assert.ok(scroll > 0, "scrolled to the focused row");
+      await set(kids.map((k, n) => (n === 25 ? { ...k, reported: true } : k)).filter((_, n) => n !== 29));
+      assert.equal(await open(), true, "still open");
+      assert.equal(await app.ev(`document.activeElement.textContent`), "kid-20", "the focus kept");
+      assert.equal(await app.ev(`${MENU}.scrollTop`), scroll, "the scroll kept");
+      assert.equal(await app.ev(`${MENU}.children[25].textContent`), "kid-25✓");
+      assert.equal(await label(), "29 sub-sessions");
+      await set(kids.filter((_, n) => n !== 20));
+      assert.equal(await app.ev(`document.activeElement.textContent`), "kid-21", "the focused row went: the next one");
+
+      await app.pressEscape();
+      assert.equal(await open(), false, "Esc closes it");
+      assert.equal(await app.ev(`document.activeElement === ${P}.childrenBtn`), true, "the focus back on the button");
+      await app.click(BTN);
+      await app.click(".session-view.active .composer textarea"); // the middle of the chat is under the list
+      assert.equal(await open(), false, "a click outside closes it");
+      await app.click(BTN);
+      await app.click(BTN);
+      assert.equal(await open(), false, "a second click on the button closes it");
+
+      // narrow: inside the view
+      await app.click(BTN);
+      await app.resize(620, 520);
+      await frames(app);
+      assert.equal(await app.ev(`(() => { const m = ${MENU}.getBoundingClientRect(), v = ${P}.el.getBoundingClientRect(); return m.left >= v.left && m.right <= v.right && m.bottom <= innerHeight; })()`), true, "inside a narrow view");
+
+      // the last one gone: closed, no bar
+      await set([]);
+      assert.equal(await app.ev(`${MENU}.hidden && ${P}.relationsEl.hidden`), true, "no bar without sub-sessions");
+    },
+  },
+  {
+    // a real parent and child: the child's bar shows the parent alone; the parent's button counts a working child; a
+    // pick in the list switches to the child and closes the list
+    name: "children-dropdown-switch",
+    modes: ["off"],
+    scenario: COMMS_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const parent = await commsSession(app);
+      const kid = await commsChild(app, parent, "helper", "Help.");
+      const P = VC(parent), K = VC(kid);
+      await app.check(`!${P}.working && !${K}.working`, "both idle");
+      await activate(app, kid);
+      assert.equal(await app.ev(`${K}.parentEl.checkVisibility() && ${K}.childrenBtn.hidden`), true, "the parent alone");
+      assert.match(await app.ev(`${K}.parentEl.querySelector("button").title`), /^Parent: .*, open\n/);
+      await app.click(".session-view.active .rel-chip");
+      await app.check(`activeId === ${J(parent)}`, "the parent shown");
+      const label = () => app.ev(`${P}.childrenBtn.getAttribute("aria-label")`);
+      assert.equal(await label(), "1 sub-session");
+      await app.ev(`(${K}.setBusy(true), true)`);
+      assert.equal(await label(), "1 sub-session, 1 working");
+      assert.equal(await app.ev(`${P}.childrenBusy.checkVisibility() && ${P}.childrenBusy.textContent`), "1");
+      await app.ev(`(${K}.setBusy(false), true)`);
+      assert.equal(await label(), "1 sub-session");
+      await app.click(".session-view.active .rel-children");
+      await app.click(".session-view.active .rel-row");
+      await app.check(`activeId === ${J(kid)}`, "the child shown");
+      assert.equal(await app.ev(`${P}.childrenMenuEl.hidden`), true, "a pick closes the list");
+      assert.equal(await app.ev(`document.activeElement === ${K}.input`), true, "the focus in the child's message box");
+      await app.ev(`(setLinks({ links: [{ key: "cli:${kid}", parent: null, parentDeleted: true, name: "kid", createdAt: 2 }] }), renderList(), true)`);
+      assert.equal(await app.ev(`${K}.parentEl.textContent`), "↑ deleted");
+    },
+  },
+  {
     // the session id beside the folder: shown in full, a pointer over it, a click copies it and shows a toast under it
     name: "header-session-id",
     scenario: HEADER_SCENARIO,
