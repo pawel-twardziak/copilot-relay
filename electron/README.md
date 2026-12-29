@@ -141,8 +141,9 @@ It runs on Windows, macOS and Linux.
   Enter or leave the field (Esc puts the old value back); an empty field means no limit. The minimum is 30, and the new
   limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used,
   the figure from which Copilot turns the agent's tools off (90% of the limit: it then only sums up its work) and the
-  rules, or why a value was refused. The credits used follow every model call, also a sub-agent's. Copilot enforces the limit and keeps it with the session. A fork of the
-  whole conversation gets the same limit and the same credits used (a fork cut at an earlier message was not measured).
+  rules, or why a value was refused. The credits used follow every model call, also a sub-agent's. Copilot
+  enforces the limit and keeps it with the session. A fork of the whole conversation gets the same limit and the same
+  credits used (a fork cut at an earlier message was not measured).
   It is a **soft cap**: Copilot checks it between model calls, so one call can go well over it.
 - **Credit limit reached**: a card at the end of the chat shows the limit, the credits used and a **New limit** field.
   When the limit cut the work off, **Raise and continue** sets the new limit and sends `Continue.`; when the answer

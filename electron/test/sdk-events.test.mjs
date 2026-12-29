@@ -657,6 +657,8 @@ describe("3.4 session state", () => {
   test("usage signals: every counted model call, also a sub-agent's; none in a replay", () => {
     const calls = [{ type: "assistant.usage", data: {} }, { type: "assistant.usage", agentId: "a1", data: {} }];
     assert.deepEqual(run(calls).signals.map((s) => [s.type, s.event.agentId ?? null]), [["usage", null], ["usage", "a1"]]);
+    const recorded = run(load("subagents")).signals.filter((s) => s.type === "usage");
+    assert.deepEqual([recorded.length, recorded.filter((s) => s.event.agentId).length], [4, 2]);
     const replay = createTranslator().replaying(true);
     assert.deepEqual(calls.flatMap((e) => replay.push(e).signals), []);
   });

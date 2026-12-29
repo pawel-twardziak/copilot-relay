@@ -17,8 +17,8 @@ const chunk = (kind, t, messageId, owner) => ({ sessionUpdate: kind, content: te
 const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
 
 /**
- * The events the backend acts on, by signal. A signal is `{ type, event }`; all but `permission`, `question` and
- * `planExit` (ANYONE) are taken from root events only. None comes from a replay.
+ * The events the backend acts on, by signal. A signal is `{ type, event }`; all but `permission`, `question`,
+ * `planExit` and `usage` (ANYONE) are taken from root events only. None comes from a replay.
  * - `config`: rebuild the config options (section 6) and send them when they changed;
  * - `todos`: read `plan.readSqlTodos()` and send planUpdate(rows);
  * - `commands`: read `commands.list(...)` and send commandsUpdate(commands) (`commands.changed` carried an empty list in
