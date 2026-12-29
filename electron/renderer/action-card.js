@@ -19,6 +19,8 @@
   const doneText = (op, name) => `${DONE[op] ?? "Done:"} "${name}".`;
   /** A pin or unpin of a session that already is so: the app answers it without a card. */
   const alreadyText = (op, name) => `"${name}" is already ${op === "pin" ? "pinned" : "unpinned"}.`;
+  /** The answer to a pin of a sub-session. */
+  const NOT_MAIN = "Only a main session can be pinned.";
   /** The target went away between the request and the approval. */
   const goneText = (name) => `"${name}" is no longer there.`;
 
@@ -31,7 +33,7 @@
     return now + (text.includes("\n") ? "\n" : " ") + text;
   }
 
-  const ActionCard = { actionText, doneText, alreadyText, goneText, insertText };
+  const ActionCard = { actionText, doneText, alreadyText, NOT_MAIN, goneText, insertText };
   globalThis.ActionCard = ActionCard;
   if (typeof module !== "undefined") module.exports = ActionCard;
 })();

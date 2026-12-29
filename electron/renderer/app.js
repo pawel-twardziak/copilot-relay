@@ -266,16 +266,6 @@ const shortTitle = (t) => {
   return line.length > 90 ? line.slice(0, 89) + "…" : line || "Untitled session";
 };
 const baseName = (p) => String(p ?? "").split(/[\\/]/).filter(Boolean).pop() ?? p;
-function ago(iso) {
-  const s = (Date.now() - new Date(iso).getTime()) / 1000;
-  if (!isFinite(s)) return "";
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  if (s < 86400 * 30) return `${Math.floor(s / 86400)} d ago`;
-  return new Date(iso).toLocaleDateString("en-GB");
-}
-
 // ---------------------------------------------------------------------------
 // state
 
@@ -3631,6 +3621,12 @@ class SessionView {
   actionCard({ requestId, op, targetSessionId, targetName, self, callerName }) {
     if (this.actionRequests.has(requestId)) return;
     this.actionRequests.add(requestId);
+    // only a main session can be pinned: a child gets no card, the session that asked is told at once
+    const refused = targetSessionId && pinRefusal(op, targetSessionId, targetName);
+    if (refused) {
+      reportAction(this.sessionId, requestId, refused.ok, refused.text);
+      return;
+    }
     // pins live only in this window: a session that already is so gets no card, the app answers at once
     if ((op === "pin" || op === "unpin") && targetSessionId && ui.pinned.has(targetSessionId) === (op === "pin")) {
       reportAction(this.sessionId, requestId, true, ActionCard.alreadyText(op, targetName));
@@ -4827,7 +4823,6 @@ function activate(id, { keepPage = false } = {}) {
   }
   $("#empty").style.display = id ? "none" : "";
   unfoldAncestors(id);
-  revealSection(id);
   renderList();
   commsRefresh(); // the shown panel's timers tick
   const v = views.get(id);
@@ -4855,8 +4850,8 @@ const replayEnds = new Map(); // id of an open -> resolves its wait for main's s
 /** activate false: resumed in the background (a reopen the user approved in another session's view). */
 /** `restart`: the user asked for this start (the reopen after a Setup save or a new context window, the reopen of a
  *  dead view): main tries a failed start of the session's command again although the runtime module still holds it
- *  (sessions:open). */
-async function openSession(s, { activate: show = true, restart = false } = {}) {
+ *  (sessions:open). `stamp` false: the app rebuilds a view it had (reopenView), no opening for the sidebar's order. */
+async function openSession(s, { activate: show = true, restart = false, stamp = true } = {}) {
   const existing = views.get(s.sessionId);
   if (existing && !existing.dead) return show ? activate(s.sessionId) : undefined;
   if (existing) {
@@ -4872,6 +4867,7 @@ async function openSession(s, { activate: show = true, restart = false } = {}) {
   const v = new SessionView(s);
   views.set(s.sessionId, v);
   closedIds.delete(s.sessionId); // its new handle's MCP list and notices are this view's
+  if (stamp) stampMoved(s.sessionId);
   if (existing?.queue.length) {
     v.queue.push(...existing.queue); // delivered when the resumed session is idle
     v.renderQueue();
@@ -4986,6 +4982,7 @@ async function newSession(cwd) {
     cwd = fields.values().cwd;
     const v = new SessionView({ sessionId: res.sessionId, cwd, title: "" });
     views.set(res.sessionId, v);
+    stampMoved(res.sessionId);
     flushEarly(v);
     v.setConfig(res.configOptions);
     v.system(`New session in ${cwd}`);
@@ -5039,7 +5036,7 @@ async function reopenView(old, error, { holdInbox = false, typed, keepFollowUp =
   old.toggleMcp(false);
   old.findBar.close();
   // handed over before the replay: a report redelivered while the session reopens must already count as seen
-  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }, { restart });
+  await openSession({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }, { restart, stamp: false });
   const v = views.get(sessionId);
   if (!v) return;
   if (error) v.error(error);
@@ -5097,6 +5094,7 @@ async function closeViewsNow(ids) {
     const v = views.get(id);
     if (!v || v.deleting || deleting.has(id)) continue; // a running delete closes it, or restores it if the delete fails
     dropView(id);
+    stampMoved(id);
     await api.closeSession(id).catch(() => {});
   }
   renderList();
@@ -5133,7 +5131,13 @@ async function refresh() {
       if (v && s.title && !v.title) v.setTitle(s.title);
     }
     // the memory of sessions that no longer exist goes (never an open view's)
-    if (complete && PanelMemory.prune(panelMemory, new Set([...sessions.map((s) => s.sessionId), ...views.keys()]))) savePanelMemory();
+    if (complete) {
+      const known = new Set([...sessions.map((s) => s.sessionId), ...views.keys()]);
+      if (PanelMemory.prune(panelMemory, known)) savePanelMemory();
+      const gone = [...ui.moved.keys()].filter((id) => !known.has(id));
+      for (const id of gone) ui.moved.delete(id);
+      if (gone.length) saveUi();
+    }
     setStatus(`${sessions.length} sessions`);
   } catch (e) {
     setStatus(e.message, true);
@@ -5157,18 +5161,28 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(refresh, 1500);
 }
 
+/** A main session: a row of the sidebar's first level. Only these can be pinned. */
+function isMainSession(id) {
+  return UiState.isMain(tree, id, new Set(listedSessions().map((s) => s.sessionId)));
+}
+
+/** Pins or unpins a main session; a child's stored pin (from before it was linked) stays as it is. */
 function togglePin(id) {
-  const keyBefore = activeId && sectionKeyOf(activeId);
-  if (ui.pinned.has(id)) ui.pinned.delete(id);
-  else ui.pinned.add(id);
-  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // the pin moved the shown session's tree to another group
+  if (!isMainSession(id)) return;
+  if (!ui.pinned.delete(id)) ui.pinned.add(id);
   saveUi();
   renderList();
 }
 
-/** A deleted session leaves the stored pins, folds and its Closed-children state. */
+/** The session was opened or closed now: the date the sidebar is ordered by. */
+function stampMoved(id) {
+  ui.moved.set(id, Date.now());
+  saveUi();
+}
+
+/** A deleted session leaves the stored pins, folds, dates and its Closed-children state. */
 function forgetSessionUi(id) {
-  if (ui.pinned.delete(id) | ui.folded.delete(id) | ui.shown.delete(UiState.keys.closedChildren(id))) saveUi(); // all run
+  if (ui.pinned.delete(id) | ui.folded.delete(id) | ui.moved.delete(id) | ui.shown.delete(UiState.keys.closedChildren(id))) saveUi(); // all run
 }
 
 /** Fold / unfold a session's sub-sessions. While filtering every tree is shown unfolded and the stored folds stay as
@@ -5197,17 +5211,6 @@ function unfoldAncestors(id, known = []) {
   let unfolded = false;
   for (const p of ancestorsOf(id)) if (!known.includes(p)) unfolded = ui.folded.delete(p) || unfolded;
   if (unfolded) saveUi();
-}
-
-/** The key of the Pinned / Open in app folder group that lists the session (undefined: it is in a lower group). */
-function sectionKeyOf(id) {
-  return id ? UiState.listModel(listedSessions(), listOptions("")).sectionKey.get(id) : undefined;
-}
-
-/** Opening a session expands the section group it is listed in; only that one, nothing else on the way. */
-function revealSection(id) {
-  const key = sectionKeyOf(id);
-  if (key !== undefined && ui.collapsed.delete(key)) saveUi();
 }
 
 /** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
@@ -5282,12 +5285,15 @@ function openRelative(id) {
  *  depth: its level under its parent in the tree (0 = a root, with "child of X" when it has a parent not listed).
  *  hasChildren / folded: a toggle over the title line's slot folds its sub-sessions (Row of UiState.listModel); a
  *  folded row shows the markers of the sessions it hides (hidden: their ids). */
-function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false, hidden = [] } = {}) {
+function item(s, v, { showProject = false, depth = 0, hasChildren = false, folded = false, hidden = [], pinned = false } = {}) {
   const heldCount = HeldReplies.sidebarCount({ view: v, brokerHeld: heldByKey, brokerByKind: heldByKindKey, sessionId: s.sessionId });
   const fb = Fallback.sidebarMark(fbMarkOf(s.sessionId));
-  const pinned = ui.pinned.has(s.sessionId);
   const parent = tree.parentOf.get(s.sessionId);
   const relation = depth > 0 ? null : parent && parent !== s.sessionId ? `child of ${parentLabel(parent)}` : tree.link.get(s.sessionId)?.parentDeleted ? "parent deleted" : null;
+  const at = UiState.activityAt(s);
+  const since = UiState.sinceText(at);
+  const parts = [relation, showProject && baseName(s.cwd), since && h("span", { class: "m-time", "data-at": String(at) }, since), s.sessionId.slice(0, 8)].filter(Boolean);
+  const meta = parts.flatMap((p, i) => (i ? [" · ", p] : [p]));
   return h(
     "div",
     { class: "item-row" + (folded ? " folded" : ""), style: depth > 0 ? `--depth: ${depth}` : null },
@@ -5307,6 +5313,7 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
         h("span", { class: "fold-slot", "aria-hidden": "true" }), // the toggle sits over it (a button can't hold one)
         v && h("span", v.dead ? { class: "dot dead", title: "Its Copilot process ended" } : { class: "dot" + (v.working ? " busy" : "") }),
         h("b", {}, shortTitle(v?.title || s.title)),
+        pinned && h("span", { class: "pin-mark", title: "Pinned" }, "📌"),
         v?.needsAttention && h("span", { class: "attention", title: "Waiting for your answer" }, "!"),
         v?.keeperState?.phase === "countdown" && h("span", { class: "keeper-mark", title: "Compacting soon" }, "⏳"),
         heldCount > 0 && h("span", { class: "held-mark", title: HeldReplies.markTitle(heldCount) }, `⏸ ${heldCount}`),
@@ -5315,7 +5322,7 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
       h(
         "div",
         { class: "m" },
-        h("span", { class: "m-text" }, [relation, showProject && baseName(s.cwd), UiState.activityAt(s) ? ago(UiState.activityAt(s)) : "", s.sessionId.slice(0, 8)].filter(Boolean).join(" · ")),
+        h("span", { class: "m-text" }, ...meta),
         folded && foldMarksEl(hidden),
       ),
     ),
@@ -5325,12 +5332,6 @@ function item(s, v, { showProject = false, depth = 0, hasChildren = false, folde
         { class: "item-fold", title: folded ? "Unfold sub-sessions" : "Fold sub-sessions", "aria-expanded": String(!folded), onclick: () => toggleFold(s.sessionId) },
         h("span", {}, "▸"),
       ),
-    h(
-      "div",
-      { class: "row-actions" },
-      h("button", { class: "item-pin" + (pinned ? " pinned" : ""), title: pinned ? "Unpin" : "Pin to top", "aria-pressed": String(pinned), onclick: () => togglePin(s.sessionId) }, "📌"),
-      h("button", { class: "item-del danger", title: "Delete this session", onclick: () => deleteSessionFlow({ ...s, title: v?.title || s.title }) }, "🗑"),
-    ),
   );
 }
 
@@ -5473,12 +5474,22 @@ async function reportAction(sessionId, requestId, ok, text) {
   }
 }
 
+/** The answer to a pin or unpin of a child ({ ok, text }), null for a main session, one this window does not know, and
+ *  any other action. */
+function pinRefusal(op, id, name) {
+  if ((op !== "pin" && op !== "unpin") || !sessionKnown(id) || isMainSession(id)) return null;
+  return op === "pin" ? { ok: false, text: ActionCard.NOT_MAIN } : { ok: true, text: ActionCard.alreadyText(op, name) };
+}
+const sessionKnown = (id) => views.has(id) || sessions.some((s) => s.sessionId === id);
+
 /** Does what an approved action card asked on session `id` (`name`: the name the session that asked knows it by),
  *  without asking again: the card was the question. checked: the delete card's "Delete too" ids. Returns { ok, text }
  *  for the session that asked. */
 async function runAction(op, id, name, checked) {
-  if (deletedIds.has(id) || (!views.has(id) && !sessions.some((s) => s.sessionId === id))) return { ok: false, text: ActionCard.goneText(name) };
+  if (deletedIds.has(id) || !sessionKnown(id)) return { ok: false, text: ActionCard.goneText(name) };
   if (op === "pin" || op === "unpin") {
+    const refused = pinRefusal(op, id, name); // it may have become a child while the card waited
+    if (refused) return refused;
     if (ui.pinned.has(id) === (op === "pin")) return { ok: true, text: ActionCard.alreadyText(op, name) };
     togglePin(id);
     return { ok: true, text: ActionCard.doneText(op, name) };
@@ -5611,8 +5622,8 @@ function askDeleteTree(s, idx, below) {
   });
 }
 
-// Sidebar state kept across restarts: pinned sessions, collapsed project folders, folded sessions (their sub-sessions
-// hidden), chat text scale, the activity panel's width and collapsed state.
+// Sidebar state kept across restarts: pinned sessions, when each was last opened or closed (the order), folded sessions
+// (their sub-sessions hidden), chat text scale, the activity panel's width and collapsed state.
 const UI_KEY = "copilot-sessions.ui.v1";
 function loadUi() {
   let raw = {};
@@ -5622,9 +5633,9 @@ function loadUi() {
   const set = (a) => new Set(Array.isArray(a) ? a.filter((x) => typeof x === "string") : []);
   return {
     pinned: set(raw.pinned),
-    collapsed: set(raw.collapsed),
+    moved: new Map(Object.entries(raw.moved ?? {}).filter(([, t]) => Number.isFinite(t))), // id -> ms (stampMoved)
     folded: set(raw.folded),
-    shown: set(raw.shown), // expanded Closed subgroups (UiState.keys)
+    shown: set(raw.shown), // expanded Closed groups (UiState.keys)
     chatScale: Number.isFinite(raw.chatScale) ? raw.chatScale : 1,
     panelWidth: Number.isFinite(raw.panelWidth) ? raw.panelWidth : UiState.PANEL.def, // the activity panel's width, every view's
     changesWidth: Number.isFinite(raw.changesWidth) ? raw.changesWidth : undefined, // the Changes panel's; unset: 55 % of the row
@@ -5803,8 +5814,8 @@ const viewer = (() => {
 })();
 function saveUi() {
   try {
-    const { pinned, collapsed, folded, shown, chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet } = ui;
-    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], collapsed: [...collapsed], folded: [...folded], shown: [...shown], chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet }));
+    const { pinned, moved, folded, shown, chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet } = ui;
+    localStorage.setItem(UI_KEY, JSON.stringify({ pinned: [...pinned], moved: Object.fromEntries(moved), folded: [...folded], shown: [...shown], chatScale, panelWidth, changesWidth, sidebarWidth, slotDefault, commsSplit, commsSplitSet }));
   } catch {}
 }
 /** The sidebar takes its stored width. */
@@ -5979,68 +5990,16 @@ function commsLinksChanged() {
   commsRefresh();
 }
 
-/** Collapse / expand one project in place (no re-render, so the transition runs). */
-function toggleGroup(key, header, items) {
-  // while filtering every folder is shown expanded and the stored state stays as it was (a toggle you can't see
-  // would surprise you when the filter is cleared)
-  if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand folders.");
-  const collapsed = !ui.collapsed.has(key);
-  if (collapsed) ui.collapsed.add(key);
-  else ui.collapsed.delete(key);
-  saveUi();
-  header.classList.toggle("collapsed", collapsed);
-  header.setAttribute("aria-expanded", String(!collapsed));
-  items.classList.toggle("collapsed", collapsed);
-  items.inert = collapsed;
-}
-
-function groupBlock(g, { section = false } = {}) {
-  const items = h("div", { class: "group-items" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : "") }, h("div", {}, ...rowItems(g.rows)));
-  items.inert = g.collapsed;
-  const header = h(
-    "div",
-    {
-      class: "group-title toggle" + (section ? " section-group" : "") + (g.collapsed ? " collapsed" : ""),
-      title: g.cwd,
-      role: "button",
-      tabindex: "0",
-      "aria-expanded": String(!g.collapsed),
-      onclick: () => toggleGroup(g.key, header, items),
-      onkeydown: (e) => {
-        if (e.target !== header || (e.key !== "Enter" && e.key !== " ")) return;
-        e.preventDefault();
-        toggleGroup(g.key, header, items);
-      },
-    },
-    h("span", { class: "chev" }, "▸"),
-    h("span", { class: "name" }, UiState.folderName(g.cwd)),
-    h("span", { class: "count" }, String(g.count)),
-    h(
-      "button",
-      {
-        class: "new-here",
-        title: `New session in ${g.cwd}`,
-        onclick: (e) => {
-          e.stopPropagation();
-          newSession(g.cwd);
-        },
-      },
-      "+",
-    ),
-  );
-  return [header, items];
-}
-
 /** The model's rows (UiState.listModel) as sidebar items. */
 function rowItems(rows) {
   return rows.map((r) => {
     if (r.kind === "sub") return subHeader(r);
-    const { s, depth, showProject, hasChildren, folded, hidden } = r;
-    return item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden });
+    const { s, depth, showProject, hasChildren, folded, hidden, pinned } = r;
+    return item(s, views.get(s.sessionId), { depth, showProject, hasChildren, folded, hidden, pinned });
   });
 }
 
-/** An Open / Closed subgroup header (Row kind "sub"): Closed is a toggle, with the markers of its hidden sessions while collapsed. */
+/** The Open / Closed header of a session's children (Row kind "sub"): Closed is a toggle, with the markers of its hidden sessions while collapsed. */
 function subHeader(r) {
   const style = r.depth > 0 ? `--depth: ${r.depth}` : null;
   if (r.which === "open") return h("div", { class: "sub-title", style }, "Open");
@@ -6057,7 +6016,7 @@ function subHeader(r) {
   );
 }
 
-/** Expand / collapse one Closed subgroup (not while filtering: the filter shows them all). */
+/** Expand / collapse one Closed group (not while filtering: the filter shows them all). */
 function toggleClosed(key) {
   if ($("#search").value.trim()) return setStatus("Clear the filter to collapse or expand Closed.");
   if (!ui.shown.delete(key)) ui.shown.add(key);
@@ -6158,26 +6117,28 @@ function renderContentResults() {
 
 /** What UiState.listModel needs of the app's state. */
 function listOptions(query) {
-  return { pinned: ui.pinned, open: new Set(views.keys()), collapsed: ui.collapsed, folded: ui.folded, shown: ui.shown, query, tree, nameOf: (s) => shortTitle(views.get(s.sessionId)?.title || s.title) };
+  return { pinned: ui.pinned, open: new Set(views.keys()), folded: ui.folded, shown: ui.shown, moved: ui.moved, query, tree };
 }
 
 /** Also redraws every view's relation bar: its dots and the Close all sub-sessions button follow the open views. */
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
-  const out = [];
 
   for (const v of views.values()) v.renderRelations();
 
-  const model = UiState.listModel(listedSessions(), listOptions(q));
-  if (model.pinned.length) out.push(h("div", { class: "group-title" }, h("span", {}, "📌 Pinned")), ...model.pinned.flatMap((g) => groupBlock(g, { section: true })));
-  if (model.open.length) out.push(h("div", { class: "group-title" }, h("span", {}, "Open in app")), ...model.open.flatMap((g) => groupBlock(g, { section: true })));
-  for (const g of model.groups) out.push(...groupBlock(g));
+  const out = rowItems(UiState.listModel(listedSessions(), listOptions(q)));
   const content = renderContentResults();
   if (content) out.push(content);
   // No matches: the list model is empty and the message search (once in, if there is one) found nothing either
   if (!out.length && !(contentQuery && !contentState)) out.push(h("div", { class: "group-title" }, h("span", {}, q ? "No matches" : "No sessions yet")));
   $("#session-list").replaceChildren(...out);
 }
+
+/** The rows' "2 min" brought up to date in place (between two renders of the list). */
+function updateTimes() {
+  for (const el of document.querySelectorAll("#session-list .m-time")) el.textContent = UiState.sinceText(el.dataset.at);
+}
+setInterval(updateTimes, 10_000);
 
 // ---------------------------------------------------------------------------
 // settings
@@ -6554,6 +6515,7 @@ api.onDelegationCreated(({ sessionId, cwd, configOptions, parentSessionId, title
   if (views.has(sessionId)) return;
   const v = new SessionView({ sessionId, cwd, title, parentSessionId });
   views.set(sessionId, v);
+  stampMoved(sessionId);
   flushEarly(v);
   v.setConfig(configOptions);
   v.system(`New session in ${cwd}`);
@@ -6575,10 +6537,8 @@ function setLinks(next) {
   heldByKey = (!Array.isArray(next) && next?.held) || {};
   heldByKindKey = (!Array.isArray(next) && next?.heldByKind) || {};
   const above = ancestorsOf(activeId);
-  const keyBefore = sectionKeyOf(activeId);
   tree = SessionTree.index(links);
   unfoldAncestors(activeId, above); // a new link must not hide the shown session
-  if (activeId && sectionKeyOf(activeId) !== keyBefore) revealSection(activeId); // moved into another group; an unchanged one keeps the user's collapse
   for (const v of views.values()) v.updatePanelShown(); // a session may have joined or left a tree
   commsLinksChanged();
   renderList(); // redraws the relation bars too

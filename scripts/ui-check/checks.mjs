@@ -3847,23 +3847,30 @@ export const checks = [
       const click = (approve) => app.ev(`${last}.querySelector(${J(approve ? ".opts button.primary" : ".opts button:not(.primary)")}).click()`);
       const result = () => app.ev(`${last}.querySelector(".opts").textContent`);
 
-      // pin: Approve pins the child and tells the session that asked
-      await card("pin", "a-pin", CHILD, "child");
+      // pin: Approve pins the session (a main one) and tells the session that asked
+      await card("pin", "a-pin", PARENT, "work", true);
       await frames(app);
       assert.match(await app.ev(`${last}.textContent`), /Pin a session/);
-      assert.match(await app.ev(`${last}.textContent`), /work asks to pin "child"\./);
-      await card("pin", "a-pin", CHILD, "child"); // main sends an open card again (a view opened, a reload): one card
+      assert.match(await app.ev(`${last}.textContent`), /work asks to pin itself\./);
+      await card("pin", "a-pin", PARENT, "work", true); // main sends an open card again (a view opened, a reload): one card
       assert.equal(await app.ev(`${cards}.length`), 1, "one card for a request id");
       await click(true);
       await app.check(`${last}.classList.contains("done")`, "the pin card to be done");
-      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
-      assert.deepEqual(await done(), [[PARENT, "a-pin", true, 'Pinned "child".']]);
-      assert.equal(await result(), 'Pinned "child".');
+      assert.equal(await app.ev(`ui.pinned.has(${J(PARENT)})`), true, "the session is pinned");
+      assert.deepEqual(await done(), [[PARENT, "a-pin", true, 'Pinned "work".']]);
+      assert.equal(await result(), 'Pinned "work".');
 
       // a pin of a pinned session: no card, the app answers at once
-      await card("pin", "a-pin-2", CHILD, "child");
+      await card("pin", "a-pin-2", PARENT, "work", true);
       assert.equal(await app.ev(`${cards}.length`), 1, "no card for a session that is already pinned");
-      assert.deepEqual((await done())[1], [PARENT, "a-pin-2", true, '"child" is already pinned.']);
+      assert.deepEqual((await done())[1], [PARENT, "a-pin-2", true, '"work" is already pinned.']);
+
+      // a child cannot be pinned: no card, the session that asked is told; also when it became one while the card waited
+      await card("pin", "a-pin-3", CHILD, "child");
+      await card("unpin", "a-pin-4", CHILD, "child");
+      assert.equal(await app.ev(`${cards}.length`), 1, "no card for a child");
+      assert.deepEqual((await done()).slice(2), [[PARENT, "a-pin-3", false, "Only a main session can be pinned."], [PARENT, "a-pin-4", true, '"child" is already unpinned.']]);
+      assert.deepEqual(await app.ev(`runAction("pin", ${J(CHILD)}, "child", [])`), { ok: false, text: "Only a main session can be pinned." });
 
       // delete: the card lists the sub-session with an unchecked "Delete too"; Reject deletes nothing. The target is
       // working (as the delete dialog says, the card says it is stopped)
@@ -3879,7 +3886,7 @@ export const checks = [
       await app.check(`${last}.classList.contains("done")`, "the delete card to be done");
       assert.equal(await result(), "You rejected it.");
       assert.equal(await app.ev(`views.has(${J(OTHER)})`), true, "nothing was deleted");
-      assert.equal((await done()).length, 2, "a rejected request runs nothing and reports nothing");
+      assert.equal((await done()).length, 4, "a rejected request runs nothing and reports nothing");
 
       // a delete of a session that is no longer listed (and not open): nothing runs, the session that asked is told
       await card("delete", "a-del-gone", "scripted-gone", "gone");
@@ -3897,12 +3904,12 @@ export const checks = [
 
       // an action that throws: the card ends with the error (no "Approving…" left), the session that asked is told
       await app.ev(`(() => { window.__togglePin = togglePin; window.togglePin = () => { throw new Error("boom"); }; })()`);
-      await card("pin", "a-throw", OTHER, "other");
+      await card("unpin", "a-throw", PARENT, "work", true);
       await click(true);
       await app.check(`${last}.classList.contains("done")`, "the card of the failed action to be done");
       await app.ev(`window.togglePin = window.__togglePin`);
-      assert.equal(await result(), 'Could not pin "other": boom');
-      assert.deepEqual((await done()).at(-1), [PARENT, "a-throw", false, 'Could not pin "other": boom']);
+      assert.equal(await result(), 'Could not unpin "work": boom');
+      assert.deepEqual((await done()).at(-1), [PARENT, "a-throw", false, 'Could not unpin "work": boom']);
 
       // close: the child (with a paused queued message of yours, which closeViews would ask about) closes, no question
       await app.ev(`(() => { const v = ${C}; v.paused = true; v.queue.push({ kind: "app", text: "left", prompt: "left" }); v.renderQueue(); })()`);
@@ -4287,19 +4294,19 @@ export const checks = [
       const cardResult = () => app.ev(`${card}.querySelector(".opts").textContent`);
       const parentPrompts = () => promptsOf(app, PARENT).length;
 
-      // 1. pin the child: no Copilot permission card, an action card; Approve pins it in the sidebar
-      await call("set_pinned", { pinned: true, name: childName }, asked("pin", childName));
+      // 1. the parent pins itself: no Copilot permission card, an action card; Approve pins it in the sidebar
+      await call("set_pinned", { pinned: true }, asked("pin", parentName));
       await app.idle();
       assert.equal(await app.ev(`${V}.el.querySelectorAll(".perm:not(.delegation):not(.action)").length`), 0, "no permission card for the relay tool");
       const pin = await openCard("the pin card");
       assert.match(pin, /Pin a session/);
-      assert.ok(pin.includes(`${parentName} asks to pin "${childName}".`), pin);
+      assert.ok(pin.includes(`${parentName} asks to pin itself.`), pin);
       const before = parentPrompts();
       await approve();
       await app.check(`${card}.classList.contains("done")`, "the pin card to be done");
-      const OUTCOME = `Pinned "${childName}".`;
+      const OUTCOME = `Pinned "${parentName}".`;
       assert.equal(await cardResult(), OUTCOME);
-      assert.equal(await app.ev(`ui.pinned.has(${J(CHILD)})`), true, "the child is pinned");
+      assert.equal(await app.ev(`ui.pinned.has(${J(PARENT)})`), true, "the parent is pinned");
 
       // 2. the outcome reaches the parent without waking it: a line in its view, kept for its next prompt
       await app.check(`[...${V}.log.querySelectorAll(":scope > .msg.system")].some((e) => e.textContent.includes(${J(OUTCOME)}))`, "the parent's line of the outcome");
@@ -7636,57 +7643,118 @@ export const checks = [
   heldTypedDeleteCheck,
   ...keeperChecks,
   {
-    // the sidebar lists session trees, each session once: Pinned, Open in app, then projects; every folder keeps its
-    // header and "+", empty when its sessions are all elsewhere
+    // the sidebar is one flat list of the main sessions, each once, their sub-sessions under them: pinned, open, the
+    // rest, each by the last opening or closing; no section titles, folder headers or row buttons
     name: "sidebar-trees",
     modes: ["off"],
     async run(app) {
       await app.newSession();
       // one synchronous evaluation: no list refresh can come between setting the rows and reading the sidebar
       const out = await app.ev(`(() => {
-        const view = views.get("scripted-work");
-        const keep = { sessions, links, pinned: new Set(ui.pinned), title: view.title };
-        const S = (sessionId, cwd, updatedAt) => ({ sessionId, cwd, title: sessionId, updatedAt });
-        const read = () => [...document.querySelectorAll("#session-list > *")].flatMap((el) =>
-          el.classList.contains("group-title")
-            ? [el.querySelector(".name") ? \`#\${el.classList.contains("section-group") ? "#" : ""} \${el.querySelector(".name").textContent} (\${el.querySelector(".count").textContent})\${el.querySelector(".new-here") ? " +" : ""}\` : "# " + el.querySelector("span").textContent]
-          : [...(el.classList.contains("item-row") ? [el] : el.querySelectorAll(".item-row, .sub-title"))].map((r) => {
-              if (r.classList.contains("sub-title")) return "~" + (r.querySelector(".sub-toggle span:last-child")?.textContent ?? r.textContent.trim());
-              const id = r.querySelector(".item").title.split("\\n")[2];
-              const depth = r.style.getPropertyValue("--depth") || "0";
-              return id + ":" + depth + (id === "C" ? " | " + r.querySelector(".m").textContent : "");
-            }));
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), folded: new Set(ui.folded), moved: new Map(ui.moved), stored: localStorage.getItem(UI_KEY) };
+        const S = (sessionId, cwd) => ({ sessionId, cwd, title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
+        const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
+        const rows = () => [...document.querySelectorAll("#session-list > .item-row")];
+        const read = () => [...document.querySelectorAll("#session-list > *")].map((el) =>
+          el.classList.contains("item-row") ? idOf(el) + ":" + (el.style.getPropertyValue("--depth") || "0") : el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : "other " + el.className);
+        const meta = (id) => rows().find((r) => idOf(r) === id).querySelector(".m-text").textContent;
+        const r = {};
         try {
-          sessions = [S("P", "/x/a", "2026-11-20T10:00:00Z"), S("C", "/x/b", "2026-11-19T10:00:00Z"), S("Q", "/x/a", "2026-11-21T10:00:00Z"), S("R", "/x/a", "2026-11-01T10:00:00Z")];
+          sessions = [S("P", "/x/a"), S("C", "/x/b"), S("Q", "/x/a"), S("R", "/x/c")];
           ui.pinned.clear();
           ui.pinned.add("Q");
+          ui.pinned.add("C"); // a child's pin does not count
+          ui.shown.clear();
+          ui.folded.clear();
+          ui.moved.clear();
+          for (const [k, x] of [["P", 100], ["R", 200], ["Q", 1]]) ui.moved.set(k, x);
           setLinks([{ key: "cli:C", parent: "cli:P", createdAt: 1, parentDeleted: false }]);
-          const first = read();
-          ui.pinned.add("C");
+          r.first = read();
+          r.pinMarks = [...document.querySelectorAll("#session-list .pin-mark")].map((m) => idOf(m.closest(".item-row")));
+          r.buttons = document.querySelectorAll("#session-list .item-pin, #session-list .item-del, #session-list .new-here").length;
+          ui.shown.add(UiState.keys.closedChildren("P"));
           renderList();
-          const second = read();
-          // the row shows the open view's title, not the listed one, and sorts by it
-          sessions = [...sessions, { sessionId: "scripted-work", cwd: view.cwd, title: "zzz listed", updatedAt: "2026-11-22T10:00:00Z" }];
-          view.title = "AAA view";
-          ui.pinned.add("scripted-work");
-          renderList();
-          return { first, second, third: read() };
+          r.expanded = read();
+          r.meta = { P: meta("P"), C: meta("C") };
+          // the shown time is brought up to date in place
+          const span = rows().find((x) => idOf(x) === "P").querySelector(".m-time");
+          span.dataset.at = new Date(Date.now() - 125000).toISOString();
+          updateTimes();
+          r.time = span.textContent;
+          togglePin("C");
+          r.childPin = ui.pinned.has("C");
+          return r;
         } finally {
-          view.title = keep.title;
+          $("#search").value = "";
           sessions = keep.sessions;
-          ui.pinned.clear();
-          for (const id of keep.pinned) ui.pinned.add(id);
+          for (const k of ["pinned", "shown", "folded"]) { ui[k].clear(); for (const x of keep[k]) ui[k].add(x); }
+          ui.moved.clear();
+          for (const [k, x] of keep.moved) ui.moved.set(k, x);
+          if (keep.stored === null) localStorage.removeItem(UI_KEY);
+          else localStorage.setItem(UI_KEY, keep.stored);
           setLinks(keep.links);
         }
       })()`);
-      const strip = (rows) => rows.map((r) => r.split(" | ")[0]);
-      assert.deepEqual(strip(out.first), ["# 📌 Pinned", "## a (1) +", "~Closed · 1", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (3) +", "P:0", "C:1", "R:0", "# b (0) +"]);
-      assert.equal(new Set(strip(out.first).filter((r) => !/^[#~]/.test(r)).map((r) => r.split(":")[0])).size, 4, "no session twice (Q sits in the collapsed Closed)");
-      const meta = out.first.find((r) => r.startsWith("C:")).split(" | ")[1];
-      assert.match(meta, /^b · /, "the child shows its own folder");
-      assert.doesNotMatch(meta, /child of/);
-      assert.deepEqual(strip(out.second), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "# Open in app", "## work (1) +", "scripted-work:0", "# work (0) +", "# a (1) +", "R:0", "# b (0) +"]);
-      assert.deepEqual(strip(out.third).slice(0, 5), ["# 📌 Pinned", "## a (3) +", "~Closed · 3", "## work (1) +", "scripted-work:0"]);
+      assert.deepEqual(out.first, ["Q:0", "scripted-work:0", "R:0", "P:0", "~Closed · 1"]);
+      assert.deepEqual(out.pinMarks, ["Q"], "the mark on the pinned main session only");
+      assert.equal(out.buttons, 0, "no pin, delete or + buttons");
+      assert.deepEqual(out.expanded.slice(-3), ["P:0", "~Closed · 1", "C:1"]);
+      assert.match(out.meta.P, /^a · \d+ (s|min|h|d|mo|y) · P$/, "folder, time without ago, id");
+      assert.match(out.meta.C, /^b · /, "the child shows its own folder");
+      assert.equal(out.time, "2 min");
+      assert.equal(out.childPin, true, "togglePin leaves a child's stored pin alone");
+    },
+  },
+  {
+    // the order follows real openings and closings: opening puts a session on top of the open ones, closing on top of
+    // the rest (a parent with its children in its Closed); showing an open one or a rebuilt view moves nothing
+    name: "sidebar-order",
+    modes: ["off"],
+    scenario: ACTION_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const read = () => app.ev(`[...document.querySelectorAll("#session-list > .item-row, #session-list > .sub-title")].map((el) => el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : el.querySelector(".item").title.split("\\n")[2])`);
+      const moved = (id) => app.ev(`ui.moved.get(${J(id)})`);
+      const a = await commsSession(app);
+      const b = await commsSession(app);
+      assert.deepEqual(await read(), [b, a], "the last opened first");
+      await app.ev(`activate(${J(a)})`);
+      assert.deepEqual(await read(), [b, a], "showing an open session moves nothing");
+      const kid = await commsChild(app, a, "kid", "Do it");
+      await app.check(`!${VC(kid)}.busy`, "the child's turn to end");
+      assert.deepEqual(await read(), [b, a, kid], "a new child does not move its parent");
+      await commsSend(app, b, "hello"); // Copilot lists a session once it had a turn
+      await commsSend(app, a, "hello");
+      assert.deepEqual(await read(), [b, a, kid], "activity moves nothing");
+      await app.ev(`refresh()`); // listed by Copilot, so they stay in the list once closed
+      await app.ev(`closeView(${J(b)})`);
+      assert.deepEqual(await read(), [a, kid, b]);
+      await app.ev(`closeView(${J(a)})`);
+      assert.deepEqual(await read(), [a, "~Closed · 1", b], "closed: on top of the rest, its child in its Closed");
+      await app.ev(`openSession(sessions.find((s) => s.sessionId === ${J(b)}))`);
+      assert.deepEqual(await read(), [b, a, "~Closed · 1"], "opened: on top of the open ones");
+      const before = await moved(b);
+      await app.ev(`(async () => { const v = ${VC(b)}; await api.closeSession(v.sessionId); await reopenView(v); })()`);
+      assert.equal(await moved(b), before, "a view the app rebuilds keeps its date");
+      assert.equal(await app.ev(`loadUi().moved.get(${J(b)})`), before, "the date is stored");
+      // the stored state of an older version, and a damaged one
+      const old = await app.ev(`(() => {
+        const stored = localStorage.getItem(UI_KEY);
+        try {
+          localStorage.setItem(UI_KEY, JSON.stringify({ pinned: ["x"], collapsed: ["/x"], folded: [], shown: ["\\u0000closed:pinned:/x"] }));
+          const first = loadUi();
+          localStorage.setItem(UI_KEY, JSON.stringify({ moved: { a: 5, b: "x", c: null } }));
+          return { size: first.moved.size, pinned: [...first.pinned], damaged: [...loadUi().moved] };
+        } finally {
+          localStorage.setItem(UI_KEY, stored);
+        }
+      })()`);
+      assert.deepEqual(old, { size: 0, pinned: ["x"], damaged: [["a", 5]] });
+      // a session that is gone from a complete list leaves the stored dates
+      await app.ev(`(stampMoved("gone"), refresh())`);
+      assert.equal(await moved("gone"), undefined);
+      assert.equal(await moved(b), before);
     },
   },
   {
@@ -7699,7 +7767,7 @@ export const checks = [
       const out = await app.ev(`(() => {
         const sv = views.get("scripted-work");
         const card = {};
-        const keep = { sessions, links, held: heldByKey, heldByKind: heldByKindKey, busy: sv.busy, folded: new Set(ui.folded), active: activeId, stored: localStorage.getItem(UI_KEY) };
+        const keep = { sessions, links, held: heldByKey, heldByKind: heldByKindKey, busy: sv.busy, folded: new Set(ui.folded), shown: new Set(ui.shown), active: activeId, stored: localStorage.getItem(UI_KEY) };
         const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
         const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
         const rows = () => [...document.querySelectorAll("#session-list .item-row")].filter((r) => ["P", "C", "G"].includes(idOf(r)));
@@ -7709,6 +7777,7 @@ export const checks = [
         try {
           sessions = [S("P"), S("C"), S("G")];
           ui.folded.clear();
+          ui.shown.add(UiState.keys.closedChildren("P")); // nothing is open here: the children sit in P's Closed
           setLinks([{ key: "cli:C", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:G", parent: "cli:C", createdAt: 2, parentDeleted: false }]);
           r.open = read();
           r.toggles = ["P", "C", "G"].map((id) => fold(id)?.getAttribute("aria-expanded") ?? null);
@@ -7767,6 +7836,8 @@ export const checks = [
           sessions = keep.sessions;
           ui.folded.clear();
           for (const id of keep.folded) ui.folded.add(id);
+          ui.shown.clear();
+          for (const k of keep.shown) ui.shown.add(k);
           if (keep.stored === null) localStorage.removeItem(UI_KEY);
           else localStorage.setItem(UI_KEY, keep.stored);
           setLinks({ links: keep.links, held: keep.held, heldByKind: keep.heldByKind });
@@ -7791,160 +7862,76 @@ export const checks = [
       assert.equal(out.linkUnfolded, true, "a new link unfolds the shown session's ancestors, stored");
       assert.equal(out.ownFold, true, "folding the shown session's parent yourself is kept (as with folders)");
       assert.deepEqual(out.marks, ["attention|! 1", "fold-dot|1|dot busy", "held-mark|⏸ 2", "count|3"], "the hidden sessions' markers (none for 0), then how many are hidden");
-      assert.match(out.mText, /^\S.* · P$/, "time and id stay on the left");
+      assert.match(out.mText, /^a · \d+ (d|mo|y) · P$/, "folder, time and id stay on the left");
       assert.equal(out.listed, 1, "P alone is listed");
     },
   },
   {
-    // Pinned and Open in app split a folder's trees into Open and Closed: Closed is collapsed until clicked (stored),
-    // the same under an open session; a filter shows it expanded and refuses the toggle
+    // a session's children split into Open and Closed: Closed is collapsed until clicked (stored); a filter shows it
+    // expanded and refuses the toggle
     name: "sidebar-closed",
     modes: ["off"],
     async run(app) {
       await app.newSession();
       const out = await app.ev(`(() => {
-        const sv = views.get("scripted-work");
-        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), stored: localStorage.getItem(UI_KEY) };
+        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), folded: new Set(ui.folded), moved: new Map(ui.moved), stored: localStorage.getItem(UI_KEY) };
         const S = (sessionId) => ({ sessionId, cwd: "/x/a", title: sessionId, updatedAt: "2026-11-20T10:00:00Z" });
         const idOf = (r) => r.querySelector(".item").title.split("\\n")[2];
         const read = () => [...document.querySelectorAll("#session-list .sub-title, #session-list .item-row")]
-          .map((el) => el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : idOf(el))
-          .filter((x) => x.startsWith("~") || ["P", "Q", "D", "scripted-work"].includes(x));
-        const clickClosed = (n) => document.querySelectorAll("#session-list .sub-toggle")[n].click();
+          .map((el) => el.classList.contains("sub-title") ? "~" + (el.querySelector(".sub-toggle span:last-child")?.textContent ?? el.textContent.trim()) : idOf(el));
+        const toggle = () => document.querySelector("#session-list .sub-toggle");
+        const key = UiState.keys.closedChildren("P");
         const r = {};
         try {
-          sessions = [S("P"), S("Q"), S("D"), { ...S("scripted-work"), cwd: sv.cwd }];
+          sessions = [S("P"), S("D"), S("scripted-work")];
           ui.pinned.clear();
-          ui.pinned.add("P");
-          ui.pinned.add("Q");
           ui.shown.clear();
+          ui.folded.clear();
           setLinks([{ key: "cli:scripted-work", parent: "cli:P", createdAt: 1, parentDeleted: false }, { key: "cli:D", parent: "cli:P", createdAt: 2, parentDeleted: false }]);
           r.first = read();
-          setLinks({ links, held: { "cli:Q": 2 } });
-          const marks = document.querySelectorAll("#session-list .sub-title .fold-marks")[1];
+          setLinks({ links, held: { "cli:D": 2 } });
+          const marks = document.querySelector("#session-list .sub-title .fold-marks");
           r.marks = marks ? { display: getComputedStyle(marks).display, count: getComputedStyle(marks.querySelector(".count")).display, text: marks.textContent } : null;
           setLinks(links);
-          clickClosed(1); // the folder's Closed (the one under P comes first)
-          r.afterTop = read();
-          const cwd = "/x/a";
-          r.stored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedTop(cwd));
-          r.loaded = loadUi().shown.has(UiState.keys.closedTop(cwd));
-          r.expanded = document.querySelectorAll("#session-list .sub-toggle")[1].getAttribute("aria-expanded");
-          clickClosed(0);
-          r.afterChild = read();
-          r.childStored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P"));
+          toggle().click();
+          r.after = read();
+          r.expanded = toggle().getAttribute("aria-expanded");
+          r.stored = JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(key);
+          r.loaded = loadUi().shown.has(key);
           ui.shown.clear();
-          renderList();
           $("#search").value = "x/a";
           renderList();
           r.search = read();
-          const before = [...ui.shown];
-          clickClosed(0);
+          toggle().click();
           r.status = $("#side-status").textContent;
-          r.unchanged = before.length === ui.shown.size;
-          // deleting a session (the same cleanup the delete flow runs) drops its Closed-children key
-          ui.shown.clear();
-          ui.shown.add(UiState.keys.closedChildren("P"));
-          ui.shown.add(UiState.keys.closedChildren("Q"));
+          r.unchanged = ui.shown.size === 0;
+          // the delete flow's own cleanup drops a session's stored state, another's is kept
+          for (const id of ["P", "Q"]) { ui.shown.add(UiState.keys.closedChildren(id)); stampMoved(id); }
           forgetSessionUi("P");
-          r.deleted = { p: ui.shown.has(UiState.keys.closedChildren("P")), q: ui.shown.has(UiState.keys.closedChildren("Q")), storedP: JSON.parse(localStorage.getItem(UI_KEY)).shown.includes(UiState.keys.closedChildren("P")) };
+          r.deleted = { shown: [...ui.shown].length, p: ui.shown.has(key), movedP: ui.moved.has("P"), movedQ: ui.moved.has("Q"), stored: "P" in JSON.parse(localStorage.getItem(UI_KEY)).moved };
           return r;
         } finally {
           $("#search").value = "";
           sessions = keep.sessions;
-          ui.pinned.clear();
-          for (const id of keep.pinned) ui.pinned.add(id);
-          ui.shown.clear();
-          for (const k of keep.shown) ui.shown.add(k);
+          for (const k of ["pinned", "shown", "folded"]) { ui[k].clear(); for (const x of keep[k]) ui[k].add(x); }
+          ui.moved.clear();
+          for (const [k, x] of keep.moved) ui.moved.set(k, x);
           if (keep.stored === null) localStorage.removeItem(UI_KEY);
           else localStorage.setItem(UI_KEY, keep.stored);
           setLinks(keep.links);
         }
       })()`);
-      assert.deepEqual(out.first, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1"], "Q and D stay out of the list until their Closed is opened");
-      assert.deepEqual(out.afterTop, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "~Closed · 1", "Q"]);
+      assert.deepEqual(out.first, ["P", "~Open", "scripted-work", "~Closed · 1"], "D stays out of the list until Closed is opened");
       assert.ok(out.marks, "the collapsed Closed shows its hidden sessions' markers");
       assert.match(out.marks.display, /flex$/, "markers laid out as in a folded row (inline-flex, blockified as a flex item)");
       assert.equal(out.marks.count, "none", "no count pill: N is in the label");
       assert.match(out.marks.text, /2/, "the held message is marked");
-      assert.equal(out.stored, true, "the expanded Closed is stored");
-      assert.equal(out.loaded, true, "and read back after a restart");
-      assert.equal(out.expanded, "true");
-      assert.deepEqual(out.afterChild, ["~Open", "P", "~Open", "scripted-work", "~Closed · 1", "D", "~Closed · 1", "Q"]);
-      assert.equal(out.childStored, true);
-      assert.ok(out.search.includes("Q") && out.search.includes("D"), "a filter shows every Closed expanded");
+      assert.deepEqual(out.after, ["P", "~Open", "scripted-work", "~Closed · 1", "D"]);
+      assert.deepEqual([out.expanded, out.stored, out.loaded], ["true", true, true], "the expanded Closed is stored and read back");
+      assert.deepEqual(out.search, out.after, "a filter shows it expanded");
       assert.equal(out.status, "Clear the filter to collapse or expand Closed.");
       assert.equal(out.unchanged, true, "the stored state is untouched while filtering");
-      assert.deepEqual(out.deleted, { p: false, q: true, storedP: false }, "a deleted session's Closed-children key is dropped, another's kept (the delete flow's own cleanup, not a real delete)");
-    },
-  },
-  {
-    // opening a session expands only its own section group (and a links change that moves it into another one)
-    name: "sidebar-reveal",
-    modes: ["off"],
-    async run(app) {
-      await app.newSession();
-      const out = await app.ev(`(() => {
-        const sv = views.get("scripted-work");
-        const keep = { sessions, links, pinned: new Set(ui.pinned), shown: new Set(ui.shown), collapsed: new Set(ui.collapsed), stored: localStorage.getItem(UI_KEY) };
-        const open = UiState.keys.group("open", sv.cwd);
-        const pinB = UiState.keys.group("pinned", "/x/b");
-        const closedB = UiState.keys.closedTop("/x/b");
-        const headers = () => [...document.querySelectorAll("#session-list .group-title.section-group")];
-        const state = () => ({ open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB), closed: ui.shown.has(closedB) });
-        const r = {};
-        try {
-          sessions = [{ sessionId: "PB", cwd: "/x/b", title: "PB", updatedAt: "2026-11-20T10:00:00Z" }, { sessionId: "scripted-work", cwd: sv.cwd, title: "w", updatedAt: "2026-11-20T10:00:00Z" }];
-          ui.pinned.clear();
-          ui.pinned.add("PB");
-          ui.shown.clear();
-          ui.shown.add(closedB);
-          ui.collapsed.clear();
-          setLinks([]);
-          headers().forEach((hd) => hd.click());
-          r.collapsedBoth = state();
-          activate("scripted-work");
-          r.afterActivate = state();
-          headers()[1].click(); // the user collapses the open group again
-          r.recollapsed = state();
-          setLinks([]); // a broadcast with no change
-          r.afterBroadcast = state();
-          setLinks([{ key: "cli:scripted-work", parent: "cli:PB", createdAt: 1, parentDeleted: false }]);
-          r.afterMove = state();
-          // pinning / unpinning the shown session moves its tree between Open in app and Pinned: its new group expands
-          setLinks([]);
-          const pinSv = UiState.keys.group("pinned", sv.cwd);
-          activate("scripted-work");
-          ui.collapsed.clear();
-          ui.collapsed.add(pinSv);
-          ui.collapsed.add(pinB);
-          togglePin("scripted-work");
-          r.afterPin = { pinSv: ui.collapsed.has(pinSv), pinB: ui.collapsed.has(pinB) };
-          ui.collapsed.add(open);
-          runAction("unpin", "scripted-work", "w", []); // the action path: set_pinned
-          r.afterUnpin = { open: ui.collapsed.has(open), pinB: ui.collapsed.has(pinB) };
-          return r;
-        } finally {
-          sessions = keep.sessions;
-          ui.pinned.clear();
-          for (const id of keep.pinned) ui.pinned.add(id);
-          ui.shown.clear();
-          for (const k of keep.shown) ui.shown.add(k);
-          ui.collapsed.clear();
-          for (const k of keep.collapsed) ui.collapsed.add(k);
-          if (keep.stored === null) localStorage.removeItem(UI_KEY);
-          else localStorage.setItem(UI_KEY, keep.stored);
-          setLinks(keep.links);
-        }
-      })()`);
-      assert.deepEqual(out.collapsedBoth, { open: true, pinB: true, closed: true });
-      assert.deepEqual(out.afterActivate, { open: false, pinB: true, closed: true }, "only the opened session's group expands; Closed keeps its state");
-      assert.deepEqual(out.recollapsed, { open: true, pinB: true, closed: true });
-      assert.deepEqual(out.afterBroadcast, { open: true, pinB: true, closed: true }, "a links broadcast with no change leaves it collapsed");
-      assert.equal(out.afterMove.pinB, false, "a link moving the session under a pinned tree expands that group");
-      assert.equal(out.afterMove.closed, true);
-      assert.deepEqual(out.afterPin, { pinSv: false, pinB: true }, "pinning the shown session expands its new Pinned group, not another");
-      assert.deepEqual(out.afterUnpin, { open: false, pinB: true }, "unpinning it (an action) expands its Open in app group");
+      assert.deepEqual(out.deleted, { shown: 1, p: false, movedP: false, movedQ: true, stored: false });
     },
   },
   {

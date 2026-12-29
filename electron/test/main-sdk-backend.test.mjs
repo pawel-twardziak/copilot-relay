@@ -678,7 +678,7 @@ test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime 
   assert.match(body("async function openSession("), /await backend\.openSession\(\{ [^\n]*relay: \(\) => \(relay = relayPrepare\(\)\)\.server, retry \}\);/);
   // the window: the restart after a setup or context change, and a click that reopens a dead view
   assert.match(appJs, /await reopenView\(this, failure && `Could not change \$\{what\}: \$\{failure\.message\}`, \{ restart: true \}\);/);
-  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart \}\);/);
+  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart, stamp: false \}\);/);
   assert.match(appJs, /const res = await api\.openSession\(s\.sessionId, s\.cwd, replayId, restart\);/);
   assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
   assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);

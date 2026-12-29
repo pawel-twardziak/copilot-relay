@@ -37,6 +37,7 @@ test("what the session that asked is told once the action ran, or when nothing w
   assert.equal(ActionCard.doneText("delete", "docs"), 'Deleted "docs".');
   assert.equal(ActionCard.alreadyText("pin", "docs"), '"docs" is already pinned.');
   assert.equal(ActionCard.alreadyText("unpin", "docs"), '"docs" is already unpinned.');
+  assert.equal(ActionCard.NOT_MAIN, "Only a main session can be pinned.");
   assert.equal(ActionCard.goneText("docs"), '"docs" is no longer there.');
 });
 

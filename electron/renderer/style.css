@@ -59,9 +59,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
   color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em;
   padding: 10px 8px 4px; display: flex; justify-content: space-between; gap: 6px;
 }
-.group-title.section-group { padding-left: 16px; text-transform: none; letter-spacing: 0; font-size: 12px; }
-.group-items.section-group > div { padding-left: 16px; } /* rows sit under their folder header */
-/* Open / Closed subgroup header inside a section group, indented like a row at its depth */
+/* Open / Closed header of a session's children, indented like a row at its depth */
 .sub-title { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; padding: 6px 8px 2px calc(8px + var(--depth, 0) * 14px); }
 .sub-toggle { display: inline-flex; align-items: center; gap: 4px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .sub-toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
@@ -80,21 +78,6 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .content-hit mark { background: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--text); border-radius: 2px; }
 .content-more { padding: 2px 8px 2px 16px; border-radius: 4px; cursor: pointer; color: var(--muted); font-size: 11px; }
 .content-note { padding: 8px; color: var(--muted); font-size: 12px; }
-.group-title .new-here { visibility: hidden; padding: 0 6px; font-size: 12px; line-height: 16px; }
-.group-title:hover .new-here { visibility: visible; }
-.group-title.toggle { cursor: pointer; justify-content: flex-start; align-items: center; border-radius: 4px; }
-.group-title.toggle:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.group-title .name { flex: 0 1 auto; }
-.group-title .chev { flex: none; display: inline-block; width: 10px; transform: rotate(90deg); transition: transform .18s ease-out; }
-.group-title.collapsed .chev { transform: none; }
-.group-title .count { flex: none; margin-left: auto; padding: 0 6px; border-radius: 8px; background: var(--panel-2); letter-spacing: 0; }
-.group-title .new-here { flex: none; }
-.group-items { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .18s ease-out, opacity .18s ease-out; }
-.group-items > div { overflow: hidden; min-height: 0; }
-.group-items.collapsed { grid-template-rows: 0fr; opacity: 0; }
-@media (prefers-reduced-motion: reduce) {
-  .group-title .chev, .group-items { transition: none; }
-}
 .item {
   display: block; width: 100%; text-align: left; border: 1px solid transparent; background: none;
   padding: 6px 8px; border-radius: 6px;
@@ -614,22 +597,9 @@ dialog .del-row label, .perm .del-row label { flex-direction: row; align-items: 
 .cmd-row .cmd-desc { color: var(--muted); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .cmd-row.active .cmd-hint, .cmd-row.active .cmd-desc { color: rgba(255, 255, 255, 0.8); }
 
-/* sidebar: delete a session (shown on hover) */
+/* sidebar rows */
 .item-row { position: relative; }
-.item-row .row-actions { position: absolute; top: 4px; right: 4px; display: flex; gap: 2px; }
-.item-row .row-actions button {
-  opacity: 0; pointer-events: none; /* no clicks while invisible */
-  padding: 0 5px; font-size: 12px; line-height: 18px; background: var(--panel-2);
-}
-.item-row:hover .row-actions button, .item-row .row-actions button:focus-visible { pointer-events: auto; }
-.item-row:hover .item-del, .item-row .item-del:focus-visible { opacity: 1; }
-.item-row:hover .item-pin, .item-row .item-pin:focus-visible { opacity: .45; }
-.item-row .item-pin:hover { opacity: 1; }
-.item-row .item-pin.pinned { opacity: 1; pointer-events: auto; background: none; border-color: transparent; }
-.item-row:hover .item-pin.pinned { background: var(--panel-2); border-color: var(--border); }
-.item-row:hover .item .t b { padding-right: 52px; }
-.item-row:has(.item-pin.pinned) .item .t b { padding-right: 28px; }
-.item-row:hover:has(.item-pin.pinned) .item .t b { padding-right: 52px; }
+.item .t .pin-mark { flex: none; font-size: 11px; }
 /* the fold toggle, over .fold-slot: the .item's border and padding, the indent, and after └ (8px, -2px, gap 6px) */
 .item-row .item-fold {
   position: absolute; top: 8px; left: calc(9px + var(--depth, 0) * 14px + min(var(--depth, 0), 1) * 12px);
