@@ -3066,7 +3066,8 @@ export const checks = [
       await app.check(`${Q(".hk-content textarea")}?.value === "Run the tests."`, "the form with the prompt's text");
       await type(".hk-name", "tests");
       writeFileSync(file, `${JSON.stringify({ ...stored(), note: "by hand" })}\n`);
-      await press("Save");
+      // a button disabled while it saves would lose the focus at the next frame
+      assert.equal(await app.ev(`(() => { const b = ${Q("form button[type=submit]")}; b.focus(); b.click(); return b.disabled; })()`), false, "Save stays enabled while it saves");
       await app.check(`${Q("form .sch-error")}?.textContent.startsWith("The hook file changed on disk.")`, "the change on disk said in the form");
       assert.equal(await app.ev(`${Q(".hk-name")}.value`), "tests", "the typed name stays");
       await app.check(`document.activeElement.textContent === "Save"`, "the focus still on Save");
