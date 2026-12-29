@@ -1,8 +1,9 @@
 # Hooks section in Settings: deferred findings
 
-**Sources:** the task reviews and implementers' reports of `feat/hooks-settings` (e922a8b..93dfc57), the probe of
-2026-12-29 and the live check of the finished feature on Linux (CLI 1.0.126-4, claude-haiku-5.5, a temporary
-`COPILOT_HOME`). Spec: `docs/superpowers/specs/2026-12-29-hooks-settings-design.md`.
+**Sources:** the task reviews and implementers' reports of `feat/hooks-settings` (e922a8b..93dfc57), the final
+whole-branch review and its fix wave, the probe of 2026-12-29 and the live check of the finished feature on Linux (CLI
+1.0.126-4, claude-haiku-5.5, a temporary `COPILOT_HOME`). Spec:
+`docs/superpowers/specs/2026-12-29-hooks-settings-design.md`.
 
 ## A. Worth doing first
 
@@ -17,19 +18,30 @@
      the `powershell` field;
    - whether setting `[Console]::OutputEncoding` fails when the hook has no console (Polish text in a prompt shows
      it);
-   - the PowerShell example in `electron/README.md`, `## Hooks`.
+   - the PowerShell example in `electron/README.md`, `## Hooks`;
+   - `SKIP_POWERSHELL`: it is several lines in front of the script. It has no double quotes, which a command line can
+     lose, but how Copilot starts the `powershell` field (`-Command`, a file, stdin) is not known, nor whether the line
+     breaks survive;
+   - a hook with only `bash`, or a `.sh` file, on Windows. `bash` may be missing (then a `preToolUse` one presumably
+     denies every tool), it may be WSL's (which sees other paths and not the environment), and Git Bash can have its
+     `$HOME` on a network drive, so without `COPILOT_HOME` the guards in `SKIP_BASH` and `PROMPT_SH` look for the markers
+     in another folder than the app writes them to.
 2. **Repository hooks run in folders that are not trusted.** In the probe a repository's `.github/hooks` ran in a
-   session of the app although its folder was not in `trustedFolders`; `copilot help hooks` says they run only once
-   the folder is trusted, and `hooks.discover` left that repository out. It was so before this feature: opening a
-   session in a cloned repository can run its scripts. Proposal, to be verified: load the hooks deferred
+   session of the app although its folder was not in `trustedFolders` (whether the hooks in
+   `.github/copilot/settings.json` and `.claude/settings.json` do too is untested); `copilot help hooks` says they run
+   only once the folder is trusted, and `hooks.discover` left that repository out. It was so before this feature:
+   opening a session in a cloned repository can run its scripts. Proposal, to be verified: load the hooks deferred
    (`deferRepoHooks`, in the SDK's `plugins.reload`; whether the session options have the like is open), ask the user
    about the folder, then call `sessions.loadDeferredRepoHooks`. `reloadHooks` in `electron/backend/sdk-backend.mjs`
    would have to pass `deferRepoHooks` for an untrusted folder as well.
-3. **Relay notices of a prompt that never went out are lost** (`runPrompt` of the session view,
-   `electron/renderer/app.js`). The prompt takes `pendingNotes` into its text. When Stop is pressed during main's
-   waits, `api.prompt` answers "unread" and the notices are not put back, so the model never sees them. Proposal: in
-   the `if (unread)` branch, `this.pendingNotes = [...notes, ...this.pendingNotes]`, as the branch for a Stop during
-   `fallbackNote` does.
+3. **After a Stop during the waits before a prompt the cache keeper stays off until the next turn ends**
+   (`sessions:prompt` in `electron/main.mjs`, `createKeeperRunner` in `electron/cache-keeper-runner.mjs`). The handler
+   calls `keeper.activity`, which ends the pause; the Stop is checked later, and the prompt answers "unread" without a
+   turn. Nothing starts a new pause, so the prompt cache expires while the user is away. Calling `keeper.turnEnded` there
+   does not help: it waits for a checkpoint other than the baseline, and without a turn none is written. Proposal: check
+   the Stop before `keeper.activity`, so the old pause goes on. For a Stop during the later waits (`promptBlocks`,
+   `keeper.turnStarted`, `hookReloader.settled`) `keeper.activity` has to move behind them, and `keeper.whenIdle` must
+   then be awaited again, as a ping may start meanwhile.
 
 ## B. Window and wording
 
@@ -38,10 +50,11 @@
    (`rebase` in `electron/renderer/hooks-settings.js` takes only `rev` and `enabled`). Proposal: name the hook's
    changed fields in the message.
 5. **Several `agentStop` hooks that ask to go on: only the last one counts.** Live, an `agentStop` prompt and an
-   `agentStop` script both blocked, and the session got only the script's reason; the next stop has `stopHookActive`,
-   so the prompt's text never came. This is Copilot's merge (`additionalContext` of several hooks is joined). The
-   README says it, the form does not. Proposal: a hint when a scope has a second enabled `agentStop` or `subagentStop`
-   prompt, or one item that joins the texts of the app's prompts.
+   `agentStop` script both blocked, and the session got only the script's reason; the next stop has `stopHookActive`, so
+   the prompt's text never came. This is Copilot's merge (`additionalContext` of several hooks is joined). The README
+   says it, the form does not. Proposal: a hint when a scope has a second enabled `agentStop` or `subagentStop` prompt,
+   or one item that joins the texts of the app's prompts (`formWarnings` in `electron/renderer/hooks-settings.js`,
+   `promptCommands` in `electron/hook-file.mjs`).
 6. **In a repository's scope, "Other hooks" also lists the app's own user hooks**, as origin `user` with the path of
    `copilot-relay.json` (`otherHooks` in `electron/hook-store.mjs` drops only the scope's own file). They do run
    there, but the row does not say they are edited under All repositories.
@@ -49,10 +62,13 @@
 ## C. Small behaviour
 
 7. **Marks in the chat when a hook ran** (a non-goal of the spec). An `agentStop` prompt continues the work without a
-   word on why. Proposal: a line or a mark from `hook.end` events that returned something.
-8. **Old hooks for a while after a change.** While background agents run (`idle` in `electron/main.mjs`), and for a
-   message queued during a turn, the next turn still uses the hooks loaded before; the README says so. After a stopped
-   compaction of a model switch the reload waits for the next prompt, which reads the hooks before it goes out.
+   word on why. Proposal: a line or a mark from `hook.end` events that returned something (`attach` in
+   `electron/main.mjs`, from the events of `electron/backend/sdk-backend.mjs`).
+8. **Old hooks for a while after a change.** While background agents run (`idle` of `hookReloader` in
+   `electron/main.mjs`), the next turn still uses the hooks loaded before. So does a message delivered while a turn runs
+   ("Deliver queued messages during a turn" or steering, both off by default); by default a message sent during a turn
+   waits in the window and gets the new hooks. The README says so. After a stopped compaction of a model switch the
+   reload waits for the next prompt, which reads the hooks before it goes out.
 9. **Sessions the broker runs** (`server.mjs`) and terminal sessions read a change only when they start again. A
    reload would need a message to the broker.
 10. **Windows: a script skipped in pings gives an external program empty input while another session's marker exists**
@@ -64,30 +80,59 @@
     tool event (`PROMPT_SH`, `promptPowershell`), once. Proposal: compare only the first `sessionId`.
 12. **A `copilot-relay.json` that is a link (dotfiles) becomes a regular file** at the first save: `replaceFile` in
     `electron/hook-store.mjs` renames over it. Proposal for the user's scope: write to the link's real path.
-13. **Links in a repository:** a `.github/hooks` that leads outside the repository also refuses switching off and
-    removing; an `<id>.md` that is a link is read through, so its target's text shows in the form.
+13. **Links in a repository** (`electron/hook-store.mjs`): a `.github/hooks` that leads outside the repository also
+    refuses switching off and removing (`checkInside`); an `<id>.md` that is a link is read through, so its target's text
+    shows in the form (`readText`).
 14. **`list` reads without checking for a regular file** (`read` in `electron/hook-store.mjs`): a cloned repository
     whose hook file or `<id>.md` links to a device such as `/dev/zero` can hang the main process. Proposal: `statSync`
     and a size limit first.
-15. **Hand-edited files:** `switchHook` and `dropHook` do not add a missing `version`; `toView` passes a `matcher`
-    that is not text or a `timeoutSec` that is not a number on to the window.
-16. **The two prompt helpers differ a little:** `prompt.sh` drops only the last line feed, PowerShell all trailing
+15. **Hand-edited files** (`electron/hook-file.mjs`): `switchHook` and `dropHook` do not add a missing `version`.
+16. **The two prompt helpers differ a little** (`PROMPT_SH` and `promptPowershell` in `electron/hook-prompt.mjs`):
+    `prompt.sh` drops only the last line feed, PowerShell all trailing
     line ends; a file with only Unicode blanks (U+00A0) is empty for PowerShell and not for `prompt.sh`.
-17. **Stop during the waits before a prompt** (`sessions:prompt` in `electron/main.mjs`): the prompt does not go out,
-    but the cache keeper stays off until the next turn ends; and if the session was restarted in place meanwhile, a
-    Stop on the new entry is not seen and the prompt goes out.
-18. **`hooks:scopes` has no overall time limit:** 5 s for each 8 folders whose git hangs. All repositories works
-    meanwhile.
+17. **Stop on a session restarted in place while a prompt waits** (`sessions:prompt` in `electron/main.mjs`): a Stop on
+    the new entry is not seen and the prompt goes out.
+18. **`hooks:scopes` has no overall time limit** (`electron/main.mjs`): 5 s for each 8 folders whose git hangs. All
+    repositories works meanwhile.
+19. **A prompt file that is not UTF-8 is dropped without a word** (`PROMPT_SH` in `electron/hook-prompt.mjs`): bytes from
+    0x80 go out as they are, so a CP1250 file gives invalid JSON. The form's hint asks for UTF-8. Proposal: check the
+    file at the save and mark it in the list.
+20. **A second app with another `userData` and the same `COPILOT_HOME`** removes the first one's markers when it starts
+    (`keeperMarker.clearAll` in `electron/main.mjs`), so the hooks run in a ping that is under way. A quit removes only
+    the app's own markers (`killAll`). Proposal: the app's process ID in the marker, and at the start only the markers
+    of processes that are gone.
+21. **What the mark "Edited outside the app" does not cover** (`isEdited` in `electron/hook-file.mjs`): the helper
+    `prompt.sh` in a cloned repository can hold anything, and a prompt that is already on runs it without a mark. Each
+    write of the app with a prompt in the file, so also switching one on, puts the app's own helper back. Proposal:
+    compare the helper with `PROMPT_SH` in `list` (`electron/hook-store.mjs`).
+22. **A background command that ends during a ping stops the pings of that pause** (`electron/main.mjs`, `keeperRun`;
+    older than this branch): the runtime makes the model call `read_bash`, and the keeper stops at any tool call in its
+    turn.
 
 ## D. Tests and housekeeping
 
-19. **Test gaps:** nothing pins that `onFailed` runs after the queue's state is updated (`electron/hook-reload.mjs`);
+23. **Test gaps:** nothing pins that `onFailed` runs after the queue's state is updated (`electron/hook-reload.mjs`);
     a rejected write that keeps an earlier failed-reload line (`send` in `hooks-settings.js`; only `changed` is
     tested).
-20. **Small leftovers in `hooks-settings.js`:** `formWarnings` gets an `events` argument it does not use; the form
-    repeats a little of `schedules.js` (fields, confirmation).
-21. **Not verified:** Windows, macOS (BSD awk, bash 3.2), the packaged app and the corp PC; `errorOccurred` and
-    `permissionRequest` hooks, and `subagentStart` / `subagentStop` hooks written by the section; the native dialog
-    behind **Browse…**; a screen reader. In the live check a `notification` caused by a background command that ended
-    during a ping came about 0.1 s before the marker was cleared, so the section's script was skipped: one run, no
-    proof for all of them. Pings alone sent no notification.
+24. **Small leftovers in `hooks-settings.js`:** `formWarnings` gets an `events` argument it does not use; the form
+    repeats a little of `schedules.js` (fields, confirmation). A failed-reload line already seen can be said once more in
+    two narrow cases: a form opened from the list and then hidden, and the section hidden while a refused write runs
+    (`hide`, `send`).
+25. **`schedules.js` disables Save while it saves** (`electron/renderer/schedules.js:260`, older than this branch), so a
+    refused save probably loses the focus. Not verified. The Hooks form keeps the button enabled for this reason.
+26. **Not verified:**
+    - Windows (A1), macOS (BSD awk, where an old one may read `\v` as the letter v; bash 3.2), the packaged app and the
+      corp PC;
+    - on the real runtime: editing a hook and its on/off switch (the UI check covers them on the double); sessions of
+      the relay's web page and a terminal session, for which the README promises that the hooks work and that a change
+      waits for the next start; a `preToolUse` timeout letting the call through, for which Copilot's help is the only
+      source;
+    - scripts on `userPromptTransformed` and `sessionEnd`; `errorOccurred` and `permissionRequest` hooks; hooks written
+      by the section on `postToolUse`, `postToolUseFailure`, `subagentStart` and `subagentStop`;
+    - whether the payload of `userPromptTransformed` has the `sessionId` that the ping guard needs;
+    - a reload that coincides with the start of a ping (`keeperRun` in `electron/main.mjs` does not wait for
+      `hookReloader.settled`);
+    - the native dialog behind **Browse…**, and a screen reader;
+    - `notification` in pings: in the live check one caused by a background command that ended during a ping came about
+      0.1 s before the marker was cleared, and the section's script did not run. That is one run without a positive
+      control: the script never ran outside a ping either. Pings alone sent no notification.

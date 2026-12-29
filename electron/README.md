@@ -612,12 +612,19 @@ work in the terminal too. Run so far on Linux only: Windows (PowerShell) and mac
 - **A hook** is an event, a name, a script or a prompt, typed in the form or taken from a file, a matcher on the events
   that have one (a regular expression that must fit the whole tool name on the tool events) and a timeout (30 seconds
   unless you set it, 1 to 600). A typed script has a `bash` and a PowerShell field; one is enough, but a script with only
-  PowerShell does not run on Linux and macOS. A `.sh` file runs in bash, a `.ps1` file in PowerShell, any other file
-  directly. Commands run in the repository's root. A prompt's file is read each time the hook runs, so an edit of it
-  needs no save.
+  PowerShell cannot run on Linux and macOS (on `preToolUse` it blocks tools there, see below). A `.sh` file runs in
+  bash, a `.ps1` file in PowerShell, any other file directly, so on Linux and macOS it must be executable (`chmod +x`;
+  in a repository, commit it that way): the app does not save or switch on one that is not. Commands run in the
+  repository's root, outside a repository in the session's current folder. A prompt's file is UTF-8 text and is read each
+  time the hook runs, so an edit of it needs no save.
 - **The switch** in front of a hook turns it off and keeps it in the file. Deleting the last hook removes the file.
+- **A hook edited outside the app** has a mark in the list when it may run something else than the section shows, for
+  example a changed command or an `env` added by hand. In a repository, whose file may come from anyone, such a hook
+  cannot be switched on until you open it with **Edit** and save it: the save writes the item anew, with only what the
+  form shows. Switching it off and deleting it always work. One that is already on runs, marked or not.
 - **Repository hooks also run in folders you have not trusted.** This is how Copilot treats the app's sessions, with or
-  without this section: look at `.github/hooks` of a repository you cloned before you start a session in it.
+  without this section. A repository can define hooks in three places: `.github/hooks/`, `.github/copilot/settings.json`
+  and `.claude/settings.json`. Look at all three in a repository you cloned before you start a session in it.
 
 ### Events
 
@@ -635,14 +642,18 @@ A prompt is text added to the session. It is offered only on the events whose ou
 | `notification` | Copilot sends a notification | adds its text as a message of its own |
 | `permissionRequest`, `userPromptTransformed`, `preCompact`, `errorOccurred`, `sessionEnd` | see the form | no prompt, only a script |
 
-Models may ignore instructions given at the tool events. An `agentStop` prompt costs one more model call per turn. When
-several hooks on `agentStop` ask the agent to go on, Copilot uses the text of the last one only; texts added to a
-message's context are all used.
+Models may ignore instructions given at the tool events. An `agentStop` prompt costs at least one more model call per
+turn, and one more for each subagent that finishes, as `agentStop` fires for them too; a `subagentStop` prompt costs one
+per subagent. When several hooks on `agentStop` ask the agent to go on, Copilot uses the text of the last one only;
+texts added to a message's context are all used.
 
 **`preToolUse` can block tools.** A script denies a call by printing
-`{"permissionDecision":"deny","permissionDecisionReason":"why"}`. A script that fails, or whose file is missing, denies
-it too (the list marks a missing file); one that runs into its timeout lets the call through. A prompt is no guard: when
-its file is missing, no text is added and the tool runs.
+`{"permissionDecision":"deny","permissionDecisionReason":"why"}`. A script that fails or cannot run denies it too: its
+file is missing or not executable, or it has no command for the system, as a script with only PowerShell on Linux and
+macOS (the list marks all three). In a repository's committed hook this blocks the tools of everyone whose system cannot
+run it or who lacks the file; the form warns about a script with only PowerShell and about a file outside the
+repository. According to Copilot's help, a script that runs into its timeout lets the call through. A prompt is no
+guard: when its file is missing, no text is added and the tool runs.
 
 ### When a change takes effect
 
@@ -651,8 +662,10 @@ otherwise when the turn ends. The next message waits for that, 5 seconds at most
 the section says so, and the change applies to new sessions. Some cases take longer:
 
 - a `sessionStart` prompt has no effect on a session that has already started;
-- while background agents run, and for a message you sent during a turn, the old hooks still apply; the change is read
-  once the session is idle;
+- while background agents run, the old hooks still apply; the change is read once the session is idle;
+- a message delivered while a turn runs still gets the old hooks. This happens only with one of the options **Deliver
+  queued messages during a turn** and **Send messages during a turn to Copilot at once (steering)**, both off by default:
+  without them a message sent during a turn waits in the window and goes out after it, with the new hooks;
 - sessions of the relay's web page and in a terminal take the change when they start again.
 
 ### Hooks and the cache keeper
