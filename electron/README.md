@@ -5,8 +5,9 @@ your installed Copilot CLI headless (`copilot --headless --no-auto-update --port
 It runs on Windows, macOS and Linux.
 
 - **Resume** any existing Copilot CLI session, including sessions started in a terminal. The list comes from
-  Copilot's own session list and is grouped by folder. Opening a session replays its history.
-- **Start** a new session in any folder: use **+ New session**, `Ctrl/Cmd+N`, or the `+` next to a folder in the list.
+  Copilot's own session list. Opening a session replays its history.
+- **Start** a new session in any folder: use **+ New session**, `Ctrl/Cmd+N`, or the `+` in the menu of a session
+  in the list (its folder).
   The dialog has the start fields of a child's card (see [Delegated sessions](#delegated-sessions)), except the task:
   **Name** (optional), **Folder** (with **Change…**), **Context**, **Agent**, **Model**, **Reasoning effort**, then the
   own prompt part and the **Copilot command**. A name such as `fix-login` becomes the session's relay name with its
@@ -20,12 +21,18 @@ It runs on Windows, macOS and Linux.
   wait for them. A value the new session does not take (a model or agent that folder or policy refuses, an effort the
   model does not offer) fails the start: the dialog stays open with the reason and the half-started session is
   discarded.
-- **Collapse** a folder in the list by clicking its name (▸ / ▾, the number is its session count). **Pin** a session
-  with 📌 (on hover). Pinned and Open in app are listed on top, each grouped by folder; below them come the other
-  folders. In each tree the sessions that are open sit under **Open** and the others under **Closed · N**, which is
-  collapsed by default (also among the children of an open session) and shows the markers of the sessions it hides.
-  Opening a session expands its group. All of it is remembered. While you filter the list every folder and Closed is
-  shown expanded. Drag the sidebar's right edge to resize it (300–600 px, a double click resets to 300).
+- **The list** holds your main sessions, with their sub-sessions under them. Pinned sessions (📌) come first, then those
+  open in the app, then the rest. In each part the session you opened or closed last is on top: opening one puts it
+  above the other open ones, closing it above the other closed ones, and messages move nothing. A main session with an
+  open sub-session counts as open. Sub-sessions sit under **Open** and **Closed · N** in the same order; Closed is
+  collapsed by default and shows the markers of the sessions it hides. A row shows its folder and the time since its last
+  activity (`5 min`, `2 h`, `3 d`). All of it is remembered. While you filter the list everything is shown expanded.
+  Drag the sidebar's right edge to resize it (300–600 px, a double click resets to 300).
+- **Right-click a session** in the list (or press the Menu key) for its menu: its folder with a `+` for a new session
+  there, **Pin** / **Unpin** (main sessions only), **Rename…** (an open session, between turns), **New sub-session…**
+  and **Delete…**. A new sub-session gets the start dialog and no task: you write its first message. It needs the relay,
+  since the broker keeps the link to its parent. Like any other sub-session it owes its parent a report: closed without
+  one, its parent is told so.
 - **Fold** a session's sub-sessions with the ▸ / ▾ before its title, at any level of the tree. A folded session shows on
   the right of its second line how many of the hidden sub-sessions wait for your answer (`!`), work, ended, compact
   soon (⏳) or hold messages (⏸), then how many sessions it hides. Folds are remembered. While you filter the list every
@@ -92,8 +99,8 @@ It runs on Windows, macOS and Linux.
 - **Rename** a session: click its title in the header, type a name, press Enter (Esc cancels). The app sets the name in
   Copilot itself, so it stays when the session is resumed; it runs no model turn and is not added to the
   conversation.
-- **Delete a whole session**: the **Delete** button in the session header, or 🗑 next to a session in the list (on
-  hover). After a confirmation the app closes it and Copilot removes `~/.copilot/session-state/<id>/` and the session's
+- **Delete a whole session**: the **Delete** button in the session header, or **Delete…** in the menu
+  of a session in the list. After a confirmation the app closes it and Copilot removes `~/.copilot/session-state/<id>/` and the session's
   rows in `~/.copilot/session-store.db`. This cannot be undone; files the agent changed are not reverted.
 - **Message times**: each of your messages, relay messages and answers shows the time it was sent (`HH:MM`, the full
   date in its tooltip), and a date line separates the days. For a reopened session the times come from Copilot's
@@ -362,7 +369,8 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   - **`close_session(name?)`** closes the target (it must be open), its open sub-sessions with it; all stay
     resumable. A child that is working is stopped.
   - **`set_pinned(pinned, name?)`** pins or unpins the target in the session list (open or closed). Pins live only in
-    the window, so a session that already is pinned (or unpinned) gets no card: the session is told so at once.
+    the window, so a session that already is pinned (or unpinned) gets no card: the session is told so at once. Only a main session can be pinned: a
+    request to pin a sub-session is refused without a card.
   - **`delete_session(name?)`** deletes the target from disk (open or closed). The card lists its sub-sessions as the
     delete dialog does, each with **Delete too** (unchecked by default); the ones you keep are closed and stay
     resumable. There is no second dialog after **Approve**.
