@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { applySettings } from "../settings-patch.mjs";
 
 const { createSaver, tabForKey } = createRequire(import.meta.url)("../renderer/settings-page.js");
-const read = (name) => readFileSync(new URL(`../renderer/${name}`, import.meta.url), "utf8");
+const read = (name) => readFileSync(new URL(`../renderer/${name}`, import.meta.url), "utf8").replace(/\r\n/g, "\n"); // a Windows checkout has CRLF
 
 test("applySettings: a key that is not sent keeps what is stored, an unknown one is not stored", () => {
   const stored = { relay: false, steerMidTurn: true, copilotCommand: "mine", promptChild: "C", pasteDir: "/p", cacheKeeper: { enabled: true, pings: 3, minContext: 5000 } };
