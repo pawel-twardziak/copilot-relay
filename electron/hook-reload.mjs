@@ -1,7 +1,7 @@
 // The queue that makes open sessions read changed hook files (design goal 4): a change marks the sessions of its scope,
 // each one reloads at once when idle, otherwise when its turn ends; several changes during a turn make one reload, a
 // change during a running reload one more. Every effect is injected (the sessions, their idleness, the reload, the
-// report of a failure), so main wires it and the tests drive it.
+// report of a failure, the timers), so main wires it and the tests drive it.
 
 /**
  * @param {object} deps
@@ -9,10 +9,13 @@
  * @param {(id: string) => boolean} deps.idle
  * @param {(id: string) => Promise<void>} deps.reload
  * @param {(id: string, error: unknown) => void} deps.onFailed
- * @param {number} [deps.waitMs] how long `settled` waits for a reload
+ * @param {number} [deps.waitMs] how long `settled` waits, and how long a reload may take before it has failed
+ * @param {(fn: () => void, ms: number) => unknown} [deps.setTimer]
+ * @param {(handle: unknown) => void} [deps.clearTimer]
  */
-export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 5000 }) {
-  /** id → { due: a change not yet read, done: settles when the running reloads end (null when none runs), release } */
+export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 5000, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  /** id → { due: a change not yet read, done: settles when the running reloads end (null when none runs), release,
+   *  run: the token of the running reload, timer: its limit } */
   const entries = new Map();
 
   function pump(id) {
@@ -24,13 +27,21 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
 
   function run(id, e) {
     e.due = false;
+    const token = (e.run = {});
     const end = (failed, error) => {
-      if (entries.get(id) !== e) return; // closed meanwhile: the result is dropped
-      if (failed) onFailed(id, error);
-      if (e.due && idle(id)) return run(id, e);
-      e.done = null;
-      e.release();
+      // closed meanwhile, or the reload ran out of time before: the result is dropped
+      if (entries.get(id) !== e || e.run !== token) return;
+      clearTimer(e.timer);
+      e.run = null;
+      if (e.due && idle(id)) run(id, e);
+      else {
+        e.done = null;
+        e.release();
+      }
+      if (failed) report(id, error); // last: the queue has moved on whatever it does
     };
+    // a reload that never ends must not hold the queue
+    e.timer = setTimer(() => end(true, new Error("The reload of the hooks timed out.")), waitMs);
     // the executor calls reload now, and makes a throw of it a rejection
     new Promise((resolve) => resolve(reload(id))).then(
       () => end(false),
@@ -38,12 +49,20 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
     );
   }
 
+  function report(id, error) {
+    try {
+      onFailed(id, error);
+    } catch (e) {
+      console.warn(`[hooks] the report of a failed reload: ${e?.message ?? e}`);
+    }
+  }
+
   return {
     /** Hook files changed: `root` is the repository's git root, null for the user's hooks (every session). */
     changed(root) {
       for (const s of sessions()) {
         if (root !== null && s.root !== root) continue;
-        if (!entries.has(s.id)) entries.set(s.id, { due: false, done: null, release: null });
+        if (!entries.has(s.id)) entries.set(s.id, { due: false, done: null, release: null, run: null, timer: null });
         entries.get(s.id).due = true;
         pump(s.id);
       }
@@ -56,9 +75,9 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
       const done = entries.get(id)?.done;
       if (!done) return Promise.resolve();
       return new Promise((resolve) => {
-        const timer = setTimeout(resolve, waitMs);
+        const timer = setTimer(resolve, waitMs);
         done.then(() => {
-          clearTimeout(timer);
+          clearTimer(timer);
           resolve();
         });
       });
@@ -66,7 +85,9 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
     closed(id) {
       const e = entries.get(id);
       entries.delete(id);
-      if (e?.done) e.release();
+      if (!e?.done) return;
+      clearTimer(e.timer);
+      e.release();
     },
   };
 }
