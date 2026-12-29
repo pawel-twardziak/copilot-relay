@@ -5,7 +5,8 @@
 
 /**
  * @param {object} deps
- * @param {() => { id: string, root: string }[]} deps.sessions the open sessions this app can reload
+ * @param {() => { id: string, root: string | null | undefined }[]} deps.sessions the open sessions this app can reload;
+ *   `root` null: in no repository, undefined: not known (yet), so every change may be its
  * @param {(id: string) => boolean} deps.idle
  * @param {(id: string) => Promise<void>} deps.reload
  * @param {(id: string, error: unknown) => void} deps.onFailed
@@ -61,7 +62,7 @@ export function createHookReloader({ sessions, idle, reload, onFailed, waitMs = 
     /** Hook files changed: `root` is the repository's git root, null for the user's hooks (every session). */
     changed(root) {
       for (const s of sessions()) {
-        if (root !== null && s.root !== root) continue;
+        if (root !== null && s.root !== undefined && s.root !== root) continue;
         if (!entries.has(s.id)) entries.set(s.id, { due: false, done: null, release: null, run: null, timer: null });
         entries.get(s.id).due = true;
         pump(s.id);

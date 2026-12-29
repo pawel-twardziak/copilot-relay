@@ -5,6 +5,7 @@ import {
   existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { dropHook, isEmpty, parseFile, putHook, runsOn, switchHook, validateHook } from "./hook-file.mjs";
 import { PROMPT_SH } from "./hook-prompt.mjs";
 import { isInside } from "./paths.mjs";
@@ -64,6 +65,30 @@ function replaceUndoably(file, content) {
   return () => {
     if (previous) replaceFile(file, previous);
     else if (!existed) rmSync(file, { force: true });
+  };
+}
+
+/** The runtime's answer to hooks.discover for the read-only list, without the rows of `file`, the app's own. */
+export function otherHooks(answer, file, platform) {
+  const real = (f) => {
+    try {
+      return realpathSync(f);
+    } catch {
+      return f;
+    }
+  };
+  const isOwn = ({ definitionFileUri }) => {
+    try {
+      return isInside(real(fileURLToPath(definitionFileUri)), real(file), platform);
+    } catch {
+      return false; // no file behind it
+    }
+  };
+  const hooks = (answer?.hooks ?? []).filter((h) => !isOwn(h));
+  return {
+    hooks: hooks.map(({ hookType, origin, source, enabled }) => ({ event: hookType, origin, source: source ?? "", enabled })),
+    warnings: answer?.warnings ?? [],
+    errors: answer?.errors ?? [],
   };
 }
 

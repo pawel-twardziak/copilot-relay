@@ -244,3 +244,11 @@ test("a reload that throws counts as a rejection", async () => {
   await s.reloader.settled("c");
   assert.deepEqual(s.failed, [["c", "sync"]]);
 });
+
+test("a session whose root is not known yet (undefined) takes the changes of every scope; one without a repository does not", () => {
+  const calls = [];
+  const sessions = () => [{ id: "a", root: undefined }, { id: "b", root: null }];
+  const reloader = createHookReloader({ sessions, idle: () => true, reload: async (id) => void calls.push(id), onFailed: () => {} });
+  reloader.changed("/r");
+  assert.deepEqual(calls, ["a"]);
+});

@@ -15,7 +15,7 @@ import { routePermission, routePlanExit, routeQuestion } from "./permission-rout
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
-import { countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
+import { copilotHome, countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
@@ -25,6 +25,10 @@ import { TURN_CONTENT } from "./session-updates.mjs";
 import { isLimitNotice } from "./backend/sdk-limits.mjs";
 import { createLimitState, KEEPER_LIMIT_ERROR } from "./credit-limit.mjs";
 import { createKeeperOptOut, createKeeperRunner } from "./cache-keeper-runner.mjs";
+import { createKeeperMarker } from "./keeper-marker.mjs";
+import { EVENTS } from "./hook-file.mjs";
+import { createHookStore, otherHooks } from "./hook-store.mjs";
+import { createHookReloader } from "./hook-reload.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
 import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
@@ -506,6 +510,9 @@ function stopKeeperTurn(sessionId, entry, turn) {
   cancelTurn(sessionId, entry);
 }
 
+// Tells the hooks of the Hooks section that a turn is the keeper's, so they skip it (design 2026-12-29-hooks-settings, 5)
+const keeperMarker = createKeeperMarker({ copilotHome });
+
 /** The keeper's own turn (a ping, or a compaction with `text` as its instructions), run the way slashRename runs a
  *  rename. While `entry.keeping` is set its updates and permission requests stay out of the window and the changes
  *  tracker (see attach). */
@@ -521,11 +528,13 @@ async function keeperRun(sessionId, text, kind) {
   let error = null;
   let compacted = null;
   try {
+    keeperMarker.set(sessionId);
     if (kind === "compact") compacted = await entry.handle.compact(text);
     else await entry.handle.prompt([{ type: "text", text }]);
   } catch (e) {
     error = friendly(e);
   } finally {
+    keeperMarker.clear(sessionId); // first: the turn after this one has its hooks
     if (entry.keeping === turn) entry.keeping = null;
     if (endPrompt(entry)) {
       reportActivity(sessionId, entry);
@@ -575,6 +584,7 @@ function reportActivity(sessionId, entry, change) {
   if (working !== entry.working) {
     entry.working = working;
     entry.relay?.state(working);
+    if (!working) hookReloader.sessionIdle(sessionId); // hooks changed during the turn
   }
   // The turn clock survives window reloads. Background agents can keep the session working between turns.
   entry.turnSince = turn ? entry.turnSince ?? Date.now() : null;
@@ -639,6 +649,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     },
   };
   open.set(sessionId, entry);
+  readGitRoot(entry);
   // one path for live and replayed updates (see sessions:new)
   entry.update = (u) => {
     // the names and aliases of Copilot's slash commands, which sessions:prompt runs as commands (design 4.3)
@@ -754,6 +765,7 @@ function attach(sessionId, handle, cwd, relay, link) {
     entry.relay?.stop();
     open.delete(sessionId);
     keeper.closed(sessionId);
+    hookReloader.closed(sessionId);
     dropReopenCards(sessionId);
     dropLinkCards(sessionId);
     heldCache.drop(sessionId);
@@ -892,6 +904,7 @@ function dropFailedStart(sessionId, handle) {
     entry.relay?.stop();
     open.delete(sessionId);
     keeper.closed(sessionId);
+    hookReloader.closed(sessionId);
     dropReopenCards(sessionId);
     dropLinkCards(sessionId);
     heldCache.drop(sessionId);
@@ -1258,6 +1271,9 @@ handle("sessions:prompt", async (sessionId, text, source = "relay", meta = null,
   // the checkpoint before the turn, read before the request: a short turn can write its own before a later read.
   // Not when the keeper can't act here: without a baseline the turn's end takes the first checkpoint it finds.
   if (keeperOn(sessionId)) await keeper.turnStarted(sessionId);
+  // changed hooks are read before the turn; last, as a save during the waits above starts a reload too. A message for
+  // the running turn is not held
+  if (!(steer && turnRunning(entry))) await hookReloader.settled(sessionId);
   const chainN = chainPrompt(entry, meta);
   entry.afterKeeper = false; // a turn of the window or the relay: the keeper follows the turns after it again
   // fork/truncate refuse while a turn is running: the agent is still writing the history
@@ -1344,6 +1360,7 @@ async function closeEntry(sessionId) {
   // removed from `open` first, so the handle's exit handler stays silent (no session:exit)
   open.delete(sessionId);
   keeper.closed(sessionId); // no timer, no state; a running ping's or compaction's result is dropped
+  hookReloader.closed(sessionId);
   usage.forget(sessionId);
   pendingRequests.dropForParent(sessionId);
   dropReopenCards(sessionId);
@@ -2431,6 +2448,11 @@ handle("dialog:pickDir", async (title, defaultPath) => {
   return r.canceled ? null : r.filePaths[0];
 });
 
+handle("dialog:pickFile", async (title, defaultPath) => {
+  const r = await dialog.showOpenDialog(win, { title: title || "Choose a file", ...(typeof defaultPath === "string" && existsSync(defaultPath) ? { defaultPath } : {}), properties: ["openFile"] });
+  return r.canceled ? null : r.filePaths[0];
+});
+
 handle("settings:get", async () => ({
   copilotCommand: loadSettings().copilotCommand ?? "",
   effective: settingsCommand().command,
@@ -2465,6 +2487,89 @@ handle("settings:set", async (s) => {
   if (s.cacheKeeper !== undefined) keeper.replan();
   return true;
 });
+
+// ---------- Copilot hooks ----------
+//
+// The Hooks section of Settings: the app's own hook files (hook-store.mjs), and the open sessions that read them again
+// after a change (hook-reload.mjs). Design 2026-12-29-hooks-settings.
+
+const hookStore = createHookStore({ copilotHome, home: os.homedir(), platform: process.platform });
+const hookGit = createGit(runProgram, { timeoutMs: 5000 });
+/** The git roots of the last hooks:scopes answer: the only repositories the window may name. */
+let hookScopes = new Set();
+
+const hookReloader = createHookReloader({
+  sessions: () => [...open].map(([id, entry]) => ({ id, root: entry.gitRoot })),
+  idle: (sessionId) => {
+    const entry = open.get(sessionId);
+    return Boolean(entry) && !turnRunning(entry) && entry.handle.runningAgents.length === 0;
+  },
+  reload: (sessionId) => open.get(sessionId).handle.reloadHooks(),
+  onFailed: (sessionId, error) => {
+    const message = friendly(error);
+    console.warn(`[hooks] session ${sessionId} did not read the changed hooks: ${message}`);
+    send("hooks:reloadFailed", { sessionId, message });
+  },
+});
+
+/** The git root of a folder, null outside a repository; undefined (and a line in the log) when git does not tell. */
+async function gitRootOf(dir) {
+  try {
+    return (await hookGit.where(dir))?.root ?? null;
+  } catch (e) {
+    if (e.code !== "NOCWD") console.warn(`[hooks] no git root for ${dir}: ${e.message}`); // NOCWD: the folder is gone
+    return undefined;
+  }
+}
+
+/** Which repository's hooks an open session has; the open does not wait for it. */
+async function readGitRoot(entry) {
+  entry.gitRoot = await gitRootOf(entry.cwd);
+}
+
+function checkHookRoot(root) {
+  if (root !== null && !hookScopes.has(root)) throw new Error("Unknown repository.");
+}
+
+/** A write of the store, then the reload of the sessions in its scope. A file changed on disk since the window read it
+ *  is an answer, not an error: of an error the window gets only the text. */
+function writeHooks(root, write) {
+  checkHookRoot(root);
+  let result;
+  try {
+    result = write();
+  } catch (e) {
+    if (e.code === "HOOKS_CHANGED") return { changed: true, message: e.message };
+    throw e;
+  }
+  hookReloader.changed(root);
+  return result;
+}
+
+handle("hooks:scopes", async () => {
+  const roots = await Promise.all([...knownFolders].map(gitRootOf));
+  hookScopes = new Set(roots.filter(Boolean));
+  return [...hookScopes].sort();
+});
+handle("hooks:list", async (root) => {
+  checkHookRoot(root);
+  return { ...hookStore.list(root), events: EVENTS };
+});
+// the hooks of other files, plugins and policy, read-only. A runtime without the call (or no runtime) is `failed`: the
+// app's own hooks work without it
+handle("hooks:others", async (root) => {
+  checkHookRoot(root);
+  try {
+    const { file } = hookStore.list(root);
+    const answer = await runtime.withClient({ command: settingsCommand().command, deadlineMs: 10_000 }, (client) => client.rpc.hooks.discover(root ? { projectPaths: [root] } : {}));
+    return { ...otherHooks(answer, file, process.platform), failed: null };
+  } catch (e) {
+    return { hooks: [], warnings: [], errors: [], failed: friendly(e) };
+  }
+});
+handle("hooks:save", async (root, input, rev) => writeHooks(root, () => ({ id: hookStore.save(root, input, rev) })));
+handle("hooks:delete", async (root, id, rev) => writeHooks(root, () => (hookStore.remove(root, id, rev), {})));
+handle("hooks:setEnabled", async (root, id, on, rev) => writeHooks(root, () => (hookStore.setEnabled(root, id, on === true, rev), {})));
 
 // ---------- broker restart ----------
 
@@ -2947,6 +3052,7 @@ function killAll() {
     relay?.stop();
     stopHandle(handle);
     keeper.closed(sessionId);
+    hookReloader.closed(sessionId);
   }
   open.clear();
   const backendStopped = Promise.resolve()
@@ -3007,6 +3113,7 @@ if (!app.requestSingleInstanceLock()) {
   } catch (e) {
     console.warn(`[session-prompts] could not clear ${promptRoot}: ${e.message}`);
   }
+  keeperMarker.clearAll(); // of keeper turns an earlier run did not end
   app.whenReady().then(() => {
     // the default menu without its zoom items: Ctrl + +/-/0 belong to the text size (see the renderer)
     Menu.setApplicationMenu(
