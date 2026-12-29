@@ -18,7 +18,8 @@ contextBridge.exposeInMainWorld("api", {
   listSessionsChecked: () => call("sessions:listChecked"),
   // fields: { cwd, name, tier, agent, model, effort, own, command } (see main's sessions:new). own: the session's own
   // part of its system prompt (see electron/session-prompts.mjs); command: its own Copilot command, "" for the
-  // Settings command; name, tier, agent, model, effort: "" for none (the Settings tier, the default model)
+  // Settings command; name, tier, agent, model, effort: "" for none (the Settings tier, the default model);
+  // parentSessionId (optional): the new session becomes a sub-session of it
   newSession: (fields) => call("sessions:new", fields),
   // restart: the user asked for this start (a Setup save, the reopen of a dead view), see main's sessions:open
   openSession: (sessionId, cwd, replayId, restart) => call("sessions:open", sessionId, cwd, replayId, restart === true),

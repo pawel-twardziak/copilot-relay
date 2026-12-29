@@ -678,7 +678,7 @@ test("an explicit restart (a Setup save, a dead view's reopen) asks the runtime 
   assert.match(body("async function openSession("), /await backend\.openSession\(\{ [^\n]*relay: \(\) => \(relay = relayPrepare\(\)\)\.server, retry \}\);/);
   // the window: the restart after a setup or context change, and a click that reopens a dead view
   assert.match(appJs, /await reopenView\(this, failure && `Could not change \$\{what\}: \$\{failure\.message\}`, \{ restart: true \}\);/);
-  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart \}\);/);
+  assert.match(appJs, /\n  await openSession\(\{ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded \}, \{ restart, stamp: false \}\);/);
   assert.match(appJs, /const res = await api\.openSession\(s\.sessionId, s\.cwd, replayId, restart\);/);
   assert.match(appJs, /return openSession\(s, \{ restart: Boolean\(v\?\.dead\) \}\);/);
   assert.match(appJs, /: openSession\(s, \{ restart: Boolean\(views\.get\(s\.sessionId\)\?\.dead\) \}\)\),/);
@@ -769,7 +769,7 @@ test("local models (design 2026-12-05-ollama-local-models, 5.1-5.4): the setting
   assert.match(body('handle("sessions:new"'), /const local = isLocalModelId\(model\) \? model : null;/);
   // a Start in the dialog is the user's: a failed start the dialog's lists fetch left held is tried again (as
   // sessions:open with restart); a child's create keeps the hold
-  assert.match(body('handle("sessions:new"'), /await createSession\(f\.cwd, name \? \{ name \} : \{\}, undefined, tier, own, text\(f\.command\), "session", local, true\);/);
+  assert.match(body('handle("sessions:new"'), /await createSession\(f\.cwd, link, undefined, tier, own, text\(f\.command\), "session", local, true\);/);
   assert.match(body("async function createSession("), /\n    retry,\n/);
   assert.doesNotMatch(body("async function createChild("), /"card", [^)]*true\)/);
   assert.match(body("async function openSession("), /localPin: pins\.get\(sessionId\)/);

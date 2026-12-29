@@ -442,6 +442,11 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
        *  state files (pending link requests, held in memory only, are gone). Without: null. */
       broker: broker ? {
         url: `http://127.0.0.1:${relayPort}`,
+        /** The broker stops for good (an app session that reconnects may start one itself: take the port at once). */
+        async stop() {
+          if (brokerProc) await stopChild(brokerProc);
+          brokerProc = null;
+        },
         async restart() {
           if (brokerProc) await stopChild(brokerProc);
           brokerProc = null;

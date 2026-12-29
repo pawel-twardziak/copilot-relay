@@ -7,188 +7,107 @@
 const activityAt = (s) => s.lastActivityAt ?? s.updatedAt;
 /** Sort key: an open view Copilot does not list yet (no dates: just created) counts as the newest. */
 const time = (s) => (activityAt(s) == null ? Infinity : new Date(activityAt(s)).getTime() || 0);
-/** A title's first line with text, "" when it has none (app.js's shortTitle shows the same line). */
-const firstLine = (t) => String(t ?? "").split("\n").find((l) => l.trim()) ?? "";
 
-/** Stored-state keys of the sidebar (collapsed / shown sets); the lower folder groups keep their bare cwd. */
-const keys = {
-  group: (section, cwd) => `\u0000${section}:${cwd}`,
-  closedTop: (cwd) => `\u0000closed:pinned:${cwd}`,
-  closedChildren: (id) => `\u0000closed-children:${id}`,
-};
+/** Time since `at` (ISO string or ms) in its largest unit, rounded down (a month is 30 days, a year 365); "" when it is
+ *  no date, "0 s" for a time in the future. */
+function sinceText(at, now = Date.now()) {
+  const t = at == null ? NaN : new Date(at).getTime();
+  if (Number.isNaN(t)) return "";
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h`;
+  const days = Math.floor(s / 86400);
+  if (days < 30) return `${days} d`;
+  return days < 365 ? `${Math.floor(days / 30)} mo` : `${Math.floor(days / 365)} y`;
+}
+
+/** Stored-state key of the sidebar's `shown` set: the expanded Closed group among a session's children. */
+const keys = { closedChildren: (id) => `\u0000closed-children:${id}` };
 /** A folder's name: the last segment of its path (/ or \ separators, trailing ones ignored), the path itself when none. */
 const folderName = (cwd) => String(cwd ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? String(cwd ?? "");
 
-/** Names compare case-insensitively and numerically (x9 before x10). */
-const nameCmp = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
-
 const NO_TREE = { parentOf: new Map(), childrenOf: new Map() };
 
+/** A main session: one without a parent among the listed sessions (listed: a Set or Map of ids). */
+function isMain(tree, id, listed) {
+  const p = tree.parentOf.get(id) ?? null;
+  return p === null || p === id || !listed.has(p);
+}
+
 /**
- * The sidebar's structure, built from session trees (a root and all its descendants by the links): a tree with a
- * pinned member goes to `pinned`, else one with an open member to `open`, else to the group of its root's folder.
- * Every row is listed once; every folder keeps its group, empty when its sessions are elsewhere (not while searching).
- * In the groups, trees (and the groups) are ordered by their newest member, children by the link's creation time; in
- * `pinned` and `open`, trees by their root's name and every session's children by name (nameOf(s): the name its row
- * shows, default the title's first line with text; equal names by id).
+ * The sidebar's rows: one flat list of the main sessions, each with its sub-sessions under it. First the pinned ones,
+ * then those open in the app (itself or any descendant), then the rest; everywhere the last opened or closed first
+ * (moved: id -> ms; without one the last activity stands in; equal dates by id). A main session's place comes from its
+ * own date only. A pin counts on a main session only.
+ * An open session's children split into Open and Closed (a child with an open descendant is Open), at every level, and
+ * so do a closed main session's (all Closed); below a closed child there are no more headers.
  * rows: the listed sessions plus open views Copilot does not list (unique ids). tree: a SessionTree.index result.
- * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering every group and
- * every tree is shown expanded (the stored state is untouched).
- * folded: ids of sessions whose descendants are hidden (not while filtering); the folded row lists them in `hidden`.
- * shown: stored keys of the Closed subgroups the user expanded (collapsed otherwise, expanded while filtering).
- * Returns { pinned: SectionGroup[], open: SectionGroup[], groups: Group[], sectionKey },
- * SectionGroup = { key: keys.group(section, cwd), cwd, rows, count, collapsed }: the trees of one root folder in a
- * section, folders by name; Group = { key: cwd, cwd, rows, count, collapsed }; sectionKey: session id -> the key of
- * its section group; Row = { kind: "session", s, depth, showProject, hasChildren, folded, hidden } or, in section groups, a subgroup
- * header { kind: "sub", which: "open" | "closed", key (null for open), depth, count, collapsed, hidden }
- * (showProject: its folder is shown, when it differs from its root's;
- * hasChildren: it has child rows; hidden: the ids of its hidden descendants, depth-first, [] unless folded).
- * A group's count includes its hidden sessions.
+ * query: lower-cased filter text; a tree stays whole when any member matches, and while filtering everything is shown
+ * expanded (the stored state is untouched).
+ * folded: ids of sessions whose descendants are hidden; the folded row lists them in `hidden`.
+ * shown: stored keys of the Closed groups the user expanded (collapsed otherwise).
+ * Returns Row[], Row = { kind: "session", s, depth, showProject, hasChildren, folded, hidden, main, pinned } or a header
+ * { kind: "sub", which: "open" | "closed", key (null for open), depth, count, collapsed, hidden }; an Open header is
+ * there only beside a Closed one.
+ * (showProject: its folder is shown: a main session's, a child's when it differs from it; hidden: the ids of the
+ * hidden descendants, depth-first, [] unless folded; for a header those of its whole group.)
  */
-function listModel(rows, { pinned = new Set(), open = new Set(), collapsed = new Set(), folded = new Set(), shown = new Set(), query = "", tree = NO_TREE, nameOf = (s) => firstLine(s.title) } = {}) {
+function listModel(rows, { pinned = new Set(), open = new Set(), folded = new Set(), shown = new Set(), moved = new Map(), query = "", tree = NO_TREE } = {}) {
   const match = (s) => `${s.title ?? ""} ${s.cwd ?? ""} ${s.sessionId}`.toLowerCase().includes(query);
   const byId = new Map(rows.map((s) => [s.sessionId, s]));
+  const dateOf = (s) => moved.get(s.sessionId) ?? time(s);
+  const byDate = (a, b) => {
+    const x = dateOf(a.s);
+    const y = dateOf(b.s);
+    if (x !== y) return y > x ? 1 : -1;
+    return (a.s.sessionId > b.s.sessionId) - (a.s.sessionId < b.s.sessionId);
+  };
+  // a session with its children; ids: the descendants, depth-first; isOpen: it or any descendant is open; matches: the
+  // same for the filter. `done` also stops a cycle.
   const done = new Set();
-  const trees = [];
-  const build = (rootId) => {
-    const members = [];
-    const emit = (id, depth) => {
-      done.add(id);
-      members.push({ s: byId.get(id), depth });
-      for (const c of tree.childrenOf.get(id) ?? []) if (byId.has(c) && !done.has(c)) emit(c, depth + 1);
+  const build = (id) => {
+    done.add(id);
+    const s = byId.get(id);
+    const kids = [];
+    for (const c of tree.childrenOf.get(id) ?? []) if (byId.has(c) && !done.has(c)) kids.push(build(c));
+    kids.sort(byDate);
+    return {
+      s,
+      kids,
+      ids: kids.flatMap((k) => [k.s.sessionId, ...k.ids]),
+      isOpen: open.has(id) || kids.some((k) => k.isOpen),
+      matches: !query || match(s) || kids.some((k) => k.matches),
     };
-    emit(rootId, 0);
-    trees.push({ root: byId.get(rootId), members, latest: Math.max(...members.map(({ s }) => time(s))) });
   };
-  const isRoot = (id) => {
-    const p = tree.parentOf.get(id) ?? null;
-    return p === null || p === id || !byId.has(p);
-  };
-  for (const s of rows) if (!done.has(s.sessionId) && isRoot(s.sessionId)) build(s.sessionId);
-  for (const s of rows) if (!done.has(s.sessionId)) build(s.sessionId); // cycle members
+  const roots = [];
+  for (const { sessionId: id } of rows) if (!done.has(id) && isMain(tree, id, byId)) roots.push(build(id));
+  for (const { sessionId: id } of rows) if (!done.has(id)) roots.push(build(id)); // cycle members
 
-  const top = [];
-  const opened = [];
-  const groups = new Map();
-  for (const t of trees) {
-    if (query && !t.members.some(({ s }) => match(s))) continue;
-    const has = (set) => t.members.some(({ s }) => set.has(s.sessionId));
-    if (has(pinned)) top.push(t);
-    else if (has(open)) opened.push(t);
-    else {
-      if (!groups.has(t.root.cwd)) groups.set(t.root.cwd, []);
-      groups.get(t.root.cwd).push(t);
-    }
-  }
-  const byLatest = (a, b) => (b.latest > a.latest) - (b.latest < a.latest); // stable for equal (and both Infinity)
-  // members are depth-first, so a member's descendants are the members right after it with a greater depth
-  const treeRows = (t) => {
-    const out = [];
-    const m = t.members;
-    for (let i = 0; i < m.length; ) {
-      const { s, depth } = m[i];
-      const hasChildren = (m[i + 1]?.depth ?? -1) > depth;
-      const isFolded = hasChildren && !query && folded.has(s.sessionId);
-      let end = i + 1;
-      if (isFolded) while (end < m.length && m[end].depth > depth) end++;
-      const hidden = m.slice(i + 1, end).map((x) => x.s.sessionId);
-      out.push({ kind: "session", s, depth, showProject: s.cwd !== t.root.cwd, hasChildren, folded: isFolded, hidden });
-      i = end;
-    }
-    return out;
+  const out = [];
+  const header = (which, key, depth, nodes) => {
+    const hidden = nodes.flatMap((n) => [n.s.sessionId, ...n.ids]);
+    return { kind: "sub", which, key, depth, count: hidden.length, collapsed: key !== null && !shown.has(key) && !query, hidden };
   };
-  const flatten = (list) => list.flatMap((t) => treeRows(t));
-  const byName = (a, b) => nameCmp(nameOf(a), nameOf(b)) || (a.sessionId > b.sessionId) - (a.sessionId < b.sessionId);
-  // a tree as nodes, each session's children by name (inTree also stops a cycle); ids: the descendants, depth-first;
-  // isOpen: the node or any descendant is open; size: the sessions in its subtree
-  const nodeTree = (t) => {
-    const inTree = new Set(t.members.map(({ s }) => s.sessionId));
-    const make = (s) => {
-      inTree.delete(s.sessionId);
-      const kids = (tree.childrenOf.get(s.sessionId) ?? []).filter((c) => inTree.has(c)).map((c) => byId.get(c));
-      const nodes = [];
-      for (const c of kids.sort(byName)) if (inTree.has(c.sessionId)) nodes.push(make(c));
-      return {
-        s,
-        kids: nodes,
-        ids: nodes.flatMap((n) => [n.s.sessionId, ...n.ids]),
-        isOpen: open.has(s.sessionId) || nodes.some((n) => n.isOpen),
-        size: 1 + nodes.reduce((n, k) => n + k.size, 0),
-      };
-    };
-    return make(t.root);
+  const emit = (n, depth, root) => {
+    const id = n.s.sessionId;
+    const main = depth === 0;
+    const hasChildren = n.kids.length > 0;
+    const isFolded = hasChildren && !query && folded.has(id);
+    out.push({ kind: "session", s: n.s, depth, showProject: main || n.s.cwd !== root.s.cwd, hasChildren, folded: isFolded, hidden: isFolded ? n.ids : [], main, pinned: main && pinned.has(id) });
+    if (isFolded) return;
+    const opened = n.kids.filter((k) => k.isOpen);
+    const closed = n.kids.filter((k) => !k.isOpen);
+    const headers = closed.length > 0 && (main || n.isOpen);
+    if (headers && opened.length) out.push(header("open", null, depth + 1, opened));
+    for (const k of opened) emit(k, depth + 1, root);
+    const head = headers ? header("closed", keys.closedChildren(id), depth + 1, closed) : null;
+    if (head) out.push(head);
+    if (!head?.collapsed) for (const k of closed) emit(k, depth + 1, root);
   };
-  // The rows of a section group's trees: open nodes first, then closed ones under a Closed header (collapsed unless
-  // its key is shown; an Open header only when there is a Closed). Inside an open node the children split the same
-  // way; a closed node's subtree is plain.
-  const sectionRows = (cwd, list) => {
-    const out = [];
-    const sub = (which, key, depth, nodes, hidden) => ({
-      kind: "sub",
-      which,
-      key,
-      depth,
-      count: nodes.reduce((n, x) => n + x.size, 0),
-      collapsed: key !== null && !shown.has(key) && !query,
-      hidden,
-    });
-    const emitNode = (n, depth, split) => {
-      const isFolded = n.kids.length > 0 && !query && folded.has(n.s.sessionId);
-      out.push({ kind: "session", s: n.s, depth, showProject: n.s.cwd !== cwd, hasChildren: n.kids.length > 0, folded: isFolded, hidden: isFolded ? n.ids : [] });
-      if (isFolded) return;
-      if (split && n.isOpen) emitList(n.kids, depth + 1, keys.closedChildren(n.s.sessionId));
-      else for (const k of n.kids) emitNode(k, depth + 1, false);
-    };
-    const emitList = (nodes, depth, closedKey) => {
-      const opened = nodes.filter((n) => n.isOpen);
-      const closed = nodes.filter((n) => !n.isOpen);
-      if (!closed.length) return nodes.forEach((n) => emitNode(n, depth, true));
-      if (opened.length) {
-        out.push(sub("open", null, depth, opened, []));
-        for (const n of opened) emitNode(n, depth, true);
-      }
-      const head = sub("closed", closedKey, depth, closed, closed.flatMap((n) => [n.s.sessionId, ...n.ids]));
-      out.push(head);
-      if (!head.collapsed) for (const n of closed) emitNode(n, depth, false);
-    };
-    const roots = list.map(nodeTree).sort((a, b) => byName(a.s, b.s));
-    emitList(roots, 0, keys.closedTop(cwd));
-    return out;
-  };
-  // every folder keeps its group (its header and "+"), empty when all its sessions are in Pinned or Open in app,
-  // in the place of its newest session; a search shows only the groups with matches
-  const folderLatest = new Map();
-  for (const s of rows) folderLatest.set(s.cwd, Math.max(folderLatest.get(s.cwd) ?? -Infinity, time(s)));
-  if (!query) for (const cwd of folderLatest.keys()) if (!groups.has(cwd)) groups.set(cwd, []);
-  const sectionKey = new Map();
-  const sectionGroups = (section, list) => {
-    const byCwd = new Map();
-    for (const t of list) {
-      if (!byCwd.has(t.root.cwd)) byCwd.set(t.root.cwd, []);
-      byCwd.get(t.root.cwd).push(t);
-    }
-    const cmp = (a, b) => nameCmp(folderName(a), folderName(b)) || (a > b) - (a < b);
-    return [...byCwd.keys()].sort(cmp).map((cwd) => {
-      const trees = byCwd.get(cwd);
-      const key = keys.group(section, cwd);
-      for (const t of trees) for (const { s } of t.members) sectionKey.set(s.sessionId, key);
-      return {
-        key,
-        cwd,
-        rows: sectionRows(cwd, trees),
-        count: trees.reduce((n, t) => n + t.members.length, 0),
-        collapsed: collapsed.has(key) && !query,
-      };
-    });
-  };
-  const out = [...groups.entries()].map(([cwd, list]) => {
-    const groupRows = flatten([...list].sort(byLatest));
-    const count = list.reduce((n, t) => n + t.members.length, 0); // hidden (folded) sessions count too
-    const latest = Math.max(folderLatest.get(cwd) ?? -Infinity, ...list.map((t) => t.latest));
-    return { key: cwd, cwd, rows: groupRows, count, collapsed: collapsed.has(cwd) && !query, latest };
-  });
-  out.sort(byLatest);
-  return { pinned: sectionGroups("pinned", top), open: sectionGroups("open", opened), groups: out.map(({ latest, ...g }) => g), sectionKey };
+  const rank = (n) => (pinned.has(n.s.sessionId) ? 0 : n.isOpen ? 1 : 2);
+  for (const n of roots.filter((r) => r.matches).sort((a, b) => rank(a) - rank(b) || byDate(a, b))) emit(n, 0, n);
+  return out;
 }
 
 /** The markers of a folded row: how many hidden sessions are in each state (busy counts only a live one, as a row
@@ -380,6 +299,6 @@ function buildInfoView(info, fmt = localStamp) {
   };
 }
 
-const UiState = { buildInfoView, SIDEBAR, sidebarWidth, keys, folderName, slotPanel, panelMenu, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
+const UiState = { buildInfoView, SIDEBAR, sidebarWidth, keys, folderName, sinceText, isMain, slotPanel, panelMenu, clampSplit, PANEL, CHANGES, panelLayout, listModel, foldMarks, activityAt, CHAT_SCALE, stepScale, readScale, imageMentions, imageSource, VIEWER_ZOOM, fitScale, zoomAt, acceptDelivery, deliveryAck };
 globalThis.UiState = UiState;
 if (typeof module !== "undefined") module.exports = UiState;
