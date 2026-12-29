@@ -621,7 +621,8 @@ work in the terminal too. Run so far on Linux only: Windows (PowerShell) and mac
 - **A hook edited outside the app** has a mark in the list when it may run something else than the section shows, for
   example a changed command or an `env` added by hand. In a repository, whose file may come from anyone, such a hook
   cannot be switched on until you open it with **Edit** and save it: the save writes the item anew, with only what the
-  form shows. Switching it off and deleting it always work. One that is already on runs, marked or not.
+  form shows. You can always switch it off and delete it, unless `.github/hooks` is a link that leads outside the
+  repository. One that is already on runs, marked or not.
 - **Repository hooks also run in folders you have not trusted.** This is how Copilot treats the app's sessions, with or
   without this section. A repository can define hooks in three places: `.github/hooks/`, `.github/copilot/settings.json`
   and `.claude/settings.json`. Look at all three in a repository you cloned before you start a session in it.
@@ -650,7 +651,7 @@ texts added to a message's context are all used.
 **`preToolUse` can block tools.** A script denies a call by printing
 `{"permissionDecision":"deny","permissionDecisionReason":"why"}`. A script that fails or cannot run denies it too: its
 file is missing or not executable, or it has no command for the system, as a script with only PowerShell on Linux and
-macOS (the list marks all three). In a repository's committed hook this blocks the tools of everyone whose system cannot
+macOS (the list marks these; it does not mark a script with only `bash` on Windows). In a repository's committed hook this blocks the tools of everyone whose system cannot
 run it or who lacks the file; the form warns about a script with only PowerShell and about a file outside the
 repository. According to Copilot's help, a script that runs into its timeout lets the call through. A prompt is no
 guard: when its file is missing, no text is added and the tool runs.

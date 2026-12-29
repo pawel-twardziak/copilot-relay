@@ -109,18 +109,31 @@ whole-branch review and its fix wave, the probe of 2026-12-29 and the live check
     older than this branch): the runtime makes the model call `read_bash`, and the keeper stops at any tool call in its
     turn.
 
+23. **A false "Edited outside the app"** (`toView` and `isEdited` in `electron/hook-file.mjs`): a script into which someone
+    pastes the app's whole ping guard, on an event without the guard (`preToolUse`), reads as edited and cannot be
+    switched on in a repository. A second Save clears the mark but drops the pasted guard.
+24. **A `.cmd`, `.bat` or `.exe` file in a repository** cannot be saved or switched on from Linux or macOS without the
+    executable bit (`checkFile` in `electron/hook-store.mjs`). The refusal is right, since the app writes a bash command
+    that starts the file there, but its `chmod +x` advice does not help for such a file.
+25. **The mark stays after Edit and Save in the user's scope** when the hook has an `env` or `cwd` added by hand (`merge`
+    in `electron/hook-file.mjs` keeps them). It is accurate, but nothing in the window explains it; nor does the window
+    say that a save in a repository drops them.
+26. **Relay notices are lost when `api.prompt` rejects** (the catch branch of `runPrompt` in `electron/renderer/app.js`,
+    older than this branch), even when the prompt never went out. `returnNotes` could serve there too, once it is clear
+    that Copilot did not read the prompt.
+
 ## D. Tests and housekeeping
 
-23. **Test gaps:** nothing pins that `onFailed` runs after the queue's state is updated (`electron/hook-reload.mjs`);
+27. **Test gaps:** nothing pins that `onFailed` runs after the queue's state is updated (`electron/hook-reload.mjs`);
     a rejected write that keeps an earlier failed-reload line (`send` in `hooks-settings.js`; only `changed` is
     tested).
-24. **Small leftovers in `hooks-settings.js`:** `formWarnings` gets an `events` argument it does not use; the form
+28. **Small leftovers in `hooks-settings.js`:** `formWarnings` gets an `events` argument it does not use; the form
     repeats a little of `schedules.js` (fields, confirmation). A failed-reload line already seen can be said once more in
     two narrow cases: a form opened from the list and then hidden, and the section hidden while a refused write runs
     (`hide`, `send`).
-25. **`schedules.js` disables Save while it saves** (`electron/renderer/schedules.js:260`, older than this branch), so a
+29. **`schedules.js` disables Save while it saves** (`electron/renderer/schedules.js:260`, older than this branch), so a
     refused save probably loses the focus. Not verified. The Hooks form keeps the button enabled for this reason.
-26. **Not verified:**
+30. **Not verified:**
     - Windows (A1), macOS (BSD awk, where an old one may read `\v` as the letter v; bash 3.2), the packaged app and the
       corp PC;
     - on the real runtime: editing a hook and its on/off switch (the UI check covers them on the double); sessions of
