@@ -74,9 +74,9 @@ test("a shell takes a quoted path as one word", { skip: process.platform === "wi
 });
 
 test("prompt items call the helper with the mode and the text file", () => {
-  assert.equal(toItem(prompt).bash, `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" context "$COPILOT_HOOK_DIR/copilot-relay/p1.md"`);
+  assert.equal(toItem(prompt).bash, `[ ! -r "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" ] || bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" context "$COPILOT_HOOK_DIR/copilot-relay/p1.md"`);
   assert.equal(toItem({ ...prompt, event: "agentStop", source: "file", file: "rules/it's.md" }).bash,
-    `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" block './rules/it'\\''s.md'`);
+    `[ ! -r "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" ] || bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" block './rules/it'\\''s.md'`);
   assert.match(toItem({ ...prompt, event: "sessionStart" }).bash, /prompt\.sh" start /);
   assert.equal(toItem(prompt).powershell, promptPowershell("context", "(Join-Path $env:COPILOT_HOOK_DIR 'copilot-relay/p1.md')"));
   assert.equal(toItem({ ...prompt, event: "agentStop", source: "file", file: "rules/it's.md" }).powershell,

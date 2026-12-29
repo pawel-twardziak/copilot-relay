@@ -120,15 +120,17 @@ function scriptCommands({ source, file, bash, powershell }) {
   return { bash: bashQuote(file), powershell: `& ${psQuote(file)}` };
 }
 
-// The helpers check the keeper's marker themselves.
+// The helpers check the keeper's marker themselves. The bash one is skipped when it is gone: sessions keep the hooks
+// they loaded after the last one is removed, and a failing preToolUse command denies every tool.
 function promptCommands({ id, event, source, file }) {
   const mode = eventOf(event).prompt;
   const inline = `copilot-relay/${id}.md`;
   const [bashText, psText] = source === "file"
     ? [bashQuote(file), psQuote(file)]
     : [`"$COPILOT_HOOK_DIR/${inline}"`, `(Join-Path $env:COPILOT_HOOK_DIR '${inline}')`];
+  const helper = '"$COPILOT_HOOK_DIR/copilot-relay/prompt.sh"';
   return {
-    bash: `bash "$COPILOT_HOOK_DIR/copilot-relay/prompt.sh" ${mode} ${bashText}`,
+    bash: `[ ! -r ${helper} ] || bash ${helper} ${mode} ${bashText}`,
     powershell: promptPowershell(mode, psText),
   };
 }

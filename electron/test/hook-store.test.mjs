@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { createHookStore } from "../hook-store.mjs";
@@ -25,6 +27,20 @@ function setup(t) {
   const save = (input, scope = null) => store.save(scope, input, rev(scope));
   const one = (id, scope = null) => store.list(scope).hooks.find((h) => h.id === id);
   return { base, home, copilot, root, store, hooks, json, helpers, rev, save, one };
+}
+
+// renaming onto `target` fails, as on a full disk
+function failRename(t, target) {
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === target) throw new Error("disk full");
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
 }
 
 const touch = (file, text = "") => {
@@ -212,11 +228,112 @@ test("a failed JSON write leaves the previous hooks working", (t) => {
   const id = save(prompt);
   save(script); // so that a removal rewrites the file
   const before = readFileSync(json, "utf8");
-  mkdirSync(`${json}.tmp`); // the temp file cannot be written
+  failRename(t, json);
   assert.throws(() => store.remove(null, id, rev()));
   assert.throws(() => store.save(null, { ...script, id }, rev()));
   assert.equal(readFileSync(json, "utf8"), before);
   assert.equal(readFileSync(path.join(helpers, `${id}.md`), "utf8"), prompt.text);
+  assert.throws(() => store.save(null, { ...prompt, id, text: "new" }, rev()), /disk full/);
+  assert.equal(readFileSync(path.join(helpers, `${id}.md`), "utf8"), prompt.text);
+  assert.throws(() => store.save(null, { ...prompt, id: "p2" }, rev()), /disk full/);
+  assert.deepEqual(readdirSync(helpers).sort(), [`${id}.md`, "prompt.sh"].sort());
+  assert.deepEqual(readdirSync(path.dirname(json)).sort(), ["copilot-relay", "copilot-relay.json"]); // no temp file left
+});
+
+test("a helper that cannot be written leaves the JSON as it was", (t) => {
+  for (const target of ["p1.md", "prompt.sh"]) {
+    const { store, save, rev, json, helpers } = setup(t);
+    const blocker = path.join(helpers, target);
+    touch(path.join(blocker, "in-the-way"));
+    assert.throws(() => store.save(null, { ...prompt, id: "p1" }, ""));
+    assert.equal(existsSync(json), false, target);
+
+    save(script);
+    const before = readFileSync(json);
+    assert.throws(() => store.save(null, { ...prompt, id: "p1" }, rev()));
+    assert.deepEqual(readFileSync(json), before, target);
+    assert.deepEqual(readdirSync(helpers).filter((n) => n.endsWith(".tmp")), []);
+  }
+});
+
+test("a clean-up that fails after the JSON is written does not fail the write", (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const others of [[script], []]) {
+    const { store, save, rev, json, helpers } = setup(t);
+    for (const hook of others) save(hook);
+    const id = save(prompt);
+    for (const name of [`${id}.md`, "prompt.sh"]) {
+      rmSync(path.join(helpers, name));
+      touch(path.join(helpers, name, "in-the-way"));
+      if (others.length) break; // prompt.sh is only deleted with the last hook
+    }
+    store.remove(null, id, rev());
+    assert.deepEqual(store.list(null).hooks.map((h) => h.name), others.map((h) => h.name));
+    assert.equal(existsSync(json), others.length > 0);
+  }
+  assert.equal(warn.mock.callCount(), 3);
+});
+
+test("a link left where a temp file was is not written through", (t) => {
+  const { base, save, json, helpers } = setup(t);
+  const target = touch(path.join(base, "target"), "mine");
+  mkdirSync(helpers, { recursive: true });
+  try {
+    for (const file of [json, path.join(helpers, "prompt.sh"), path.join(helpers, "p1.md")]) symlinkSync(target, `${file}.tmp`, "file");
+  } catch {
+    return t.skip("no symlinks here");
+  }
+  save({ ...prompt, id: "p1" });
+  assert.equal(readFileSync(target, "utf8"), "mine");
+});
+
+test("a repository folder that leads out of the repository is not written to", (t) => {
+  for (const linked of [[".github"], [".github", "hooks"], [".github", "hooks", "copilot-relay"]]) {
+    const { base, root, store, rev } = setup(t);
+    const outside = path.join(base, "outside");
+    mkdirSync(outside);
+    const link = path.join(root, ...linked);
+    mkdirSync(path.dirname(link), { recursive: true });
+    try {
+      symlinkSync(outside, link, "junction");
+    } catch {
+      return t.skip("no symlinks here");
+    }
+    assert.throws(() => store.save(root, prompt, rev(root)), /leads outside the repository/);
+    assert.deepEqual(readdirSync(outside), []);
+  }
+});
+
+test("a linked folder is written to inside the repository, and anywhere for the user's hooks", (t) => {
+  const { base, root, copilot, save, one } = setup(t);
+  const [shared, dotfiles] = [path.join(root, "shared"), path.join(base, "dotfiles")];
+  for (const dir of [shared, dotfiles, path.join(root, ".github"), copilot]) mkdirSync(dir);
+  try {
+    symlinkSync(shared, path.join(root, ".github", "hooks"), "junction");
+    symlinkSync(dotfiles, path.join(copilot, "hooks"), "junction");
+  } catch {
+    return t.skip("no symlinks here");
+  }
+  assert.ok(one(save(prompt, root), root));
+  assert.ok(one(save(prompt)));
+});
+
+test("a hook whose file is missing is not switched on", (t) => {
+  const { base, root, store, rev, save, one } = setup(t);
+  for (const [scope, file] of [[null, path.join(base, "a.sh")], [root, path.join(root, "a.sh")]]) {
+    touch(file);
+    const id = save(fileHook(file), scope);
+    store.setEnabled(scope, id, false, rev(scope));
+    rmSync(file);
+    assert.throws(() => store.setEnabled(scope, id, true, rev(scope)), { message: `The file does not exist: ${file}` });
+    assert.equal(one(id, scope).enabled, false);
+    touch(file);
+    store.setEnabled(scope, id, true, rev(scope));
+    rmSync(file);
+    store.setEnabled(scope, id, false, rev(scope));
+    store.remove(scope, id, rev(scope));
+    assert.equal(one(id, scope), undefined);
+  }
 });
 
 test("removing the last hook removes the file and the helpers only", (t) => {

@@ -1,7 +1,9 @@
 // The app's hook file of one scope on disk: the user's (`root` null) or one repository's, with its helpers in
 // `copilot-relay/` beside it. No other hook file is read or written. The rules of the content are in hook-file.mjs.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { dropHook, isEmpty, parseFile, putHook, runsOn, switchHook, validateHook } from "./hook-file.mjs";
 import { PROMPT_SH } from "./hook-prompt.mjs";
@@ -27,10 +29,42 @@ const isFile = (file) => {
   }
 };
 
-// Through a temp file and a rename, so Copilot never reads half a file.
-function replaceFile(file, text) {
-  writeFileSync(`${file}.tmp`, text);
-  renameSync(`${file}.tmp`, file);
+// Through a temp file and a rename, so Copilot never reads half a file. The temp name is new and must not exist: a
+// cloned repository may hold a link under a name it can guess.
+function replaceFile(file, content) {
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, content, { flag: "wx" });
+    renameSync(tmp, file);
+  } catch (e) {
+    bestEffort(() => rmSync(tmp, { force: true }));
+    throw e;
+  }
+}
+
+// For what must not turn a finished write, or the error of a failed one, into another failure.
+function bestEffort(fn) {
+  try {
+    fn();
+  } catch (e) {
+    console.warn(`[hooks] clean-up failed: ${e.message}`);
+  }
+}
+
+// Replaces `file` and returns the way back to what it was.
+function replaceUndoably(file, content) {
+  const existed = existsSync(file);
+  let previous = null;
+  try {
+    previous = readFileSync(file);
+  } catch {
+    // not there, or not a file that can be read
+  }
+  replaceFile(file, content);
+  return () => {
+    if (previous) replaceFile(file, previous);
+    else if (!existed) rmSync(file, { force: true });
+  };
 }
 
 /** `list(root)` and the writes `save`, `remove`, `setEnabled`; `root` null is the user's hooks. A write takes the
@@ -45,7 +79,7 @@ export function createHookStore({ copilotHome, home, platform }) {
     }
     const dir = root === null ? path.join(copilotHome(), "hooks") : path.join(root, ".github", "hooks");
     const helpers = path.join(dir, NAME);
-    return { dir, helpers, file: path.join(dir, `${NAME}.json`), md: (id) => path.join(helpers, `${id}.md`) };
+    return { root, dir, helpers, file: path.join(dir, `${NAME}.json`), md: (id) => path.join(helpers, `${id}.md`) };
   }
 
   /** What is on disk; `rev` covers the JSON and the inline prompts' texts, "" without a file. */
@@ -81,25 +115,49 @@ export function createHookStore({ copilotHome, home, platform }) {
     return { at, now };
   }
 
+  // A link in a cloned repository must not lead the app's writes and deletions out of it.
+  function checkInside({ root, helpers }) {
+    if (root === null) return;
+    let current = root;
+    for (const part of path.relative(root, helpers).split(path.sep)) {
+      current = path.join(current, part);
+      if (!lstatSync(current, { throwIfNoEntry: false })) return;
+      // a link to nothing has no real path and is refused too
+      if (!existsSync(current) || !isInside(realpathSync(current), realpathSync(root), platform)) {
+        throw new Error(`"${current}" leads outside the repository; the app does not write there.`);
+      }
+    }
+  }
+
   // The helpers go first and the unused ones last, so the JSON on disk never names a missing file.
   function write(at, before, data, changed) {
+    checkInside(at);
     const after = parseFile(JSON.stringify(data)).hooks;
     const kept = new Set(after.filter(inlinePrompt).map((h) => h.id));
     if (isEmpty(data)) {
       rmSync(at.file, { force: true });
     } else {
       mkdirSync(at.dir, { recursive: true });
+      let undo = () => {};
       if (after.some((h) => h.kind === "prompt")) {
         mkdirSync(at.helpers, { recursive: true });
         const sh = path.join(at.helpers, "prompt.sh");
         if (readText(sh) !== PROMPT_SH) replaceFile(sh, PROMPT_SH);
-        if (changed && inlinePrompt(changed)) replaceFile(at.md(changed.id), changed.text);
+        if (changed && inlinePrompt(changed)) undo = replaceUndoably(at.md(changed.id), changed.text);
       }
-      replaceFile(at.file, `${JSON.stringify(data, null, 2)}\n`);
+      try {
+        replaceFile(at.file, `${JSON.stringify(data, null, 2)}\n`);
+      } catch (e) {
+        bestEffort(undo);
+        throw e;
+      }
     }
-    for (const { id } of before.filter(inlinePrompt)) if (!kept.has(id)) rmSync(at.md(id), { force: true });
+    // the change is saved from here on
+    for (const { id } of before.filter(inlinePrompt)) {
+      if (!kept.has(id)) bestEffort(() => rmSync(at.md(id), { force: true }));
+    }
     if (!isEmpty(data)) return;
-    rmSync(path.join(at.helpers, "prompt.sh"), { force: true });
+    bestEffort(() => rmSync(path.join(at.helpers, "prompt.sh"), { force: true }));
     try {
       rmdirSync(at.helpers);
     } catch {
@@ -107,11 +165,18 @@ export function createHookStore({ copilotHome, home, platform }) {
     }
   }
 
+  // Where a hook's file is: a relative one is in the repository.
+  const fileOf = (root, file) => rules.resolve(root ?? home, fromHome(file));
+
+  function checkFile(full) {
+    if (!isFile(full)) throw new Error(`The file does not exist: ${full}`);
+  }
+
   // The form's file as it is stored: `~` expanded, relative when it is inside the repository.
   function storedFile(root, input) {
     const file = fromHome(input);
     const full = root === null ? file : rules.resolve(root, file);
-    if (!isFile(full)) throw new Error(`The file does not exist: ${full}`);
+    checkFile(full);
     if (root === null || !rules.isAbsolute(file)) return file;
     // as written first, so a link inside the repository stays; then the real paths, for a linked repository
     for (const [child, parent] of [[full, rules.resolve(root)], [realpathSync(full), realpathSync(root)]]) {
@@ -126,7 +191,7 @@ export function createHookStore({ copilotHome, home, platform }) {
     const isMissing = (h) => {
       if (inlinePrompt(h)) return h.text === null;
       if (h.source !== "file") return false;
-      return !isFile(rules.resolve(root ?? home, fromHome(h.file)));
+      return !isFile(fileOf(root, h.file));
     };
     return {
       file: at.file,
@@ -153,7 +218,11 @@ export function createHookStore({ copilotHome, home, platform }) {
 
   function setEnabled(root, id, on, rev) {
     const { at, now } = readForWrite(root, rev);
-    if (now.hooks.some((h) => h.id === id && h.enabled !== on)) write(at, now.hooks, switchHook(now.data, id, on));
+    const hook = now.hooks.find((h) => h.id === id && h.enabled !== on);
+    if (!hook) return;
+    // a missing script on preToolUse blocks every tool
+    if (on && hook.source === "file") checkFile(fileOf(root, hook.file));
+    write(at, now.hooks, switchHook(now.data, id, on));
   }
 
   return { list, save, remove, setEnabled };

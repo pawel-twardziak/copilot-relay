@@ -155,3 +155,13 @@ test("both PowerShell guards find the home folder the same way", () => {
     assert.match(script, /elseif \(\$env:USERPROFILE\) \{ Join-Path \$env:USERPROFILE '\.copilot' \} else \{ Join-Path \$HOME '\.copilot' \}/);
   }
 });
+
+test("bash: the item's command is silent when the helper is gone", { skip: noBash }, (t) => {
+  const s = setup(t);
+  const { bash } = toItem({ id: "p1", event: "preToolUse", name: "p", kind: "prompt", source: "file", file: s.file, matcher: "", timeoutSec: 30 });
+  const run = () => s.exec("bash", ["-c", bash], "{}");
+  assert.deepEqual(JSON.parse(run().stdout), { additionalContext: "Be brief." });
+  rmSync(s.helper);
+  const gone = run();
+  assert.deepEqual([gone.status, gone.stdout, gone.stderr], [0, "", ""]);
+});
