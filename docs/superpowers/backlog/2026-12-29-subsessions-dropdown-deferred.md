@@ -22,3 +22,8 @@ Nothing deferred.
 1. UI checks that fail on `main` too: `action-card [off]`, `comms-narrow [off]`; `log-keeps-place [all]` is flaky (3 of
    6 runs failed on the branch and on `main`). `signal-kills-copilots [off]` failed once in a run of ten groups at a
    time and passed when repeated.
+2. `feat/relations-in-header` (the parent and the button moved into the title's line) ran on Linux only: the look of A1
+   on Windows and macOS now includes that line, with a long title and a parent beside the button.
+3. `electron/test/broker-sessions.test.mjs`, "a broker with a missing file for the Copilot SDK…": failed once ("the
+   broker exited with 3") while the unit tests and 14 groups of UI checks ran at the same time; passed in three runs of
+   its own and in the next full run. The cause was not looked into.

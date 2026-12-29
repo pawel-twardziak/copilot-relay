@@ -115,6 +115,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .session-view.active { display: flex; }
 /* the session header: one row on a normal width (title, chips, selects, actions, the ⋯ menu); a narrow window wraps it */
 .head {
+  position: relative; /* placeChildrenMenu measures from it */
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 6px 12px;
   border-bottom: 1px solid var(--border); background: var(--panel);
 }
@@ -172,24 +173,25 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 .panel-menu [aria-checked="true"]::before { content: "✓"; position: absolute; left: 9px; }
 .composer .agent-picker { align-self: flex-end; max-width: 150px; }
 .head button { white-space: nowrap; flex-shrink: 0; }
-/* relation bar: the parent and the button of the sub-session list */
-.relations {
-  position: relative;
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 4px 14px;
-  border-bottom: 1px solid var(--border); background: var(--panel); font-size: 12px;
-}
+/* beside the title: the parent and the button of the sub-session list; as low as the title's line, so the header keeps
+   its height. The title and the parent's name give way, the button never does */
+.title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.title-row > b { min-width: 24px; }
+.head .title:has(.relations:not([hidden])) { min-width: 160px; } /* its flex-basis: the header wraps no sooner */
+.relations { display: contents; font-size: 12px; } /* its parts share the row with the title */
 .relations[hidden], .relations .rel[hidden], .relations .rel-children[hidden], .rel-children [hidden] { display: none; }
-.relations .rel:not([hidden]) { display: flex; align-items: center; gap: 4px 6px; min-width: 0; }
-.relations .rel-label, .relations .rel-gone { color: var(--muted); }
-.rel-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
+.relations .rel:not([hidden]) { display: flex; flex: 0 1 auto; align-items: center; gap: 4px; min-width: 70px; }
+.relations .rel-label, .relations .rel-gone { color: var(--muted); white-space: nowrap; }
+.head .rel-chip, .head .rel-children { display: inline-flex; align-items: center; gap: 5px; height: 18px; padding: 0 7px; border-radius: 9px; font-size: 11px; line-height: 1; }
+.head .rel-chip { flex-shrink: 1; min-width: 32px; max-width: 160px; }
+.head .rel-children .attention { line-height: 13px; }
 .rel-chip .name, .rel-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rel-children { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
 .rel-children.open { border-color: var(--muted); background: var(--bg); }
 .rel-busy { display: inline-flex; align-items: center; gap: 3px; }
 .rel-icon { width: 11px; height: 11px; flex: none; }
 /* the sub-session list: over the chat, inside the view (placeChildrenMenu) */
 .rel-menu {
-  right: auto; top: 100%; width: max-content; min-width: min(260px, calc(100% - 28px)); max-width: min(420px, calc(100% - 28px));
+  right: auto; width: max-content; min-width: min(260px, calc(100% - 28px)); max-width: min(420px, calc(100% - 28px));
   max-height: min(320px, 50vh); overflow-y: auto; overscroll-behavior: contain;
 }
 .rel-row { display: flex; align-items: center; gap: 7px; flex: none; padding: 5px 10px; border: none; border-radius: 5px; background: none; text-align: left; font-size: 13px; }
