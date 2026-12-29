@@ -10,11 +10,8 @@
 
 ## B. Window and wording
 
-1. **The collapsed button does not say that a sub-session waits for an answer.** `renderChildren` in
-   `electron/renderer/app.js` counts only the working ones; the old bar did not show it either, the sidebar does (`!`).
-   Proposal: a `!N` beside the working count, from the same source as the sidebar.
-2. A closed sub-session's dot is a filled grey one, not hollow: the global `.dot.off` rule of the Schedules section in
-   `style.css` overrides the first one. It was so before this change. Proposal: scope that rule to the schedule rows.
+Nothing deferred: the `! N` of waiting sub-sessions and the hollow dot of a closed one were done on
+`feat/subsessions-waiting`.
 
 ## C. Small behaviour
 

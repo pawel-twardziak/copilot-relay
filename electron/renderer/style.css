@@ -195,7 +195,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 4px 14px;
   border-bottom: 1px solid var(--border); background: var(--panel); font-size: 12px;
 }
-.relations[hidden], .relations .rel[hidden], .relations .rel-children[hidden], .rel-busy[hidden] { display: none; }
+.relations[hidden], .relations .rel[hidden], .relations .rel-children[hidden], .rel-children [hidden] { display: none; }
 .relations .rel:not([hidden]) { display: flex; align-items: center; gap: 4px 6px; min-width: 0; }
 .relations .rel-label, .relations .rel-gone { color: var(--muted); }
 .rel-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 220px; padding: 1px 8px; border-radius: 10px; font-size: 12px; }
@@ -807,7 +807,7 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .sch-main b { display: block; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sch-col { font-size: 12.5px; white-space: nowrap; }
 .sch-actions { display: flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
-.dot.off { background: var(--muted); }
+.sch-row .dot.off { background: var(--muted); }
 .sch-link { color: var(--accent); cursor: pointer; text-decoration: none; }
 .sch-link:hover { text-decoration: underline; }
 .sch-run { display: flex; gap: 10px; align-items: baseline; }
