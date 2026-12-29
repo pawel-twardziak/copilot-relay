@@ -398,6 +398,29 @@ dialog .set-section > h3 { margin-bottom: 6px; }
 .set-head { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
 .set-head h3 { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .set-section > .hint { margin: 0 0 8px; overflow-wrap: anywhere; }
+/* the Hooks section (hooks-settings.js); list and form have the look of Schedules (sch-) */
+#sec-hooks { max-width: 920px; }
+#sec-hooks:focus { outline: none; }
+#sec-hooks h4 { margin: 14px 0 6px; font-size: 13px; }
+#sec-hooks .hint { margin: 6px 0; overflow-wrap: anywhere; }
+.hk-head { flex-wrap: wrap; }
+.hk-head h3 { flex: 1 0 auto; }
+dialog .hk-scope { flex-direction: row; align-items: center; gap: 8px; min-width: 0; color: var(--muted); }
+.hk-scope select { min-width: 0; max-width: 460px; flex: 1; text-overflow: ellipsis; }
+.hk-status { margin: 0; overflow-wrap: anywhere; }
+.hk-status:not(:empty) { margin: 6px 0; }
+.hk-status p { margin: 0; }
+.hk-mark { color: var(--warn); font-size: 12.5px; overflow-wrap: anywhere; }
+.sch-row.hk-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+.hk-row .m { overflow-wrap: anywhere; }
+.hk-row .sch-actions > span { overflow-wrap: anywhere; min-width: 0; }
+.hk-groups { margin-bottom: 10px; }
+.hk-content { display: flex; flex-direction: column; gap: 12px; }
+#sec-hooks .sch-form .hint { margin: 0; }
+#sec-hooks .sch-field[hidden] { display: none; }
+.hk-others table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.hk-others th { color: var(--muted); font-weight: 500; text-align: left; }
+.hk-others th, .hk-others td { padding: 4px 10px 4px 0; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
 /* a narrow window: the sections in rows above */
 @media (max-width: 899px) {
   .page-main { flex-direction: column; }

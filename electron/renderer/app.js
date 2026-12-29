@@ -429,6 +429,8 @@ class SessionView {
     // ids of replies you discarded whose acknowledgement did not get through (a closed session): acknowledged when the broker delivers them again
     this.discarded = discarded ?? new Set();
     this.pendingNotes = pendingNotes ?? []; // non-waking notices, passed to the model with the next prompt
+    this.notesTaken = 0; // counts the prompts that took notes
+    this.notesBack = []; // { nr, count } of the notes that came back since the last prompt took any (returnNotes)
     this.openCards = new Set(); // permission, delegation, reopen, link and action cards still waiting for an answer
     // requestId -> previews element of its reopen card while it is open, null once answered (the broker re-emits a
     // request, with every queued message, until it is answered)
@@ -4358,6 +4360,14 @@ class SessionView {
     await run;
   }
 
+  /** The notes of a prompt that never went out go with the next one: in front of any that came meanwhile, and in the
+   *  order they were taken when two prompts come back (a steering message can wait in main beside the turn's first). */
+  returnNotes(nr, notes) {
+    const at = this.notesBack.reduce((n, back) => (back.nr < nr ? n + back.count : n), 0);
+    this.pendingNotes.splice(at, 0, ...notes);
+    this.notesBack.push({ nr, count: notes.length });
+  }
+
   /**
    * @param {"app"|"human"|"relay"} source who wrote the prompt (decides the relay budget and image attachments)
    * @param {{ midTurn?: boolean, answer?: boolean, more?: boolean, item?: object }} options midTurn: a queued item
@@ -4382,7 +4392,10 @@ class SessionView {
       notes = this.pendingNotes;
       body = notes.join("\n\n") + "\n\n" + text;
       this.pendingNotes = [];
+      this.notesTaken += 1;
+      this.notesBack = [];
     }
+    const notesNr = this.notesTaken;
     const wrapped = (b) => (answer && !isCmd ? MessageQueue.wrap(b, { more }) : b);
     let sent = wrapped(body);
     // the reply fallback: the chain's meta for main; its first prompt may get a note (asked below, once busy; never
@@ -4418,9 +4431,8 @@ class SessionView {
       }
       if (this.chain.stopping()) {
         // Stop pressed while the note was asked: the prompt never goes out (nor into the history), and it ends as a
-        // stopped turn does (a relay message is taken, as a stopped one is); the notes it took go with the next
-        // prompt, in front of any that came meanwhile
-        this.pendingNotes = [...notes, ...this.pendingNotes];
+        // stopped turn does (a relay message is taken, as a stopped one is)
+        this.returnNotes(notesNr, notes);
         delivery?.returned();
         this.dropTurn(bubble);
         const stopped = this.chain.returned(record, "cancelled");
@@ -4447,6 +4459,7 @@ class SessionView {
       end = this.chain.returned(record, stop);
       if (end.showStopped) this.system("Stopped.");
       else if (stop && stop !== "cancelled" && stop !== "end_turn") this.system(`Turn ended: ${stop}`);
+      if (unread) this.returnNotes(notesNr, notes);
       if (unread) this.dropTurn(bubble, { replyToPrevious: true });
       if (end.steerStopped) this.steerNote(bubble, unread ? MessageQueue.STEER_UNREAD : MessageQueue.STEER_STOPPED);
     } catch (e) {
@@ -6354,7 +6367,7 @@ const settingsPage = SettingsPage.createPage({
     }
   },
   flush: () => settingsSaver.flush(),
-  hooks: { schedules: Schedules },
+  hooks: { "sec-hooks": HooksSettings, schedules: Schedules },
 });
 $("#set-close").addEventListener("click", settingsPage.close);
 

@@ -598,6 +598,111 @@ A script reaches Azure DevOps the way it would from a terminal. The app passes i
 `az login` in a terminal the `az` CLI works from a job too. Or put a personal access token in a secret variable such
 as `AZURE_DEVOPS_EXT_PAT`, which `az devops` reads by itself.
 
+## Hooks
+
+**⚙ Settings → Hooks** defines Copilot's own hooks: a script or a prompt that Copilot runs at an event of a session,
+such as before a tool call or when the agent finishes. The app only writes the hook files, Copilot runs them, so they
+work in the terminal too. Run so far on Linux only: Windows (PowerShell) and macOS are not checked yet.
+
+- **The scope** is **All repositories** or one repository, out of the folders the app knows. Each scope has one file of
+  the app, `copilot-relay.json` in `~/.copilot/hooks/` (or `$COPILOT_HOME/hooks/`) or in the repository's
+  `.github/hooks/`, and a folder `copilot-relay/` beside it with the texts of the prompts and their helper `prompt.sh`.
+  A repository's files are meant to be committed; the app does not commit them. No other hook file is changed: hooks
+  from other files, plugins and policy are listed below the app's own, read-only.
+- **A hook** is an event, a name, a script or a prompt, typed in the form or taken from a file, a matcher on the events
+  that have one (a regular expression that must fit the whole tool name on the tool events) and a timeout (30 seconds
+  unless you set it, 1 to 600). A typed script has a `bash` and a PowerShell field; one is enough, but a script with only
+  PowerShell cannot run on Linux and macOS (on `preToolUse` it blocks tools there, see below). A `.sh` file runs in
+  bash, a `.ps1` file in PowerShell, any other file directly, so on Linux and macOS it must be executable (`chmod +x`;
+  in a repository, commit it that way): the app does not save or switch on one that is not. Commands run in the
+  repository's root, outside a repository in the session's current folder. A prompt's file is UTF-8 text and is read each
+  time the hook runs, so an edit of it needs no save.
+- **The switch** in front of a hook turns it off and keeps it in the file. Deleting the last hook removes the file.
+- **A hook edited outside the app** has a mark in the list when it may run something else than the section shows, for
+  example a changed command or an `env` added by hand. In a repository, whose file may come from anyone, such a hook
+  cannot be switched on until you open it with **Edit** and save it: the save writes the item anew, with only what the
+  form shows. You can always switch it off and delete it, unless `.github/hooks` is a link that leads outside the
+  repository. One that is already on runs, marked or not.
+- **Repository hooks also run in folders you have not trusted.** This is how Copilot treats the app's sessions, with or
+  without this section. A repository can define hooks in three places: `.github/hooks/`, `.github/copilot/settings.json`
+  and `.claude/settings.json`. Look at all three in a repository you cloned before you start a session in it.
+
+### Events
+
+A prompt is text added to the session. It is offered only on the events whose output can add text:
+
+| Event | When | What a prompt does |
+|---|---|---|
+| `sessionStart` | a session starts or is resumed | adds its text once, at the start, not at a resume |
+| `userPromptSubmitted` | a message is sent, in subagents too | adds its text to the message's context |
+| `preToolUse` | before a tool runs | adds its text to the context |
+| `postToolUse`, `postToolUseFailure` | after a tool succeeded or failed | adds its text to the context |
+| `agentStop` | the agent finishes, in subagents too | makes it go on with the text as the next message, once per stop |
+| `subagentStart` | a subagent starts | adds its text to the subagent's context |
+| `subagentStop` | a subagent finishes | makes it go on with the text, once per stop |
+| `notification` | Copilot sends a notification | adds its text as a message of its own |
+| `permissionRequest`, `userPromptTransformed`, `preCompact`, `errorOccurred`, `sessionEnd` | see the form | no prompt, only a script |
+
+Models may ignore instructions given at the tool events. An `agentStop` prompt costs at least one more model call per
+turn, and one more for each subagent that finishes, as `agentStop` fires for them too; a `subagentStop` prompt costs one
+per subagent. When several hooks on `agentStop` ask the agent to go on, Copilot uses the text of the last one only;
+texts added to a message's context are all used.
+
+**`preToolUse` can block tools.** A script denies a call by printing
+`{"permissionDecision":"deny","permissionDecisionReason":"why"}`. A script that fails or cannot run denies it too: its
+file is missing or not executable, or it has no command for the system, as a script with only PowerShell on Linux and
+macOS (the list marks these; it does not mark a script with only `bash` on Windows). In a repository's committed hook this blocks the tools of everyone whose system cannot
+run it or who lacks the file; the form warns about a script with only PowerShell and about a file outside the
+repository. According to Copilot's help, a script that runs into its timeout lets the call through. A prompt is no
+guard: when its file is missing, no text is added and the tool runs.
+
+### When a change takes effect
+
+A new session reads the files as they are. Sessions open in the app read a change without a restart: at once when idle,
+otherwise when the turn ends. The next message waits for that, 5 seconds at most. If a session could not read the change,
+the section says so, and the change applies to new sessions. Some cases take longer:
+
+- a `sessionStart` prompt has no effect on a session that has already started;
+- while background agents run, the old hooks still apply; the change is read once the session is idle;
+- a message delivered while a turn runs still gets the old hooks. This happens only with one of the options **Deliver
+  queued messages during a turn** and **Send messages during a turn to Copilot at once (steering)**, both off by default:
+  without them a message sent during a turn waits in the window and goes out after it, with the new hooks;
+- sessions of the relay's web page and in a terminal take the change when they start again.
+
+### Hooks and the cache keeper
+
+The cache keeper's turns (keep-alive prompts and the compaction, see [copilot-relay](#copilot-relay)) are not yours, so
+a hook should not make the agent work in them. While such a turn runs, the app keeps an empty file named after the
+session's ID in `~/.copilot/copilot-relay/pings/` (or under `$COPILOT_HOME`), and the hooks of this section check it:
+
+- **skipped:** every prompt, and scripts on `userPromptSubmitted`, `userPromptTransformed`, `agentStop` and
+  `notification`;
+- **not skipped:** scripts on the other events. `preToolUse` and `permissionRequest` are guards, and a `preCompact`
+  script may keep a copy of the history before the compaction.
+
+On Windows, a script on one of the four skipped events that starts another program does not pass its input on to that
+program while a keeper turn of another session runs. Read the input in PowerShell itself (`[Console]::In.ReadToEnd()`).
+
+Hooks defined elsewhere run in the keeper's turns. An `agentStop` hook of your own that makes the agent go on should
+check the file itself, in bash:
+
+```bash
+input=$(cat)
+id=$(printf '%s' "$input" | grep -o '"sessionId": *"[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$id" ] && [ -e "${COPILOT_HOME:-$HOME/.copilot}/copilot-relay/pings/$id" ] && exit 0
+# from here on use "$input": stdin is read
+```
+
+or in PowerShell (not run yet):
+
+```powershell
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$copilot = if ($env:COPILOT_HOME) { $env:COPILOT_HOME } else { Join-Path $env:USERPROFILE '.copilot' }
+if ($payload.sessionId -and (Test-Path (Join-Path $copilot "copilot-relay/pings/$($payload.sessionId)"))) { exit 0 }
+```
+
+A hook under a Claude Code event name (`Stop`) gets `session_id` instead of `sessionId`.
+
 ## Search
 
 The filter field above the session list also searches the messages of your sessions: your messages and the agent's

@@ -431,7 +431,8 @@
     api().onJobRunFinished(onChanged);
   }
 
-  const Schedules = { show, hide, init, isOpen: () => st.visible, schedFromExpr, schedToCron, envRowsFromJob, envToInput, showsStoredSecret, formFromJob, buildPayload, lastRunText };
+  // ownButton: ⏰ opens it, so ⚙ does not come back to it (settings-page.js)
+  const Schedules = { ownButton: true, show, hide, init, isOpen: () => st.visible, schedFromExpr, schedToCron, envRowsFromJob, envToInput, showsStoredSecret, formFromJob, buildPayload, lastRunText };
   globalThis.Schedules = Schedules;
   if (typeof module !== "undefined") module.exports = Schedules;
 })();

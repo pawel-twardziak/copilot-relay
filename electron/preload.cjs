@@ -114,6 +114,20 @@ contextBridge.exposeInMainWorld("api", {
   // what came of an approved action, for the session that asked (text is never empty); false when the broker dropped it
   actionDone: (sessionId, requestId, ok, text) => call("action:done", sessionId, requestId, ok, text),
   pickDir: (title, defaultPath) => call("dialog:pickDir", title, defaultPath),
+  pickFile: (title, defaultPath) => call("dialog:pickFile", title, defaultPath),
+  // Copilot hooks (electron/hook-store.mjs). root: null for all repositories, or one of the last hooksScopes answer (the
+  // git roots of the known folders). hooksList → { file, rev, error, hooks, foreign, events }; hooksOthers → { hooks:
+  // [{ event, origin, source, enabled }], warnings, errors, failed: null | text }. The writes take the `rev` of the list
+  // they are based on and answer { id } (hooksSave) or {}, or { changed: true, message } when the file changed on disk
+  // since (nothing written: read the list again)
+  hooksScopes: () => call("hooks:scopes"),
+  hooksList: (root) => call("hooks:list", root),
+  hooksOthers: (root) => call("hooks:others", root),
+  hooksSave: (root, input, rev) => call("hooks:save", root, input, rev),
+  hooksDelete: (root, id, rev) => call("hooks:delete", root, id, rev),
+  hooksSetEnabled: (root, id, on, rev) => call("hooks:setEnabled", root, id, on, rev),
+  // an open session could not read the changed hooks { sessionId, message }: they apply to new sessions
+  onHooksReloadFailed: on("hooks:reloadFailed"),
   // the Settings "Relay broker" section: status = the restart snapshot + working sessions + broker-web sessions
   brokerStatus: () => call("broker:status"),
   brokerRestart: (repo) => call("broker:restart", repo),
