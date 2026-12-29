@@ -639,6 +639,7 @@ class SdkSession extends EventEmitter {
       else if (s.type === "commands") this.#readCommands();
       else if (s.type === "mcp") this.#showMcp(this.#mcp.event(event));
       else if (s.type === "limit") this.#limitReached(s.kind);
+      else if (s.type === "usage") this.#emit("usage", {}); // main reads the credits again (usageMetrics)
       // the runtime is starting an opened session's servers (a prompt, a turn from elsewhere): the list says how that
       // went (it answers once the load is done)
       if (!this.#mcpListed && (s.type === "mcp" || (s.type === "turn" && event.type === "user.message"))) this.#readMcp();

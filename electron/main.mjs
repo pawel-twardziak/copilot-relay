@@ -682,6 +682,10 @@ function attach(sessionId, handle, cwd, relay, link) {
   handle.on("update", (u) => entry.update(u));
   // Copilot changed its own context option by itself (a model change, a late answer): see followNativeTier
   handle.on("tier", ({ tier }) => followNativeTier(sessionId, tier));
+  // a model call was counted, also a sub-agent's, which gives no usage_update: the header's credits follow it
+  handle.on("usage", () => {
+    if (open.get(sessionId) === entry) usage.refresh(sessionId);
+  });
   reportActivity(sessionId, entry); // clear the previous handle's activity on an in-place restart
   handle.on("agents", (change) => reportActivity(sessionId, entry, change));
   // a turn the app did not start (the handle's `busy`): as for a prompt of the

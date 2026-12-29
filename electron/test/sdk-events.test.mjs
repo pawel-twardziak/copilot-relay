@@ -649,9 +649,16 @@ describe("3.4 session state", () => {
     const events = load("subagents");
     const { updates, signals } = run(events);
     assert.ok(stateUpdates(updates).every((u) => u.sessionUpdate !== "usage_update" || u.size === 872000), "a sub-agent's usage (272000) leaked");
-    assert.ok(signals.every((s) => s.type === "permission" || !s.event.agentId), "a signal from a sub-agent's state");
+    assert.ok(signals.every((s) => ["permission", "usage"].includes(s.type) || !s.event.agentId), "a signal from a sub-agent's state");
     // its permission requests are signals: a sub-agent's tool needs a card too
     assert.ok(signals.some((s) => s.type === "permission" && s.event.agentId));
+  });
+
+  test("usage signals: every counted model call, also a sub-agent's; none in a replay", () => {
+    const calls = [{ type: "assistant.usage", data: {} }, { type: "assistant.usage", agentId: "a1", data: {} }];
+    assert.deepEqual(run(calls).signals.map((s) => [s.type, s.event.agentId ?? null]), [["usage", null], ["usage", "a1"]]);
+    const replay = createTranslator().replaying(true);
+    assert.deepEqual(calls.flatMap((e) => replay.push(e).signals), []);
   });
 
   test("turn signals: the events of a turn, root only; permission signals: requests and their ends", () => {

@@ -10,6 +10,7 @@ import { created, record, scenarioFile, setup as setupWith, sleep, spyRpc, textO
 const PROMPTS = `(text, n) => {
   const chunk = (t) => ({ u: { sessionUpdate: "agent_message_chunk", messageId: "a" + n, content: { type: "text", text: t } } });
   if (text === "elsewhere") return [{ e: { type: "session.session_limits_changed", data: { sessionLimits: { maxAiCredits: 80 } } } }];
+  if (text === "calls") return [{ e: { type: "assistant.usage", data: { model: "m" } } }, { e: { type: "assistant.usage", agentId: "sub", data: { model: "m" } } }, chunk("Counted."), { end: "end_turn" }];
   if (text === "half") return [chunk("Halfway."), { credits: 18.92 }, { end: "end_turn" }];
   if (text === "big") return [chunk("Done."), { credits: 47.26 }, { checkpoint: { ttlMs: 60000, model: "m" } }, { end: "end_turn" }];
   return [chunk("Answer to " + text + "."), { end: "end_turn" }];
@@ -61,6 +62,15 @@ test("a refusal keeps the tracked limit", async (t) => {
   await assert.rejects(handle.setCreditLimit(40), /already used 47\.26 AI credits\. The session limit must be above 47\.26\./);
   assert.equal(handle.creditLimit, 50);
   assert.deepEqual(told, []);
+});
+
+test("each counted model call is told, also a sub-agent's, so main reads the credits again", async (t) => {
+  const s = await setup(t);
+  const { handle } = await created(t, s);
+  let told = 0;
+  handle.on("usage", () => told++);
+  await handle.prompt(say("calls"));
+  assert.equal(told, 2);
 });
 
 test("usageMetrics: the runtime's figures, also after a reopen; null once the handle is closed", async (t) => {

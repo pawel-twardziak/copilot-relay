@@ -33,6 +33,8 @@ const injected = (data) => !!data.source || !!data.isAutopilotContinuation;
  * - `mcp`: an MCP server's status, tools or removal, or the summary of all (section 3.7): the backend keeps the
  *   session's servers (sdk-mcp.mjs) and sends `mcp_servers_update` when they changed. Every MCP event is ephemeral, so
  *   a replay has none;
+ * - `usage`: a model call was counted, also a sub-agent's: the session's credits include it (the call's own figures are
+ *   not used);
  * - `limit`: the session is over its credit limit (a root `session.info` of type "session_limits" that says it is
  *   reached; the reports of the credits used have that type too and are only shown), with `kind`: "finished" when the
  *   root's last reply asked for no tools, else "cut". The translator decides it, not SIGNALS: the type of the event
@@ -55,6 +57,7 @@ const SIGNALS = {
   "assistant.message": "turn",
   abort: "turn",
   "assistant.idle": "turn",
+  "assistant.usage": "usage",
   "session.error": "turn",
   "session.idle": "turn",
   "permission.requested": "permission",
@@ -73,8 +76,9 @@ const SIGNALS = {
   "session.mcp_server_needs_reconnect": "mcp",
 };
 
-// the signals of a sub-agent's events too: a sub-agent's tool may ask the user
-const ANYONE = new Set(["permission", "question", "planExit"]);
+// the signals of a sub-agent's events too: a sub-agent's tool may ask the user, and its model calls use the session's
+// credits
+const ANYONE = new Set(["permission", "question", "planExit", "usage"]);
 
 const TODO_STATUS = { done: "completed", completed: "completed", in_progress: "in_progress" };
 
