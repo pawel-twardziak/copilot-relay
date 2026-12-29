@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8042,6 +8043,85 @@ export const checks = [
       assert.deepEqual(out.open, ["+", "Pin", "Rename…", "-New sub-session…", "Delete…"]);
       assert.deepEqual(out.rename, ["scripted-work", "title-rename"], "Rename shows the session and edits its title");
       assert.equal(out.busy[2], "-Rename…", "not during a turn");
+    },
+  },
+  {
+    // New sub-session… of a row's menu: the New session dialog for a child of that session (open or closed), which
+    // starts without a task under its parent; refused without the relay's link
+    name: "new-subsession",
+    modes: ["off"],
+    scenario: ACTION_SCENARIO,
+    settings: { relay: true },
+    broker: true,
+    async run(app) {
+      const D = `document.querySelector("#prompt-dialog")`;
+      const menu = (id) => app.ev(`document.querySelector('#session-list .item-row[data-id="${id}"] .item').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, button: 2, clientX: 60, clientY: 200 }))`);
+      const child = async (parent, id) => {
+        mkdirSync(path.join(app.dir, id));
+        await menu(parent);
+        await app.ev(`document.querySelector(".row-menu .rm-child").click()`);
+        await app.check(`${D}.open`, "the dialog");
+        const seen = await app.ev(`[document.querySelector("#prompt-title").textContent, ${D}.querySelector(".folder-path").textContent, ${D}.textContent.includes("Working with the parent")]`);
+        await app.ev(`${D}.querySelector(".folder-row")._row.set(${J(path.join(app.dir, id))})`);
+        await app.ev(`document.querySelector("#prompt-ok").click()`);
+        return seen;
+      };
+      const depth = (id) => app.ev(`document.querySelector('#session-list .item-row[data-id="${id}"]')?.style.getPropertyValue("--depth") ?? null`);
+      const parent = await commsSession(app);
+      await commsSend(app, parent, "hello");
+      await app.ev(`refresh()`);
+      const name = await app.ev(`parentLabel(${J(parent)})`);
+
+      const first = randomUUID();
+      assert.deepEqual(await child(parent, first), [`New sub-session of "${name}"`, path.join(app.dir, parent), true]);
+      await app.check(`!${D}.open && !!${VC(first)} && tree.parentOf.get(${J(first)}) === ${J(parent)}`, "the child under its parent");
+      await app.check(relayConnected(first), "the child on the relay");
+      assert.equal(await depth(first), "1");
+      assert.equal(await app.ev(`activeId`), first, "the child is shown");
+      assert.equal(await app.ev(`${VC(first)}.parentSessionId`), parent);
+      assert.equal(promptsOf(app, first).length, 0, "no task was sent");
+
+      // under a parent that is closed here
+      await app.ev(`closeView(${J(parent)})`);
+      const second = randomUUID();
+      await child(parent, second);
+      await app.check(`!!${VC(second)} && tree.parentOf.get(${J(second)}) === ${J(parent)}`, "the child of the closed parent");
+      assert.equal(await depth(second), "1");
+      assert.equal(await app.ev(`views.has(${J(parent)})`), false, "the parent stays closed");
+
+      // refusals of main
+      const refused = (fields) => app.ev(`api.newSession(${J(fields)}).then(() => "started", (e) => e.message)`);
+      assert.match(await refused({ cwd: app.dir, parentSessionId: "nope" }), /Not a session id\.$/);
+      await app.ev(`api.setSettings({ relay: false })`);
+      assert.match(await refused({ cwd: app.dir, parentSessionId: parent }), /The relay is switched off in this app, so the new session cannot be linked to its parent\.$/);
+      await app.ev(`settingApplied("relay", false)`);
+      await menu(parent);
+      assert.equal(await app.ev(`document.querySelector(".row-menu .rm-child").disabled`), true, "no sub-sessions without the relay");
+      await app.ev(`closeRowMenu()`);
+      await app.ev(`api.setSettings({ relay: true })`);
+      await app.ev(`settingApplied("relay", true)`);
+
+      // no broker answers: the dialog stays with the reason and the started session is discarded
+      await app.ev(`closeView(${J(first)})`);
+      await app.ev(`closeView(${J(second)})`);
+      await app.broker.stop();
+      const { port } = new URL(app.broker.url);
+      const deaf = http.createServer((req, res) => res.writeHead(503).end());
+      await new Promise((resolve, reject) => deaf.once("error", reject).listen(Number(port), "127.0.0.1", resolve));
+      try {
+        const third = randomUUID();
+        await child(parent, third);
+        await app.check(`${D}.querySelector("#prompt-note").textContent !== "" && !document.querySelector("#prompt-ok").disabled`, "the error in the dialog", 25_000);
+        assert.match(await app.ev(`${D}.querySelector("#prompt-note").textContent`), /^Could not start the session: .*it did not connect to the relay broker in time\.$/);
+        assert.equal(await app.ev(`${D}.open`), true);
+        assert.equal(await app.ev(`views.size`), 0, "no view");
+        await app.ev(`document.querySelector("#prompt-cancel").click()`);
+        await app.ev(`refresh()`);
+        assert.equal(await app.ev(`sessions.some((s) => s.sessionId === ${J(third)})`), false, "no session is left");
+      } finally {
+        deaf.closeAllConnections();
+        await new Promise((resolve) => deaf.close(resolve));
+      }
     },
   },
   {

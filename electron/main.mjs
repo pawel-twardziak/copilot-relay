@@ -926,7 +926,8 @@ function dropFailedStart(sessionId, handle) {
  *  it named as a delegated child is: named at its create, renamed to the relay's final name (with its suffix) once it
  *  registered. Agent, model and effort are set after the start (applyStart); a local model is the session's pin
  *  instead. A failure before the session exists throws; a value the session does not offer discards it (deleted: it
- *  had no turn) and throws, so the dialog stays open with the reason. */
+ *  had no turn) and throws, so the dialog stays open with the reason. `parentSessionId`: a sub-session of that session
+ *  (open or closed), started by the user without a task; the broker keeps the link, so it has to register. */
 handle("sessions:new", async (fields) => {
   const f = fields && typeof fields === "object" ? fields : {};
   const text = (v) => (typeof v === "string" ? v : "");
@@ -938,14 +939,22 @@ handle("sessions:new", async (fields) => {
   const local = isLocalModelId(model) ? model : null;
   if (local && effort) throw new Error(resolveEffort([], effort).error); // a local model has no efforts
   const tier = normalizeTier(f.tier);
+  const parentId = f.parentSessionId ?? null;
+  if (parentId !== null && !isSessionId(parentId)) throw new Error("Not a session id.");
+  const unlinkable = "The relay is switched off in this app, so the new session cannot be linked to its parent.";
+  if (parentId && !relayConfig().enabled) throw new Error(unlinkable);
+  const link = { ...(name ? { name } : {}), ...(parentId ? { parentKey: `cli:${parentId}` } : {}) };
   // the user's Start: a failure the dialog's lists fetch left held is tried again
-  const { sessionId, cwd, entry } = await createSession(f.cwd, name ? { name } : {}, undefined, tier, own, text(f.command), "session", local, true);
+  const { sessionId, cwd, entry } = await createSession(f.cwd, link, undefined, tier, own, text(f.command), "session", local, true);
   if (tier) tiers.set(sessionId, tier); // as an override, so a later reopen keeps it (as a child's)
   try {
     const applied = await applyStart(sessionId, entry, { agent: text(f.agent), model: local ? "" : model, effort }, Date.now() + CHILD_SETUP_TIMEOUT_MS);
     if (applied.error) throw new Error(applied.error);
+    if (parentId && !entry.relay) throw new Error(unlinkable);
+    const registered = (name || parentId) && entry.relay ? await waitRegistered(entry.relay, REGISTER_TIMEOUT_MS) : false;
+    if (parentId && !registered) throw new Error("The new session was not started: it did not connect to the relay broker in time.");
     // an unregistered session keeps the name it was created with: it works on, only without the suffix
-    if (name && entry.relay && (await waitRegistered(entry.relay, REGISTER_TIMEOUT_MS))) await renameToRelayName(sessionId, entry, "sessions");
+    if (name && registered) await renameToRelayName(sessionId, entry, "sessions");
   } catch (e) {
     await closeDiscarded(sessionId, entry);
     // registered with the broker meanwhile: it must not stay in the tree (best effort)

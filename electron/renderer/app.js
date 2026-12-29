@@ -334,6 +334,7 @@ api
   .getSettings()
   .then((s) => {
     queueMidTurn = s.queueMidTurn === true;
+    relayOn = s.relay && s.relayAvailable;
     steerAvailable = s.steerAvailable === true;
     steerMidTurn = s.steerMidTurn === true && steerAvailable;
     activityPanel = s.activityPanel ?? "off";
@@ -4922,14 +4923,15 @@ async function openSession(s, { activate: show = true, restart = false, stamp = 
  *  card does) and the prompt editor; Cancel starts nothing, a start that fails keeps the dialog open with the text and
  *  says why. The fields' lists (start:lists) are asked for at open and again when the folder or the command changes
  *  (agents depend on the folder, models on the command). They only fill the selects: Start does not wait for them
- *  (before they come it sends the default entries), main checks every value at the start. */
-async function newSession(cwd) {
+ *  (before they come it sends the default entries), main checks every value at the start. parentId: the session is made
+ *  a sub-session of it, without a task (main refuses the start when the broker cannot link it). */
+async function newSession(cwd, { parentId = null } = {}) {
   try {
     if ($("#prompt-dialog").open) return; // one editor at a time
     cwd ??= await api.pickDir();
     if (!cwd) return;
     const s = await api.getSettings();
-    const editor = PromptEditor.createPromptEditor({ defaultPart: s.defaultPart ?? "", childPart: null, templates: s.promptTemplates ?? [], own: "", command: { value: "", settings: s.effective, platform: s.platform }, h });
+    const editor = PromptEditor.createPromptEditor({ defaultPart: s.defaultPart ?? "", childPart: parentId ? s.promptChild ?? s.childPartDefault ?? "" : null, templates: s.promptTemplates ?? [], own: "", command: { value: "", settings: s.effective, platform: s.platform }, h });
     const fields = StartFields.createStartFields({ start: { cwd, defaultTier: s.contextTier }, mode: "dialog", h, pick: (cur) => api.pickDir("Folder for the new session", cur) });
     // why the lists could not be read (a refused command) or are not complete (no Copilot catalog): Start still works
     const listsNote = h("p", { class: "hint sf-lists-note", hidden: true });
@@ -4969,7 +4971,7 @@ async function newSession(cwd) {
       setStatus(`Starting Copilot in ${values.cwd}…`);
       fields.setDisabled(true);
       try {
-        res = await api.newSession({ ...values, own, command });
+        res = await api.newSession({ ...values, own, command, ...(parentId ? { parentSessionId: parentId } : {}) });
       } catch (e) {
         fields.setDisabled(false);
         return `Could not start the session: ${e.message}`;
@@ -4978,9 +4980,9 @@ async function newSession(cwd) {
       }
     };
     const wrapper = h("div", {}, fields.el, listsNote, editor.el);
-    if ((await PromptEditor.openPromptDialog({ title: "New session", okLabel: "Start", editor: { ...editor, el: wrapper }, onOk })) == null) return;
+    if ((await PromptEditor.openPromptDialog({ title: parentId ? `New sub-session of "${parentLabel(parentId)}"` : "New session", okLabel: "Start", editor: { ...editor, el: wrapper }, onOk })) == null) return;
     cwd = fields.values().cwd;
-    const v = new SessionView({ sessionId: res.sessionId, cwd, title: "" });
+    const v = new SessionView({ sessionId: res.sessionId, cwd, title: "", parentSessionId: parentId });
     views.set(res.sessionId, v);
     stampMoved(res.sessionId);
     flushEarly(v);
@@ -6033,6 +6035,7 @@ function rowAction(item, id) {
   if (!s) return;
   const v = views.get(id);
   if (item === "folder") newSession(s.cwd);
+  else if (item === "child") newSession(s.cwd, { parentId: id });
   else if (item === "pin") togglePin(id);
   else if (item === "delete") deleteSessionFlow({ ...s, title: v?.title || s.title });
   else if (item === "rename" && v) {
@@ -6431,6 +6434,7 @@ const settingValues = {
 /** What the window does with a setting once it is saved. */
 async function settingApplied(key, value) {
   if (key === "queueMidTurn") queueMidTurn = value;
+  if (key === "relay") relayOn = value; // its switch is off limits without the relay client
   if (key === "steerMidTurn") steerMidTurn = value && steerAvailable;
   if (key === "activityPanel") activityPanel = value;
   if (["queueMidTurn", "steerMidTurn", "activityPanel"].includes(key)) for (const v of views.values()) v.settingChanged();
