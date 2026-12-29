@@ -139,9 +139,11 @@ It runs on Windows, macOS and Linux.
 - The header shows the context window use (`22.9k / 200k · 11%`) and Copilot usage (AI credits) of the session, asked from Copilot itself (from the session's file when it does not say); hover for requests, tokens and changes. The quota line at the bottom of the sidebar is asked live from Copilot (the Settings command, headless). It shows the premium pool, or the chat pool when premium has no entitlement. When the live query fails it shows the last figure with "as of HH:MM" for up to an hour, and it is hidden when there is none. Refresh forces a new query.
 - **Credit limit**: the field marked `limit` in the header caps the AI credits of this session. Type a number and press
   Enter or leave the field (Esc puts the old value back); an empty field means no limit. The minimum is 30, and the new
-  limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used
-  and the rules, or why a value was refused. Copilot enforces the limit and keeps it with the session. A fork of the
-  whole conversation gets the same limit and the same credits used (a fork cut at an earlier message was not measured).
+  limit must be above what is already used. Hover or focus the field for a tooltip below it: the limit, the credits used,
+  the figure from which Copilot turns the agent's tools off (90% of the limit: it then only sums up its work) and the
+  rules, or why a value was refused. The credits used follow every model call, also a sub-agent's. Copilot
+  enforces the limit and keeps it with the session. A fork of the whole conversation gets the same limit and the same
+  credits used (a fork cut at an earlier message was not measured).
   It is a **soft cap**: Copilot checks it between model calls, so one call can go well over it.
 - **Credit limit reached**: a card at the end of the chat shows the limit, the credits used and a **New limit** field.
   When the limit cut the work off, **Raise and continue** sets the new limit and sends `Continue.`; when the answer

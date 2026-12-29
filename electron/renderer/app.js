@@ -2077,6 +2077,7 @@ class SessionView {
   renderLimitTip() {
     const lines = CreditLimit.tooltip({ limit: this.creditLimit, used: this.creditsUsed, error: this.limitError });
     this.limitTip.replaceChildren(...lines.map((line, i) => h("div", { class: i === 0 && this.limitError ? "refused" : null }, line)));
+    if (!this.limitTip.hidden) this.placeLimitTip(); // its width may have changed
   }
 
   openLimitTip() {

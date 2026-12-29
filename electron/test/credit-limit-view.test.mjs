@@ -24,7 +24,8 @@ test("parse refuses with the reason", () => {
 });
 test("tooltip", () => {
   const rules = ["Minimum 30, above what is used", "Soft cap: one model call can go over it", "Empty: no limit"];
-  assert.deepEqual(tooltip({ limit: 50, used: 8.4216, error: null }), ["Limit 50 AI credits · used 8.42", ...rules]);
+  assert.deepEqual(tooltip({ limit: 50, used: 8.4216, error: null }), ["Limit 50 AI credits · used 8.42", "From 45 (90%) Copilot turns the agent's tools off", ...rules]);
+  assert.equal(tooltip({ limit: 3500, used: null, error: null })[1], "From 3150 (90%) Copilot turns the agent's tools off");
   assert.deepEqual(tooltip({ limit: null, used: null, error: "The minimum is 30 AI credits." }), ["The minimum is 30 AI credits.", "No limit", ...rules]);
 });
 test("card view", () => {

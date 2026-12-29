@@ -6,6 +6,7 @@
 
 (function () {
   const MIN = 30; // the runtime refuses less
+  const NO_TOOLS_FROM = 0.9; // of the limit: from there Copilot lets the agent only sum up (`copilot help limits`)
   const CONTINUE = "Continue."; // the message a raised limit goes on with
 
   const FIELD = { placeholder: "limit", label: "Session limit in AI credits" }; // the header's field
@@ -37,6 +38,7 @@
     return [
       ...(error ? [error] : []),
       withUsed(known(limit) ? `Limit ${figure(limit)} AI credits` : "No limit", used),
+      ...(known(limit) ? [`From ${figure(limit * NO_TOOLS_FROM)} (90%) Copilot turns the agent's tools off`] : []),
       `Minimum ${MIN}, above what is used`,
       "Soft cap: one model call can go over it",
       "Empty: no limit",

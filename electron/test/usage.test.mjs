@@ -587,6 +587,20 @@ describe("createUsagePusher", () => {
     return { sent, calls, pusher, tick };
   }
 
+  test("a slow read never replaces the figures of a later one", async (t) => {
+    const reads = [];
+    const { sent, pusher, tick } = make(t, { readSession: () => new Promise((resolve) => reads.push(resolve)) });
+    pusher.refresh("s1");
+    await tick(300);
+    pusher.refresh("s1");
+    await tick(300);
+    reads[1]({ aiCredits: 20 });
+    await tick(0);
+    reads[0]({ aiCredits: 10 });
+    await tick(0);
+    assert.deepEqual(sent.map((s) => s.view.creditsUsed), [20]);
+  });
+
   test("pusher debounces bursts into one send", async (t) => {
     const { sent, pusher, tick } = make(t);
     for (let i = 1; i <= 5; i++) {
