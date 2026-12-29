@@ -366,7 +366,7 @@ function localStamp(iso) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-/** The Settings page's About card from the main side's build info `{ version, commit, dirty, date, dev }`: the commit
+/** The About section of Settings from the main side's build info `{ version, commit, dirty, date, dev }`: the commit
  *  short (7 characters, `-dirty` with changes, `unknown` without one), the build time local with the UTC string as its
  *  title, `run from source` without a build. `commitFull` is what a click copies (null: nothing to copy). */
 function buildInfoView(info, fmt = localStamp) {

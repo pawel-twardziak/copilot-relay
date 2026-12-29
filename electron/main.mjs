@@ -1039,7 +1039,7 @@ async function openSession(sessionId, cwd, { inPlace = false, retry = false } = 
 // The one table of image types the models accept: pasted images are saved in one of these formats, and
 // `@path` mentions of these files are attached to prompts.
 const IMAGE_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
-/** "3.7 MB" / "512 KB": the one byte formatter (notes in the chat and the Settings dialog). */
+/** "3.7 MB" / "512 KB": the one byte formatter (notes in the chat and Settings). */
 const fmtBytes = (b) => (b < 1024 * 1024 ? `${Math.round(b / 1024)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`);
 
 // mime → file extension for saving pasted images (derived, so the two can't drift apart)
@@ -3033,7 +3033,7 @@ if (!app.requestSingleInstanceLock()) {
     try {
       startScheduler();
     } catch (e) {
-      console.error("Scheduled jobs could not start:", e); // the Schedules page shows the error via jobs:list
+      console.error("Scheduled jobs could not start:", e); // the Schedules section shows the error via jobs:list
     }
     app.on("activate", () => BrowserWindow.getAllWindows().length === 0 && createWindow());
   });

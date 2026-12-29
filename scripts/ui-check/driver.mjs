@@ -549,9 +549,9 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
           throw new Error(`setMode(${JSON.stringify(mode)}): this build has no activity panel setting`);
         }
         await ev(`document.querySelector("#btn-settings").click()`);
-        await check(`document.querySelector("#settings").open`, "the Settings dialog");
+        await check(`document.querySelector("#settings").open`, "the Settings window");
         await ev(`(() => { const s = document.querySelector("#set-activity"); s.value = ${JSON.stringify(mode)}; s.dispatchEvent(new Event("change", { bubbles: true })); document.querySelector("#set-close").click(); })()`);
-        await check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+        await check(`!document.querySelector("#settings").open`, "the Settings window to close");
         await check(`api.getSettings().then((s) => s.activityPanel === ${JSON.stringify(mode)})`, "the mode to be saved");
       },
       /** thread: what Copy thread builds, without its two header lines; log: one row per log child (date lines left out). */

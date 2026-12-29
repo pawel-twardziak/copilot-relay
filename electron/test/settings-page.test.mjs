@@ -71,6 +71,22 @@ test("saver: a failed key stays in the status through another key's save, until 
   assert.deepEqual(shown.at(-1), { text: "", error: false });
 });
 
+test("saver: flush tries a failed key again and waits for the saves already sent", async () => {
+  let bad = true;
+  const { s, values, sent } = saver({ refuse: () => (bad ? "Disk full." : null) });
+  values.a = 1;
+  s.save("a"); // not waited for
+  await s.flush();
+  assert.equal(s.hasFailed(), true);
+  bad = false;
+  await s.flush();
+  assert.deepEqual([s.hasFailed(), sent], [false, [{ a: 1 }]]);
+});
+
+test("applySettings: an emptied keeper number is its default", () => {
+  assert.deepEqual(applySettings({}, { cacheKeeper: { enabled: true, pings: "", minContext: "" } }).cacheKeeper, { enabled: true, pings: 6, minContext: 50_000 });
+});
+
 test("the list's keys: arrows wrap around, Home and End, nothing else", () => {
   assert.deepEqual(["ArrowDown", "ArrowUp", "Home", "End", "Enter"].map((k) => tabForKey(k, 0, 3)), [1, 2, 0, 2, null]);
   assert.equal(tabForKey("ArrowDown", 2, 3), 0);

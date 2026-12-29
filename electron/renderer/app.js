@@ -4740,7 +4740,8 @@ function renderRun(r, final = false) {
 // ---------------------------------------------------------------------------
 // opening / closing
 
-/** keepPage: a session closing in the background must not close the Settings window (it covers every view). */
+/** Showing a session closes the Settings window, also when the session was still starting as it was opened (what was
+ *  being typed there is saved). keepPage: a session closing in the background must not close the Settings window (it covers every view). */
 function activate(id, { keepPage = false } = {}) {
   if (!keepPage) settingsPage.close();
   activeId = id;
@@ -6143,7 +6144,7 @@ function templateRow({ id, name, text }) {
     "div",
     { class: "tpl-row" },
     h("input", { class: "tpl-name", spellcheck: "false", placeholder: "Name", "aria-label": "Template name" }),
-    h("button", { type: "button", class: "tpl-delete danger", title: "Delete this template", onclick: () => (row.remove(), settingsSaver.save("promptTemplates")) }, "Delete"),
+    h("button", { type: "button", class: "tpl-delete danger", title: "Delete this template", onclick: () => deleteTemplate(row) }, "Delete"),
     h("textarea", { class: "tpl-text", rows: "3", spellcheck: "false", placeholder: "The text it puts into a session's own part", "aria-label": "Template text" }),
   );
   row._id = id;
@@ -6158,15 +6159,30 @@ function templateRow({ id, name, text }) {
   row.querySelector(".tpl-text").value = text;
   return row;
 }
+/** Saved at once and with no way back, so a template with a text asks first. */
+function deleteTemplate(row) {
+  const name = row.querySelector(".tpl-name").value.trim();
+  if (row.querySelector(".tpl-text").value.trim() && !confirm(`Delete the template${name ? ` "${name}"` : ""}? Its text cannot be brought back.`)) return;
+  const next = row.nextElementSibling ?? row.previousElementSibling;
+  row.remove();
+  (next?.querySelector(".tpl-name") ?? $("#set-template-add")).focus();
+  settingsSaver.save("promptTemplates");
+}
+/** Restore default asks first when a text of the user's own would be lost. */
+const mayRestore = (area) => !area.value.trim() || confirm("Replace your text with the built-in one? Your text cannot be brought back.");
 const promptTemplatesOfForm = () => [...$("#set-templates").querySelectorAll(".tpl-row")].map((r) => ({ id: r._id, name: r.querySelector(".tpl-name").value, text: r.querySelector(".tpl-text").value }));
 $("#set-prompt-default").addEventListener("input", () => setDefaultPart($("#set-prompt-default").value, false));
 $("#set-prompt-default-restore").addEventListener("click", () => {
+  if (!mayRestore($("#set-prompt-default"))) return;
   setDefaultPart(defaultPartDefault, true);
+  $("#set-prompt-default").focus(); // the button is disabled now
   settingsSaver.save("promptDefault");
 });
 $("#set-prompt-child").addEventListener("input", () => setChildPart($("#set-prompt-child").value, false));
 $("#set-prompt-child-restore").addEventListener("click", () => {
+  if (!mayRestore($("#set-prompt-child"))) return;
   setChildPart(childPartDefault, true);
+  $("#set-prompt-child").focus(); // the button is disabled now
   settingsSaver.save("promptChild");
 });
 $("#set-template-add").addEventListener("click", () => {
@@ -6258,7 +6274,7 @@ $("#store-clear").addEventListener("click", async (e) => {
   renderStorage(message);
 });
 
-/** The "Local models (Ollama)" card: the switch, the last discovery (only tool-capable models) and the helper select. */
+/** The "Local models (Ollama)" section: the switch, the last discovery (only tool-capable models) and the helper select. */
 function renderLocalSettings(s) {
   const d = s.localDiscovery;
   const time = d ? new Date(d.at).toLocaleTimeString() : "";
@@ -6304,11 +6320,14 @@ async function settingApplied(key, value) {
     if (!settingsSaver.isTouched("cacheKeeper")) renderKeeperNumbers(s);
   }
 }
+let savedTimer = null;
 const settingsSaver = SettingsPage.createSaver({
   read: (key) => settingValues[key](),
   send: (patch) => api.setSettings(patch),
   applied: settingApplied,
   status({ text, error }) {
+    clearTimeout(savedTimer);
+    if (text && !error) savedTimer = setTimeout(() => ($("#set-status").textContent = ""), 2000); // "Saved" is about the last change only
     $("#set-status").textContent = text;
     $("#set-status").classList.toggle("error", error);
     if (error && !$("#settings").open) setStatus(`Settings: ${text}`, true); // the window closed meanwhile
@@ -6321,6 +6340,10 @@ window.addEventListener("beforeunload", () => settingsSaver.flush());
 const settingsPage = SettingsPage.createPage({
   dialog: $("#settings"),
   async load() {
+    // a value that could not be saved as the window closed is tried again; if it fails again, the fields stay as they
+    // were left, with the reason in the header
+    await settingsSaver.flush();
+    if (settingsSaver.hasFailed()) return;
     try {
       const s = await api.getSettings();
       settingsSaver.reset();

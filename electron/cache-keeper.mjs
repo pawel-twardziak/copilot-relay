@@ -40,7 +40,7 @@ export function isKeepAlive(text) {
 
 // A field that was sent but is empty, NaN or negative means 0; a field that was not sent means the default.
 function wholeNumber(value, fallback) {
-  if (value === undefined || value === null) return fallback;
+  if (value === undefined || value === null || value === "") return fallback;
   const n = Math.floor(Number(value));
   return Number.isFinite(n) ? Math.max(0, n) : 0;
 }

@@ -2756,7 +2756,7 @@ export const checks = [
     },
   },
   {
-    // local models (5.2): the Settings card shows the last discovery once a session opened, unchecking it stores
+    // local models (5.2): the Settings section shows the last discovery once a session opened, unchecking it stores
     // enabled: false (the helper kept), and the helper select lists the tool-capable model
     name: "local-settings",
     scenario: OLLAMA_SCENARIO,
@@ -2764,19 +2764,19 @@ export const checks = [
     settings: { localModels: { enabled: true } },
     async run(app) {
       await app.ev(`document.querySelector("#btn-settings").click()`);
-      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`document.querySelector("#settings").open`, "the Settings window");
       assert.equal(await app.ev(`document.querySelector("#set-local").checked`), true);
       assert.match(await app.ev(`document.querySelector("#set-local-status").textContent`), /^Not checked yet: open a session\.$/);
       await app.ev(`document.querySelector("#settings").close()`);
       await app.newSession();
       await app.ev(`document.querySelector("#btn-settings").click()`);
-      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`document.querySelector("#settings").open`, "the Settings window");
       await app.check(`/^Found at .+: gemma4:12b\.$/.test(document.querySelector("#set-local-status").textContent)`, "the discovery line");
       assert.deepEqual(await app.ev(`[...document.querySelector("#set-helper").options].map((o) => o.textContent)`), ["None", "gemma4:12b"]);
       await app.ev(`(() => { const s = document.querySelector("#set-helper"); s.value = s.options[1].value; s.dispatchEvent(new Event("change", { bubbles: true })); })()`);
       await app.ev(`document.querySelector("#set-local").click()`);
       await app.ev(`document.querySelector("#set-close").click()`);
-      await app.check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+      await app.check(`!document.querySelector("#settings").open`, "the Settings window to close");
       await app.check(`api.getSettings().then((s) => s.localModels.enabled === false)`, "the setting saved");
       const l = await app.ev(`api.getSettings().then((s) => s.localModels)`);
       assert.equal(l.enabled, false);
@@ -2856,16 +2856,16 @@ export const checks = [
     modes: ["all"],
     async run(app) {
       await app.ev(`document.querySelector("#btn-settings").click()`);
-      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`document.querySelector("#settings").open`, "the Settings window");
       await app.ev(`document.querySelector("#set-close").click()`);
-      await app.check(`!document.querySelector("#settings").open`, "the Settings dialog to close");
+      await app.check(`!document.querySelector("#settings").open`, "the Settings window to close");
       assert.equal(await app.ev(`api.getSettings().then((s) => s.activityPanel)`), "all");
       await app.close({ keep: true });
       const again = await launch({ scenario: PANEL_SCENARIO, dir: app.dir });
       try {
         assert.equal(await again.ev(`api.getSettings().then((s) => s.activityPanel)`), "all");
         await again.ev(`document.querySelector("#btn-settings").click()`);
-        await again.check(`document.querySelector("#settings").open`, "the Settings dialog");
+        await again.check(`document.querySelector("#settings").open`, "the Settings window");
         assert.equal(await again.ev(`document.querySelector("#set-activity").value`), "all");
       } finally {
         await again.close();
@@ -2941,6 +2941,30 @@ export const checks = [
       assert.deepStrictEqual([await shown(), await app.ev(`document.activeElement.id`)], [["sec-files"], "tab-sec-files"], "ArrowDown");
       await arrow("Home");
       assert.deepStrictEqual(await shown(), ["sec-copilot"], "Home");
+      // Escape and at once ⚙ again, before the late close event: the typed text is saved and shown, the window stays
+      await type("copilot-four");
+      await app.ev(`(() => { document.querySelector("#settings").close(); return settingsPage.open(); })()`);
+      await new Promise((r) => setTimeout(r, 500));
+      assert.deepStrictEqual(await app.ev(`[document.querySelector("#settings").open, document.querySelector("#set-command").value]`), [true, "copilot-four"], "reopened at once");
+      // an emptied number goes back to its default
+      await tab("sec-keeper");
+      await app.ev(`(() => { const i = document.querySelector("#set-keeper-pings"); i.value = ""; i.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await app.check(`document.querySelector("#set-keeper-pings").value === "6"`, "the default number of prompts");
+      await app.check(`document.querySelector("#set-status").textContent === ""`, "the Saved note to go");
+      // a value main refuses as the window closes: said in the sidebar, and still in its field when opened again
+      await tab("sec-copilot");
+      const long = "x".repeat(4001);
+      await app.ev(`(() => { const i = document.querySelector("#set-command"); i.value = ${JSON.stringify(long)}; i.dispatchEvent(new Event("input", { bubbles: true })); settingsPage.close(); })()`);
+      await app.check(`document.querySelector("#side-status").textContent.startsWith("Settings: Not saved:")`, "the failure in the sidebar");
+      await open();
+      assert.equal(await app.ev(`document.querySelector("#set-command").value`), long, "the refused text kept");
+      assert.match(await app.ev(`document.querySelector("#set-status").textContent`), /^Not saved: /);
+      assert.equal(await app.ev(`api.getSettings().then((s) => s.copilotCommand)`), "copilot-four", "the stored command kept");
+      // a session closing in the background keeps the window; one shown closes it
+      await app.ev(`activate(null, { keepPage: true })`);
+      assert.equal(await app.ev(`document.querySelector("#settings").open`), true, "keepPage");
+      await app.ev(`activate(null)`);
+      await closed();
     },
   },
   {
@@ -2954,7 +2978,7 @@ export const checks = [
       await app.click("#tab-sec-about");
       const want = await app.ev(`api.buildInfo().then((i) => UiState.buildInfoView(i))`);
       const shown = await app.ev(`["#about-version", "#about-commit", "#about-built"].map((s) => document.querySelector(s).textContent)`);
-      assert.deepEqual(shown, [want.version, want.commit, want.built], "the card shows main's build info");
+      assert.deepEqual(shown, [want.version, want.commit, want.built], "the section shows main's build info");
       // run from source in the checkout: no build date, a commit
       assert.equal(want.built, "run from source", "no build-info.json in the checkout");
       assert.ok(want.commitFull, "the checkout's commit");
@@ -2991,9 +3015,9 @@ export const checks = [
       // "+ New job", a name typed, Escape: reopened, the form holds it; so it does after another section
       await app.click("#btn-schedules");
       await app.check(`${shows} && [...document.querySelectorAll("#schedules button")].some((b) => b.textContent === "+ New job")`, "the job list again");
-      await app.ev(`[...document.querySelectorAll("#schedules button")].find((b) => b.textContent === "+ New job").click()`);
-      await app.check(`!!${name}`, "the job form");
-      await app.ev(`(() => { const i = ${name}; i.focus(); i.value = "Typed"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await app.ev(`(() => { const b = [...document.querySelectorAll("#schedules button")].find((x) => x.textContent === "+ New job"); b.focus(); b.click(); })()`);
+      await app.check(`!!${name} && document.activeElement === ${name}`, "the job form, its first field focused");
+      await app.ev(`(() => { const i = ${name}; i.value = "Typed"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       await app.pressEscape();
       await app.check(gone, "Escape to close Settings");
       await app.click("#btn-schedules");
@@ -4586,7 +4610,7 @@ export const checks = [
       const rows = () => app.ev(`[...document.querySelectorAll("#broker-steps li")].map((li) => ({ cls: li.className, text: li.textContent }))`);
       const openSettings = async () => {
         await app.ev(`document.querySelector("#btn-settings").click()`);
-        await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+        await app.check(`document.querySelector("#settings").open`, "the Settings window");
         await app.check(`document.querySelector("#set-broker-repo").value !== ""`, "the repository field");
         // safety: nothing below clicks the button unless the field holds the folder that does not exist
         assert.equal(await app.ev(`document.querySelector("#set-broker-repo").value`), NO_BROKER_REPO, "the repository field");
@@ -7268,7 +7292,7 @@ export const checks = [
     modes: ["off"],
     async run(app) {
       await app.ev(`document.querySelector("#btn-settings").click()`);
-      await app.check(`document.querySelector("#settings").open`, "the Settings dialog");
+      await app.check(`document.querySelector("#settings").open`, "the Settings window");
       const hint = await app.ev(`document.querySelector("#set-hint").textContent`);
       assert.match(hint, /May carry arguments/);
       assert.match(hint, /--headless --no-auto-update --port 0/);
@@ -7312,14 +7336,16 @@ export const checks = [
       const typeRow = (i, sel, text) => app.ev(`(() => { const t = ${rows}[${i}].querySelector(${JSON.stringify(sel)}); t.value = ${JSON.stringify(text)}; for (const e of ["input", "change"]) t.dispatchEvent(new Event(e, { bubbles: true })); })()`);
       const openSettings = async (a = app) => {
         await a.ev(`document.querySelector("#btn-settings").click()`);
-        await a.check(`${S}.open`, "the Settings dialog");
+        await a.check(`${S}.open`, "the Settings window");
         await a.ev(`document.querySelector("#tab-sec-prompts").click()`);
       };
       const save = async () => {
         await app.ev(`document.querySelector("#set-close").click()`);
-        await app.check(`!${S}.open`, "the Settings dialog to close");
+        await app.check(`!${S}.open`, "the Settings window to close");
       };
 
+      // each question is counted and answered with window.__yes
+      await app.ev(`(() => { window.__asked = 0; window.__yes = true; window.confirm = () => (window.__asked++, window.__yes); })()`);
       await openSettings();
       assert.ok(await app.ev(`${S}.textContent.includes(${JSON.stringify(SETTINGS_NOTE)})`), "the note under the fields");
       assert.equal(await app.ev(`document.querySelector("#set-prompt-default").value`), DEFAULT_PART);
@@ -7328,6 +7354,8 @@ export const checks = [
       assert.equal(await app.ev(`document.querySelector("#set-prompt-child").value`), CHILD_PART);
       assert.equal(await app.ev(`document.querySelector("#set-prompt-child-restore").disabled`), true, "nothing to restore");
       await type("#set-prompt-default", "X");
+      await app.ev(`(() => { window.__yes = false; document.querySelector("#set-prompt-default-restore").click(); window.__yes = true; })()`);
+      assert.deepEqual(await app.ev(`[window.__asked, document.querySelector("#set-prompt-default").value]`), [1, "X"], "No keeps the text");
       assert.equal(await app.ev(`document.querySelector("#set-prompt-default-restore").disabled`), false);
       await app.ev(`document.querySelector("#set-prompt-default-restore").click()`);
       assert.equal(await app.ev(`document.querySelector("#set-prompt-default").value`), DEFAULT_PART);
@@ -7342,7 +7370,7 @@ export const checks = [
       await app.check(`document.activeElement === ${rows}[0].querySelector(".tpl-name")`, "the new template's name to be focused");
       await app.pressEnter();
       await app.check(`document.activeElement === ${rows}[0].querySelector(".tpl-text")`, "Enter to move to the template's text");
-      assert.equal(await app.ev(`${S}.open`), true, "Enter in a template name keeps the Settings dialog open");
+      assert.equal(await app.ev(`${S}.open`), true, "Enter in a template name keeps the Settings window open");
       // two templates: the first renamed, the second deleted
       await app.ev(`document.querySelector("#set-template-add").click()`);
       assert.equal(await app.ev(`${rows}.length`), 2);
@@ -7351,8 +7379,14 @@ export const checks = [
       await typeRow(1, ".tpl-name", "Second");
       await typeRow(1, ".tpl-text", "T2");
       await typeRow(0, ".tpl-name", "Renamed");
+      await app.ev(`(() => { window.__asked = 0; window.__yes = false; ${rows}[1].querySelector(".tpl-delete").click(); window.__yes = true; })()`);
+      assert.deepEqual(await app.ev(`[window.__asked, ${rows}.length]`), [1, 2], "No keeps the template");
       await app.ev(`${rows}[1].querySelector(".tpl-delete").click()`);
       assert.equal(await app.ev(`${rows}.length`), 1);
+      assert.equal(await app.ev(`document.activeElement === ${rows}[0].querySelector(".tpl-name")`), true, "the focus on the template left");
+      // one without a text goes without a question
+      await app.ev(`(() => { window.__asked = 0; document.querySelector("#set-template-add").click(); ${rows}[1].querySelector(".tpl-delete").click(); })()`);
+      assert.deepEqual(await app.ev(`[window.__asked, ${rows}.length]`), [0, 1], "an empty template");
       await save();
       await app.check(`api.getSettings().then((s) => s.promptDefault === "DEF")`, "the Settings to be saved");
       const s = await app.ev(`api.getSettings()`);
