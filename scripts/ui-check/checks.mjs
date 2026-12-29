@@ -7995,6 +7995,11 @@ export const checks = [
           r.inside = b.right <= innerWidth && b.bottom <= innerHeight;
           document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
           r.outside = menu() === null;
+          // the focus taken elsewhere (a card, a dialog) closes it: an Escape there must not leave it behind
+          open("P");
+          views.get("scripted-work").input.focus();
+          r.focusLost = [menu() === null, document.activeElement === views.get("scripted-work").input];
+          closeRowMenu();
           // from the keyboard there is no pointer position: under its row
           open("P", { button: 0, clientX: 0, clientY: 0 });
           const m = menu().getBoundingClientRect();
@@ -8039,6 +8044,7 @@ export const checks = [
       assert.deepEqual(out.escaped, [true, true], "Escape closes it and gives the focus back to the row");
       assert.equal(out.inside, true, "it stays inside the window");
       assert.equal(out.outside, true, "a click elsewhere closes it");
+      assert.deepEqual(out.focusLost, [true, true], "the focus going elsewhere closes it, and stays there");
       assert.equal(out.keyboard, true, "the Menu key opens it at its row");
       assert.deepEqual(out.open, ["+", "Pin", "Rename…", "-New sub-session…", "Delete…"]);
       assert.deepEqual(out.rename, ["scripted-work", "title-rename"], "Rename shows the session and edits its title");

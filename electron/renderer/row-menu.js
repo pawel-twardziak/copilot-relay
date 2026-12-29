@@ -78,6 +78,8 @@
       e.preventDefault();
       e.stopPropagation(); // Escape stops a turn elsewhere
     });
+    // the focus was moved elsewhere (a closed view, a dialog): Escape would act there with the menu still shown
+    el.addEventListener("focusout", (e) => e.relatedTarget && !el.contains(e.relatedTarget) && dismiss(false));
     document.addEventListener("pointerdown", outside, true);
     document.addEventListener("wheel", outside, { capture: true, passive: true });
     window.addEventListener("resize", away);
