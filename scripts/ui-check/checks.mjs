@@ -8345,7 +8345,7 @@ export const checks = [
     },
   },
   {
-    // the relation bar with 30 sub-sessions: one line with a button; its list opens over the chat, scrolls, keeps its
+    // 30 sub-sessions: a button beside the title, the header as high as without it; its list opens over the chat, scrolls, keeps its
     // place and focus through a redraw, and closes on a click outside, Esc, the button and a switch of session
     name: "children-dropdown",
     modes: ["off"],
@@ -8359,14 +8359,16 @@ export const checks = [
       const open = () => app.ev(`${MENU}.checkVisibility() && ${P}.childrenBtn.getAttribute("aria-expanded") === "true"`);
       const label = () => app.ev(`${P}.childrenBtn.getAttribute("aria-label")`);
       const logTop = () => app.ev(`${P}.log.getBoundingClientRect().top`);
-      assert.equal(await app.ev(`${P}.relationsEl.checkVisibility()`), false, "no bar outside a tree");
+      assert.equal(await app.ev(`${P}.relationsEl.checkVisibility()`), false, "nothing outside a tree");
+      const headHeight = await app.ev(`${P}.el.querySelector(".head").offsetHeight`);
 
       await set([...kids, { key: "cli:grandkid", parent: "cli:kid-2", name: "grandkid", createdAt: 99 }]);
       await frames(app);
       assert.equal(await open(), false, "collapsed at first");
-      assert.ok((await app.ev(`${P}.relationsEl.offsetHeight`)) < 40, "the bar is one line");
+      assert.equal(await app.ev(`${P}.el.querySelector(".head").offsetHeight`), headHeight, "the header keeps its height");
+      assert.equal(await app.ev(`${P}.row.getBoundingClientRect().top - ${P}.el.querySelector(".head").getBoundingClientRect().bottom`), 0, "no row under the header");
       assert.equal(await label(), "30 sub-sessions");
-      assert.equal(await app.ev(`${P}.childrenBtn.offsetLeft`), 14, "no gap for the parent a top session lacks");
+      assert.equal(await app.ev(`Math.round(${P}.childrenBtn.getBoundingClientRect().left - ${P}.titleEl.getBoundingClientRect().right)`), 8, "right beside the title");
       assert.equal(await app.ev(`${P}.childrenBtn.innerText.replace(/\\s+/g, " ").trim()`), "30 ▾");
 
       const top = await logTop();
@@ -8409,11 +8411,11 @@ export const checks = [
 
       // the last one gone: closed, no bar
       await set([]);
-      assert.equal(await app.ev(`${MENU}.hidden && ${P}.relationsEl.hidden`), true, "no bar without sub-sessions");
+      assert.equal(await app.ev(`${MENU}.hidden && ${P}.relationsEl.hidden`), true, "nothing without sub-sessions");
     },
   },
   {
-    // a real parent and child: the child's bar shows the parent alone; the parent's button counts a working child; a
+    // a real parent and child: the child's header shows the parent alone; the parent's button counts a working child; a
     // pick in the list switches to the child and closes the list
     name: "children-dropdown-switch",
     modes: ["off"],
@@ -8437,6 +8439,23 @@ export const checks = [
       assert.equal(await app.ev(`${P}.childrenBusy.checkVisibility() && ${P}.childrenBusy.textContent`), "1");
       await app.ev(`(${K}.setBusy(false), true)`);
       assert.equal(await label(), "1 sub-session");
+
+      // a long title and a parent beside the button: the names give way, nothing leaves the title's column
+      const inside = (v) => app.ev(`(() => {
+        const t = ${v}.el.querySelector(".head .title"), r = t.getBoundingClientRect(), b = ${v}.childrenBtn.getBoundingClientRect();
+        const parts = [...t.querySelectorAll(".title-row > b, .rel:not([hidden]), .rel-children:not([hidden])")].map((e) => e.getBoundingClientRect());
+        return { inside: b.right <= r.right + 0.5, apart: parts.every((p, i) => !i || p.left >= parts[i - 1].right), whole: ${v}.childrenBtn.scrollWidth <= ${v}.childrenBtn.clientWidth + 1 };
+      })()`);
+      const fits = { inside: true, apart: true, whole: true };
+      await activate(app, kid);
+      await app.ev(`(${K}.titleEl.textContent = "A long session title that needs a lot more room", ${K}.renderChildren([{ id: ${J(parent)}, grandchildren: 0 }]), true)`);
+      assert.deepEqual(await inside(K), fits, "a wide window");
+      await app.resize(620, 520);
+      await frames(app);
+      await app.ev(`(${K}.renderChildren([{ id: ${J(parent)}, grandchildren: 0 }]), true)`);
+      assert.deepEqual(await inside(K), fits, "a narrow window");
+      await app.resize(1280, 800);
+      await activate(app, parent);
 
       // the child waits for your answer: on the button and on its row, until the card is answered
       const ask = () => app.ev(`({ button: ${P}.childrenAsk.checkVisibility() && ${P}.childrenAsk.textContent, row: ${P}.childrenMenuEl.firstElementChild.querySelector(".attention")?.textContent ?? null })`);

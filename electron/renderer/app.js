@@ -414,7 +414,7 @@ function headerMenu({ btn, menu, afterItem }) {
 class SessionView {
   constructor({ sessionId, cwd, title, parentSessionId, seenDeliveries, pendingNotes, holdInbox, held, discarded }) {
     Object.assign(this, { sessionId, cwd, title: title ?? "" });
-    // set for a session created by another one (from relay:status); the sidebar and the relation bar use `tree`
+    // set for a session created by another one (from relay:status); the sidebar and the header use `tree`
     this.parentSessionId = parentSessionId ?? null;
     this.seenDeliveries = seenDeliveries ?? new Set(); // report ids already taken (the broker redelivers until acked)
     // ids of replies you discarded whose acknowledgement did not get through (a closed session): acknowledged when the broker delivers them again
@@ -609,7 +609,7 @@ class SessionView {
       { class: "danger", hidden: true, title: "Close every sub-session of this one (they stay resumable)", onclick: () => closeViews(openDescendants(this.sessionId)) },
       "Close all sub-sessions",
     );
-    // the relation bar (renderRelations): the parent, then the button of the sub-session list, a menu over the chat
+    // the relations beside the title (renderRelations): the parent, then the button of the sub-session list, a menu over the chat
     this.parentEl = h("span", { class: "rel", hidden: true });
     this.childrenCount = h("span");
     this.childrenBusy = h("span", { class: "rel-busy", hidden: true });
@@ -692,7 +692,7 @@ class SessionView {
         h(
           "div",
           { class: "title" },
-          this.titleEl,
+          h("div", { class: "title-row" }, this.titleEl, this.relationsEl),
           h(
             "div",
             { class: "title-sub" },
@@ -714,7 +714,6 @@ class SessionView {
         ),
       ),
       this.limitTip,
-      this.relationsEl,
       this.findBar.el,
       this.row,
       this.editBar,
@@ -3713,7 +3712,7 @@ class SessionView {
     this.openCard(card);
   }
 
-  /** The bar under the header, from the link tree: this session's parent, and the button of its sub-session list with
+  /** Beside the title, from the link tree: this session's parent, and the button of its sub-session list with
    *  how many there are, work and wait for your answer. Runs on every list redraw, so an open list keeps its rows (focus, scroll). */
   renderRelations() {
     const rel = SessionTree.relation(tree, this.sessionId);
@@ -3770,8 +3769,10 @@ class SessionView {
   placeChildrenMenu() {
     const menu = this.childrenMenuEl;
     if (menu.hidden) return;
-    const room = this.relationsEl.clientWidth - menu.offsetWidth - 14;
-    menu.style.left = `${Math.max(14, Math.min(this.childrenBtn.offsetLeft, room))}px`;
+    const btn = this.childrenBtn;
+    const room = menu.offsetParent.clientWidth - menu.offsetWidth - 14; // the header: as wide as the view
+    menu.style.left = `${Math.max(14, Math.min(btn.offsetLeft, room))}px`;
+    menu.style.top = `${btn.offsetTop + btn.offsetHeight + 4}px`;
   }
 
   /** pendingCards changed: the Communication panel marks the waiting cards (comms-view). */
@@ -5215,7 +5216,7 @@ function unfoldAncestors(id, known = []) {
   if (unfolded) saveUi();
 }
 
-/** The name of a related session (a child's parent in the sidebar, the relation bar): its title, else its relay name
+/** The name of a related session (a child's parent in the sidebar, the header): its title, else its relay name
  *  (from its view or its link), else the start of its id. */
 function parentLabel(id) {
   const p = views.get(id);
@@ -5254,7 +5255,7 @@ function fillRelation(btn, id, { child = false, grandchildren = 0 } = {}) {
   );
 }
 
-/** The parent's button in the relation bar. */
+/** The parent's button beside the title. */
 function relationChip(id) {
   const btn = h("button", { class: "rel-chip", onclick: () => openRelative(id) });
   fillRelation(btn, id);
@@ -5273,7 +5274,7 @@ function branchIcon() {
   return svg;
 }
 
-/** A relation bar click: show it if open, else resume it as from the sidebar (the click is the approval). */
+/** A click on a relation: show it if open, else resume it as from the sidebar (the click is the approval). */
 function openRelative(id) {
   const v = views.get(id);
   if (v && !v.dead) return activate(id);
@@ -6174,7 +6175,7 @@ function listOptions(query) {
   return { pinned: ui.pinned, open: new Set(views.keys()), folded: ui.folded, shown: ui.shown, moved: ui.moved, query, tree };
 }
 
-/** Also redraws every view's relation bar: its dots and the Close all sub-sessions button follow the open views. */
+/** Also redraws every view's relations in the header: their dots and the Close all sub-sessions button follow the open views. */
 function renderList() {
   const q = $("#search").value.trim().toLowerCase();
 
@@ -6598,7 +6599,7 @@ function setLinks(next) {
   unfoldAncestors(activeId, above); // a new link must not hide the shown session
   for (const v of views.values()) v.updatePanelShown(); // a session may have joined or left a tree
   commsLinksChanged();
-  renderList(); // redraws the relation bars too
+  renderList(); // redraws the relations in the headers too
 }
 api.onLinks((l) => {
   freshLinks = true;

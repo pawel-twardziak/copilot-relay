@@ -438,7 +438,7 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   either session; reports and relay notices are charged to nothing. It is `maxAgentMessagesPerPair` in the broker's
   `relay.config.json`.
 - **The tree.** In the list, a child sits indented under its parent when both are in the same folder group, otherwise
-  it shows "child of …". A session view has a relation bar with its parent (`↑`) and a button with
+  it shows "child of …". Beside its title, a session view has its parent (`↑`) and a button with
   the number of its children, of those working now and of those waiting for your answer (`!`). The button opens the list of children over the chat (a dot for
   the state, `!` while a child waits for your answer, ✓ once it has reported, +N for its own children); a click on a name opens that session, and a click
   outside the list, Esc or the button closes the list. Names are unique and permanent:
