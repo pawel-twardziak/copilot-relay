@@ -52,9 +52,9 @@ const SCENARIO = scenarioFile(`{ prompts: (text, n) => {
   return text === "slow" ? [{ wait: 300 }, answer, { end: "end_turn" }] : [answer, { end: "end_turn" }];
 } }`);
 
-/** A git repository in a folder of its own. */
+/** A git repository in a folder of its own; native: git answers without Windows' short names (RUNNER~1). */
 function repo() {
-  const dir = realpathSync(fresh("repo"));
+  const dir = realpathSync.native(fresh("repo"));
   execFileSync("git", ["init", "-q", dir]);
   return dir;
 }
@@ -606,7 +606,7 @@ test("pickFile opens a file dialog at an existing path only; null when cancelled
 });
 
 test("the preload passes the hooks' calls and the event", () => {
-  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8");
+  const preload = readFileSync(path.join(ROOT, "preload.cjs"), "utf8").replace(/\r\n/g, "\n");
   for (const line of [
     'hooksScopes: () => call("hooks:scopes"),',
     'hooksList: (root) => call("hooks:list", root),',

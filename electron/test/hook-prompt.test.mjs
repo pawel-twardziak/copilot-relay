@@ -47,7 +47,9 @@ for (const [shell, { skip, run }] of Object.entries(SHELLS)) {
 
   check("context: BOM dropped, the rest unchanged", ({ file, run }) => {
     writeFileSync(file, "\ufeff" + TEXT + "\n");
-    assert.deepEqual(JSON.parse(run("context", "{}").stdout), { additionalContext: TEXT });
+    // Git Bash's awk on Windows reads CRLF as LF, which changes nothing for the model
+    const expected = shell === "bash" && process.platform === "win32" ? TEXT.replace("\r\n", "\n") : TEXT;
+    assert.deepEqual(JSON.parse(run("context", "{}").stdout), { additionalContext: expected });
   });
 
   check("start: silent on resume, not fooled by the prompt's text", ({ run }) => {
