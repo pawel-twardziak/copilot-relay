@@ -477,12 +477,15 @@ export function createUsagePusher({
   }
 
   async function push(sessionId, state) {
+    const n = (state.started = (state.started ?? 0) + 1);
     const [session, q] = await Promise.all([
       Promise.resolve().then(() => readSession(sessionId)).catch(() => null),
       quota(),
       fileContext(sessionId, state),
     ]);
     if (states.get(sessionId) !== state) return; // forgotten while reading
+    if (n < (state.sent ?? 0)) return; // a slow read: a later one was sent already
+    state.sent = n;
     send(sessionId, summarize({ context: state.context ?? state.fileContext, session, quota: q }));
   }
 
