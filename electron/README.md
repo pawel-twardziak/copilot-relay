@@ -238,7 +238,8 @@ Copilot's permission prompt (the ones that change something are approved on the 
 ## File links and preview
 
 File paths in the chat (`src/app.mjs`, `src/app.mjs:42`, `~/notes.md`, Markdown `file://` links) become links when the file exists.
-A click opens the file in the file browser, in the panel beside the chat instead of the system app.
+A click opens the file in the file browser, in the panel beside the chat instead of the system app. A text file on
+show there can also be edited and saved, see [Editing files](#editing-files).
 
 - Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer ↗ (open in the system app).
   Markdown can be switched between rendered and source. A `:42` suffix marks that line and scrolls to it.
@@ -257,7 +258,8 @@ A click opens the file in the file browser, in the panel beside the chat instead
     a repository.
   - **Other files**: files outside the session folder that you opened from links in the chat or the agent edited outside
     any repository (`●`). It keeps the 200 newest opened ones per session and lists the newest 20; **✕** on a row takes
-    an opened file off. A row whose file now leads elsewhere says so instead of showing it.
+    an opened file off. A row whose file now leads elsewhere says so instead of showing it. A file with unsaved changes
+    that no other row shows is listed here too.
 - Colours in **Files**: a file with uncommitted changes, also a new one, is orange and has git's state letter; a folder
   that holds one is orange with `•`; what git ignores is greyed. `●` marks what the agent edited. This works for every
   repository at or directly above the folders you have opened.
@@ -265,7 +267,8 @@ A click opens the file in the file browser, in the panel beside the chat instead
   sections (all across restarts of the app), and the open folders and scroll positions (until the app closes).
 - The head: **☰** folds the 260-px file list (it folds by itself under a 640-px panel and then opens as an
   overlay); **‹ ›** step through the files of the selected file's section while it is folded; **⤢** maximises the browser over the chat (the message
-  box stays; `Esc` or ⤢ goes back, a permission card turns it off); **↗** opens the file in the system app. **Both**
+  box stays; `Esc` or ⤢ goes back, a permission card turns it off); **Edit** (see [Editing files](#editing-files));
+  **↗** opens the file in the system app. **Both**
   needs a wide enough panel (720 px of panes); otherwise the diff shows.
 - Keys act only while the focus is in the panel: `Ctrl/Cmd+F` finds in the diff or file there (in the chat
   elsewhere), and the text size keys act on the browser when the focus is in it (the wheel: the pointer).
@@ -292,8 +295,10 @@ A click opens the file in the file browser, in the panel beside the chat instead
   (70–200 %), on the text of the diff and the file; the list keeps its size. The size is separate from the chat's, the
   same for all sessions, and remembered. When it is not 100 % the header shows it on a button; a click resets it.
 - The file on show follows the disk: when it changes, including an atomic save, its content and, with
-  **Uncommitted** selected, its diff are read again in place, keeping the scroll positions. The list follows at the end of a turn and with ⟳. The
-  selected file's rows in the other sections have a weaker mark, so its commits are one click away.
+  **Uncommitted** selected, its diff are read again in place, keeping the scroll positions. A file that you are editing
+  with unsaved changes keeps your text: the panel says **Changed on disk** and offers **Refresh**. The list follows at
+  the end of a turn, after a save and with ⟳. The selected file's rows in the other sections have a weaker mark, so its
+  commits are one click away.
 - `+` adds a repository through a folder dialog; its start point is where `HEAD` was when the session was created.
   `✕` on a group removes the repository from the list; one recorded automatically comes back, with a new start
   point, at the agent's next edit there. The session folder's own repository stays listed with its uncommitted changes:
@@ -312,6 +317,48 @@ A click opens the file in the file browser, in the panel beside the chat instead
   folder skips the preview and goes straight to the usual open behaviour. A plain-text `file://` URL is not linked. Paths on a network
   location (NFS, SMB, mapped drives) are never checked or read automatically and are not linked; file text from the agent
   never makes the app touch one.
+
+### Editing files
+
+**Edit** in the head of the panel opens the file on show in an editor, in **File** view, or in **Both** when that is
+chosen. Markdown is edited as source. While you edit, the head has **Save** (`Ctrl/Cmd+S`), **Refresh** and
+**Cancel** (which asks before it discards changes). `Ctrl/Cmd+F` opens the editor's own search, `Esc` closes that
+search, and `Tab` indents as the file already does.
+
+- **What can be edited**: UTF-8 text up to 2 MB. Otherwise **Edit** is greyed and its title says why: a file over 2 MB,
+  a file that is not text or not valid UTF-8, a deleted file. A save keeps the BOM and the line ends; in a file with
+  mixed line ends an unchanged line keeps its own and a new line gets LF.
+- **The disk check**: **Save** and **Refresh** first read the file again and compare its bytes with those your edit
+  started from. **Refresh** writes nothing.
+
+  | On disk | Save | Refresh |
+  |---|---|---|
+  | unchanged | writes your text | "Up to date" |
+  | changed in other places | merges both and writes | merges into the editor, not saved yet |
+  | changed in the same places | writes nothing, shows conflicts | shows conflicts |
+  | deleted | asks before it creates the file again | says so |
+  | not a text file or over 2 MB now | asks before it overwrites it | says so |
+
+  Without unsaved changes the editor takes the new text by itself. Undo goes back past a merge, and the next **Save**
+  then merges again.
+- **Conflicts**: the editor holds your lines; a box above them shows the disk's lines with **Mine**, **Disk** and
+  **Both** (yours, then the disk's). The head counts the conflicts left and steps through them. **Save** and **Refresh**
+  wait until none is left. `Ctrl/Cmd+Z` takes a choice back.
+- **Without git**: the merge uses `git merge-file` on private copies; no repository is needed and none is written. When
+  both you and the disk changed the text and git is not there, fails or takes over 10 s, the panel shows the difference
+  and asks for the whole file: **Keep mine** or **Take disk**. Then **Save** writes.
+- **Unsaved changes** stay in memory while you look at other files or sessions, with their undo history, and their rows
+  are marked `✎`. Quitting, closing the window, **View → Reload** and deleting the last session they were made in ask
+  first. **They are lost** without a question if the window's page crashes, if you reload it from inside the developer
+  tools, or if the app is killed. Nothing unsaved is kept on disk.
+- **Writing**: the new text goes to a temporary file in the same folder, which then replaces the file. A file with
+  hard links, with another owner, or that cannot be replaced that way is written in place. A rename does not keep access
+  lists, extended attributes or Windows alternate data streams. A change made in the instant between the last
+  comparison and the write is overwritten.
+- **Backups**: before a write in place the old content is copied to `edit-backups` in the app's settings folder (see
+  [Prebuilt downloads](#prebuilt-downloads-windows-linux) for its path), and the copy is removed afterwards. It stays
+  when the old content could not be put back after a failed write, or another program wrote the file meanwhile (the
+  error names the copy), and when the app dies during the write. The app never clears that folder.
 
 ## Delegated sessions
 
@@ -766,7 +813,12 @@ npm install
 npm start
 ```
 
-From the repo root, run `npm run app:install` once and then `npm run app`.
+From the repo root, run `npm run app:install` once and then `npm run app`. Run `npm run app:install` again after a
+pull that changes the packages.
+
+The editor is CodeMirror, bundled by `npm run build-editor` into `renderer/vendor/editor.js` (with
+`editor.LICENSES.txt`). Both are build output and not committed. `npm start`, `npm run dist` and the UI checks build
+them; without the packages the build says to run `npm run app:install`.
 
 Checks, from the repo root: `npm test` runs the unit tests. `node scripts/ui-check/run.mjs [name…]` runs the UI checks
 (all, or the named ones): it starts the real app against a scripted Copilot, the SDK double: the app loads the fake

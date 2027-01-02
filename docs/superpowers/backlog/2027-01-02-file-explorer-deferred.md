@@ -1,11 +1,14 @@
 # File explorer, stage 1 (the tree of the session folder, three sections)
 
 What `feat/file-explorer` leaves open. Spec: `docs/superpowers/specs/2027-01-02-file-explorer-design.md`, plan:
-`docs/superpowers/plans/2027-01-02-file-explorer-stage1.md`. Stage 2 (editing, saving, conflicts) gets its own plan.
+`docs/superpowers/plans/2027-01-02-file-explorer-stage1.md`. Stage 2 (editing, saving, conflicts) has its own plan and
+backlog: `2027-01-02-file-editor-deferred.md`.
 
 Fixed on the branch (final review): a network location mounted inside a listed folder is not looked into; git runs for
 at most 4 repositories at a time and overlapping refreshes share an answer (`statesOf` in `file-tree.mjs`); text
 selected in the file or the diff stays when a refresh reads the same text.
+
+Settled by stage 2 (`feat/file-editor`): a Linux package was built, and `file-tree.mjs` is in its `app.asar`.
 
 ## A. Worth doing first
 
@@ -15,7 +18,7 @@ selected in the file or the diff stays when a refresh reads the same text.
     `files-refresh` themselves;
   - macOS: a folder whose real path differs (`/tmp`, `/var`), names in another Unicode form (`ą` in NFD) between the
     folder's entries and git's list: their colours may be missing;
-  - a packaged build: `file-tree.mjs` is in `build.files`, but no package was built.
+  - a packaged build run by hand (see D in the stage 2 backlog).
 - **A session folder given with a Windows short name** (`C:\Users\RUNNER~1\...`): the colours work since
   `fix/tree-short-names` (`relOf` in `file-tree.mjs`; the Windows unit tests of v0.56.0 found it), but git names the
   repository with the long name, so the window compares two spellings: the weaker mark between Files and Git changes, and
@@ -33,8 +36,8 @@ selected in the file or the diff stays when a refresh reads the same text.
 
 ## B. Window and wording
 
-- The panel's head and its first section are both called "Files" (`index.html`, `.fp-list-head` and the `files`
-  section). Proposal: leave the head without a title once stage 2 settles its buttons.
+- The panel's head and its first section are both called "Files" (`index.html`, `.fp-list-title` and the `files`
+  section). Stage 2 added no button there and left the title. Proposal: leave the head without a title.
 - Rows of the tree are not reachable with the keyboard (`tree-list.js`), as the rows of Git changes before it. Proposal:
   one tab stop per section with arrow keys.
 - A broken link in the tree opens as "This file is deleted." (`readNote` in `file-preview.js`).
