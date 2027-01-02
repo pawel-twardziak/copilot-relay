@@ -1,12 +1,12 @@
 // The file editor on the page: the bundle's entry, whose exports are the global FileEditor (scripts/build-editor.mjs).
 // A thin view over the state of state.mjs.
 import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { bracketMatching, HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Decoration, EditorView, highlightActiveLine, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { unified } from "../line-diff.mjs";
-import { languageOf } from "./languages.mjs";
+import { indentOf, languageOf } from "./languages.mjs";
 import { createState, handleOf, standField } from "./state.mjs";
 
 // The sizes of the preview's source (.fp-code in style.css), scaled by the font and not by `zoom`, under which the
@@ -81,6 +81,7 @@ export function create({ name, base, onChange, onSave }) {
     search({ top: true }),
     keymap.of([{ key: "Mod-s", scope: "editor search-panel", run: save }, ...searchKeymap, ...historyKeymap, indentWithTab, ...defaultKeymap]),
     languageOf(name) ?? [],
+    indentUnit.of(indentOf(name, base.text)),
     syntaxHighlighting(colours),
     theme,
     conflictLines,

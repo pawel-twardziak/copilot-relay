@@ -42,7 +42,8 @@ jobs:
       # A build otherwise downloads Electron and its tools from GitHub Releases every time, and fails when those answer 504.
       # A tag can only restore caches saved on main or on itself, so "Run workflow" on main fills this for releases.
       # The tools folder must stay outside the repo: its package.json says "type": "module", which breaks the CommonJS tools.
-      # Before `npm ci`, because Electron's install script downloads it too. The last two paths are Electron's defaults.
+      # Before the build, which downloads them: Electron's package has no install script, so `npm ci` does not.
+      # The last two paths are Electron's defaults.
       - uses: actions/cache@v4
         with:
           path: |

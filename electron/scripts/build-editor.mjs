@@ -4,7 +4,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { build } from "esbuild";
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 // The Chrome of the Electron in package.json (45). Its package does not say, and its binary may not be here yet.
@@ -39,26 +38,53 @@ function writeBuilt(file, content) {
   }
 }
 
-/** outDir: absolute, or from electron/. */
+// esbuild, its binary for this platform, or a package that the editor imports is not installed.
+function missingPackage(err) {
+  if (err.code === "ERR_MODULE_NOT_FOUND") return "esbuild";
+  for (const text of [err.message, ...(err.errors ?? []).map((error) => error.text)]) {
+    const name = /^(?:Could not resolve|The package) "([^"./][^"]*)"/.exec(text)?.[1];
+    if (name) return name;
+  }
+  return null;
+}
+
+/** outDir: absolute, or from electron/. A missing package throws an error with the code "NOT_INSTALLED". */
 export async function buildEditor({ outDir = "renderer/vendor" } = {}) {
   const dir = path.resolve(ROOT, outDir);
-  const { outputFiles, metafile } = await build({
-    absWorkingDir: ROOT,
-    entryPoints: ["editor/index.mjs"],
-    bundle: true,
-    format: "iife",
-    globalName: "FileEditor",
-    minify: true,
-    target: TARGET,
-    legalComments: "none",
-    metafile: true,
-    write: false,
-    outfile: path.join(dir, "editor.js"),
-  });
+  let built;
+  try {
+    const { build } = await import("esbuild");
+    built = await build({
+      absWorkingDir: ROOT,
+      entryPoints: ["editor/index.mjs"],
+      bundle: true,
+      format: "iife",
+      globalName: "FileEditor",
+      minify: true,
+      target: TARGET,
+      legalComments: "none",
+      metafile: true,
+      write: false,
+      logLevel: "silent", // what fails is in the error
+      outfile: path.join(dir, "editor.js"),
+    });
+  } catch (err) {
+    const name = missingPackage(err);
+    if (!name) throw err;
+    const message = `The file editor cannot be built, ${name} is not installed: run "npm run app:install" in the repo root (or "npm install" in electron/).`;
+    throw Object.assign(new Error(message), { code: "NOT_INSTALLED" });
+  }
+  const { outputFiles, metafile } = built;
   const licences = licenceTexts(ROOT, Object.keys(metafile.inputs));
   mkdirSync(dir, { recursive: true });
   writeBuilt(path.join(dir, "editor.js"), Buffer.from(outputFiles[0].contents));
   writeBuilt(path.join(dir, "editor.LICENSES.txt"), Buffer.from(licences));
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) await buildEditor();
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await buildEditor().catch((err) => {
+    if (err.code !== "NOT_INSTALLED") throw err;
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isolateHistory } from "@codemirror/commands";
 import { EditorState } from "@codemirror/state";
-import { languageOf } from "../editor/languages.mjs";
+import { indentOf, languageOf } from "../editor/languages.mjs";
 import { choiceChange, createState, handleOf } from "../editor/state.mjs";
 
 /** An editor on base b0; type() is an undo step of its own, typeOn() goes on with the step before it. */
@@ -388,4 +388,34 @@ test("languages: one file name per language of the spec; an unknown one is null"
     EditorState.create({ doc: "x", extensions: extension });
   }
   for (const name of ["a.unknown", "README", "json", "constructor", "a.constructor", ""]) assert.equal(languageOf(name), null, name);
+});
+
+test("indentOf: the first indented line decides, by its tab or by 2, 3, 4 or 8 spaces", () => {
+  for (const [text, indent] of [
+    ["a\n\tb\n  c\n", "\t"],
+    ["a\n  b\n\tc\n", "  "],
+    ["a\n   b\n", "   "],
+    ["a\n    b\n  c\n", "    "],
+    ["a\n        b\n", "        "],
+  ]) {
+    for (const name of ["a.js", "a.py", "a.go", "Makefile"]) assert.equal(indentOf(name, text), indent, JSON.stringify([name, text]));
+  }
+});
+
+test("indentOf: blank lines and the \" *\" lines of a comment block do not count", () => {
+  assert.equal(indentOf("a.js", "/**\n * x\n */\n    \n\t\r\nf(\n  1\n)\n"), "  ");
+  assert.equal(indentOf("a.java", "/*\n * x\n */\n"), "    ");
+  assert.equal(indentOf("a.go", "/*\n * x\n */\n"), "\t");
+});
+
+test("indentOf: without an indented line the file name decides", () => {
+  for (const name of ["Makefile", "makefile", "GNUmakefile", "rules.mk", "a.go"]) assert.equal(indentOf(name, "a\n"), "\t", name);
+  for (const name of ["a.py", "a.rs", "a.java", "a.cs", "a.php", "A.PY"]) assert.equal(indentOf(name, ""), "    ", name);
+  for (const name of ["a.js", "a.yml", "README", "py"]) assert.equal(indentOf(name, "a\n"), "  ", name);
+});
+
+test("indentOf: another number of spaces is no unit: 4 or 2 by the file name, never a tab", () => {
+  for (const text of ["a\n b\n", "a\n     b\n", "a\n            b\n"]) {
+    assert.deepEqual(["a.py", "a.js", "a.go"].map((name) => indentOf(name, text)), ["    ", "  ", "  "], JSON.stringify(text));
+  }
 });

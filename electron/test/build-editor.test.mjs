@@ -1,9 +1,11 @@
 // Tests for electron/scripts/build-editor.mjs: what the build of the editor writes.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { buildEditor, licenceTexts } from "../scripts/build-editor.mjs";
 
@@ -58,4 +60,19 @@ test("a package without a licence file fails the build", (t) => {
   const inputs = ["editor/index.mjs", "node_modules/@a/with/dist/a.js", "node_modules/@a/with/dist/b.js"];
   assert.equal(licenceTexts(root, inputs), "@a/with 1.0.0\n\nFree.\n");
   assert.throws(() => licenceTexts(root, [...inputs, "node_modules/without/index.js"]), /without.*licence/);
+});
+
+test("without esbuild or CodeMirror the build says in one line what to run", (t) => {
+  const electron = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const root = tempDir(t);
+  for (const part of ["editor", "scripts", "line-diff.mjs"]) cpSync(path.join(electron, part), path.join(root, part), { recursive: true });
+  const build = () => spawnSync(process.execPath, [path.join(root, "scripts", "build-editor.mjs")], { encoding: "utf8" });
+  const check = ({ status, stdout, stderr }, missing) => {
+    assert.deepEqual([status, stdout], [1, ""], stderr);
+    assert.match(stderr, new RegExp(`^[^\\n]*${missing}[^\\n]*npm run app:install[^\\n]*npm install[^\\n]*\\n$`));
+  };
+  check(build(), "esbuild");
+  mkdirSync(path.join(root, "node_modules"));
+  symlinkSync(path.join(electron, "node_modules", "esbuild"), path.join(root, "node_modules", "esbuild"), "junction");
+  check(build(), "@codemirror/");
 });
