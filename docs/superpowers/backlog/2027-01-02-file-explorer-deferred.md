@@ -16,6 +16,11 @@ selected in the file or the diff stays when a refresh reads the same text.
   - macOS: a folder whose real path differs (`/tmp`, `/var`), names in another Unicode form (`ą` in NFD) between the
     folder's entries and git's list: their colours may be missing;
   - a packaged build: `file-tree.mjs` is in `build.files`, but no package was built.
+- **A session folder given with a Windows short name** (`C:\Users\RUNNER~1\...`): the colours work since
+  `fix/tree-short-names` (`relOf` in `file-tree.mjs`; the Windows unit tests of v0.56.0 found it), but git names the
+  repository with the long name, so the window compares two spellings: the weaker mark between Files and Git changes, and
+  the agent's `●`, can be missing. Proposal: give `tree:read`'s `real` with long names (`realpath.native` after
+  `localRealpath` has let the path pass).
 - **Finding a file by name in the whole folder.** The filter sees only the folders read so far, by the owner's accepted
   design. Proposal: `git ls-files` plus untracked names, asked on demand, as a fourth kind of result.
 - **Many repositories under one session folder** (`status` in `file-tree.mjs`, `turnEnded` in `file-preview.js`). Every

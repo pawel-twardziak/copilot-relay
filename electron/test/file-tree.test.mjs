@@ -162,7 +162,7 @@ test("states of modified, added, renamed, untracked and deleted files, by rel", 
   await gitIn(d, ["mv", "old.txt", "moved.txt"]);
   await gitIn(d, ["add", "added.txt"]);
   const s = await withGit().status(d, []);
-  assert.deepEqual(s.files["README.md"], { state: "M", root: path.resolve(d), path: "README.md" });
+  assert.deepEqual(s.files["README.md"], { state: "M", root: realpathSync.native(d), path: "README.md" });
   assert.deepEqual(states(s), { "README.md": "M", "added.txt": "A", "gone/y.txt": "D", "moved.txt": "R", "new/u.txt": "?" });
   assert.equal(s.error, null);
 });
@@ -175,7 +175,7 @@ test("the session folder is a subfolder of the repository", async (t) => {
   put(repo, "sub/deep/a.log", "");
   put(repo, "other/b.log", "");
   const s = await withGit().status(path.join(repo, "sub"), []);
-  assert.deepEqual(s.files, { "x.txt": { state: "M", root: path.resolve(repo), path: "sub/x.txt" } });
+  assert.deepEqual(s.files, { "x.txt": { state: "M", root: realpathSync.native(repo), path: "sub/x.txt" } });
   assert.ok(s.ignored.length > 0 && s.ignored.every((rel) => rel === "deep" || rel === "deep/a.log"), s.ignored.join()); // git names the folder too when all in it is ignored
 });
 
@@ -188,6 +188,27 @@ for (const kind of dirLinkKinds()) {
     assert.deepEqual(states(await withGit().status(link, [])), { "a/x.txt": "M" });
   });
 }
+
+// Windows: a folder given with a short name (RUNNER~1) keeps it in its real path, and git answers with the long one
+test("git names the repository's folder in another spelling", async (t) => {
+  const d = tree(t, ["sub/deep/x.txt", "one/a.txt"]);
+  const fake = (prefix, more = {}) => ({
+    where: async (dir) => (path.basename(dir) === "one" ? { root: "/long/one", prefix: "" } : { root: "/long/work", prefix }),
+    status: async (root) => (root === "/long/one" ? [{ path: "a.txt", state: "M" }] : [{ path: "sub/deep/x.txt", state: "M" }, { path: "other.txt", state: "?" }]),
+    ignored: async (root) => (root === "/long/one" ? [] : ["sub/tmp/", "b.log"]),
+    ...more,
+  });
+  const whole = await make({ git: fake("") }).status(d, ["one"]);
+  assert.deepEqual(whole.files["sub/deep/x.txt"], { state: "M", root: "/long/work", path: "sub/deep/x.txt" });
+  assert.deepEqual(states(whole), { "sub/deep/x.txt": "M", "other.txt": "?", "one/a.txt": "M" });
+  assert.deepEqual(whole.ignored, ["sub/tmp", "b.log"]);
+  const sub = await make({ git: fake("sub/") }).status(path.join(d, "sub"), []);
+  assert.deepEqual([states(sub), sub.ignored], [{ "deep/x.txt": "M" }, ["tmp"]]);
+  const inIgnored = await make({ git: fake("sub/", { ignored: async () => ["sub/"] }) }).status(path.join(d, "sub"), []);
+  assert.deepEqual(inIgnored.ignored, [""]);
+  const otherCase = await make({ git: fake("SUB/"), platform: "win32", table: async () => null }).status(path.join(d, "sub"), []);
+  assert.deepEqual(states(otherCase), { "deep/x.txt": "M" });
+});
 
 test("the session folder lies in an ignored folder, or is one", async (t) => {
   const repo = await repoAt(tree(t, []), ["x.txt"]);
@@ -207,8 +228,8 @@ test("a parent of two repositories", async (t) => {
   assert.deepEqual(await ft.status(d, []), EMPTY);
   const s = await ft.status(d, ["one", "two"]);
   assert.deepEqual(s.files, {
-    "one/a.txt": { state: "M", root: path.join(d, "one"), path: "a.txt" },
-    "two/b.txt": { state: "M", root: path.join(d, "two"), path: "b.txt" },
+    "one/a.txt": { state: "M", root: realpathSync.native(path.join(d, "one")), path: "a.txt" },
+    "two/b.txt": { state: "M", root: realpathSync.native(path.join(d, "two")), path: "b.txt" },
   });
 });
 
@@ -245,15 +266,16 @@ test("an unknown folder or a repository outside is refused", async (t) => {
 test("a repository is known only after status or repoOf, and per folder", async (t) => {
   const d = await repoAt(tree(t, []), ["x.txt"]);
   const e = tree(t, ["y"]);
+  const [root, inner] = [realpathSync.native(d), () => realpathSync.native(path.join(e, "in"))]; // as git names them
   const ft = withGit();
-  assert.equal(ft.knowsRoot(d, d), false);
-  assert.equal(await ft.repoOf(d), path.resolve(d));
-  assert.equal(ft.knowsRoot(d, d), true);
-  assert.equal(ft.knowsRoot(e, d), false);
+  assert.equal(ft.knowsRoot(d, root), false);
+  assert.equal(await ft.repoOf(d), root);
+  assert.equal(ft.knowsRoot(d, root), true);
+  assert.equal(ft.knowsRoot(e, root), false);
   assert.equal(await ft.repoOf(e), null);
   await repoAt(path.join(e, "in"), ["z"]);
   await ft.status(e, ["in"]);
-  assert.equal(ft.knowsRoot(e, path.join(e, "in")), true);
+  assert.equal(ft.knowsRoot(e, inner()), true);
 });
 
 test("a network location mounted inside the folder is listed and not looked into", posix, async (t) => {
