@@ -8,23 +8,35 @@ numbers are those of `edc4068`.
 ## A. Worth doing first
 
 1. **Nothing was run on Windows.** The unit tests, the UI checks and the package ran on Linux only. To try:
-   - ACLs and alternate data streams are not kept by a rename (`replaceByRename`, `electron/file-write.mjs:96`);
+   - ACLs, alternate data streams and the Hidden and System attributes are not kept by a rename (`replaceByRename`,
+     `electron/file-write.mjs:96`);
    - a file that another program holds open: the rename is refused and the file is written in place;
    - a file whose ACL denies writing, and one with the read-only attribute (`replaceExisting`, `file-write.mjs:154`):
      the save must fail and keep the edit;
    - CRLF and mixed line ends with `core.autocrlf`, and `git merge-file` from Git for Windows (`merge-text.mjs`);
    - the removal of a new file that could not be written compares `dev` and `ino` (`isAt`, `file-write.mjs:62`); if
      `handle.stat` and `lstat` differ there, the file stays;
+   - a save over 30 s after the last one must not wait for PowerShell: the edit calls answer from the last table of
+     network drives and a new one is read meanwhile (`latest` of `createLocationTable`, `file-access.mjs`). Accepted: a
+     drive letter that became a network drive since is seen one call late;
    - sign-out and shutdown with unsaved edits: whether the window's `close` comes at all is not known (`confirmLeaving`,
      `main.mjs:3105`);
    - `Ctrl+S`, `Ctrl+F` and the conflict buttons in the real window. `files-edit-reload-late` is skipped there (it needs
-     `SIGSTOP`).
+     `SIGSTOP`);
+   - the tests that depend on how Windows behaves: in `test/file-write.test.mjs` "creating fails after another file took
+     the name", "creating fails half way" and "the temporary file cannot be written" (they need the same `dev` and `ino`
+     from `handle.stat` and `lstat`, and the removal of an open file); in `test/build-editor.test.mjs` "without esbuild
+     or CodeMirror" (a junction, a short temp path); `test/merge-text.test.mjs` and `test/file-edit.test.mjs` with Git
+     for Windows.
 
    Proposal: one pass over this list on the corp PC before the feature is relied on there.
 2. **Nothing was run on macOS.** To try: Finder tags and other extended attributes after a save (a rename drops them),
    the `Cmd` keys (`Cmd+S`, `Cmd+F`, `Cmd+Z`, `Cmd+Q`, `Cmd+W`), closing the window and opening a new one (`closed` in
-   `createWindow`, `main.mjs:3070`, then `activate`), and quit, where `before-quit` comes before `close`. Proposal: one
-   pass over this list on a Mac before a macOS build is offered.
+   `createWindow`, `main.mjs:3070`, then `activate`), and quit, where `before-quit` comes before `close`. Read in the
+   source, not run: `Ctrl+N` in the editor moves the cursor down, as everywhere on macOS, and also opens **New session**
+   (the `keydown` listener at `renderer/app.js:6780` takes `Ctrl` as well as `Cmd` and does not look at
+   `defaultPrevented`). Proposal: one pass over this list on a Mac before a macOS build is offered; on macOS that
+   listener takes `Cmd+N` only, as the one for `Cmd+F` below it does.
 3. **Unsaved text is lost without a question** when the window's page crashes (`render-process-gone`, `main.mjs:3042`),
    when it is reloaded from inside the developer tools (`did-navigate`, `main.mjs:3041`, runs after the fact), and when
    the app is killed (a second `SIGTERM` ends it also with the question open, seen on Linux). The spec excludes edits
@@ -94,22 +106,28 @@ Disk check:
     that took its name within 500 ms would be removed.
 17. **A failed look at the disk is not shown while the whole-file question is open** (`syncEdit`, `file-preview.js:429`).
 
+18. **Cancel is refused while a save or refresh runs** (`cancel`, `renderer/file-edits.js:272`). One that never returns
+    (a disk that does not answer) keeps the editor locked, and the only way out is to copy the text. Proposal: after
+    some seconds offer **Stop waiting**: it unlocks the editor with its text still unsaved, a late answer is dropped,
+    and the next look at the disk says what was written. Main runs the calls of one file in turn (`inTurn`,
+    `file-edit.mjs:50`), so a new save still waits for the one that hangs; the note has to say so.
+
 Keys:
 
-18. **Zoom from a conflict's button moves the focus into the text** (`editor/index.mjs:99`). Proposal: note
+19. **Zoom from a conflict's button moves the focus into the text** (`editor/index.mjs:99`). Proposal: note
     `defaultPrevented` in a capture listener.
-19. **Ctrl+Backspace from a conflict's button deletes at the cursor** (same listener and `ignoreEvent`,
+20. **Ctrl+Backspace from a conflict's button deletes at the cursor** (same listener and `ignoreEvent`,
     `editor/conflicts.mjs`). Undo takes it back.
 
 Quit, reload and delete (`main.mjs`, `confirmedReload`, line 3117):
 
-20. **`windowReloads--` can tell a parent "the window was reloaded meanwhile"** when a child's start fails around a
+21. **`windowReloads--` can tell a parent "the window was reloaded meanwhile"** when a child's start fails around a
     Cancel of the second question (line 3130). Proposal: count only once the reload happens, with a flag for the wait.
-21. **`session:exit` after that Cancel also goes to a sub-session opened again during the wait** (line 3131). Whether
+22. **`session:exit` after that Cancel also goes to a sub-session opened again during the wait** (line 3131). Whether
     the parent hears of the stopped sub-sessions is not checked.
-22. **The second reload question compares names, not paths** (line 3129): a file saved in the wait and another of the
+23. **The second reload question compares names, not paths** (line 3129): a file saved in the wait and another of the
     same name edited then is not asked about.
-23. **A file named in the delete question, saved and typed in again before the delete ends, is discarded** (`forget`,
+24. **A file named in the delete question, saved and typed in again before the delete ends, is discarded** (`forget`,
     `file-edits.js:295`). Accepted.
 
 ## D. Tests and housekeeping

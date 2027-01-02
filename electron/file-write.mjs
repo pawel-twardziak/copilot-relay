@@ -4,8 +4,8 @@
 // - a change in the instant between that last comparison and the rename, the write in place or the putting back of the
 //   old bytes is overwritten;
 // - a crash during a write in place leaves the file half written; its old bytes are then in backupDir;
-// - ACLs, extended attributes and alternate data streams are not kept by a rename. With a POSIX ACL the group
-//   bits of the mode are the ACL's mask, so the owning group can gain access by it.
+// - ACLs, extended attributes, alternate data streams and the Hidden and System attributes of Windows are not kept by a
+//   rename. With a POSIX ACL the group bits of the mode are the ACL's mask, so the owning group can gain access by it.
 import { randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs/promises";
 import path from "node:path";

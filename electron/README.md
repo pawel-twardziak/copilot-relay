@@ -354,8 +354,8 @@ search, and `Tab` indents as the file already does.
   tools, or if the app is killed. Nothing unsaved is kept on disk.
 - **Writing**: the new text goes to a temporary file in the same folder, which then replaces the file. A file with
   hard links, with another owner, or that cannot be replaced that way is written in place. A rename does not keep access
-  lists, extended attributes or Windows alternate data streams. A change made in the instant between the last
-  comparison and the write is overwritten.
+  lists, extended attributes, or on Windows alternate data streams and the Hidden and System attributes. A change made
+  in the instant between the last comparison and the write is overwritten.
 - **Backups**: before a write in place the old content is copied to `edit-backups` in the app's settings folder (see
   [Finding the Copilot CLI](#finding-the-copilot-cli) for its path), and the copy is removed afterwards. It stays
   when the old content could not be put back after a failed write, or another program wrote the file meanwhile (the
