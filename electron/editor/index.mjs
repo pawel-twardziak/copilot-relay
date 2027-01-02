@@ -94,6 +94,12 @@ export function create({ name, base, onChange, onSave }) {
   });
   view.scrollDOM.addEventListener("scroll", () => (seenScroll = view.scrollSnapshot()), { passive: true });
   const handle = handleOf(view);
+  // After the editor's own listener: a shortcut from a conflict's button may have taken the button away. The focus goes
+  // into the text, unless the search has it now.
+  view.contentDOM.addEventListener("keydown", (e) => {
+    const onBlock = e.target !== view.contentDOM && [e.target, document.body].includes(document.activeElement);
+    if (onBlock && e.defaultPrevented) view.focus();
+  });
 
   return {
     ...handle,

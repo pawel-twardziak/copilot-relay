@@ -45,6 +45,11 @@ class ConflictBlock extends WidgetType {
     return AROUND + HEAD + LINE * (lines + (this.mineDeleted ? 1 : 0));
   }
 
+  // The editor's shortcuts also work from a button; the keys that press it or leave it are its own.
+  ignoreEvent(e) {
+    return !(e.type === "keydown" && (e.ctrlKey || e.metaKey) && !["Enter", " ", "Tab"].includes(e.key));
+  }
+
   toDOM() {
     const name = `Conflict ${this.index + 1} of ${this.total}`;
     const block = element("div", "cm-conflict");
@@ -58,7 +63,8 @@ class ConflictBlock extends WidgetType {
       button.type = "button";
       button.setAttribute("aria-label", `${text}, ${name.toLowerCase()}`);
       button.addEventListener("mousedown", (e) => e.preventDefault()); // the focus stays in the text
-      button.addEventListener("click", () => this.choose(this.index, choice));
+      // not the second click of a double one: another block may have moved under the pointer
+      button.addEventListener("click", (e) => e.detail > 1 || this.choose(this.index, choice));
       head.append(button);
     }
     const box = element("div", "cm-conflict-box");

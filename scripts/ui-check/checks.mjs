@@ -5582,6 +5582,79 @@ export const checks = [
     },
   },
   {
+    // the blocks' buttons by a hasty hand: a double click answers one conflict, a held key answers one and types nothing,
+    // and the editor's undo and search work from them
+    name: "files-conflict-keys",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "end.txt");
+      const lines = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`);
+      writeFileSync(file, lines.join("\n") + "\n");
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("end.txt")}`, "the tree");
+      await fpEdit(app, "end.txt");
+      const scroller = `${ED}.querySelector(".cm-scroller")`;
+      const toEnd = async () => {
+        await app.ev(`${scroller}.scrollTop = 1e6`);
+        await frames(app);
+        await app.ev(`${scroller}.scrollTop = 1e6`);
+        await frames(app);
+      };
+      await toEnd();
+      for (const n of [50, 54, 58]) {
+        await fpClickLine(app, await app.ev(`[...${ED}.querySelectorAll(".cm-line")].findIndex((l) => l.textContent === "line ${n}") + 1`));
+        await fpType(app, "my");
+      }
+      // the last block is higher than the one before it by the four lines between them: at the end of the text, its going
+      // brings the other's buttons to the same place
+      const disk = (n) => Array.from({ length: n === 58 ? 5 : 1 }, (_, i) => `disk ${n}.${i}`).join("\n");
+      writeFileSync(file, lines.map((l, i) => ([50, 54, 58].includes(i + 1) ? disk(i + 1) : l)).join("\n") + "\n");
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${conflictsText} === "3 conflicts left"`, "the conflicts");
+      await toEnd();
+      await app.doubleClick(fpChoice("Conflict 3 of 3", "Mine"));
+      assert.equal(await app.ev(conflictsText), "2 conflicts left", "a double click answers one");
+
+      const text = () => app.ev(edText);
+      const before = await text();
+      const inText = `document.activeElement === ${ED}.querySelector(".cm-content")`;
+      const toButtons = async () => {
+        await app.ev(`${fpBtn("conflict-next")}.focus()`);
+        await app.pressEnter();
+        await app.check(`!!document.activeElement.closest(".cm-conflict")`, "the focus on a block's button");
+      };
+      // › itself held: to the buttons, and no answer
+      await app.ev(`${fpBtn("conflict-next")}.focus()`);
+      await app.holdKey("Enter");
+      assert.deepEqual([await app.ev(conflictsText), await text()], ["2 conflicts left", before], "› held answers nothing");
+      for (const key of ["Enter", " "]) {
+        await toButtons();
+        await app.holdKey(key);
+        await app.check(`${conflictsText} === "1 conflict left" && ${inText}`, `${JSON.stringify(key)} held: one answer`);
+        assert.equal(await text(), before, "and nothing typed");
+        await app.pressLetter("z", { ctrl: true });
+        await app.check(`${conflictsText} === "2 conflicts left"`, "the answer undone");
+      }
+
+      // the editor's keys from a button
+      await toButtons();
+      await app.pressLetter("f", { ctrl: true });
+      await app.check(`${ED}.querySelector(".cm-search")?.contains(document.activeElement)`, "Ctrl+F from a button");
+      await app.pressEscape();
+      await toButtons();
+      await app.pressLetter("z", { ctrl: true });
+      await app.check(`${conflictsText} === "3 conflicts left" && ${inText}`, "Ctrl+Z from a button, the focus in the text");
+      await toButtons();
+      await app.pressLetter("z", { ctrl: true, shift: true });
+      await app.check(`${conflictsText} === "2 conflicts left" && ${inText}`, "redo from a button");
+      assert.equal(await text(), before);
+    },
+  },
+  {
     // the merge itself fails: the whole file is asked for, with the difference, and each answer is one undo step
     name: "files-conflict-nogit",
     modes: ["off"],
@@ -5609,6 +5682,7 @@ export const checks = [
       if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
       assert.deepEqual(await app.ev(`[...${FP}.querySelectorAll(".fp-whole .dv-line")].slice(1, 4).map((l) => l.querySelector(".dv-sign").textContent + l.querySelector(".dv-text").textContent)`), ["-myone", "+<i>disk</i>", " two"]);
       assert.equal(await app.ev(`${FP}.querySelector(".fp-whole").getBoundingClientRect().bottom <= ${ED}.getBoundingClientRect().top + 1`), true, "above the editor");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-whole-legend").textContent`), "- mine, + on disk");
       assert.deepEqual(await app.ev(`[${fpBtn("save")}.disabled, ${fpBtn("edit-refresh")}.disabled, ${fpBtn("cancel")}.disabled]`), [true, true, false]);
       await fpType(app, "x");
       await app.pressLetter("z", { ctrl: true });
@@ -5632,6 +5706,24 @@ export const checks = [
       await app.pressLetter("s", { ctrl: true });
       await app.check(`${editBarText} === "Saved."`, "saved");
       assert.equal(readFileSync(file, "utf8"), `myone\n${tail}`);
+
+      // a difference that is cut says so; Enter held on an answer types nothing
+      const legend = `${FP}.querySelector(".fp-whole-legend").textContent`;
+      const big = (side) => Array.from({ length: 10500 }, (_, i) => `${side} ${i}`).join("\n") + "\n" + tail;
+      const bigFile = path.join(work, "big.txt");
+      writeFileSync(bigFile, big("one"));
+      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+      await app.check(`!!${fpTreeRow("big.txt")}`, "big.txt");
+      await fpEdit(app, "big.txt");
+      await fpType(app, "my");
+      writeFileSync(bigFile, big("two"));
+      await app.ev(`${fpBtn("save")}.click()`);
+      await asked();
+      assert.equal(await app.ev(legend), "- mine, + on disk; only the first 20,000 lines are shown");
+      await app.ev(`${FP}.querySelector('[data-act="keep-mine"]').focus()`);
+      await app.holdKey("Enter");
+      await app.check(`!${FP}.querySelector(".fp-whole")`, "Keep mine by a held Enter");
+      assert.ok((await app.ev(edText)).startsWith("myone 0\none 1\n"));
     },
   },
   {

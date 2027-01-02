@@ -485,6 +485,23 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
         for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, `clicking ${selector}`);
       },
+      /** A real double click at the middle of the element selector names: the second click is at the same point, whatever is
+       *  there by then. */
+      async doubleClick(selector) {
+        const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+        for (const clickCount of [1, 2]) {
+          for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount }, `double-clicking ${selector}`);
+          await ev("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        }
+      },
+      /** Enter or Space (" ") held down on the focused element: a press, `repeats` repeated ones, the release. */
+      async holdKey(key, repeats = 3) {
+        const code = key === " " ? "Space" : key;
+        const vk = key === " " ? 32 : 13;
+        const init = { key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk };
+        for (let i = 0; i <= repeats; i++) await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...init, text: key === " " ? " " : "\r", autoRepeat: i > 0 }, `holding ${code}`);
+        await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...init }, `releasing ${code}`);
+      },
       /** The pointer moved to the middle of the element selector names (real mouse events: its :hover, mouseenter). */
       async hover(selector) {
         const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);

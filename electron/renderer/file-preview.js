@@ -372,9 +372,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const { whole, handle } = editorIn;
     const old = content.querySelector(".fp-whole");
     if (whole && !wholeEls.has(whole)) {
-      const diff = DiffView.render(DiffView.parse(FileEditor.diffText(handle.text(), whole.base.text)), h);
+      const parsed = DiffView.parse(FileEditor.diffText(handle.text(), whole.base.text));
+      const diff = DiffView.render(parsed, h);
+      const limit = DiffView.LINE_LIMIT;
+      const cut = parsed.lines.length > limit ? `; only the first ${limit.toLocaleString("en-US")} lines are shown` : "";
       wholeEls.set(whole, h("div", { class: "fp-whole" }, [
-        h("div", { class: "fp-whole-legend" }, "- mine, + on disk"),
+        h("div", { class: "fp-whole-legend" }, `- mine, + on disk${cut}`),
         h("div", { class: "fp-whole-diff", tabindex: "0", role: "region", "aria-label": "Mine against the disk" }, [diff]),
       ]));
     }
@@ -1676,12 +1679,21 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   };
   let editorKey = null; // the keydown on its way through the editor, whose Esc removes its target (the search panel)
   const inEditor = (e) => !!editorIn?.handle.dom.contains(e.target);
+  let pressedOn = null; // where the key now down was pressed
   // the keys typed in the browser are its own: no chat shortcut acts on them, and no key typed elsewhere reaches it.
   // Default actions (copy, select all, scrolling, Tab) are left alone; only Ctrl+S, Ctrl+F, Esc, the find bar's keys and
   // Enter or Space on a search hit are handled here (no listener further in gets a key, but the editor gets its own).
   el.addEventListener(
     "keydown",
     (e) => {
+      // Enter or Space held on a button that moved the focus: the repeats are not for what has it now (the text, or a
+      // conflict's buttons)
+      if (!e.repeat) pressedOn = e.target;
+      else if ((e.key === "Enter" || e.key === " ") && e.target !== pressedOn) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
       if (isAppKey(e)) return;
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s" && editOn && confirmEl.hidden) {
         e.preventDefault();
