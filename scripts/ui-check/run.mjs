@@ -8,6 +8,7 @@
 import { copyFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildEditor } from "../../electron/scripts/build-editor.mjs";
 import { checks, PANEL_SCENARIO, setRecording } from "./checks.mjs";
 import { launch } from "./driver.mjs";
 
@@ -17,6 +18,8 @@ const DEFAULT_MODES = ["off", "subagents", "all"];
 // electron/package.json): without it every check with a broker fails, and an old copy would check old code
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 copyFileSync(path.join(ROOT, "extension", "copilot-relay", "relay-client.mjs"), path.join(ROOT, "electron", "relay-client.mjs"));
+// the file editor's bundle, which `npm start` makes too
+await buildEditor();
 
 const args = process.argv.slice(2);
 const record = args.includes("--record");
