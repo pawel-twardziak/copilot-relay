@@ -172,6 +172,7 @@ const HISTORY_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"; // a session Copilot'
 const WAIT_SCENARIO = path.join(SCENARIOS, "panel-wait-scenario.mjs");
 const SPLIT_SCENARIO = path.join(SCENARIOS, "tool-split-scenario.mjs");
 const CHANGES_SCENARIO = path.join(SCENARIOS, "changes-scenario.mjs");
+const OUTSIDE_SCENARIO = path.join(SCENARIOS, "changes-outside-scenario.mjs");
 const LINK_SCENARIO = path.join(SCENARIOS, "link-scenario.mjs");
 const CHILD_PROMPT_SCENARIO = path.join(SCENARIOS, "child-prompt-scenario.mjs");
 const CHILD_PARAMS_SCENARIO = path.join(SCENARIOS, "child-params-scenario.mjs");
@@ -6178,6 +6179,119 @@ export const checks = [
       assert.equal((await app.ev(edText)).split("\n")[14], "kline 15", "a click puts the cursor on its line");
       // but the Ctrl and the + of the text size
       assert.deepEqual(await app.ev(`__seen.filter((k) => k !== "Control" && k !== "+")`), [], "no key of the editor reaches the page");
+    },
+  },
+  {
+    // the list follows the disk by itself, without ⟳: an edit and a commit from outside, in place (no loader, the scroll
+    // position, the selection and an unsaved edit stay); nothing is drawn while nothing changes, and a hidden panel
+    // asks nothing
+    name: "changes-auto",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      writeFileSync(path.join(work, "b.txt"), "b\nsecond\nthird\n");
+      await gitIn(work, ["commit", "-q", "-am", "lines"]);
+      await notesWritten(app, work);
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      const soon = (expr, what) => until(() => app.ev(expr), what, 10_000);
+      const wait = (ms) => app.ev(`new Promise((r) => setTimeout(r, ${ms}))`);
+      const polls = () => app.ev("filePreview.pollCount");
+      await soon(`!!${fpTreeRow("README.md")}`, "the tree");
+      await app.ev(`(() => { const l = ${FP}.querySelector(".fp-loading"); window.__loader = 0; new MutationObserver(() => { if (!l.hidden) __loader++; }).observe(l, { attributes: true }); })()`);
+
+      writeFileSync(path.join(work, "README.md"), "# work\nmore\n");
+      await soon(`!!${fpRow("README.md")} && ${fpTreeRow("README.md")}.classList.contains("dirty")`, "README.md in Git changes, and its colour in Files");
+      assert.equal(await app.ev("__loader"), 0, "no loader");
+
+      await gitIn(work, ["commit", "-q", "-am", "from outside"]);
+      await soon(`${fpRow("README.md")}?.textContent.includes("✓") && ${fpArrow("README.md")}.textContent === "▸"`, "README.md committed, with its arrow");
+
+      for (let i = 10; i < 70; i++) writeFileSync(path.join(work, `f${i}.txt`), "x\n");
+      await soon(`!!${fpRow("f69.txt")}`, "60 more files");
+      await app.ev(`${fpRow("README.md")}.click()`);
+      await app.check(`${fpRow("README.md")}.classList.contains("active")`, "README.md selected");
+      await scrollTo(app, fpSec("git"), 200);
+      writeFileSync(path.join(work, "g.txt"), "x\n");
+      await soon(`!!${fpRow("g.txt")}`, "one more file");
+      await frames(app);
+      assert.deepEqual(await app.ev(`[${fpSec("git")}.scrollTop, ${fpRow("README.md")}.classList.contains("active")]`), [200, true], "the scroll position and the selection stay");
+
+      await fpEdit(app, "b.txt");
+      await fpClickLine(app, 2);
+      await fpType(app, "q");
+      const editing = () => app.ev(`[${edText}, getSelection().anchorNode?.parentElement?.closest(".cm-line")?.textContent, ${ED}.contains(document.activeElement), ${editBarText}]`);
+      const before = await editing();
+      assert.deepEqual(before.slice(1), ["qsecond", true, "Unsaved changes"]);
+      writeFileSync(path.join(work, "other.txt"), "x\n");
+      await soon(`!!${fpRow("other.txt")}`, "another file, during the edit");
+      await wait(500); // and what is read after the list
+      assert.deepEqual(await editing(), before, "the text, the cursor's line and the focus stay");
+
+      await app.ev(`(() => { window.__drawn = 0; new MutationObserver((m) => (__drawn += m.length)).observe(${fpSec("git")}, { subtree: true, childList: true, attributes: true, characterData: true }); })()`);
+      const asked = await polls();
+      await wait(7000);
+      assert.ok((await polls()) > asked, "the disk was checked");
+      assert.equal(await app.ev("__drawn"), 0, "nothing drawn while nothing changes");
+      assert.equal(await app.ev("__loader"), 0, "no loader");
+
+      await fpHide(app);
+      const hidden = await polls();
+      writeFileSync(path.join(work, "hidden.txt"), "x\n");
+      await wait(7000);
+      assert.equal(await polls(), hidden, "a hidden panel asks nothing");
+      await fpOpen(app);
+      await soon(`!!${fpRow("hidden.txt")}`, "the file written while the panel was hidden");
+
+      assert.equal(await app.ev(`${FP}.querySelectorAll('[data-act="add"], .fp-group-head button').length`), 0, "nothing to add or remove");
+    },
+  },
+  {
+    // which repositories are listed follows by itself: one two folders deep once its parent folder is opened in Files,
+    // one beside the session folder where the agent edited a file, its mark readable in the 260-px list
+    name: "changes-places",
+    modes: ["off"],
+    scenario: OUTSIDE_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const outside = path.join(app.dir, "outside-repository");
+      const deep = path.join(work, "group", "deep");
+      for (const dir of [outside, deep]) {
+        mkdirSync(dir, { recursive: true });
+        await gitIn(dir, ["init", "-q", "-b", "main"]);
+        writeFileSync(path.join(dir, "a.txt"), "a\n");
+        await gitIn(dir, ["add", "a.txt"]);
+        await gitIn(dir, ["commit", "-q", "-m", "first"]);
+      }
+      writeFileSync(path.join(deep, "new.txt"), "new\n");
+      const id = await app.newSession();
+      await app.resize(1600, 800);
+      await app.send("Write the notes.");
+      await app.idle();
+      await app.check(`api.changesList(${J(id)}, ${J(work)}).then((l) => l.repos.some((r) => r.place === "outside"))`, "the edit outside to be recorded");
+      writeFileSync(path.join(outside, "notes.txt"), "hello\n");
+      await fpOpen(app);
+      const soon = (expr, what) => until(() => app.ev(expr), what, 10_000);
+      const group = (name) => `[...${FP}.querySelectorAll(".fp-group")].find((g) => g.querySelector(".fp-group-name").textContent === ${J(name)})`;
+
+      await soon(`!!${group("outside-repository")} && !!${fpTreeRow("group")}`, "the repository outside, and the tree");
+      assert.equal(await app.ev(`!!${group("deep")}`), false, "not searched for");
+      await app.ev(`${fpTreeRow("group")}.click()`);
+      await soon(`!!${group("deep")} && !!${fpRow("new.txt")}`, "the deeper repository, its parent folder opened");
+
+      const head = `${group("outside-repository")}.querySelector(".fp-group-head")`;
+      assert.equal(await app.ev(`${head}.querySelector(".fp-group-place")?.textContent`), "outside the session folder");
+      if (process.env.PLACES_SHOT) await app.screenshot(process.env.PLACES_SHOT);
+      const m = await app.ev(`(() => {
+        const list = ${FP}.querySelector(".fp-list").getBoundingClientRect();
+        const name = ${head}.querySelector(".fp-group-name");
+        const place = ${head}.querySelector(".fp-group-place").getBoundingClientRect();
+        return { list: list.width, name: name.getBoundingClientRect().width, cut: name.scrollWidth > name.clientWidth, inside: place.left >= list.left && place.right <= list.right };
+      })()`);
+      assert.equal(m.list, 260);
+      assert.ok(m.name >= 60, `the group's name is readable: ${J(m)}`);
+      assert.ok(m.inside, `the mark is inside the list: ${J(m)}`);
     },
   },
   {

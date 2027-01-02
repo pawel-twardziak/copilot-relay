@@ -246,7 +246,8 @@ show there can also be edited and saved, see [Editing files](#editing-files).
 - **Panel ▾ → Files** in the session header shows the browser in the right-hand panel beside the chat (the Activity and
   Communication tenant's place); the message box and the status bar stay usable. The panel has its own width (drag the
   handle) and below an 840-px row it is a drawer. Everything is read again each time it opens (with a loader), with ⟳,
-  and, without moving what you look at, when a turn of the agent ends. No file is open at first.
+  and, without moving what you look at, when a turn of the agent ends and by itself when git's state changes (see
+  below). No file is open at first.
 - Its list has three sections; a click on a section's header folds it, for that session:
   - **Files**: the session folder, one level at a time. A folder is read when you open it, and what was read stays until
     the app closes, for all sessions of that folder; each session has its own open folders. The first level of every
@@ -282,7 +283,8 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   1. the repository that contains the session folder, always;
   2. those inside the session folder: its direct subfolders with a `.git`, and deeper ones once their parent folder was
      opened in **Files** or the agent edited there (the whole tree is not searched). One that the agent has not worked in
-     is listed only while it has uncommitted changes, or git reports an error for it;
+     is listed only while it has uncommitted changes, or while reading its state fails (one that git refuses to open at
+     all is not listed);
   3. those outside the session folder where the agent edited a file, marked **outside the session folder**.
 
   A repository added by hand in an earlier version shows only if one of these lists it.
@@ -305,9 +307,15 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   same for all sessions, and remembered. When it is not 100 % the header shows it on a button; a click resets it.
 - The file on show follows the disk: when it changes, including an atomic save, its content and, with
   **Uncommitted** selected, its diff are read again in place, keeping the scroll positions. A file that you are editing
-  with unsaved changes keeps your text: the panel says **Changed on disk** and offers **Refresh**. The list follows at
-  the end of a turn, after a save and with ⟳. The selected file's rows in the other sections have a weaker mark, so its
-  commits are one click away.
+  with unsaved changes keeps your text: the panel says **Changed on disk** and offers **Refresh**. The selected file's
+  rows in the other sections have a weaker mark, so its commits are one click away.
+- The list follows the disk by itself: an edit, a new or deleted file, a commit, a branch switch or a reset in a listed
+  repository shows after about 3 s, whoever made it, without a loader and without moving what you look at; **Files**'
+  colours follow with it. This happens only while the panel is on screen and the app window is visible, and at once when
+  the window gets the focus. A repository that takes long to check is checked less often (the pause is 10 times the
+  check's duration). A change that git's status does not show (an already modified file changed again, a file git
+  ignores, a new or deleted empty folder) does not redraw the list; the file on show is watched by itself. The list is
+  also read again at the end of a turn, after a save and with ⟳.
 - The field above the list filters all sections by path (**Files**: only the folders read so far) and, from 2
   characters, finds text in the files of the other two sections as they are on disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
 - `Esc` steps back, one thing per press: a confirmation, the list overlay, the filter, the find bar, the maximised
