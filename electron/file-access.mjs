@@ -6,6 +6,7 @@ import { lstat, open, readlink, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { notEditable } from "./edit-text.mjs";
 import { isInside, lexicalPath } from "./paths.mjs";
 
 const LINUX_NETWORK_TYPES = new Set("nfs nfs4 cifs smb3 smbfs ncpfs 9p ceph glusterfs lustre afs autofs".split(" "));
@@ -245,7 +246,10 @@ export async function checkCandidates(candidates, { base, home, allow, platform 
   return candidates.filter((_, i) => accepted[i]);
 }
 
-/** Read a file for the preview pane. Binary (a NUL in the first 64 KB) is decided before size, and a too-large file is never read whole. */
+/**
+ * Read a file for the preview pane. Binary (a NUL in the first 64 KB) is decided before size, and a too-large file is
+ * never read whole. A file shown as text also says why it cannot be edited (notEditable, null when it can).
+ */
 export async function readPreview(realPath) {
   const fh = await open(realPath, "r");
   try {
@@ -256,7 +260,8 @@ export async function readPreview(realPath) {
     if (size > PLAIN_MAX) return { tier: "too-large", size, mtimeMs };
     const buf = await fh.readFile();
     // TextDecoder replaces invalid UTF-8 and drops a leading BOM
-    return { tier: size > HIGHLIGHT_MAX ? "plain" : "highlight", text: new TextDecoder("utf-8").decode(buf), size, mtimeMs };
+    const tier = size > HIGHLIGHT_MAX ? "plain" : "highlight";
+    return { tier, text: new TextDecoder("utf-8").decode(buf), size, mtimeMs, notEditable: notEditable(buf, size) };
   } finally {
     await fh.close();
   }

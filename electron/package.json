@@ -58,6 +58,8 @@
       "main-log.mjs",
       "file-access.mjs",
       "file-tree.mjs",
+      "edit-text.mjs",
+      "line-diff.mjs",
       "delegation.mjs",
       "prompt-count.mjs",
       "links-cache.mjs",

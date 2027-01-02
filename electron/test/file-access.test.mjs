@@ -483,3 +483,27 @@ test("isRemote sees every leading pair of separators, mixed ones too", () => {
   for (const p of ["\\\\host\\share", "//host/share", "/\\host\\share", "\\/host/share"]) assert.equal(isRemote(p), true, p);
   for (const p of ["/home/x", "C:\\x", "\\x", "rel//x"]) assert.equal(isRemote(p), false, p);
 });
+
+test("readPreview says why a file cannot be edited", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "preview-edit-"));
+  try {
+    const latin1 = path.join(dir, "latin1");
+    await writeFile(latin1, Buffer.from("za\xbf\xf3", "latin1"));
+    const r = await readPreview(latin1);
+    assert.equal(r.tier, "highlight");
+    assert.equal(typeof r.text, "string");
+    assert.equal(r.notEditable, "This file is not valid UTF-8.");
+
+    const big = path.join(dir, "big");
+    await writeFile(big, Buffer.alloc(2 * 1024 * 1024 + 1, "a"));
+    const plain = await readPreview(big);
+    assert.equal(plain.tier, "plain");
+    assert.equal(plain.notEditable, "Files over 2 MB cannot be edited.");
+
+    const ok = path.join(dir, "ok");
+    await writeFile(ok, "a\n");
+    assert.equal((await readPreview(ok)).notEditable, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
