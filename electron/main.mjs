@@ -2753,7 +2753,11 @@ function knownSession(sessionId) {
 
 /** The session folder the window names with a changes:* call, when main knows it from a session. */
 const knownFolder = (cwd) => (knownFolders.has(cwd) ? cwd : null);
-handle("changes:list", async (sessionId, cwd) => changes.list(knownSession(sessionId), knownFolder(cwd)));
+handle("changes:list", async (sessionId, cwd) => {
+  const folder = knownFolder(cwd);
+  await tracker.settled(knownSession(sessionId)); // a list asked for as a turn ends has the turn's last edits
+  return changes.list(sessionId, folder);
+});
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
 handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
 // null when the dialog is cancelled, else { root } or { message }
@@ -2782,7 +2786,12 @@ handle("changes:remove", async (sessionId, root) => {
 });
 
 handle("tree:status", async (cwd, repos) => fileTree.status(cwd, repos));
-handle("tree:read", async (cwd, rel, o) => fileTree.read(cwd, rel, { automatic: o?.automatic === true }));
+// a UI check holds the reads of one folder ("<its name>:<ms>"), as a slow disk does; a packaged app never reads it
+const [slowFolder, slowMs] = (!app.isPackaged && process.env.COPILOT_RELAY_TREE_DELAY?.split(":")) || [];
+handle("tree:read", async (cwd, rel, o) => {
+  if (slowFolder && path.basename(String(cwd)) === slowFolder) await new Promise((r) => setTimeout(r, Number(slowMs)));
+  return fileTree.read(cwd, rel, { automatic: o?.automatic === true });
+});
 
 // Real paths files:read has returned in this run: the only ones files:watch accepts.
 const readablePaths = new Set();

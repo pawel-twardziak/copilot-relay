@@ -975,6 +975,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     }
   }
 
+  let attachRead = null; // what the last attach reads: a promise, settled once it is done or dropped
+
+  /** A turn of v ended: what the agent changed shows without ⟳. After an attach's read still running, which restores
+   *  what the session showed; a view still opening reads everything once it is open. */
+  async function turnEnded(v) {
+    if (view !== v || v.opening) return;
+    await attachRead;
+    if (view === v) reloadList(true);
+  }
+
   /** ⟳, and the list after one of its own actions: everything is read again and the file on show in place, so its scroll
    *  position stays (refresh). `quiet`: no loader. */
   async function reloadList(quiet = false) {
@@ -1175,7 +1185,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     restore = { seq: my, armed: false, ...scrolls.get(v.sessionId) };
     renderList();
     const mineToRestore = restore;
-    const read = async () => {
+    const readAll = async () => {
       if (!(await loadList((reads) => afterAttach(my, reads)))) return;
       // the tree is complete: what is left of the scroll positions is as good as it gets
       if (restore !== mineToRestore) return;
@@ -1184,6 +1194,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       restoreListScroll();
       if (!scrolled && restore.seq === seq) bodyEl.files.querySelector(".active")?.scrollIntoView({ block: "nearest" });
     };
+    const read = () => (attachRead = readAll());
     if (!v.opening) return read();
     const mine = listSeq; // a detach, ⟳ or a link's list read meanwhile wins
     loadingEl.hidden = false;
@@ -1473,6 +1484,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     },
     contains,
     changeScale,
+    /** Reads the first level of these session folders, each once, in the background. */
+    preload: (cwds) => void store.preload(cwds),
+    turnEnded,
     /** The session is deleted: the browser detaches if it shows it, and its list and scroll positions go (its stored
      *  record is the app's to drop, after this). */
     forget(sessionId) {

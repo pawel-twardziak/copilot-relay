@@ -244,3 +244,23 @@ test("17: forgetSeen: a removed root returns at the next edit, not at the next t
   assert.notEqual(again.base, first.base);
   assert.notEqual(again.at, first.at);
 });
+
+test("settled waits for the recordings of a session that have started", async () => {
+  let release;
+  const held = new Promise((r) => (release = r));
+  const loose = [];
+  const tracker = createRepoTracker({
+    store: { addLoose: (_id, abs) => loose.push(abs) },
+    git: { where: async () => null },
+    allow: () => held.then(() => true),
+    nearestDir: async () => null,
+  });
+  tracker.update("s", "/w", { sessionUpdate: "tool_call_update", content: [{ type: "diff", path: "a.txt" }] });
+  let done = false;
+  const wait = tracker.settled("s").then(() => (done = true));
+  await tracker.settled("another"); // nothing of it runs
+  assert.equal(done, false);
+  release();
+  await wait;
+  assert.deepEqual(loose.map((p) => path.basename(p)), ["a.txt"]);
+});

@@ -4978,6 +4978,98 @@ export const checks = [
     },
   },
   {
+    // at the app's start the first level of every listed session's folder is read in the background: a slow folder holds
+    // up neither the list of sessions nor the others, git is not asked, and a folder that is gone says so only once its
+    // panel is opened
+    name: "files-start",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      writeFileSync(path.join(work, "README.md"), "# changed\n");
+      const folder = (name) => path.join(app.dir, name);
+      for (const name of ["slow", "gone"]) {
+        mkdirSync(folder(name));
+        writeFileSync(path.join(folder(name), `${name}.txt`), "x\n");
+      }
+      const ids = {};
+      for (const name of ["work", "slow", "gone"]) {
+        await app.startSession(folder(name));
+        ids[name] = `scripted-${name}`;
+        await app.check(`!!${VC(ids[name])} && !${VC(ids[name])}.busy`, `the session in ${name}`);
+        await app.ev(`(() => { const v = ${VC(ids[name])}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+        await app.check(`!${VC(ids[name])}.busy && ${VC(ids[name])}.log.textContent.includes("Wrote notes.txt.")`, `the turn in ${name}`);
+      }
+      await app.close({ keep: true });
+      rmSync(folder("gone"), { recursive: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: 1600, env: { COPILOT_RELAY_TREE_DELAY: "slow:5000" } });
+      try {
+        await again.check(`sessions.length === 3`, "the three sessions");
+        const listedAt = Date.now();
+        const open = (name) => again.ev(`openSession({ sessionId: ${J(ids[name])}, cwd: ${J(folder(name))} })`, `the session in ${name} to open`);
+        await again.ev(`filePreview.host === null`);
+        await open("work");
+        // the rows of the moment the panel opens: read before, and without git's colours
+        const atOnce = await again.ev(`(${VC(ids.work)}.setSlot({ tenant: "changes", hidden: false }), syncChangesHost(), [...${fpSec("files")}.querySelectorAll(".fp-tree-row")].map((r) => [r.dataset.rel, r.classList.contains("dirty")]))`);
+        assert.deepEqual(atOnce.filter(([rel]) => !rel.startsWith(".")), [["b.txt", false], ["README.md", false]], "work's first level at once, git not asked yet");
+        assert.ok(Date.now() - listedAt < 4500, "before the slow folder is read");
+        await again.check(`${fpTreeRow("README.md")}?.classList.contains("dirty")`, "git's colours once the panel is open");
+        await open("gone");
+        await again.ev(`(${VC(ids.gone)}.setSlot({ tenant: "changes", hidden: false }), syncChangesHost(), true)`);
+        await again.check(`filePreview.host === ${VC(ids.gone)} && ${fpSec("files")}.textContent.includes("Folder not found")`, "the note of the folder that is gone");
+      } finally {
+        await again.close();
+      }
+    },
+  },
+  {
+    // a turn's end reads the tree and the list again: new rows and colours without ⟳, while the file on show, the
+    // selection and the scroll positions stay
+    name: "files-refresh",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      for (let i = 0; i < 80; i++) writeFileSync(path.join(work, `a${String(i).padStart(2, "0")}.txt`), "a\n");
+      const long = (last) => Array.from({ length: 400 }, (_, i) => `line ${i + 1}`).join("\n") + `\n${last}\n`;
+      writeFileSync(path.join(work, "long.txt"), long("old end"));
+      await gitIn(work, ["add", "-A"]);
+      await gitIn(work, ["commit", "-q", "-m", "files"]);
+      await app.newSession();
+      await app.resize(1600, 800);
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("long.txt")}`, "the tree");
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("old end")`, "long.txt");
+      const tree = fpSec("files");
+      const text = `${FP}.querySelector(".fp-scroll")`;
+      const at = await app.ev(`(${text}.scrollTop = 3000, ${tree}.scrollTop = 500, { text: ${text}.scrollTop, tree: ${tree}.scrollTop })`);
+      assert.ok(at.text > 1000 && at.tree > 300, `both scrolled: ${JSON.stringify(at)}`);
+      await frames(app);
+      const stays = async (when) => {
+        const now = await app.ev(`({ text: ${text}.scrollTop, tree: ${tree}.scrollTop, active: ${fpTreeRow("long.txt")}?.classList.contains("active"), loader: !${FP}.querySelector(".fp-loading").hidden })`);
+        assert.ok(Math.abs(now.text - at.text) <= 2 && Math.abs(now.tree - at.tree) <= 2, `${when}: ${JSON.stringify([at, now])}`);
+        assert.deepEqual([now.active, now.loader], [true, false], when);
+      };
+
+      writeFileSync(path.join(work, "notes.txt"), "hello\n"); // what the turn's edit says
+      assert.equal(await app.ev(`!!${fpTreeRow("notes.txt")}`), false, "not listed before the turn");
+      await app.send("Write the notes.");
+      await app.idle();
+      await app.check(`(() => { const r = ${fpTreeRow("notes.txt")}; return r?.classList.contains("dirty") && r.textContent.includes("●") && r.querySelector(".fp-tree-state").textContent === "?"; })()`, "notes.txt's row, coloured and marked");
+      await app.check(`${fpRow("notes.txt")}?.textContent.includes("●")`, "notes.txt in Git changes");
+      await frames(app);
+      await stays("after the turn");
+
+      writeFileSync(path.join(work, "long.txt"), long("new end"));
+      await app.send("Write the notes again.");
+      await app.idle();
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("new end") && ${fpTreeRow("long.txt")}.classList.contains("dirty")`, "long.txt's new text and colour");
+      await frames(app);
+      await stays("after the change of the file on show");
+    },
+  },
+  {
     // the agent's first tool call records the session folder's repository (start point, the edited file touched) and
     // api.changesList serves it; the replay of a reopen records nothing: the record keeps its time, and a removed
     // repository stays removed. git runs only in the launch's work folder, isolated and with a test identity.

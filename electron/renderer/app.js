@@ -1651,6 +1651,7 @@ class SessionView {
   }
 
   setBusy(b) {
+    const ended = this.busy && !b;
     this.busy = b;
     const off = b || this.dead || this.deleting; // this.deleting: the whole session is being deleted
     this.el.classList.toggle("busy", off); // disables the fork/delete actions
@@ -1665,6 +1666,7 @@ class SessionView {
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     this.refreshWorking();
+    if (ended) filePreview.turnEnded(this);
     if (!b)
       queueMicrotask(() => {
         this.pump();
@@ -5146,6 +5148,7 @@ async function refresh() {
     setStatus(e.message, true);
   }
   renderList();
+  filePreview.preload(sessions.map((s) => s.cwd).filter(Boolean)); // in the background
   pruneMissing(known, listed, complete);
 }
 
