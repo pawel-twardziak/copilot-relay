@@ -2,10 +2,10 @@
 // changes, the conflicts and their choices; and for the languages of electron/editor/languages.mjs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isolateHistory } from "@codemirror/commands";
+import { isolateHistory, redoSelection, undoSelection } from "@codemirror/commands";
 import { EditorState } from "@codemirror/state";
 import { indentOf, languageOf } from "../editor/languages.mjs";
-import { choiceChange, createState, handleOf } from "../editor/state.mjs";
+import { accepted, choiceChange, createState, handleOf } from "../editor/state.mjs";
 
 /** An editor on base b0; type() is an undo step of its own, typeOn() goes on with the step before it. */
 function edit(text) {
@@ -15,7 +15,7 @@ function edit(text) {
       return state;
     },
     dispatch(tr) {
-      state = tr.state;
+      for (const taken of accepted([tr])) state = taken.state; // as the view does
     },
   };
   const change = (spec) => target.dispatch(state.update({ userEvent: "input.type", ...spec }));
@@ -375,6 +375,76 @@ test("locked: typing changes nothing, the app's own transactions do", () => {
   assert.deepEqual(stand(h), ["1a\n", "b0", true], "the lock is no undo step");
 });
 
+test("locked: undoing and redoing a selection, which ends in the text's own steps, changes nothing either", () => {
+  const h = edit("a\nb\n");
+  h.type(0, "1");
+  h.applyMerged("1a\nB\n", base("b1", "a\nB\n"));
+  h.setLocked(true);
+  for (let i = 0; i < 3; i++) undoSelection(h.target);
+  assert.deepEqual(stand(h), ["1a\nB\n", "b1", true]);
+  h.applySaved(base("b2", "1a\nB\n"));
+  assert.deepEqual(stand(h), ["1a\nB\n", "b2", false]);
+
+  h.setLocked(false);
+  h.undo();
+  h.setLocked(true);
+  for (let i = 0; i < 3; i++) redoSelection(h.target);
+  assert.deepEqual(stand(h), ["1a\nb\n", "b0", true]);
+  h.setLocked(false);
+  h.redo();
+  assert.deepEqual(stand(h), ["1a\nB\n", "b2", false], "the refused step is still there");
+});
+
+test("a whole-file conflict: the chosen text ends as the merge does", () => {
+  for (const [mine, disk, endNewline, choice, text] of [
+    ["", "Y\n", false, "disk", "Y"],
+    ["", "Y\n", false, "both", "Y"],
+    ["", "Y\n", true, "disk", "Y\n"],
+    ["M\n", "Y\n", false, "disk", "Y"],
+    ["M\n", "Y\n", true, "both", "M\nY\n"],
+  ]) {
+    const h = edit("X");
+    h.applyConflicts([{ mine, disk }], endNewline, base("b1", endNewline ? "Y\n" : "Y"));
+    if (mine) {
+      // emptied by the user before the choice, and back
+      h.type(0, "", h.text().length);
+      h.choose(0, "disk");
+      assert.deepEqual(stand(h), [endNewline ? "Y\n" : "Y", "b1", false], JSON.stringify([mine, endNewline]));
+      h.undo();
+      h.undo();
+    }
+    h.choose(0, choice);
+    assert.equal(h.text(), text, JSON.stringify([mine, endNewline, choice]));
+  }
+});
+
+test("my last lines emptied by the user: the disk's end as the merge does, and keep a newline I typed", () => {
+  const conflict = (disk) => {
+    const h = edit("a\nX");
+    h.applyConflicts([{ text: "a\n" }, { mine: "M\n", disk }], false, base("b1", disk ? "a\nY" : "a"));
+    return h;
+  };
+  for (const [disk, text] of [["Y\n", "a\nY"], ["", "a"]]) {
+    const h = conflict(disk);
+    h.type(2, "", 3);
+    h.choose(0, "disk");
+    assert.deepEqual(stand(h), [text, "b1", false]);
+  }
+  const h = conflict("Y\n");
+  h.type(3, "\n");
+  h.choose(0, "both");
+  assert.equal(h.text(), "a\nM\nY\n");
+});
+
+test("undo past a second conflict brings back how the first merge ends", () => {
+  const h = edit("X");
+  h.applyConflicts([{ mine: "", disk: "Y\n" }], false, base("b1", "Y"));
+  h.applyConflicts([{ mine: "", disk: "Z\n" }], true, base("b2", "Z\n"));
+  h.undo();
+  h.choose(0, "disk");
+  assert.deepEqual(stand(h), ["Y", "b1", false]);
+});
+
 test("languages: one file name per language of the spec; an unknown one is null", () => {
   // what each parser calls itself; that of Dockerfile has no name
   const names = {
@@ -398,8 +468,12 @@ test("indentOf: the first indented line decides, by its tab or by 2, 3, 4 or 8 s
     ["a\n    b\n  c\n", "    "],
     ["a\n        b\n", "        "],
   ]) {
-    for (const name of ["a.js", "a.py", "a.go", "Makefile"]) assert.equal(indentOf(name, text), indent, JSON.stringify([name, text]));
+    for (const name of ["a.js", "a.py", "a.go"]) assert.equal(indentOf(name, text), indent, JSON.stringify([name, text]));
   }
+});
+
+test("indentOf: a Makefile always has tabs, which its recipes need", () => {
+  for (const name of ["Makefile", "rules.mk"]) assert.equal(indentOf(name, "A = b \\\n    c\n"), "\t", name);
 });
 
 test("indentOf: blank lines and the \" *\" lines of a comment block do not count", () => {

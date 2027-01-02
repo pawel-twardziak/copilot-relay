@@ -24,13 +24,16 @@ function mapConflicts(conflicts, changes, doc) {
   });
 }
 
-// Sets the parts of the stand it holds: { base?, conflicts? }, with positions in the text after its transaction. Only
+// Sets the parts of the stand it holds, { base?, conflicts?, endNewline? }, with positions in the text after its transaction. Only
 // the history maps one, when it joins two steps, and there the older step's effect follows and wins.
 const setStand = StateEffect.define({
   map: (value, changes) => (value.conflicts ? { ...value, conflicts: mapConflicts(value.conflicts, changes) } : value),
 });
 
-/** What the text stands on: { base: { id, doc }, conflicts: [{ from, to, disk }] }; another object once it changed. */
+/**
+ * What the text stands on: { base: { id, doc }, conflicts: [{ from, to, disk }], endNewline }; another object once it
+ * changed. endNewline: does the merge that the conflicts are from end with a newline.
+ */
 export const standField = StateField.define({
   create: () => null, // createState sets the first one
   update(stand, tr) {
@@ -44,22 +47,31 @@ export const standField = StateField.define({
 // Undo brings back the base only for a step that set one. For any other it is the base of now: a save in between
 // moved it on, and what the step changed was mine alone.
 const undoStand = invertedEffects.of((tr) => {
-  const { base, conflicts } = tr.startState.field(standField);
+  const before = tr.startState.field(standField);
+  const { conflicts } = before;
   const set = tr.effects.filter((effect) => effect.is(setStand));
-  if (set.some((effect) => effect.value.base)) return [setStand.of({ base, conflicts })];
+  if (set.some((effect) => effect.value.base)) return [setStand.of(before)];
   return set.length || (tr.docChanged && conflicts.length) ? [setStand.of({ conflicts })] : [];
 });
 
 const setLock = StateEffect.define();
-// While locked the user changes nothing, by undo neither (readOnly); the transactions of a handle skip the filter.
+// While locked the user changes nothing. The filter stops typing and lets a handle's transactions through, which skip
+// it. Those of the history skip it too: readOnly stops undo and redo, and `accepted` what undoing a selection ends in.
 const lockField = StateField.define({
   create: () => false,
   update: (locked, tr) => tr.effects.reduce((value, effect) => (effect.is(setLock) ? effect.value : value), locked),
   provide: (field) => [EditorState.readOnly.from(field), EditorState.changeFilter.of((tr) => !tr.startState.field(field))],
 });
 
+/** What is left of transactions dispatched together, without the history's while locked; every target takes only these. */
+export function accepted(transactions) {
+  const refused = (tr) => tr.startState.field(lockField) && (tr.isUserEvent("undo") || tr.isUserEvent("redo"));
+  const at = transactions.findIndex(refused);
+  return at < 0 ? transactions : transactions.slice(0, at); // the later ones build on it
+}
+
 export function createState({ base, extensions = [] }) {
-  const stand = { base: baseOf(base), conflicts: [] };
+  const stand = { base: baseOf(base), conflicts: [], endNewline: true };
   return EditorState.create({
     doc: stand.base.doc,
     extensions: [history(), standField.init(() => stand), undoStand, lockField, extensions],
@@ -86,14 +98,16 @@ function changesTo(doc, text) {
 
 /**
  * The change that a choice for the conflict { from, to, disk } makes in doc, or null for none. "disk" puts the disk's
- * lines in place of mine, "both" puts them after mine. A doc without a newline at its end stays without one.
+ * lines in place of mine, "both" puts them after mine. A doc without a newline at its end stays without one; where my
+ * side at the end is empty, its end says nothing and endNewline decides.
  */
-export function choiceChange(doc, { from, to, disk }, choice) {
+export function choiceChange(doc, { from, to, disk }, choice, endNewline = true) {
   if (choice === "mine" || (choice === "both" && disk === "")) return null;
   let start = choice === "both" ? to : from;
   const removed = doc.slice(start, to);
   const midLine = start > 0 && doc[start - 1] !== "\n"; // an edit, or no newline at the end, left no line start here
-  const openEnd = to === doc.length && doc !== "" && !doc.endsWith("\n");
+  const atLineStart = doc === "" || doc.endsWith("\n");
+  const openEnd = to === doc.length && (!atLineStart || (from === to && !endNewline));
 
   let insert = disk;
   if (midLine && (disk !== "" || removed.endsWith("\n"))) insert = `\n${disk}`;
@@ -108,19 +122,19 @@ export function handleOf(target) {
   const step = (spec) => dispatch({ ...spec, annotations: isolateHistory.of("full") });
 
   // One undo step: my text brought together with the disk, which is its base from now on.
-  function rebase(text, base, conflicts = []) {
+  function rebase(text, base, conflicts = [], endNewline = true) {
     const { doc, selection } = target.state;
     const changes = target.state.changes(changesTo(doc, text));
     // Lines added above the first one leave a cursor at its start on it.
     const mapped = selection.map(changes, selection.main.head === 0 ? 1 : -1);
-    step({ changes, selection: mapped, effects: setStand.of({ base: baseOf(base), conflicts }) });
+    step({ changes, selection: mapped, effects: setStand.of({ base: baseOf(base), conflicts, endNewline }) });
   }
 
   return {
     text: () => target.state.doc.toString(),
     facts: () => facts(target.state),
 
-    /** The text was written, or the disk holds the same. Not in the history: undo goes on past it, on this base. */
+    /** The text was written. Not in the history: undo goes on past it, on this base. */
     applySaved: (base) => dispatch({ effects: setStand.of({ base: baseOf(base) }), annotations: Transaction.addToHistory.of(false) }),
 
     /** saved: the base of the merged text when it was also written. Undo skips it, to the base from before the merge. */
@@ -137,19 +151,21 @@ export function handleOf(target) {
       }
       if (!endNewline) text = text.replace(/\n$/, "");
       const inText = (at) => Math.min(at, text.length);
-      rebase(text, base, conflicts.map(({ from, to, disk }) => ({ from: inText(from), to: inText(to), disk })));
+      const ranges = conflicts.map(({ from, to, disk }) => ({ from: inText(from), to: inText(to), disk }));
+      rebase(text, base, ranges, endNewline);
     },
 
-    /** The choice for the whole file, when it could not be merged. */
+    /** My text as it is, on the disk now: the choice when a file could not be merged, and when both are the same. */
     keepMine: (base) => rebase(target.state.doc.toString(), base),
+    /** The disk's text in place of mine. */
     takeDisk: (base) => rebase(base.text, base),
 
     /** choice: "mine", "disk" or "both" for the conflict at this index of facts().conflicts. */
     choose(index, choice) {
-      const { conflicts } = target.state.field(standField);
+      const { conflicts, endNewline } = target.state.field(standField);
       const conflict = conflicts[index];
       if (!conflict) return;
-      const change = choiceChange(target.state.doc.toString(), conflict, choice);
+      const change = choiceChange(target.state.doc.toString(), conflict, choice, endNewline);
       const changes = target.state.changes(change ? { ...change, insert: textOf(change.insert) } : []);
       // What the choice adds is in no other conflict, also in one that touches this one.
       const moved = ({ from, to, disk }, side) => ({ from: changes.mapPos(from, side), to: changes.mapPos(to, side), disk });

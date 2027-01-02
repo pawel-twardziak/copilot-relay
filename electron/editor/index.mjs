@@ -1,13 +1,13 @@
 // The file editor on the page: the bundle's entry, whose exports are the global FileEditor (scripts/build-editor.mjs).
 // A thin view over the state of state.mjs.
-import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, historyKeymap, indentWithTab, redoSelection, undoSelection } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Decoration, EditorView, highlightActiveLine, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { unified } from "../line-diff.mjs";
 import { indentOf, languageOf } from "./languages.mjs";
-import { createState, handleOf, standField } from "./state.mjs";
+import { accepted, createState, handleOf, standField } from "./state.mjs";
 
 // The sizes of the preview's source (.fp-code in style.css), scaled by the font and not by `zoom`, under which the
 // editor would measure wrong.
@@ -42,6 +42,9 @@ const colours = HighlightStyle.define([
   { tag: tags.emphasis, fontStyle: "italic" },
   { tag: tags.strong, fontWeight: "bold" },
 ]);
+
+// Without undoing a selection (Mod-u, Alt-u): with no selection left it undoes the text.
+const undoKeymap = historyKeymap.filter(({ run }) => run !== undoSelection && run !== redoSelection);
 
 const MY_LINE = Decoration.line({ class: "cm-conflict-mine" });
 const conflictLines = EditorView.decorations.compute([standField], (state) => {
@@ -79,7 +82,7 @@ export function create({ name, base, onChange, onSave }) {
     highlightSpecialChars(),
     bracketMatching(),
     search({ top: true }),
-    keymap.of([{ key: "Mod-s", scope: "editor search-panel", run: save }, ...searchKeymap, ...historyKeymap, indentWithTab, ...defaultKeymap]),
+    keymap.of([{ key: "Mod-s", scope: "editor search-panel", run: save }, ...searchKeymap, ...undoKeymap, indentWithTab, ...defaultKeymap]),
     languageOf(name) ?? [],
     indentUnit.of(indentOf(name, base.text)),
     syntaxHighlighting(colours),
@@ -88,7 +91,10 @@ export function create({ name, base, onChange, onSave }) {
     EditorView.contentAttributes.of({ "aria-label": name }),
     onUpdate,
   ];
-  const view = new EditorView({ state: createState({ base, extensions }) });
+  const view = new EditorView({
+    state: createState({ base, extensions }),
+    dispatchTransactions: (transactions, target) => target.update(accepted(transactions)),
+  });
   const handle = handleOf(view);
 
   return {

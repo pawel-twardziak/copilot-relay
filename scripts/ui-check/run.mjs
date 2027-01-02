@@ -19,7 +19,11 @@ const DEFAULT_MODES = ["off", "subagents", "all"];
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 copyFileSync(path.join(ROOT, "extension", "copilot-relay", "relay-client.mjs"), path.join(ROOT, "electron", "relay-client.mjs"));
 // the file editor's bundle, which `npm start` makes too
-await buildEditor();
+await buildEditor().catch((err) => {
+  if (err.code !== "NOT_INSTALLED") throw err;
+  console.error(err.message);
+  process.exit(1);
+});
 
 const args = process.argv.slice(2);
 const record = args.includes("--record");

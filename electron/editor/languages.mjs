@@ -62,13 +62,14 @@ export function languageOf(name) {
 
 // The first line with an indentation and something after it; " *" is how the lines of a comment block start.
 const INDENTED = /^(?! \*)([ \t]+)[^ \t\r\n]/m;
-const TAB_FILES = /^(gnu)?makefile$|\.(mk|go)$/i;
+const MAKEFILE = /^(gnu)?makefile$|\.mk$/i; // a recipe line must start with a tab
 const FOUR_SPACE_FILES = /\.(py|rs|java|cs|php)$/i;
 
 /** What one Tab puts in a file, as its text already does it, else as is usual for its name. */
 export function indentOf(name, text) {
+  if (MAKEFILE.test(name)) return "\t";
   const first = INDENTED.exec(text)?.[1];
-  if (first ? first.startsWith("\t") : TAB_FILES.test(name)) return "\t";
+  if (first ? first.startsWith("\t") : /\.go$/i.test(name)) return "\t";
   const spaces = first?.search(/\t|$/);
   if ([2, 3, 4, 8].includes(spaces)) return " ".repeat(spaces);
   return FOUR_SPACE_FILES.test(name) ? "    " : "  ";
