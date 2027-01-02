@@ -3,9 +3,10 @@
 import { defaultKeymap, historyKeymap, indentWithTab, redoSelection, undoSelection } from "@codemirror/commands";
 import { bracketMatching, HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, search, searchKeymap } from "@codemirror/search";
-import { Decoration, EditorView, highlightActiveLine, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
+import { EditorView, highlightActiveLine, highlightSpecialChars, keymap, lineNumbers } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { unified } from "../line-diff.mjs";
+import { blockHeight, conflictBlocks } from "./conflicts.mjs";
 import { indentOf, languageOf } from "./languages.mjs";
 import { accepted, createState, handleOf, standField } from "./state.mjs";
 
@@ -20,7 +21,6 @@ const theme = EditorView.theme(
     ".cm-content": { padding: 0, caretColor: "var(--text)" },
     ".cm-gutters": { color: "var(--muted)", backgroundColor: "var(--panel)", borderRight: "1px solid var(--border)" },
     ".cm-activeLine": { backgroundColor: "rgba(110, 118, 129, .12)" },
-    ".cm-conflict-mine": { backgroundColor: "rgba(210, 153, 34, .18)" },
     ".cm-panels": { color: "var(--text)", backgroundColor: "var(--panel)" },
     ".cm-panels-top": { borderBottom: "1px solid var(--border)" },
     ".cm-searchMatch": { backgroundColor: "var(--find-match)" },
@@ -46,19 +46,6 @@ const colours = HighlightStyle.define([
 // Without undoing a selection (Mod-u, Alt-u): with no selection left it undoes the text.
 const undoKeymap = historyKeymap.filter(({ run }) => run !== undoSelection && run !== redoSelection);
 
-const MY_LINE = Decoration.line({ class: "cm-conflict-mine" });
-const conflictLines = EditorView.decorations.compute([standField], (state) => {
-  const lines = [];
-  for (const { from, to } of state.field(standField).conflicts) {
-    for (let at = from; at < to; ) {
-      const line = state.doc.lineAt(at);
-      lines.push(MY_LINE.range(line.from));
-      at = line.to + 1;
-    }
-  }
-  return Decoration.set(lines);
-});
-
 /**
  * An editor of the file `name`, standing on `base` ({ id, text } as files:edit gives it); its `dom` is for the caller
  * to put on the page. onChange() comes after every change of the text, the base or the conflicts; onSave() is Ctrl/Cmd+S.
@@ -77,6 +64,14 @@ export function create({ name, base, onChange, onSave }) {
     onSave();
     return true;
   };
+  // The focus goes back into the text, the cursor to the place of the choice: the next conflict is one step from there. It
+  // goes there first, so that an undo of the choice leads to it too.
+  const choose = (index, choice) => {
+    view.dispatch({ selection: { anchor: handle.facts().conflicts[index].from } });
+    shownAt = null;
+    handle.choose(index, choice);
+    view.focus();
+  };
   const extensions = [
     lineNumbers(),
     highlightActiveLine(),
@@ -89,7 +84,7 @@ export function create({ name, base, onChange, onSave }) {
     indentUnit.of(indentOf(name, base.text)),
     syntaxHighlighting(colours),
     theme,
-    conflictLines,
+    conflictBlocks(choose),
     EditorView.contentAttributes.of({ "aria-label": name }),
     onUpdate,
   ];
@@ -106,16 +101,27 @@ export function create({ name, base, onChange, onSave }) {
     focus: () => view.focus(),
     openSearch: () => openSearchPanel(view),
 
-    /** Puts the cursor at the next (1) or previous (-1) conflict from it, around the ends, and scrolls there. */
+    /** Puts the cursor at the next (1) or previous (-1) conflict from it, around the ends, or at the first (0), and
+     *  scrolls its block into view; off the page for the next restoreScroll. */
     showConflict(step) {
       const { conflicts } = handle.facts();
       if (!conflicts.length) return;
       const { head } = view.state.selection.main;
       // A cursor that merely happens to be at the start of a conflict has not been shown it.
       const past = ({ from }) => (step > 0 ? from > head : from < head) || (from === head && head !== shownAt);
-      const next = step > 0 ? (conflicts.find(past) ?? conflicts[0]) : (conflicts.findLast(past) ?? conflicts.at(-1));
+      const other = step > 0 ? (conflicts.find(past) ?? conflicts[0]) : (conflicts.findLast(past) ?? conflicts.at(-1));
+      const next = step === 0 ? conflicts[0] : other;
       shownAt = next.from;
-      view.dispatch({ selection: { anchor: next.from }, effects: EditorView.scrollIntoView(next.from, { y: "center" }) });
+      const yMargin = blockHeight(view, conflicts.indexOf(next)) + 2 * view.defaultLineHeight;
+      const scroll = EditorView.scrollIntoView(next.from, { y: "start", yMargin });
+      if (keptScroll) keptScroll = scroll;
+      view.dispatch({ selection: { anchor: next.from }, effects: scroll });
+    },
+    /** Puts the focus on the first button of the conflict at the cursor, where showConflict led. */
+    focusConflict() {
+      const { head } = view.state.selection.main;
+      const index = handle.facts().conflicts.findIndex(({ from }) => from === head);
+      view.contentDOM.querySelector(`.cm-conflict[data-index="${index}"] button`)?.focus({ preventScroll: true });
     },
 
     /** Puts the cursor at the start of a line, counted from 1, and scrolls it to `y` ("start", "center") of the view. */

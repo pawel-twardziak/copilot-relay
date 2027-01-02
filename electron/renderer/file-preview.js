@@ -43,6 +43,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const editBar = el.querySelector(".fp-edit-bar");
   const editDisk = editBar.querySelector(".fp-edit-disk");
   const editBarBtn = editBar.querySelector("button");
+  const wholeBtns = ["keep-mine", "take-disk"].map((act) => editBar.querySelector(`[data-act="${act}"]`));
+  const conflictsEl = el.querySelector(".fp-conflicts > span");
+  const conflictBtns = ["conflict-prev", "conflict-next"].map((act) => el.querySelector(`[data-act="${act}"]`));
   const editNote = editBar.querySelector(".fp-edit-note");
   const scaleBtn = el.querySelector('[data-act="scale"]');
   const viewEl = el.querySelector(".fp-view");
@@ -83,7 +86,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   // key -> "loading", { error } or the file's commits, for the list on show; every list answer empties it
   const commitCache = new Map();
   let cur = null; // { path, line, result, note } of the file on show; in "change" mode the selected row's file; set by setCur
-  const edits = FileEdits.create({ api, load: loadEditor, ask: (text) => confirm(text), onChange: editChanged, onSaved: () => view && turnEnded(view), platform: PLATFORM });
+  const edits = FileEdits.create({ api, load: loadEditor, ask: (text) => confirm(text), onChange: editChanged, onSaved: () => view && turnEnded(view), onQuestion: showQuestion, platform: PLATFORM });
   let editOn = null; // the edit of the file on show, also while its pane is hidden
   let editorIn = null; // the edit whose editor the file pane holds
   let editStarting = false;
@@ -349,11 +352,36 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       editOn = edit;
       if (edit && typed) edit.sessions.add(view.sessionId);
       syncHead();
+      syncWhole();
     }
     const now = unsavedPaths().join("\n");
     if (now === marked) return;
     marked = now;
     drawSoon();
+  }
+
+  /** A save or refresh left conflicts, or the question about the whole file: both are in the file pane. */
+  function showQuestion(path) {
+    if (editOn?.path === path && content.hidden) showFile();
+  }
+
+  /** The difference above the editor while the whole file is asked for. */
+  const wholeEls = new WeakMap(); // Edit.whole -> its element
+  function syncWhole() {
+    if (!editorIn) return;
+    const { whole, handle } = editorIn;
+    const old = content.querySelector(".fp-whole");
+    if (whole && !wholeEls.has(whole)) {
+      const diff = DiffView.render(DiffView.parse(FileEditor.diffText(handle.text(), whole.base.text)), h);
+      wholeEls.set(whole, h("div", { class: "fp-whole" }, [
+        h("div", { class: "fp-whole-legend" }, "- mine, + on disk"),
+        h("div", { class: "fp-whole-diff", tabindex: "0", role: "region", "aria-label": "Mine against the disk" }, [diff]),
+      ]));
+    }
+    const next = whole ? wholeEls.get(whole) : null;
+    if (next === old) return;
+    old?.remove();
+    if (next) content.prepend(next);
   }
 
   /** Why the file on show cannot be edited, null when it can. */
@@ -369,15 +397,24 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     editBtn.title = refusal ?? "Edit this file";
     for (const b of editingBtns) b.hidden = !editOn;
     editBar.hidden = !editOn;
-    if (!editOn) return;
-    const { busy, bar, note, handle } = editOn;
-    for (const b of [...editingBtns, editBarBtn]) b.disabled = busy;
+    if (!editOn) return syncConflicts(0);
+    const { busy, bar, note, handle, whole } = editOn;
+    const { conflicts, dirty } = handle.facts();
+    const asking = !!whole || conflicts.length > 0;
+    for (const b of [...editingBtns, editBarBtn]) b.disabled = busy || (asking && b.dataset.act !== "cancel");
     const disk = { changed: "Changed on disk", deleted: "Deleted on disk" }[bar] ?? "";
     if (editDisk.textContent !== disk) editDisk.textContent = disk;
     editBarBtn.hidden = bar !== "changed";
-    const text = note?.text ?? (handle.facts().dirty ? "Unsaved changes" : "");
+    for (const b of wholeBtns) b.hidden = !whole;
+    syncConflicts(conflicts.length);
+    const text = whole ? `Not merged: ${whole.reason}` : (note?.text ?? (dirty ? "Unsaved changes" : ""));
     if (editNote.textContent !== text) editNote.textContent = text; // a live region: read out at every write
-    editNote.classList.toggle("err", !!note?.error);
+    editNote.classList.toggle("err", !!whole || !!note?.error);
+  }
+  function syncConflicts(count) {
+    for (const b of conflictBtns) b.hidden = !count;
+    const text = count ? `${count} ${count === 1 ? "conflict" : "conflicts"} left` : "";
+    if (conflictsEl.textContent !== text) conflictsEl.textContent = text;
   }
 
   /** The editor of the file on show, in the file pane, and its name in the head. */
@@ -389,6 +426,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (editorIn === editOn) return;
     setContent(editOn.handle.dom);
     editorIn = editOn;
+    syncWhole();
     editOn.handle.restoreScroll();
   }
 
@@ -427,13 +465,24 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if ([focused, document.body].includes(document.activeElement) || contains(document.activeElement)) edit.handle.focus();
   }
 
-  /** Save, Refresh or Cancel. A disabled or hidden button would lose the focus: it goes into the text. */
+  /** The next (1) or previous (-1) conflict. By a key the focus goes on to its buttons: Tab in the text only indents. */
+  function stepConflict(step, byKey) {
+    if (content.hidden) showFile();
+    editOn.handle.showConflict(step);
+    if (byKey) editOn.handle.focusConflict();
+    else editOn.handle.focus();
+  }
+
+  /** Save, Refresh, Cancel, or the choice for the whole file. A disabled or hidden button would lose the focus: it goes
+   *  into the text. */
   function actOnEdit(act) {
     if (!editOn) return;
     const { path } = editOn;
     if (act === "cancel") {
       if (edits.cancel(path)) paintFile();
     } else if (act === "save") edits.save(path);
+    else if (act === "keep-mine") edits.decide(path, "mine");
+    else if (act === "take-disk") edits.decide(path, "disk");
     else edits.refresh(path);
     if (content.hidden) focusPane();
     else if (editOn) editOn.handle.focus();
@@ -1593,7 +1642,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     else if (act === "max" && view) setMaximized(!maximized());
     else if (act === "refresh" && view) reloadList();
     else if (act === "edit" && cur?.result) startEdit();
-    else if (["save", "edit-refresh", "cancel"].includes(act)) actOnEdit(act);
+    else if (["save", "edit-refresh", "cancel", "keep-mine", "take-disk"].includes(act)) actOnEdit(act);
+    else if (act === "conflict-prev" || act === "conflict-next") stepConflict(act === "conflict-next" ? 1 : -1, e.detail === 0);
     else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
       if (cur?.path) api.openLink(view.cwd, cur.path).catch((err) => fail(err.message));

@@ -741,6 +741,13 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-edit-disk:not(:empty) { margin-right: 8px; }
 .fp-edit-note { min-width: 0; overflow-wrap: anywhere; }
 .fp-edit-note.err { color: var(--err); }
+.fp-edit-note ~ button { margin: 0 0 0 8px; }
+.fp-conflicts { display: flex; align-items: center; gap: 4px; color: var(--warn); font-size: 12px; white-space: nowrap; }
+/* mine against the disk, above the editor while the whole file is asked for */
+.fp-whole { flex: 0 1 auto; max-height: 50%; min-height: 0; display: flex; flex-direction: column; border-bottom: 1px solid var(--border); }
+.fp-whole-legend { flex: none; padding: 3px 12px; color: var(--muted); background: var(--panel); font-size: 12px; }
+.fp-whole-diff { flex: 1; min-height: 0; overflow: auto; }
+.fp-whole-diff:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .fp-diff[hidden], .fp-content[hidden], .fp-split[hidden] { display: none; }
 .fp-panes > .fp-split { flex: none; width: 1px; background: var(--border); position: relative; cursor: col-resize; }
 .fp-split::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px; z-index: 1; } /* what you grab */

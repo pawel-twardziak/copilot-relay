@@ -27,6 +27,10 @@ const FileEditor = {
       ...handle,
       name,
       onSave,
+      shownConflicts: [], // the steps of showConflict
+      showConflict(step) {
+        this.shownConflicts.push(step);
+      },
       destroyed: 0,
       destroy() {
         this.destroyed++;
@@ -48,6 +52,7 @@ function setup({ text = "a\nb\nc\n", yes = true, platform = "other", load = asyn
   const asked = [];
   const changed = [];
   const saved = [];
+  const questions = [];
   const waiting = (method) => (...args) => {
     calls.push([method, ...args]);
     if (answers.length) return Promise.resolve(answers.shift());
@@ -60,9 +65,9 @@ function setup({ text = "a\nb\nc\n", yes = true, platform = "other", load = asyn
     refreshEdit: waiting("refreshEdit"),
     saveFile: waiting("saveFile"),
   };
-  const t = { api, calls, open, answers, asked, changed, saved, yes };
+  const t = { api, calls, open, answers, asked, changed, saved, questions, yes };
   const ask = (question) => (asked.push(question), t.yes);
-  t.edits = FileEdits.create({ api, load, ask, platform, onChange: (path) => changed.push(path), onSaved: (path) => saved.push(path) });
+  t.edits = FileEdits.create({ api, load, ask, platform, onChange: (path) => changed.push(path), onSaved: (path) => saved.push(path), onQuestion: (path) => questions.push(path) });
   t.of = (method) => calls.filter(([name]) => name === method);
   return t;
 }
@@ -150,18 +155,143 @@ test("refresh: Up to date; merged into the text, still unsaved", async () => {
   assert.deepEqual([stand(edit), edit.note.text, t.saved], [["1a\nb\nC\n", "b1", true], "Merged with changes on disk.", []]);
 });
 
-test("changes that overlap: a note, and nothing else of the edit changes", async () => {
+// mine "1a" and "c", the disk "A" and "c" with its own last line
+const CONFLICTS = { status: "conflicts", pieces: [{ mine: "1a\n", disk: "A\n" }, { text: "b\n" }, { mine: "c\n", disk: "C\n" }], endNewline: true, base: base("b1", "A\nb\nC\n") };
+const UNMERGED = { status: "unmerged", reason: "git was not found", base: base("b1", "disk\n") };
+const openConflicts = ({ handle }) => handle.facts().conflicts.length;
+
+test("conflicts from save and from refresh: nothing saved, Save refused until none is open", async () => {
+  for (const act of ["save", "refresh"]) {
+    const t = setup();
+    const edit = await t.edits.start("/f", "s1");
+    edit.handle.type("1");
+    t.answers.push(CONFLICTS);
+    await t.edits[act]("/f");
+    assert.deepEqual([stand(edit), openConflicts(edit), edit.note, edit.bar, edit.busy], [["1a\nb\nc\n", "b1", true], 2, null, null, false], act);
+    assert.deepEqual([t.saved, t.questions, edit.handle.shownConflicts], [[], ["/f"], [0]], "the first conflict is shown");
+
+    const calls = t.calls.length;
+    await t.edits.save("/f");
+    await t.edits.refresh("/f");
+    edit.handle.onSave();
+    edit.handle.type("2"); // my lines can be edited, which resolves nothing
+    edit.handle.choose(0, "mine");
+    await t.edits.save("/f");
+    assert.deepEqual([t.calls.length, edit.busy, openConflicts(edit)], [calls, false, 1], "refused");
+    edit.handle.choose(0, "disk");
+    edit.handle.undo();
+    await t.edits.save("/f");
+    assert.deepEqual([t.calls.length, openConflicts(edit)], [calls, 1], "an undo opens the conflict again");
+    edit.handle.choose(0, "both");
+
+    t.answers.push({ status: "saved", base: base("b2", "21a\nb\nc\nC\n") });
+    await t.edits.save("/f");
+    assert.deepEqual(t.of("saveFile").at(-1).slice(1, 4), ["/f", "21a\nb\nc\nC\n", "b1"]);
+    assert.deepEqual([stand(edit), edit.note.text, t.saved], [["21a\nb\nc\nC\n", "b2", false], "Saved.", ["/f"]]);
+  }
+});
+
+test("undo to before the conflicts: the older base and the bar, and Save asks the disk again", async () => {
   const t = setup();
   const edit = await t.edits.start("/f", "s1");
   edit.handle.type("1");
-  for (const answer of [{ status: "conflicts", pieces: [], endNewline: true }, { status: "unmerged", reason: "no git" }]) {
-    for (const act of ["save", "refresh"]) {
-      t.answers.push({ ...answer, base: base("b1", "x\n") });
+  t.answers.push(CONFLICTS);
+  await t.edits.save("/f");
+  edit.handle.choose(0, "mine");
+  assert.equal(t.of("peekFile").length, 0, "a choice is no reason to look at the disk");
+  edit.handle.undo();
+  t.answers.push("changed");
+  edit.handle.undo();
+  await tick();
+  assert.deepEqual([stand(edit), openConflicts(edit), edit.bar], [["1a\nb\nc\n", "b0", true], 0, "changed"]);
+  t.answers.push(CONFLICTS);
+  await t.edits.save("/f");
+  assert.deepEqual([t.of("saveFile").at(-1)[3], openConflicts(edit), edit.bar], ["b0", 2, null]);
+});
+
+test("unmerged: whole is set; mine keeps the text on the new base; disk takes its text", async () => {
+  for (const act of ["save", "refresh"]) {
+    for (const [side, text, dirty] of [["mine", "1a\nb\nc\n", true], ["disk", "disk\n", false]]) {
+      const t = setup();
+      const edit = await t.edits.start("/f", "s1");
+      edit.handle.type("1");
+      await t.edits.decide("/f", side);
+      assert.equal(stand(edit)[1], "b0", "nothing is asked yet");
+      t.answers.push(UNMERGED);
       await t.edits[act]("/f");
-      assert.deepEqual([stand(edit), edit.note.text], [["1a\nb\nc\n", "b0", true], "Changes on disk overlap with yours. Nothing was saved."]);
+      assert.deepEqual([edit.whole, edit.note, edit.bar, t.saved, t.questions], [{ reason: "git was not found", base: UNMERGED.base }, null, null, [], ["/f"]]);
+
+      const calls = t.calls.length;
+      edit.handle.type("2");
+      edit.handle.undo();
+      await t.edits.save("/f");
+      await t.edits.refresh("/f");
+      assert.deepEqual([stand(edit), t.calls.length], [["1a\nb\nc\n", "b0", true], calls], "locked, and nothing is written");
+
+      t.answers.push("same");
+      await t.edits.decide("/f", side);
+      assert.deepEqual([stand(edit), edit.whole, edit.bar], [[text, "b1", dirty], null, null], side);
+      assert.deepEqual(t.of("saveFile").length, act === "save" ? 1 : 0, "the answer writes nothing");
+      edit.handle.type("3");
+      assert.equal(edit.handle.text(), `3${text}`, "unlocked");
+      edit.handle.undo();
+      t.answers.push("changed");
+      edit.handle.undo();
+      await tick();
+      assert.deepEqual([stand(edit), edit.bar, edit.whole], [["1a\nb\nc\n", "b0", true], "changed", null], "one undo takes the answer back");
     }
   }
-  assert.deepEqual(t.saved, []);
+});
+
+test("after Keep mine the disk changes again: the next save finds it", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  t.answers.push(UNMERGED);
+  await t.edits.save("/f");
+  t.answers.push("changed"); // it did so while the question was open
+  await t.edits.decide("/f", "mine");
+  assert.deepEqual([t.of("peekFile").at(-1)[2], edit.bar], ["b1", "changed"]);
+  t.answers.push({ status: "merged", text: "1a\nb\nC\n", base: base("b2", "disk\nC\n"), saved: base("b3", "1a\nb\nC\n") });
+  await t.edits.save("/f");
+  assert.deepEqual(t.of("saveFile").at(-1).slice(2, 4), ["1a\nb\nc\n", "b1"]);
+  assert.deepEqual([stand(edit), edit.note.text], [["1a\nb\nC\n", "b3", false], "Merged with changes on disk."]);
+});
+
+test("diskChanged with open conflicts only shows the bar", async () => {
+  for (const answer of [CONFLICTS, UNMERGED]) {
+    const t = setup();
+    const edit = await t.edits.start("/f", "s1");
+    edit.handle.type("1");
+    t.answers.push(answer);
+    await t.edits.save("/f");
+    const before = [stand(edit), openConflicts(edit), edit.whole];
+    for (const [disk, bar] of [["same", null], ["changed", "changed"], ["deleted", "deleted"]]) {
+      t.answers.push(disk);
+      await t.edits.diskChanged("/f");
+      assert.deepEqual([[stand(edit), openConflicts(edit), edit.whole], edit.bar], [before, bar], disk);
+    }
+    assert.equal(t.of("peekFile").at(-1)[2], "b1", "against the disk's text that the question is about");
+    assert.equal(t.of("refreshEdit").length, 0);
+  }
+});
+
+test("open conflicts and the whole-file question are unsaved and stay off screen, also with the base's own text", async () => {
+  for (const answer of [{ ...CONFLICTS, base: base("b1", "a\nb\nc\n"), pieces: [{ mine: "a\n", disk: "A\n" }, { text: "b\nc\n" }] }, UNMERGED]) {
+    const t = setup({ yes: false });
+    const edit = await t.edits.start("/f", "s1");
+    t.answers.push(answer);
+    const saving = t.edits.save("/f");
+    t.edits.leave("/f");
+    await saving;
+    assert.equal(edit.handle.text(), "a\nb\nc\n");
+    t.edits.leave("/f");
+    assert.deepEqual([t.edits.get("/f"), t.edits.unsaved()], [edit, [{ path: "/f", sessions: ["s1"] }]]);
+    assert.equal(t.edits.cancel("/f"), false);
+    assert.equal(t.asked.length, 1, "Cancel asks");
+    t.yes = true;
+    assert.equal(t.edits.cancel("/f"), true);
+  }
 });
 
 test("deleted: no answer writes nothing; yes saves with the token", async () => {

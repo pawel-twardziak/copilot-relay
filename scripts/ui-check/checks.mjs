@@ -672,6 +672,20 @@ async function fpClickLine(app, n) {
   await frames(app);
 }
 const edText = `[...${ED}.querySelectorAll(".cm-line")].map((l) => l.textContent).join("\\n")`;
+const conflictsText = `${FP}.querySelector(".fp-conflicts").textContent.replace(/[‹›\\s]+$|^\\s+/g, "")`;
+/** The block of an open conflict that is drawn: its text, and whether it and the line under it are in view. */
+const fpConflict = (app, name) => app.ev(`(() => {
+  const block = ${ED}.querySelector('.cm-conflict[aria-label=${JSON.stringify(name)}]');
+  if (!block) return null;
+  const b = block.getBoundingClientRect(), s = ${ED}.querySelector(".cm-scroller").getBoundingClientRect();
+  return {
+    sides: [...block.querySelectorAll(".cm-conflict-side")].map((e) => e.textContent),
+    under: block.nextElementSibling?.textContent,
+    marked: block.nextElementSibling?.classList.contains("cm-conflict-mine"),
+    inView: b.top >= s.top && b.bottom + 18 <= s.bottom,
+  };
+})()`);
+const fpChoice = (name, choice) => `#file-preview .cm-conflict[aria-label="${name}"] button[aria-label^="${choice}"]`;
 /** Types word into the editor, letter by letter. */
 async function fpType(app, word) {
   for (const letter of word) await app.pressLetter(letter);
@@ -5443,8 +5457,7 @@ export const checks = [
       const theirs = readFileSync(file, "utf8").replace(/^.*\n/, "theirs\n");
       writeFileSync(file, theirs);
       await app.ev(`${fpBtn("save")}.click()`);
-      await app.check(`${editBarText}?.endsWith("Changes on disk overlap with yours. Nothing was saved.")`, "the note of an overlap");
-      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT.replace(".png", "-overlap.png"));
+      await app.check(`${conflictsText} === "1 conflict left"`, "the conflict");
       assert.equal(readFileSync(file, "utf8"), theirs);
       await answerConfirm(app, true);
       await app.ev(`${fpBtn("cancel")}.click()`);
@@ -5463,6 +5476,162 @@ export const checks = [
       await app.check(`${edText}.includes("line 120 changed")`, "the new text");
       await frames(app);
       assert.deepEqual([await app.ev(first), await app.ev(editBarText)], [at, ""]);
+    },
+  },
+  {
+    // three overlapping changes: one of each choice, by the mouse and by the keyboard, the count and ‹ ›, a choice undone;
+    // nothing is saved before the last one, and everything is still there after another file
+    name: "files-conflict",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "long.txt");
+      const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+      const textOf = (over = {}) => lines.map((l, i) => (i + 1 in over ? over[i + 1] : l)).filter((l) => l !== null).join("\n") + "\n"; // null: deleted
+      writeFileSync(file, textOf());
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("long.txt")}`, "the tree");
+      await fpEdit(app, "long.txt");
+      const scroller = `${ED}.querySelector(".cm-scroller")`;
+      for (const n of [5, 120, 250]) {
+        await frames(app);
+        await app.ev(`${scroller}.scrollTop = ${Math.max(0, (n - 10) * 18)}`);
+        await frames(app);
+        const index = await app.ev(`[...${ED}.querySelectorAll(".cm-line")].findIndex((l) => l.textContent === "line ${n}") + 1`);
+        await fpClickLine(app, index);
+        await fpType(app, "my");
+      }
+      const theirs = textOf({ 5: "<b>five</b>\nand more", 120: null, 250: "disk 250" });
+      writeFileSync(file, theirs);
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${conflictsText} === "3 conflicts left" && ${ED}.checkVisibility()`, "the count, and the text in place of the diff");
+      const disabled = () => app.ev(`[...${FP}.querySelectorAll('[data-act="save"], [data-act="edit-refresh"], [data-act="cancel"]')].map((b) => b.disabled)`);
+      assert.deepEqual(await disabled(), [true, true, false, true], "Save, Refresh, Cancel, the bar's Refresh");
+      await frames(app);
+      await frames(app);
+      assert.deepEqual(await fpConflict(app, "Conflict 1 of 3"), { sides: ["on disk:<b>five</b>\nand more"], under: "myline 5", marked: true, inView: true });
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+      await app.pressLetter("s", { ctrl: true });
+      await frames(app);
+      assert.deepEqual([await app.ev(conflictsText), readFileSync(file, "utf8")], ["3 conflicts left", theirs], "Ctrl+S saves nothing");
+
+      const inText = `document.activeElement === ${ED}.querySelector(".cm-content")`;
+      await app.click('#file-preview [data-act="conflict-next"]');
+      await frames(app);
+      await frames(app);
+      assert.deepEqual(await fpConflict(app, "Conflict 2 of 3"), { sides: ["on disk:deleted"], under: "myline 120", marked: true, inView: true });
+      await app.click('#file-preview [data-act="conflict-prev"]');
+      await frames(app);
+      await frames(app);
+      assert.equal((await fpConflict(app, "Conflict 1 of 3")).inView, true);
+      await app.click(fpChoice("Conflict 1 of 3", "Mine"));
+      await app.check(`${conflictsText} === "2 conflicts left" && ${inText}`, "Mine, the focus in the text");
+
+      // by the keyboard: › leads to the buttons
+      await app.ev(`${fpBtn("conflict-next")}.focus()`);
+      await app.pressEnter();
+      await app.check(`document.activeElement.getAttribute("aria-label") === "Mine, conflict 1 of 2"`, "the focus on the block's first button");
+      await frames(app);
+      assert.equal((await fpConflict(app, "Conflict 1 of 2")).under, "myline 120");
+      await app.pressTab();
+      await app.pressEnter();
+      await app.check(`${conflictsText} === "1 conflict left" && ${inText} && !${edText}.includes("line 120")`, "Disk: my line is gone");
+      await app.pressLetter("z", { ctrl: true });
+      await app.check(`${conflictsText} === "2 conflicts left" && ${edText}.includes("myline 120")`, "Ctrl+Z opens the conflict again");
+      assert.equal(await app.ev(`${fpBtn("save")}.disabled`), true);
+
+      // another file, and a change on disk meanwhile
+      await app.ev(`${fpTreeRow("b.txt")}.click()`);
+      await app.check(`!${ED}`, "b.txt");
+      assert.equal(await app.ev(`${fpBtn("conflict-next")}.checkVisibility()`), false);
+      writeFileSync(file, `${theirs}newer\n`);
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      await app.check(`!!${ED} && ${editBarText} === "Changed on disk|Refresh|Unsaved changes" && ${conflictsText} === "2 conflicts left"`, "the conflicts after another file, with the bar");
+      assert.deepEqual(await disabled(), [true, true, false, true]);
+      await frames(app);
+      await frames(app);
+      await app.click(fpChoice("Conflict 1 of 2", "Disk"));
+      await app.check(`${conflictsText} === "1 conflict left"`, "Disk by the mouse");
+      await app.click('#file-preview [data-act="conflict-next"]');
+      await frames(app);
+      await frames(app);
+      await app.click(fpChoice("Conflict 1 of 1", "Both"));
+      await app.check(`${conflictsText} === "" && !${ED}.querySelector(".cm-conflict, .cm-conflict-mine") && !${fpBtn("save")}.disabled && !${fpBtn("conflict-next")}.checkVisibility()`, "none left");
+      assert.equal(readFileSync(file, "utf8"), `${theirs}newer\n`, "nothing was written");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${editBarText} === "Merged with changes on disk."`, "saved, with the newer change");
+      assert.equal(readFileSync(file, "utf8"), `${textOf({ 5: "myline 5", 120: null, 250: "myline 250\ndisk 250" })}newer\n`);
+
+      // the user is at another file when the answer comes: the conflict is in view at the next showing
+      await fpType(app, "q");
+      writeFileSync(file, readFileSync(file, "utf8").replace("myline 250", "again 250"));
+      await app.ev(`${scroller}.scrollTop = 0`);
+      await frames(app);
+      await app.ev(`(${fpBtn("save")}.click(), ${fpTreeRow("b.txt")}.click())`);
+      await app.check(`!${ED} && ${fpTreeRow("long.txt")}.textContent.includes("✎")`, "b.txt");
+      await app.ev("new Promise((r) => setTimeout(r, 300))");
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      await app.check(`!!${ED} && ${conflictsText} === "1 conflict left"`, "the conflict of a save that was left");
+      await frames(app);
+      await frames(app);
+      assert.deepEqual(await fpConflict(app, "Conflict 1 of 1"), { sides: ["on disk:again 250"], under: "qmyline 250", marked: true, inView: true });
+    },
+  },
+  {
+    // the merge itself fails: the whole file is asked for, with the difference, and each answer is one undo step
+    name: "files-conflict-nogit",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    // no login shell, whose PATH would come first. Windows starts only a git.exe: there the text has more marker
+    // characters than a merge takes
+    env: WIN ? {} : { SHELL: "/bin/false", PATH: `${path.join(ROOT, "electron", "test", "fixtures", "git-no-merge")}:${process.env.PATH}` },
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "f.txt");
+      const tail = `two\n${WIN ? `${"=".repeat(1001)}\n` : ""}`;
+      writeFileSync(file, `one\n${tail}`);
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("f.txt")}`, "the tree");
+      await fpEdit(app, "f.txt");
+      await fpType(app, "my");
+      const theirs = `<i>disk</i>\n${tail}`;
+      writeFileSync(file, theirs);
+      const asked = () => app.check(`/^Not merged: .+\\|Keep mine\\|Take disk$/s.test(${editBarText}) && !!${FP}.querySelector(".fp-whole")`, "the question");
+      await app.ev(`${fpBtn("save")}.click()`);
+      await asked();
+      if (!WIN) assert.match(await app.ev(editBarText), /merge-file is broken here/);
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+      assert.deepEqual(await app.ev(`[...${FP}.querySelectorAll(".fp-whole .dv-line")].slice(1, 4).map((l) => l.querySelector(".dv-sign").textContent + l.querySelector(".dv-text").textContent)`), ["-myone", "+<i>disk</i>", " two"]);
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-whole").getBoundingClientRect().bottom <= ${ED}.getBoundingClientRect().top + 1`), true, "above the editor");
+      assert.deepEqual(await app.ev(`[${fpBtn("save")}.disabled, ${fpBtn("edit-refresh")}.disabled, ${fpBtn("cancel")}.disabled]`), [true, true, false]);
+      await fpType(app, "x");
+      await app.pressLetter("z", { ctrl: true });
+      await app.pressLetter("s", { ctrl: true });
+      assert.ok((await app.ev(edText)).startsWith("myone\n"), "locked");
+      await app.ev(`${fpTreeRow("b.txt")}.click()`);
+      await app.check(`!${ED} && !${FP}.querySelector(".fp-whole")`, "b.txt");
+      assert.ok(await app.ev(`${fpTreeRow("f.txt")}.textContent.includes("✎")`));
+      await app.ev(`${fpTreeRow("f.txt")}.click()`);
+      await asked();
+
+      await app.click('#file-preview [data-act="take-disk"]');
+      await app.check(`!${FP}.querySelector(".fp-whole") && ${edText}.startsWith("<i>disk</i>\\n") && ${editBarText} === "" && ${ED}.contains(document.activeElement)`, "Take disk");
+      await app.pressLetter("z", { ctrl: true });
+      await app.check(`${edText}.startsWith("myone\\n") && ${editBarText} === "Changed on disk|Refresh|Unsaved changes"`, "Ctrl+Z: my text, on the older base");
+      await app.click("#file-preview .fp-edit-bar button");
+      await asked();
+      await app.click('#file-preview [data-act="keep-mine"]');
+      await app.check(`!${FP}.querySelector(".fp-whole") && ${editBarText} === "Unsaved changes" && !${fpBtn("save")}.disabled`, "Keep mine");
+      assert.equal(readFileSync(file, "utf8"), theirs, "nothing is written before Save");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${editBarText} === "Saved."`, "saved");
+      assert.equal(readFileSync(file, "utf8"), `myone\n${tail}`);
     },
   },
   {

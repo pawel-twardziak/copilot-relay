@@ -5,27 +5,33 @@
 "use strict";
 (function () {
 
-const OVERLAP = "Changes on disk overlap with yours. Nothing was saved.";
 const MERGED = "Merged with changes on disk.";
 
 /**
  * api: editFile, peekFile, refreshEdit, saveFile, endEdit of the preload. load() -> FileEditor, called at each start.
  * ask(text) -> boolean. onChange(path, typed): anything of its edit changed, or the edit
  * ended (get gives null then); typed: the user changed the text.
- * onSaved(path): a save went well, what was read of the disk is old.
+ * onSaved(path): a save went well, what was read of the disk is old. onQuestion(path): a save or refresh left something
+ * to choose, conflicts or `whole`.
  *
- * An Edit is { path, sessions, handle, busy, note, bar }: sessions, a Set of the ids it was made in; handle, its editor;
- * busy while a save or refresh runs; note, what the last one came to, { text, error } or null (ofLook: a failed look at
- * the disk); bar, what the disk was seen to be since: "changed", "deleted" or null.
+ * An Edit is { path, sessions, handle, busy, note, bar, whole }: sessions, a Set of the ids it was made in; handle, its
+ * editor; busy while a save or refresh runs; note, what the last one came to, { text, error } or null (ofLook: a failed
+ * look at the disk); bar, what the disk was seen to be since: "changed", "deleted" or null; whole, { reason, base } while
+ * the user has to choose between the whole text of mine and of the disk (base), as the two could not be merged, else
+ * null: the editor is locked then. Open conflicts are in the handle's facts(). With either of them nothing is saved or
+ * refreshed.
  */
-function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
+function create({ api, load, ask, onChange, onSaved = () => {}, onQuestion = () => {}, platform }) {
   const edits = new Map(); // by keyOf(path)
   const starting = new Map(); // keyOf(path) -> { sessions, promise }
   const keyOf = (path) => (platform === "win32" ? path.replace(/\\/g, "/").toLowerCase() : path);
   const nameOf = (path) => path.split(platform === "win32" ? /[/\\]/ : "/").pop();
   const get = (path) => edits.get(keyOf(path)) ?? null;
   const isOn = (edit) => get(edit.path) === edit; // not ended
-  const isDirty = (edit) => edit.handle.facts().dirty;
+  const isDirty = (edit) => !!edit.whole || edit.handle.facts().dirty;
+  const isAsking = (edit) => !!edit.whole || edit.handle.facts().conflicts.length > 0;
+  /** The disk's text that the edit last came to know. */
+  const knownBase = (edit) => edit.whole?.base.id ?? edit.handle.facts().baseId;
 
   function end(edit) {
     edits.delete(keyOf(edit.path));
@@ -64,7 +70,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       api.endEdit(path).catch(() => {});
       throw new Error(refused);
     }
-    const edit = { path, sessions, handle: null, busy: false, note: null, bar: null, offScreen: false, lookAgain: false, looks: 0, baseId: base.id, wentBackTo: null };
+    const edit = { path, sessions, handle: null, busy: false, note: null, bar: null, whole: null, offScreen: false, lookAgain: false, looks: 0, baseId: base.id, wentBackTo: null };
     const onEditorChange = () => {
       const typed = !edit.busy;
       if (typed && !edit.note?.error) edit.note = null; // it was about the text before; an error stays until the next try
@@ -100,7 +106,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
     }
     edit.busy = false;
     if (!isOn(edit)) return;
-    edit.handle.setLocked(false);
+    edit.handle.setLocked(!!edit.whole);
     onChange(edit.path);
     if (done) onSaved(edit.path);
     if (edit.offScreen && !isDirty(edit)) return end(edit);
@@ -110,7 +116,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   /**
    * Puts an answer of save or refresh into the edit. An undo step brings the older base back, so that the next save finds
    * the disk's change again; where the disk's text is the one it was, there is nothing to find and the base only moves.
-   * True when text and disk are together now.
+   * True when text and disk are together now, false when the user is asked first.
    */
   function take(edit, answer, sent) {
     const { handle } = edit;
@@ -123,19 +129,24 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       if (base.text === handle.baseText()) handle.applySaved(saved ?? base); // at most its line ends changed
       else if (status === "equal") handle.keepMine(base);
       else handle.applyMerged(answer.text, base, saved);
-    } else if (status !== "same") {
+    } else if (status === "conflicts") handle.applyConflicts(answer.pieces, answer.endNewline, base);
+    else if (status === "unmerged") edit.whole = { reason: answer.reason, base };
+    else if (status !== "same") {
       edit.bar = status === "deleted" ? "deleted" : "changed";
       return false;
     }
     edit.bar = null;
     edit.wentBackTo = null;
-    return true;
+    if (!isAsking(edit)) return true;
+    onQuestion(edit.path);
+    handle.showConflict(0);
+    return false;
   }
 
   /** Writes the text, merged with what changed on disk; asks before it replaces a file that is gone or no longer text. */
   async function save(anyPath) {
     const edit = get(anyPath);
-    if (!edit || edit.busy) return;
+    if (!edit || edit.busy || isAsking(edit)) return;
     const { path } = edit;
     await run(edit, async () => {
       const text = edit.handle.text();
@@ -150,7 +161,6 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       if (!isOn(edit)) return false;
       const together = take(edit, answer, text);
       if (together) setNote(edit, answer.status === "merged" ? MERGED : "Saved.");
-      else if (!QUESTIONS[answer.status]) setNote(edit, OVERLAP, true);
       return together;
     });
   }
@@ -158,7 +168,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   /** Takes the disk's changes into the text and writes nothing. `quiet`: not asked for, so no note when it went well. */
   async function refresh(anyPath, { quiet = false } = {}) {
     const edit = get(anyPath);
-    if (!edit || edit.busy) return;
+    if (!edit || edit.busy || isAsking(edit)) return;
     const { path } = edit;
     await run(edit, async () => {
       const answer = await api.refreshEdit(path, edit.handle.text(), edit.handle.facts().baseId);
@@ -167,13 +177,26 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
         if (!quiet) setNote(edit, answer.status === "merged" ? MERGED : "Up to date");
       } else if (answer.status === "deleted") setNote(edit, "Save creates it again with your text.");
       else if (answer.status === "not-text") setNote(edit, `${nameOf(path)} is no longer a text file on disk.`);
-      else setNote(edit, OVERLAP, true);
       return false;
     }, quiet);
   }
 
-  /** The file changed on disk, or its edit is back on screen: unsaved changes get the bar, without any the editor takes
-   *  the new text. A running save or refresh ends first: the change may be its own. */
+  /** The user's choice for the whole file: "mine" or "disk". One undo step, and nothing is written: Save is the next one. */
+  async function decide(path, side) {
+    const edit = get(path);
+    if (!edit?.whole) return;
+    const { handle, whole: { base } } = edit;
+    edit.whole = null;
+    edit.note = null;
+    edit.baseId = base.id; // not an undo: no wentBackTo
+    handle.setLocked(false);
+    if (side === "mine") handle.keepMine(base);
+    else handle.takeDisk(base);
+    await look(edit); // it may have changed again since the question
+  }
+
+  /** The file changed on disk, or its edit is back on screen: unsaved changes get the bar (also open questions), without
+   *  any the editor takes the new text. A running save or refresh ends first: the change may be its own. */
   async function diskChanged(path) {
     const edit = get(path);
     if (!edit) return;
@@ -186,7 +209,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   async function look(edit) {
     edit.lookAgain = false;
     const { path, handle } = edit;
-    const { baseId } = handle.facts();
+    const baseId = knownBase(edit);
     const mine = ++edit.looks;
     let disk;
     try {
@@ -198,7 +221,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
     }
     if (!isOn(edit) || mine !== edit.looks) return; // a newer look answers
     if (edit.busy) return void (edit.lookAgain = true);
-    if (handle.facts().baseId !== baseId) return look(edit); // saved, merged or undone meanwhile
+    if (knownBase(edit) !== baseId) return look(edit); // saved, merged or undone meanwhile
     if (disk === "same") edit.wentBackTo = null;
     // Not where an undo led: taking the disk's text again would make that undo impossible.
     if (disk === "changed" && !isDirty(edit) && edit.wentBackTo !== baseId) return refresh(path, { quiet: true });
@@ -229,7 +252,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
 
   const unsaved = () => [...edits.values()].filter(isDirty).map(({ path, sessions }) => ({ path, sessions: [...sessions] }));
 
-  return { start, get, save, refresh, cancel, diskChanged, leave, unsaved };
+  return { start, get, save, refresh, decide, cancel, diskChanged, leave, unsaved };
 }
 
 const FileEdits = { create };
