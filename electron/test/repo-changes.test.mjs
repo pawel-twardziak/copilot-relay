@@ -1,7 +1,7 @@
 // Tests for the changes browser's reading layer, against real throwaway git repositories.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -535,6 +535,17 @@ test("signature: a repository that appears in a plain folder and gets a file, an
   assert.notEqual(await signed(changes, SID, work), found);
 });
 
+test("signature: a commit in a repository left out as quiet keeps it", async (t) => {
+  const work = tempDir(t);
+  const inner = await repoIn(path.join(work, "in"));
+  const { changes } = withTree(t);
+  const before = await signed(changes, SID, work);
+  write(inner, "x.txt", "y");
+  await gitIn(inner, ["commit", "-q", "-am", "second"]);
+  assert.equal(await signed(changes, SID, work), before);
+  assert.equal((await changes.list(SID, work)).quiet, 1);
+});
+
 test("signature: failing git calls resolve, the same whichever of them fails first", async (t) => {
   const r = await repoWithRemote(t);
   let late = "head";
@@ -587,7 +598,8 @@ test("signature: a recorded root that allow refuses gets no git call, and list a
 
 test("signature: a check leaves .git/index as it was", async (t) => {
   const r = await repoWithRemote(t);
-  write(r.repo, "README.md", "# test\n"); // a new time, the same content or not: status must not refresh the index
+  // the committed content with another time: a plain `git status` writes the refreshed entry back into the index
+  utimesSync(path.join(r.repo, "README.md"), new Date("2001-01-01"), new Date("2001-01-01"));
   write(r.repo, "u.txt", "u");
   const index = () => readFileSync(path.join(r.repo, ".git", "index"));
   const before = index();

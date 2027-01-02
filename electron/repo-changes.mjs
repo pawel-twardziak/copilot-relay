@@ -51,31 +51,27 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
       unrecorded: rec.source === "none", noCommits: false, error: null, note: null, truncated: false, files: [],
     };
     if (error !== null) return { ...base, error };
+    let committed = [];
+    let note = null;
     try {
-      let committed = [];
-      let note = null;
-      try {
-        if (!base.unrecorded) committed = await slot(() => git.commitFiles(rec.root, rec.base)); // no start point, no commits
-      } catch (err) {
-        note = err?.code === "NOBASE" ? NOBASE_NOTE : `The commits since the start point could not be read: ${err?.message ?? err}`;
-      }
-      const dirty = new Map(status.map((f) => [f.path, f.state]));
-      const done = new Map(committed.map((f) => [f.path, f.state]));
-      const all = [...new Set([...dirty.keys(), ...done.keys()])].sort();
-      const touched = new Set(rec.touched);
-      const dirtyAtStart = new Set(rec.dirtyAtStart);
-      const files = all.slice(0, FILE_LIMIT).map((p) => ({
-        path: p,
-        state: dirty.get(p) ?? done.get(p),
-        uncommitted: dirty.has(p),
-        committed: done.has(p),
-        touched: touched.has(p),
-        dirtyAtStart: dirtyAtStart.has(p),
-      }));
-      return { ...base, noCommits: head === null, note, truncated: all.length > FILE_LIMIT, files };
+      if (!base.unrecorded) committed = await slot(() => git.commitFiles(rec.root, rec.base)); // no start point, no commits
     } catch (err) {
-      return { ...base, error: err?.message ?? String(err), files: [] };
+      note = err?.code === "NOBASE" ? NOBASE_NOTE : `The commits since the start point could not be read: ${err?.message ?? err}`;
     }
+    const dirty = new Map(status.map((f) => [f.path, f.state]));
+    const done = new Map(committed.map((f) => [f.path, f.state]));
+    const all = [...new Set([...dirty.keys(), ...done.keys()])].sort();
+    const touched = new Set(rec.touched);
+    const dirtyAtStart = new Set(rec.dirtyAtStart);
+    const files = all.slice(0, FILE_LIMIT).map((p) => ({
+      path: p,
+      state: dirty.get(p) ?? done.get(p),
+      uncommitted: dirty.has(p),
+      committed: done.has(p),
+      touched: touched.has(p),
+      dirtyAtStart: dirtyAtStart.has(p),
+    }));
+    return { ...base, noCommits: head === null, note, truncated: all.length > FILE_LIMIT, files };
   }
 
   /**
