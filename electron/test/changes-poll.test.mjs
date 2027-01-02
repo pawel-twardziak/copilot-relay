@@ -71,6 +71,18 @@ test("a slow check stretches the pause to 10 times its duration", async () => {
   assert.equal(s.poll.asked, 2);
 });
 
+test("the pause is 60 s at most, also after a check of 8 hours (a suspend)", async () => {
+  const s = setup();
+  s.poll.start();
+  await s.pass(3000);
+  await s.pass(8 * 3600_000);
+  await s.asks[0].ok("a");
+  await s.pass(59_999);
+  assert.equal(s.poll.asked, 1);
+  await s.pass(1);
+  assert.equal(s.poll.asked, 2);
+});
+
 test("the signature seen is no difference; another one is one, once", async () => {
   const s = setup();
   s.poll.start();

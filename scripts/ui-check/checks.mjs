@@ -6208,6 +6208,42 @@ export const checks = [
       await gitIn(work, ["commit", "-q", "-am", "from outside"]);
       await soon(`${fpRow("README.md")}?.textContent.includes("✓") && ${fpArrow("README.md")}.textContent === "▸"`, "README.md committed, with its arrow");
 
+      // an unfolded file's commits stay drawn while the list is read again
+      await app.ev(`${fpArrow("README.md")}.click()`);
+      await soon(`!!${fpCommitsOf("README.md")}?.querySelector(".fp-commit")`, "its commit");
+      await app.ev(`(() => { window.__reading = 0; window.__watch = new MutationObserver(() => { if (${fpSec("git")}.textContent.includes("Reading…")) __reading++; }); __watch.observe(${fpSec("git")}, { subtree: true, childList: true, characterData: true }); })()`);
+      writeFileSync(path.join(work, "c.txt"), "x\n");
+      await soon(`!!${fpRow("c.txt")}`, "a file beside the unfolded one");
+      await wait(500); // its commits are read again
+      assert.deepEqual(await app.ev(`[__reading, !!${fpCommitsOf("README.md")}?.querySelector(".fp-commit")]`), [0, true], "no Reading…");
+      await app.ev(`(__watch.disconnect(), ${fpArrow("README.md")}.click())`);
+
+      // the keyboard focus of a search hit stays on its file when another one appears above it
+      const filter = (text) => app.ev(`(() => { const i = ${FP}.querySelector(".fp-filter"); i.value = ${J(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      const titles = `[...${FP}.querySelectorAll(".content-title .name")].map((e) => e.textContent)`;
+      const focusedHit = `document.activeElement.closest(".content-session")?.querySelector(".name").textContent`;
+      await filter("more");
+      await soon(`!!${FP}.querySelector(".content-hit")`, "the hits");
+      await app.ev(`${FP}.querySelector(".content-hit").focus()`);
+      assert.equal(await app.ev(focusedHit), "README.md");
+      writeFileSync(path.join(work, "A-more.txt"), "more\n");
+      await soon(`${titles}.join() === "A-more.txt,README.md"`, "a hit above");
+      assert.deepEqual(await app.ev(`[${focusedHit}, document.activeElement.className]`), ["README.md", "content-hit"]);
+      await filter("");
+
+      // a press that a redraw comes into: the click still lands, then the list is drawn
+      await soon(`!!${fpRow("README.md")}`, "the list without the filter");
+      const [x, y] = await app.ev(`(() => { const r = ${fpRow("README.md")}.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      await app.mouse("mousePressed", x, y);
+      const beforePress = await polls();
+      writeFileSync(path.join(work, "A-pressed.txt"), "x\n");
+      // the second check from here comes after the read that the first difference started
+      await until(async () => (await polls()) >= beforePress + 2, "the list to be read during the press", 10_000);
+      assert.equal(await app.ev(`!!${fpRow("A-pressed.txt")}`), false, "no redraw while pressed");
+      await app.mouse("mouseReleased", x, y);
+      await until(() => app.ev(`!!${fpRow("A-pressed.txt")}`), "the new row after the click", 1000);
+      assert.equal(await app.ev(`${fpRow("README.md")}.classList.contains("active")`), true, "the click landed");
+
       for (let i = 10; i < 70; i++) writeFileSync(path.join(work, `f${i}.txt`), "x\n");
       await soon(`!!${fpRow("f69.txt")}`, "60 more files");
       await app.ev(`${fpRow("README.md")}.click()`);

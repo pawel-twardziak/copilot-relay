@@ -536,6 +536,10 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, `moving the pointer to ${selector}`);
       },
       /** A real click at a point of the window. */
+      /** One half of a click: "mousePressed" or "mouseReleased" of the left button at x, y. */
+      async mouse(type, x, y) {
+        await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, `${type} at ${x},${y}`);
+      },
       async clickAt(x, y) {
         for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, `clicking at ${x},${y}`);
       },

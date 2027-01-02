@@ -5,6 +5,7 @@
 (function () {
 const PAUSE = 3000; // ms from the end of a check to the next one
 const SLOW = 10; // a slower check stretches the pause to this many times its duration
+const MAX_PAUSE = 60000; // also after a suspend during a check, which counts as its duration
 
 /**
  * ask() resolves to the signature of this moment; onDifference() is called once for each new one; while canAsk() is
@@ -56,7 +57,7 @@ function create({ ask, onDifference, canAsk, now = Date.now, setTimer = setTimeo
       unplan();
       return check();
     }
-    if (timer === null) plan(Math.max(PAUSE, SLOW * (now() - since))); // else a start meanwhile planned one
+    if (timer === null) plan(Math.min(MAX_PAUSE, Math.max(PAUSE, SLOW * (now() - since)))); // else a start meanwhile planned one
   }
 
   return {

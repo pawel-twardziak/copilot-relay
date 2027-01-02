@@ -132,7 +132,7 @@ function renderOther(rows, { h, selKey, weakKey, unsaved = () => false, on }) {
       dir,
       name,
       state: "",
-      tail: !agent && !edit && h("button", { class: "fp-forget", title: "Remove from the list", onclick: forget }, "✕"),
+      tail: !agent && !edit && h("button", { class: "fp-forget", title: "Remove from the list", "data-focus": `forget:${path}`, onclick: forget }, "✕"),
     });
   });
 }
@@ -151,17 +151,19 @@ function renderHits(state, { h, on }) {
   if (!files.length) return null;
   const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   // Enter and Space reach these through the browser's own key handler (file-preview.js), which clicks them
-  const link = (cls, title, onclick, ...kids) => h("div", { class: cls, role: "button", tabindex: "0", title, onclick }, ...kids);
+  // `id` names what a link stands for: the focus follows it through a redraw
+  const link = (cls, id, title, onclick, ...kids) => h("div", { class: cls, role: "button", tabindex: "0", "data-focus": JSON.stringify(id), title, onclick }, ...kids);
   const rows = files.map(({ key, path, title, count: n, more: capped, hits }) => {
     const first = () => on.hit(key, null);
+    const of = [key.section, key.key];
     return h(
       "div",
       { class: "content-session" },
-      link("content-title", title, first, h("span", { class: "name" }, path), h("span", { class: "count" }, n + (capped ? "+" : ""))),
+      link("content-title", of, title, first, h("span", { class: "name" }, path), h("span", { class: "count" }, n + (capped ? "+" : ""))),
       hits.map((hit) =>
-        link("content-hit", null, () => on.hit(key, { ...hit, count: n }), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
+        link("content-hit", [...of, hit.line, hit.k], null, () => on.hit(key, { ...hit, count: n }), h("span", { class: "fp-hit-line" }, String(hit.line)), hit.snippet.before, h("mark", {}, hit.snippet.match), hit.snippet.after),
       ),
-      n > hits.length && link("content-more", null, first, `+${n - hits.length} ${capped ? "or more" : "more"}`),
+      n > hits.length && link("content-more", [...of, "more"], null, first, `+${n - hits.length} ${capped ? "or more" : "more"}`),
     );
   });
   return section(

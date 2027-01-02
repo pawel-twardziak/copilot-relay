@@ -936,11 +936,31 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       .map((o) => ({ ...o, ...ChangesModel.openedLabel(o.path, null, PLATFORM) }))
       .filter((o) => ChangesModel.pathMatches(o.path, query));
 
+  // a pointer is down in the list: a redraw would replace the pressed node, and the click would be lost
+  let pressed = false;
+  let redrawDue = false; // one was put off meanwhile
+  function release() {
+    if (!pressed) return;
+    pressed = false;
+    // after the click, which follows pointerup at once
+    if (redrawDue) setTimeout(() => redrawDue && renderList());
+  }
+  itemsEl.addEventListener("pointerdown", () => (pressed = true), true);
+  addEventListener("pointerup", release, true); // also when it is let go outside the window
+  addEventListener("pointercancel", release, true);
+  addEventListener("pointermove", (e) => e.buttons === 0 && release(), true); // a pointerup that never came
+  addEventListener("blur", release); // the window's own
+
   function renderList() {
     if (!view) {
       for (const body of Object.values(bodyEl)) body.replaceChildren();
       return;
     }
+    if (pressed) return void (redrawDue = true);
+    redrawDue = false;
+    // the nodes are replaced: the keyboard focus goes on to what stands for the same (data-focus), if it is still there
+    const focused = itemsEl.contains(document.activeElement) ? document.activeElement.closest("[data-focus]") : null;
+    const focusedIn = focused?.closest(".fp-sec").dataset.section;
     const query = filterEl.value.trim();
     const shut = memory.get(view.sessionId).sections ?? {};
     for (const name of SECTIONS) {
@@ -965,6 +985,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     };
     const rows = ChangesList.renderOther(other, { h, selKey: sel?.section === "other" ? sel.key : null, weakKey: weakKey("other"), unsaved, on: onOther });
     bodyEl.other.replaceChildren(...(rows.length ? rows : data ? [note(query ? "No matches" : "None")] : []));
+    if (focused && !focused.isConnected) bodyEl[focusedIn].querySelector(`[data-focus="${CSS.escape(focused.dataset.focus)}"]`)?.focus({ preventScroll: true });
     syncSteps();
     restoreListScroll();
   }
@@ -1166,6 +1187,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (my !== listSeq) return false;
     readingSeq = -1;
     loadingEl.hidden = true;
+    if (listError && errEl.textContent === listError) errEl.hidden = true; // a quiet read that failed before
     listError = null;
     data = d;
     dataOf = v.sessionId;
@@ -1195,6 +1217,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return selected();
     }
     const next = ChangesModel.pickSel(data, sel, { inside, ...otherOptions() });
+    if (!next && !sel && !mode) {
+      // only a redraw: select(null) would drop a link's file that is being read
+      if (!content.firstChild) message("Pick a file.");
+      renderList();
+      return selected();
+    }
     if (!next && editOn) {
       // its last row is gone (saved as HEAD has it, committed): what is being edited stays, as a link's file without a row
       sel = null;
