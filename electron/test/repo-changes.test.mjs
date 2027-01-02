@@ -1,7 +1,7 @@
 // Tests for the changes browser's reading layer, against real throwaway git repositories.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -414,7 +414,8 @@ test("list: an unrecorded repository inside the folder is listed only while it h
   const work = tempDir(t);
   const inner = await repoIn(path.join(work, "in"));
   const { store, changes } = withTree(t);
-  assert.deepEqual(await changes.list(SID, work), { repos: [], loose: [], opened: [], quiet: 1 });
+  const { signature, ...clean } = await changes.list(SID, work);
+  assert.deepEqual(clean, { repos: [], loose: [], opened: [], quiet: 1, error: null });
   write(inner, "u.txt", "u");
   const dirty = await changes.list(SID, work);
   assert.deepEqual([places(dirty), dirty.repos[0].unrecorded, dirty.quiet], [[[inner, "inside"]], true, 0]);
@@ -480,4 +481,143 @@ test("list: when the folder cannot be looked at, the agent's repositories are st
     const data = await changes.list(SID, cwd);
     assert.deepEqual([places(data), data.quiet], [[[r.repo, "own"]], 0], String(cwd));
   }
+});
+
+// --- the signature of the git state ------------------------------------------------------------------------------
+
+/** signature(), checked to equal what list() gives for the same state. */
+async function signed(changes, ...args) {
+  const sig = await changes.signature(...args);
+  assert.match(sig, /^[0-9a-f]{64}$/);
+  assert.equal((await changes.list(...args)).signature, sig, "list and signature agree");
+  return sig;
+}
+
+test("signature: follows the repository's state and the record's marks, not the opened files", async (t) => {
+  const r = await repoWithRemote(t);
+  const { store, changes } = setup(t);
+  store.addRepo(SID, rec(r.repo, { base: await headOf(r) }));
+  let last = await signed(changes, SID);
+  assert.equal(await changes.signature(SID), last);
+  const changed = async (what, act) => {
+    await act();
+    const sig = await signed(changes, SID);
+    assert.notEqual(sig, last, what);
+    last = sig;
+  };
+  await changed("a new file", () => write(r.repo, "u.txt", "u"));
+  await changed("an edit of a clean file", () => write(r.repo, "README.md", "edited"));
+  await changed("a deletion", () => rmSync(path.join(r.repo, "README.md")));
+  await changed("a commit", () => commit(r, {}, "c"));
+  await changed("a reset", () => r.git("reset", "--hard", "HEAD~1"));
+  await changed("another branch", async () => {
+    await r.git("checkout", "-q", "-b", "other");
+    await commit(r, { "o.txt": "o" }, "o");
+    await r.git("checkout", "-q", "main");
+    last = await signed(changes, SID);
+    await r.git("checkout", "-q", "other");
+  });
+  await changed("a touched file", () => store.touch(SID, r.repo, "o.txt"));
+  await changed("a loose file", () => store.addLoose(SID, "/tmp/loose.txt"));
+  store.addOpened(SID, "/tmp/opened.txt");
+  assert.equal(await signed(changes, SID), last, "an opened file");
+});
+
+test("signature: a repository that appears in a plain folder and gets a file, and one that goes", async (t) => {
+  const work = tempDir(t);
+  const { changes } = withTree(t);
+  const empty = await signed(changes, SID, work);
+  const inner = await repoIn(path.join(work, "in"));
+  write(inner, "u.txt", "u");
+  const found = await signed(changes, SID, work);
+  assert.notEqual(found, empty);
+  rmSync(inner, { recursive: true, force: true });
+  assert.notEqual(await signed(changes, SID, work), found);
+});
+
+test("signature: failing git calls resolve, the same whichever of them fails first", async (t) => {
+  const r = await repoWithRemote(t);
+  let late = "head";
+  const fail = (name) => () => new Promise((_, reject) => setTimeout(() => reject(new Error(`${name} failed`)), name === late ? 20 : 0));
+  const { store, changes } = setup(t, { git: { ...git, head: fail("head"), status: fail("status") } });
+  store.addRepo(SID, rec(r.repo));
+  const first = await signed(changes, SID);
+  late = "status";
+  assert.equal(await signed(changes, SID), first);
+  assert.equal((await changes.list(SID)).repos[0].error, "head failed");
+});
+
+test("signature: at most 4 repositories are read at a time, for list and signature together", async (t) => {
+  let running = 0;
+  let most = 0;
+  let calls = 0;
+  const counting = {
+    head: async () => null,
+    commitFiles: async () => [],
+    status: async () => {
+      calls++;
+      most = Math.max(most, ++running);
+      await new Promise((done) => setTimeout(done, 5));
+      running--;
+      return [];
+    },
+  };
+  const { store, changes } = setup(t, { git: counting });
+  for (let i = 0; i < 12; i++) store.addRepo(SID, rec(path.resolve(`repo${i}`)));
+  await Promise.all([changes.list(SID), changes.signature(SID), changes.signature(SID)]);
+  assert.deepEqual([calls, most], [36, 4]);
+});
+
+test("signature: a recorded root that allow refuses gets no git call, and list agrees", async (t) => {
+  const r = await repoWithRemote(t);
+  const no = await repoWithRemote(t, "no");
+  const asked = [];
+  const spy = { ...git, head: (root) => (asked.push(root), git.head(root)), status: (root) => (asked.push(root), git.status(root)) };
+  const { store, changes } = setup(t, { git: spy, opts: { allow: async (root) => root !== no.repo } });
+  store.addRepo(SID, rec(r.repo));
+  store.addRepo(SID, rec(no.repo, { base: await headOf(no) }));
+  const sig = await changes.signature(SID);
+  assert.deepEqual([...new Set(asked)], [r.repo]);
+  write(no.repo, "u.txt", "u");
+  assert.equal(await changes.signature(SID), sig, "its state is not looked at");
+  const data = await changes.list(SID);
+  assert.deepEqual(data.repos[1].files.map((f) => f.path), ["u.txt"], "list still shows it");
+  assert.equal(data.signature, sig);
+});
+
+test("signature: a check leaves .git/index as it was", async (t) => {
+  const r = await repoWithRemote(t);
+  write(r.repo, "README.md", "# test\n"); // a new time, the same content or not: status must not refresh the index
+  write(r.repo, "u.txt", "u");
+  const index = () => readFileSync(path.join(r.repo, ".git", "index"));
+  const before = index();
+  const { store, changes } = setup(t);
+  store.addRepo(SID, rec(r.repo));
+  await changes.signature(SID);
+  assert.ok(before.equals(index()));
+});
+
+// --- the session folder's own lookup ------------------------------------------------------------------------------
+
+test("list: without the folder's own repository, a recorded one that holds the folder is own", async (t) => {
+  const own = await repoIn(path.join(tempDir(t), "own"));
+  const sub = path.join(own, "sub");
+  mkdirSync(sub);
+  const failing = { ...git, where: async () => { throw new Error("dubious ownership"); } };
+  const { store, changes } = withTree(t, failing);
+  store.addRepo(SID, rec(own, { source: "manual" }));
+  const data = await changes.list(SID, sub);
+  assert.deepEqual([places(data), data.error], [[[own, "own"]], "dubious ownership"]);
+  assert.equal(await signed(changes, SID, sub), data.signature);
+});
+
+test("list: the error of the folder's lookup is returned and is part of the signature", async (t) => {
+  let found = async () => ({ real: null, own: null, inside: [], error: null });
+  const { changes } = setup(t, { opts: { tree: { reposOf: () => found(), knowsRoot: () => false } } });
+  const fine = await signed(changes, SID, "/x");
+  assert.equal((await changes.list(SID, "/x")).error, null);
+  found = async () => { throw new Error("boom"); };
+  assert.equal((await changes.list(SID, "/x")).error, "boom");
+  assert.notEqual(await signed(changes, SID, "/x"), fine);
+  assert.equal((await changes.list(SID)).error, null, "without a folder");
 });

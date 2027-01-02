@@ -5,6 +5,7 @@ import path from "node:path";
 import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";
 import { isInside } from "./paths.mjs";
 import { checkRel } from "./repo-changes.mjs";
+import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 const MAX_CONCURRENT = 16;
@@ -25,22 +26,6 @@ async function mapLimited(items, fn) {
   };
   await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT, items.length) }, worker));
   return out;
-}
-
-/** run(fn): fn's result, with at most `max` of them running; the others wait in order. */
-function limiter(max) {
-  let running = 0;
-  const waiting = [];
-  return async (fn) => {
-    if (running < max) running++;
-    else await new Promise((go) => waiting.push(go)); // takes over the place of the one that ended
-    try {
-      return await fn();
-    } finally {
-      if (waiting.length) waiting.shift()();
-      else running--;
-    }
-  };
 }
 
 /**
@@ -204,26 +189,29 @@ export function createFileTree({ knows, table, git, platform = process.platform 
     },
 
     /**
-     * The repositories of the session folder, without the window reading the tree: { real, own, inside }. `real` the
-     * folder's real path (null when it is gone or on a network location), `own` the root of the repository it is in,
-     * `inside` the other roots found in its direct subfolders and at `rels` (as status takes them).
+     * The repositories of the session folder, without the window reading the tree: { real, own, inside, error }. `real`
+     * the folder's real path (null when it is gone or on a network location), `own` the root of the repository it is in,
+     * `inside` the other roots found in its direct subfolders and at `rels` (as status takes them), `error` why the
+     * folder's own repository could not be looked for (null also when it is in none).
      */
     async reposOf(cwd, rels = []) {
       const given = (Array.isArray(rels) ? rels : []).map(checkRel);
       const dir = await realFolder(cwd);
-      if (!dir) return { real: null, own: null, inside: [] };
+      if (!dir) return { real: null, own: null, inside: [], error: null };
       const real = await realpath(dir).catch(() => dir); // allowed above; on Windows this one gives long names
       const locations = await table();
       const subs = await subRepos(real, locations);
+      let error = null;
       const [own, ...others] = await mapLimited(["", ...new Set([...subs, ...given])], async (rel) => {
         try {
           return (await repoUnder(cwd, real, rel, locations))?.root ?? null;
-        } catch {
+        } catch (e) {
+          if (rel === "" && e.code !== "NOCWD") error = e.message;
           return null; // this folder alone is left out
         }
       });
       const inside = others.filter((r, i) => r && !(own && sameRoot(r, own, platform)) && others.findIndex((o) => o && sameRoot(o, r, platform)) === i);
-      return { real, own, inside };
+      return { real, own, inside, error };
     },
 
     /** The roots status, repoOf and reposOf gave for the folder in this run. */

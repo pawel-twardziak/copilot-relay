@@ -313,7 +313,7 @@ test("git work: a few repositories at a time, and one status of a repository at 
 // --- reposOf: the repositories of a session folder, without the window reading the tree ------------------------
 
 const rootOf = (dir) => realpathSync.native(dir); // as git names them
-const NONE = { real: null, own: null, inside: [] };
+const NONE = { real: null, own: null, inside: [], error: null };
 
 test("reposOf: the repositories of the direct subfolders, and deeper ones by rel", async (t) => {
   const d = tree(t, ["a/", "b/", "c/deep/"]);
@@ -330,7 +330,7 @@ test("reposOf: the repositories of the direct subfolders, and deeper ones by rel
 test("reposOf: a subfolder of a repository", async (t) => {
   const repo = await repoAt(tree(t, []), ["sub/x.txt"]);
   const sub = path.join(repo, "sub");
-  assert.deepEqual(await withGit().reposOf(sub), { real: rootOf(sub), own: rootOf(repo), inside: [] });
+  assert.deepEqual(await withGit().reposOf(sub), { real: rootOf(sub), own: rootOf(repo), inside: [], error: null });
 });
 
 test("reposOf: a repository with a repository in a direct subfolder, no root twice", async (t) => {
@@ -374,7 +374,14 @@ test("reposOf: a failure at one folder leaves out that one only", async (t) => {
     if (path.basename(dir) !== "b") throw new Error("boom");
     return git.where(dir);
   };
-  assert.deepEqual(await withGit({ git: { ...git, where } }).reposOf(d), { real: rootOf(d), own: null, inside: [rootOf(path.join(d, "b"))] });
+  assert.deepEqual(await withGit({ git: { ...git, where } }).reposOf(d), { real: rootOf(d), own: null, inside: [rootOf(path.join(d, "b"))], error: "boom" });
+});
+
+test("reposOf: no repository at the folder, and a folder that went meanwhile, are not errors", async (t) => {
+  const d = tree(t, ["x"]);
+  assert.equal((await withGit().reposOf(d)).error, null);
+  const gone = async () => { throw Object.assign(new Error("gone"), { code: "NOCWD" }); };
+  assert.equal((await withGit({ git: { ...git, where: gone } }).reposOf(d)).error, null);
 });
 
 test("reposOf: an unknown folder or a rel outside is refused", async (t) => {

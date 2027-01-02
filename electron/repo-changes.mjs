@@ -1,10 +1,13 @@
 // What the changes window shows for a session: the changed files per repository, a file's commits and one diff,
 // plus adding and removing a repository by hand. Reads the recorded repositories (repo-records) through repo-git.
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { isInside } from "./paths.mjs";
+import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 export const FILE_LIMIT = 2000;
+const MAX_READS = 4; // repositories read at a time, for all calls together
 const NOT_LISTED = "This repository is not listed for this session.";
 const NOBASE_NOTE = "The start point of this session no longer exists in this repository. Only uncommitted changes are shown.";
 
@@ -22,7 +25,8 @@ const folderName = (root) => path.basename(root.replace(/[\\/]+$/, "")) || root;
  *  ~/projects holds many the agent has not worked in. */
 const onlyWithChanges = (rec) => rec.source === "none" && rec.place === "inside";
 
-/** tree: the file tree (file-tree.mjs), which finds the repositories of a session's folder, recorded or not. */
+/** allow(root): whether a recorded root may be checked without a click. tree: the file tree (file-tree.mjs), which
+ *  finds the repositories of a session's folder, recorded or not. */
 export function createChanges({ store, git, createdAt, allow, tree = null, now = () => new Date() }) {
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
@@ -30,17 +34,28 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
     return rec;
   };
 
-  async function view(rec) {
+  const slot = limiter(MAX_READS);
+
+  /** A repository's HEAD and status, all that the signature takes from git. */
+  const readState = (rec) => slot(async () => {
+    const [head, status] = await Promise.allSettled([git.head(rec.root), git.status(rec.root)]);
+    // always the same error of the two, whichever failed first: its text is part of the signature
+    const failed = [head, status].find((r) => r.status === "rejected");
+    if (failed) return { head: null, status: [], error: failed.reason?.message ?? String(failed.reason) };
+    return { head: head.value, status: status.value, error: null };
+  });
+
+  async function view(rec, { head, status, error }) {
     const base = {
       root: rec.root, name: folderName(rec.root), source: rec.source, at: rec.at, place: rec.place,
       unrecorded: rec.source === "none", noCommits: false, error: null, note: null, truncated: false, files: [],
     };
+    if (error !== null) return { ...base, error };
     try {
-      const [head, status] = await Promise.all([git.head(rec.root), git.status(rec.root)]);
       let committed = [];
       let note = null;
       try {
-        if (!base.unrecorded) committed = await git.commitFiles(rec.root, rec.base); // no start point, no commits
+        if (!base.unrecorded) committed = await slot(() => git.commitFiles(rec.root, rec.base)); // no start point, no commits
       } catch (err) {
         note = err?.code === "NOBASE" ? NOBASE_NOTE : `The commits since the start point could not be read: ${err?.message ?? err}`;
       }
@@ -69,13 +84,17 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
    * recorded (the agent has done nothing in it) is a record that is not stored, source "none". One added by hand
    * earlier, outside the folder, is left out until the agent edits there. Without the folder (none, or it cannot be
    * looked at) there is nothing to compare with: every place is "own". rels: as tree.reposOf takes them.
+   * Returns { records, error }, `error` why the folder's own repository could not be looked for, else null.
    */
   async function shown(sessionId, cwd, rels) {
-    const found = cwd && tree ? await tree.reposOf(cwd, rels).catch(() => null) : null;
-    const { real = null, own = null, inside = [] } = found ?? {};
+    const found = cwd && tree
+      ? await tree.reposOf(cwd, rels).catch((err) => ({ error: err?.message ?? String(err) }))
+      : null;
+    const { real = null, own = null, inside = [], error = null } = found ?? {};
     const placeOf = (root) => {
       if (!real) return null;
-      if (own && sameRoot(root, own)) return "own";
+      // the folder's own repository not known: a recorded one that holds the folder is taken for it
+      if (own ? sameRoot(root, own) : isInside(real, root)) return "own";
       return inside.some((r) => sameRoot(r, root)) || isInside(root, real) ? "inside" : "outside";
     };
     const recorded = store.session(sessionId).repos
@@ -87,20 +106,65 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
       .map((root) => ({ root, source: "none", base: null, at: null, dirtyAtStart: [], touched: [], place: placeOf(root) }));
     const rank = { own: 0, inside: 1, outside: 2 };
     const byRoot = (a, b) => (a.place === "inside" ? (a.root < b.root ? -1 : 1) : 0); // called for equal places only
-    return [...others, ...recorded].sort((a, b) => rank[a.place] - rank[b.place] || byRoot(a, b));
+    const records = [...others, ...recorded].sort((a, b) => rank[a.place] - rank[b.place] || byRoot(a, b));
+    return { records, error };
+  }
+
+  /** Whether the automatic check may run git in a recorded root. An unrecorded one was found by the tree, which has
+   *  asked no network location. */
+  const checkable = async (rec) => {
+    if (rec.source === "none") return true;
+    try {
+      return Boolean(await allow(rec.root));
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * What list and signature share: the repositories with their states, without the quiet ones, and the signature of
+   * it all. A root that may not be checked has a fixed mark in the signature in place of its state, and is read only
+   * with readRefused (the list, which the user asked for).
+   */
+  async function gather(sessionId, cwd, rels, { readRefused = false } = {}) {
+    const { records, error } = await shown(sessionId, cwd, rels);
+    const all = await Promise.all(records.map(async (rec) => {
+      const checked = await checkable(rec);
+      return { rec, checked, state: checked || readRefused ? await readState(rec) : null };
+    }));
+    // only an unrecorded repository is left out, and that one always has its state
+    const kept = all.filter(({ rec, state }) => !(onlyWithChanges(rec) && state.error === null && state.status.length === 0));
+    const quiet = all.length - kept.length;
+    const { loose, opened } = store.session(sessionId);
+    const signature = createHash("sha256").update(JSON.stringify([
+      error,
+      kept.map(({ rec, checked, state }) => [
+        rec.root,
+        rec.place,
+        checked ? [state.head, state.status.map((f) => [f.path, f.state]), state.error] : "refused",
+        rec.at,
+        rec.touched,
+      ]),
+      loose,
+      quiet,
+    ])).digest("hex");
+    return { kept, loose, opened, quiet, error, signature };
   }
 
   return {
     /**
      * cwd: the session's folder, whose repositories are then listed also before they are recorded; rels: folders
      * below it with a .git that the window knows. quiet: how many repositories were left out for having no changes.
+     * error: why the folder's own repository could not be looked for, else null.
      */
     async list(sessionId, cwd = null, rels = []) {
-      const records = await shown(sessionId, cwd, rels);
-      const views = await Promise.all(records.map(view));
-      const repos = views.filter((v, i) => !(onlyWithChanges(records[i]) && !v.error && v.files.length === 0));
-      const { loose, opened } = store.session(sessionId);
-      return { repos, loose, opened, quiet: views.length - repos.length };
+      const { kept, ...rest } = await gather(sessionId, cwd, rels, { readRefused: true });
+      return { repos: await Promise.all(kept.map(({ rec, state }) => view(rec, state))), ...rest };
+    },
+
+    /** The signature list() would return now, from HEAD and status alone: the window reloads when it differs. */
+    async signature(sessionId, cwd = null, rels = []) {
+      return (await gather(sessionId, cwd, rels)).signature;
     },
 
     async commits(sessionId, root, rel) {

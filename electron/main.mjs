@@ -183,13 +183,13 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 
 // Changes browser: the repositories each session worked in, recorded from its live tool calls (see repo-track.mjs),
 // and what the window reads of them (repo-changes.mjs). Git is read-only; the trigger's calls get 5 s, the window's 10 s.
-// The trigger follows the agent's paths, so it has the automatic-check rule; a repository added by hand is the user's
-// click through a folder dialog, so it has the click rule of files:read.
+// The trigger follows the agent's paths, and the window's periodic check follows the recorded roots, so both have the
+// automatic-check rule. It is the one `allow` of changes, also for a repository added by hand.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
 // The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
 const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
-const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked, tree: fileTree });
+const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowAutomatic, tree: fileTree });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2730,14 +2730,6 @@ async function allowAutomatic(abs) {
   return passesAutomaticCheck(abs, await automaticCheckRule());
 }
 
-/** A folder the user picked (changes:add): its real local path exists and is not a network location (as files:read:
- *  allowed when there is no location table). */
-async function allowClicked(dir) {
-  if (isRemote(dir)) return false; // a UNC start is refused by its text, before anything touches it
-  const real = await localRealpath(dir).catch(() => null);
-  return Boolean(real) && !(await isNetwork(real));
-}
-
 // Which file mentions of a message exist? Agent text decides the paths, so nothing is looked at on disk unless the
 // rule above allows it.
 handle("files:check", async (base, candidates) => {
@@ -2761,6 +2753,12 @@ handle("changes:list", async (sessionId, cwd, rels) => {
   await tracker.settled(knownSession(sessionId)); // a list asked for as a turn ends has the turn's last edits
   return changes.list(sessionId, folder, Array.isArray(rels) ? rels : []);
 });
+// what changes:list would give as its `signature` now; asked for every few seconds while the panel is on screen
+handle("changes:signature", async (sessionId, cwd, rels) => {
+  const folder = knownFolder(cwd);
+  await tracker.settled(knownSession(sessionId));
+  return changes.signature(sessionId, folder, Array.isArray(rels) ? rels : []);
+});
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
 handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
 // null when the dialog is cancelled, else { root } or { message }
@@ -2775,6 +2773,7 @@ const changesSearch = createChangesSearch({
   async session(id, cwd) {
     const record = records.session(id);
     if (!cwd) return record;
+    // repoOf adds the folder's own root; those inside it are in rootsOf since the changes:list that gave these files
     await fileTree.repoOf(cwd).catch(() => null);
     return { ...record, repos: [...record.repos, ...fileTree.rootsOf(cwd).map((root) => ({ root }))] };
   },

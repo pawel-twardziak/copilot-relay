@@ -86,6 +86,22 @@ function checkSha(sha) {
 // When the output was cut, the text after its last NUL is half an entry.
 const whole = ({ stdout, truncated }) => (truncated ? stdout.slice(0, stdout.lastIndexOf("\0") + 1) : stdout);
 
+/** run(fn): fn's result, with at most `max` of them running; the others wait in order. */
+export function limiter(max) {
+  let running = 0;
+  const waiting = [];
+  return async (fn) => {
+    if (running < max) running++;
+    else await new Promise((go) => waiting.push(go)); // takes over the place of the one that ended
+    try {
+      return await fn();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else running--;
+    }
+  };
+}
+
 // run: (program, args, opts) => Promise<{ stdout, stderr, truncated }>, as runProgram.
 export function createGit(run, { timeoutMs = 10_000 } = {}) {
   // root null: no -C, the caller passes `cwd`.
