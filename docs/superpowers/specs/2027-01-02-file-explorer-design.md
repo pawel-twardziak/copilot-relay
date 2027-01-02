@@ -110,13 +110,21 @@ Delivery: one design, stage 1 then stage 2 (owner).
   confirmation.
 - A click on a file opens it in **File** view. Diff and Both can be chosen; they show its uncommitted diff, or "No
   changes." (call).
-- Files the agent edited have the `●` mark here too.
+- Files the agent edited have the `●` mark here too, and so have the folders above them (call): without a repository
+  there are no colours that would lead to such a file.
 
 ### Git changes
 
 Content and behaviour of today's repository groups: start points, marks, commits, diff, add, remove. The
 "No repository" group goes away (call): those files are in Files when inside the session folder, else in Other files,
 with `●` in both.
+
+A repository is still recorded only by the agent's work or by `+`. The repository that contains the session folder is
+shown **also when it is not recorded** (call), so the section agrees with the colours in Files: it lists the
+uncommitted changes only, has no start point, `⏱` or commits, and its title says that tracking starts with the agent's
+first tool call. Showing it records nothing. `changes:diff` refuses unrecorded repositories today; it has to accept,
+for the uncommitted diff only, this repository and those the tree reported for the session folder. The empty state
+("No repository…") is left for a session folder outside any repository.
 
 ### Other files
 
@@ -140,7 +148,8 @@ Files and its row is selected and scrolled to. A file that is also in Git change
 
 - Filters all three sections by path. In Files it covers **the folders already read**, shows a match with its parent
   folders, and a note says "Only opened folders are filtered." It reads nothing new.
-- The text search ("In files") keeps its scope: files in Git changes and Other files.
+- The text search ("In files") keeps its scope: files in Git changes and Other files,
+  plus the agent-edited files inside the session folder that are in no repository.
 
 ## Colours
 
@@ -165,12 +174,15 @@ Files and its row is selected and scrolled to. A file that is also in Git change
   open is kept per session. Both live until the app closes or its window reloads; neither is stored on disk.
 - **At start:** once the session list has arrived and is drawn, the first level of each distinct session folder is
   read, at most 4 at a time, with `automatic: true`: the automatic-check rule applies, so a network folder is not
-  touched. It is read when the user opens the panel in that session. No git call is made at this point. A failure is
+  touched. When the location table cannot be read, nothing is read at start (today's rule would then trust every session
+  folder). No git call is made at this point. A failure is
   silent until that session's tree is shown. A folder that appears later (a new session) is read then.
 - **Refresh:** the root, the open folders and the colours are read again when the panel is shown, when an agent turn
   of the shown session ends, after a save (stage 2) and by ⟳. Git changes is read at the same moments. The old content
   stays on screen until the answer, and scroll positions and the selection stay. A closed folder is marked stale and
   read again on its next opening, its old content showing meanwhile.
+- **A session folder on a network location** has no tree: Files says "Network folders are not read." No git call and no
+  refresh touches it. The preview refuses network files today, and this design does not loosen that rule.
 - A panel that is off screen reads nothing except the start-up first level.
 
 ---
@@ -181,8 +193,8 @@ Files and its row is selected and scrolled to. A file that is also in Git change
 
 - **Edit** in the head of the file pane, for any file on show from any section. It switches to the source (Markdown
   included) and to File view, or keeps Both. While editing: **Save**, **Refresh**, **Cancel**. `Ctrl/Cmd+S` saves.
-- Edit is off, with the reason in its title, for: files over 2 MB, binary files, text that is not valid UTF-8, network
-  locations and deleted files.
+- Edit is off, with the reason in its title, for: files over 2 MB, binary files, text that is not valid UTF-8
+  and deleted files. (Files on network locations are not shown at all, as today.)
 - Without Edit everything stays as it is now: the preview, its find bar, files up to 20 MB.
 - **Cancel** leaves editing; with unsaved changes it asks first.
 - `Esc` in the editor closes the editor's search and otherwise does nothing: it never hides the panel (call).
@@ -195,8 +207,10 @@ Files and its row is selected and scrolled to. A file that is also in Git change
 - Files with unsaved edits have a mark in every section.
 - Quitting, closing the window or reloading it asks first when there are unsaved edits: "N files have unsaved
   changes", Quit / Cancel. It joins the existing question about unreported sub-sessions in one dialog.
-- Deleting or closing a session does not drop them: the file is not the session's. An edit whose last session is
-  deleted asks before the deletion.
+- An edit belongs to the sessions it was made in. Closing a session keeps it. Deleting the last of them asks first and
+  then discards it (call). If that session disappears outside the app, the edit is kept until the app closes.
+- A file with unsaved edits always has a row: one that no section would list (after `✕`, a removed repository, a session
+  gone outside the app) is in Other files, of every session if it has none left. The quit question names the files.
 
 ## The disk check
 
@@ -212,6 +226,9 @@ Editing starts from a **base**: the bytes as read. Save and Refresh read the fil
 | no longer editable text | asks: overwrite with mine / cancel | says so |
 
 - After a merge a line says "Merged with changes on disk." The merge is one undo step. The base becomes the disk text.
+- **The base is part of the undo state.** Undoing a merge, or going back to before the conflicts appeared, brings back
+  the older base too, so the next Save finds the disk's change again and merges again. This holds after a Save as well.
+  Main therefore keeps every base an edit can still return to, until the edit ends.
 - The file on show is watched, as today. A change on disk while there are unsaved edits only shows the bar **"Changed
   on disk · Refresh"**; the text is not replaced. Without unsaved edits the editor takes the new text, keeping the
   scroll position. The app's own save raises no bar.
@@ -255,6 +272,9 @@ Editing starts from a **base**: the bytes as read. Save and Refresh read the fil
   disk is compared once more right before the rename. A change within that last instant cannot be excluded; this is a
   known limitation. Where a rename would break something (hard links, another owner, a folder without write permission)
   the file is written in place. A linked file is written at its real path.
+- Before a write in place, the disk's content is copied to a private folder of the app. If the write fails the copy is
+  put back; if that fails too, the error names the copy's path and the copy stays. A crash in the middle of a write in
+  place is a known limitation.
 - A failed write leaves the file as it was, keeps the edit and shows the error. Saves of one file run one at a time.
 
 ## The editor bundle
@@ -274,7 +294,7 @@ Editing starts from a **base**: the bytes as read. Save and Refresh read the fil
 
 - Unit: tree listing (order, links, limits, paths that leave the folder, network rule), status mapping to rows and
   folders, selection migration, filter; merge pieces (clean, conflict, deletion, no newline at the end, markers in the
-  text), byte fidelity (BOM, CRLF, mixed, invalid UTF-8), the whole disk-check table, write failures.
+  text), undo past a merge and a save, byte fidelity (BOM, CRLF, mixed, invalid UTF-8), the whole disk-check table, write failures.
 - UI checks: opening folders and remembering them across session switches; start with a slow and a missing folder;
   colours after a turn; an edit that survives a switch; a merge; conflicts with each button and undo; quit with
   unsaved edits.
