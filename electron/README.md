@@ -313,7 +313,7 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   repository shows after about 3 s, whoever made it, without a loader and without moving what you look at; **Files**'
   colours follow with it. This happens only while the panel is on screen and the app window is visible, and at once when
   the window gets the focus. A repository that takes long to check is checked less often (the pause is 10 times the
-  check's duration). A change that git's status does not show (an already modified file changed again, a file git
+  check's duration, 60 s at most). A change that git's status does not show (an already modified file changed again, a file git
   ignores, a new or deleted empty folder) does not redraw the list; the file on show is watched by itself. The list is
   also read again at the end of a turn, after a save and with ⟳.
 - The field above the list filters all sections by path (**Files**: only the folders read so far) and, from 2

@@ -7,7 +7,7 @@ import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 export const FILE_LIMIT = 2000;
-const MAX_READS = 4; // repositories read at a time, for all calls together
+const MAX_GIT = 4; // git processes at a time, when no limiter is given
 const NOT_LISTED = "This repository is not listed for this session.";
 const NOBASE_NOTE = "The start point of this session no longer exists in this repository. Only uncommitted changes are shown.";
 
@@ -26,24 +26,23 @@ const folderName = (root) => path.basename(root.replace(/[\\/]+$/, "")) || root;
 const onlyWithChanges = (rec) => rec.source === "none" && rec.place === "inside";
 
 /** allow(root): whether a recorded root may be checked without a click. tree: the file tree (file-tree.mjs), which
- *  finds the repositories of a session's folder, recorded or not. */
-export function createChanges({ store, git, allow, tree = null }) {
+ *  finds the repositories of a session's folder, recorded or not. slot: the limiter of git processes, which main shares
+ *  with the tree; one process per slot, and none is asked for while one is held. */
+export function createChanges({ store, git, allow, tree = null, slot = limiter(MAX_GIT) }) {
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
     if (!rec) throw new Error(NOT_LISTED);
     return rec;
   };
 
-  const slot = limiter(MAX_READS);
-
   /** A repository's HEAD and status, all that the signature takes from git. */
-  const readState = (rec) => slot(async () => {
-    const [head, status] = await Promise.allSettled([git.head(rec.root), git.status(rec.root)]);
+  const readState = async (rec) => {
+    const [head, status] = await Promise.allSettled([slot(() => git.head(rec.root)), slot(() => git.status(rec.root))]);
     // always the same error of the two, whichever failed first: its text is part of the signature
     const failed = [head, status].find((r) => r.status === "rejected");
     if (failed) return { head: null, status: [], error: failed.reason?.message ?? String(failed.reason) };
     return { head: head.value, status: status.value, error: null };
-  });
+  };
 
   async function view(rec, { head, status, error }) {
     const base = {
@@ -166,7 +165,8 @@ export function createChanges({ store, git, allow, tree = null }) {
     async commits(sessionId, root, rel) {
       const rec = record(sessionId, root);
       try {
-        return await git.fileCommits(rec.root, rec.base, checkRel(rel));
+        checkRel(rel);
+        return await slot(() => git.fileCommits(rec.root, rec.base, rel));
       } catch (err) {
         if (err?.code === "NOBASE") return [];
         throw err;
@@ -180,15 +180,15 @@ export function createChanges({ store, git, allow, tree = null }) {
       checkRel(rel);
       let res;
       if (version === "uncommitted") {
-        if ((await git.head(rec.root)) === null) return { added: true };
-        res = await git.diffUncommitted(rec.root, rel);
+        if ((await slot(() => git.head(rec.root))) === null) return { added: true };
+        res = await slot(() => git.diffUncommitted(rec.root, rel));
       } else {
         const list = typeof version === "string"
-          ? await git.fileCommits(rec.root, rec.base, rel).catch((err) => { if (err?.code === "NOBASE") return []; throw err; })
+          ? await slot(() => git.fileCommits(rec.root, rec.base, rel)).catch((err) => { if (err?.code === "NOBASE") return []; throw err; })
           : [];
         const known = list.some((c) => c.sha === version);
         if (!known) throw new Error("Unknown version");
-        res = await git.diffCommit(rec.root, version, rel);
+        res = await slot(() => git.diffCommit(rec.root, version, rel));
       }
       return res.tooLarge ? { tooLarge: true } : { text: res.text };
     },

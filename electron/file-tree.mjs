@@ -1,5 +1,5 @@
-// The file tree of a session folder: one folder is read at a time, when the window asks for it. Network locations are
-// never touched, and no path or link leads out of the session folder. Main process only, no electron import.
+// The file tree of a session folder: one folder is read at a time, when the window asks for it; reposOf also reads the
+// session folder's first level at every automatic check of the changes. Network locations are never touched, and no path or link leads out of the session folder. Main process only, no electron import.
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";
@@ -9,7 +9,7 @@ import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 const MAX_CONCURRENT = 16;
-const MAX_GIT = 4; // repositories asked at a time, for all folders together
+const MAX_GIT = 4; // git processes at a time, when no limiter is given
 // as a file manager sorts: no case, f2 before f10; equal names of another case by their text
 const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const byName = (a, b) => (a.kind === b.kind ? collator.compare(a.name, b.name) || (a.name < b.name ? -1 : 1) : a.kind === "dir" ? -1 : 1);
@@ -30,17 +30,17 @@ async function mapLimited(items, fn) {
 
 /**
  * knows(cwd): whether it is a session's folder (no other folder is read); table(): the network locations
- * (createLocationTable's get; null when they cannot be read); git: createGit's object.
+ * (createLocationTable's get; null when they cannot be read); quickTable: the same without waiting for a new view (its
+ * latest), for reposOf; git: createGit's object; slot: the limiter of git processes, which main shares with the changes.
  */
-export function createFileTree({ knows, table, git, platform = process.platform }) {
+export function createFileTree({ knows, table, quickTable = table, git, slot = limiter(MAX_GIT), platform = process.platform }) {
   const reported = new Map(); // a session folder -> the roots status, repoOf and reposOf gave for it in this run
-  const gitSlot = limiter(MAX_GIT);
   const asking = new Map(); // a root -> { running, next }: the answers of statesOf on their way (next: null or a promise)
 
   /** A repository's states and ignored entries (settled results). Who asks while an answer is on its way shares the one
    *  that starts after it: refreshes that overlap do not pile up git processes, and nobody gets an older state. */
   function statesOf(root) {
-    const ask = () => gitSlot(() => Promise.allSettled([git.status(root), git.ignored(root)]));
+    const ask = () => Promise.allSettled([slot(() => git.status(root)), slot(() => git.ignored(root))]);
     const start = () => {
       const mine = { running: ask(), next: null };
       asking.set(root, mine);
@@ -94,16 +94,16 @@ export function createFileTree({ knows, table, git, platform = process.platform 
   }
 
   /** The session folder's real path, or null when it is gone or on a network location. */
-  async function realFolder(cwd) {
+  async function realFolder(cwd, reading = table) {
     if (!knows(cwd)) throw new Error("Unknown folder");
     if (isRemote(cwd)) return null;
-    return (await realOf(path.resolve(cwd), await table())).real ?? null;
+    return (await realOf(path.resolve(cwd), await reading())).real ?? null;
   }
 
   /** The repository `dir` is in, { root, prefix } (createGit's where), its root remembered as one of cwd's; null
    *  outside a repository. */
   async function repoAt(cwd, dir) {
-    const repo = await gitSlot(() => git.where(dir));
+    const repo = await slot(() => git.where(dir));
     if (repo) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(repo.root);
     return repo;
   }
@@ -192,14 +192,15 @@ export function createFileTree({ knows, table, git, platform = process.platform 
      * The repositories of the session folder, without the window reading the tree: { real, own, inside, error }. `real`
      * the folder's real path (null when it is gone or on a network location), `own` the root of the repository it is in,
      * `inside` the other roots found in its direct subfolders and at `rels` (as status takes them), `error` why the
-     * folder's own repository could not be looked for (null also when it is in none).
+     * folder's own repository could not be looked for (null also when it is in none). It takes the quick table: the
+     * automatic check's duration sets its pause, so it must not wait for the network locations to be read again.
      */
     async reposOf(cwd, rels = []) {
       const given = (Array.isArray(rels) ? rels : []).map(checkRel);
-      const dir = await realFolder(cwd);
+      const dir = await realFolder(cwd, quickTable);
       if (!dir) return { real: null, own: null, inside: [], error: null };
       const real = await realpath(dir).catch(() => dir); // allowed above; on Windows this one gives long names
-      const locations = await table();
+      const locations = await quickTable();
       const subs = await subRepos(real, locations);
       let error = null;
       const [own, ...others] = await mapLimited(["", ...new Set([...subs, ...given])], async (rel) => {

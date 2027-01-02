@@ -44,7 +44,7 @@ agent's work, so there is nothing to add or remove by hand, and it follows the d
 - Main: a channel that returns a signature per listed repository: `HEAD` and the `git status` output. The window compares
   it with the last one and calls the existing quiet `reloadList` only on a difference.
 - The next check starts 3 s after the previous one ended, never two at once. A slow repository stretches the pause to
-  10 times the duration of its check. An error is shown once and the checks go on.
+  10 times the duration of its check, 60 s at most. An error is shown once and the checks go on.
 - A hidden panel, a minimised window and background sessions ask nothing. Network folders are never asked.
 - `git status` does not change when an already modified file changes again. The file on show is watched already, and
   another file's diff is read when it is selected, so nothing old is shown.

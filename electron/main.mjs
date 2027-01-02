@@ -46,7 +46,7 @@ import { applySettings } from "./settings-patch.mjs";
 import { CHILD_PART, DEFAULT_PART, clearPromptDirs, composePrompt, createPromptStore, effectiveChildPart, effectiveDefaultPart, migratePromptDefault, normalizeTemplates } from "./session-prompts.mjs";
 import { createRestarter, realEffects, reconnectClients } from "./broker-restart.mjs";
 import { runProgram } from "./run-program.mjs";
-import { createGit } from "./repo-git.mjs";
+import { createGit, limiter } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
@@ -184,12 +184,13 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 // Changes browser: the repositories each session worked in, recorded from its live tool calls (see repo-track.mjs),
 // and what the window reads of them (repo-changes.mjs). Git is read-only; the trigger's calls get 5 s, the window's 10 s.
 // The trigger follows the agent's paths, and the window's periodic check follows the recorded roots, so both have the
-// automatic-check rule.
+// automatic-check rule. The check takes the location table there is: waiting for a new one would stretch its pause.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
 // The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
-const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
-const changes = createChanges({ store: records, git: createGit(runProgram), allow: allowAutomatic, tree: fileTree });
+const gitSlot = limiter(4); // the window's git processes, of the changes and the file tree together
+const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), quickTable: () => locations.latest(), git: createGit(runProgram), slot: gitSlot });
+const changes = createChanges({ store: records, git: createGit(runProgram), allow: (p) => allowAutomatic(p, locations.latest()), tree: fileTree, slot: gitSlot });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2711,9 +2712,9 @@ const isNetwork = async (real, reading = locations.get()) => {
 
 /** Where a path the agent decides may be looked at on disk without a click: a local path and (without a location
  *  table) one inside the home or a session folder. Resolves the rule as a predicate for the current table. */
-async function automaticCheckRule() {
+async function automaticCheckRule(reading = locations.get()) {
   const home = os.homedir();
-  const table = await locations.get();
+  const table = await reading;
   // real paths too, so a symlinked home is not refused at its first hop. Only needed without a table, where just home
   // is trusted enough to resolve (resolving touches the disk); the session folders stay as text.
   const trustedRoots = new Set([home, ...knownFolders]);
@@ -2726,8 +2727,8 @@ async function automaticCheckRule() {
 
 /** One path against that rule, applied as files:check applies it (every component and link target on the way): the
  *  changes browser's trigger, which runs git where the path leads. */
-async function allowAutomatic(abs) {
-  return passesAutomaticCheck(abs, await automaticCheckRule());
+async function allowAutomatic(abs, reading) {
+  return passesAutomaticCheck(abs, await automaticCheckRule(reading));
 }
 
 // Which file mentions of a message exist? Agent text decides the paths, so nothing is looked at on disk unless the

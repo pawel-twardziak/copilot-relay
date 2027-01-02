@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { FILE_LIMIT, checkRel, createChanges } from "../repo-changes.mjs";
 import { createFileTree } from "../file-tree.mjs";
-import { createGit } from "../repo-git.mjs";
+import { createGit, limiter } from "../repo-git.mjs";
 import { createRecordStore } from "../repo-records.mjs";
 import { dirLinkKinds, linkDirSync } from "./fixtures/links.mjs";
 import { gitIn, isolatedRun, repoWithRemote } from "./git-helper.mjs";
@@ -500,6 +500,41 @@ test("signature: at most 4 repositories are read at a time, for list and signatu
   for (let i = 0; i < 12; i++) store.addRepo(SID, rec(path.resolve(`repo${i}`)));
   await Promise.all([changes.list(SID), changes.signature(SID), changes.signature(SID)]);
   assert.deepEqual([calls, most], [36, 4]);
+});
+
+test("signature: one limiter for the changes and the file tree, at most 4 git processes at a time", { timeout: 10_000 }, async (t) => {
+  let running = 0;
+  let most = 0;
+  const running_ = (result) => async () => {
+    most = Math.max(most, ++running);
+    await new Promise((done) => setTimeout(done, 5));
+    running--;
+    return result;
+  };
+  const counting = {
+    where: (dir) => running_({ root: dir, prefix: "" })(),
+    head: running_("a".repeat(40)),
+    status: running_([{ path: "f.txt", state: "M" }]),
+    ignored: running_([]),
+    commitFiles: running_([]),
+    fileCommits: running_([]),
+    diffUncommitted: running_({ text: "" }),
+  };
+  const work = tempDir(t);
+  const rels = Array.from({ length: 8 }, (_, i) => `repo${i}`);
+  for (const rel of rels) mkdirSync(path.join(work, rel, ".git"), { recursive: true });
+  const table = async () => ({ mounts: [], fixedDrives: [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((d) => `${d}:`) });
+  const slot = limiter(4);
+  const tree = createFileTree({ knows: () => true, table, git: counting, slot });
+  const { store, changes } = setup(t, { git: counting, opts: { tree, slot } });
+  const roots = rels.map((rel) => path.join(realpathSync.native(work), rel));
+  for (const root of roots) store.addRepo(SID, rec(root));
+  await Promise.all([
+    changes.list(SID, work), changes.signature(SID, work), tree.status(work, rels),
+    ...roots.map((root) => changes.commits(SID, root, "f.txt")),
+    ...roots.map((root) => changes.diff(SID, root, "f.txt", "uncommitted")),
+  ]);
+  assert.equal(most, 4);
 });
 
 test("signature: a recorded root that allow refuses gets no git call, and list agrees", async (t) => {

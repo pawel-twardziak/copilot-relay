@@ -1169,6 +1169,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const trees = store.refresh(v.cwd, openDirs());
     if (!quiet) {
       errEl.hidden = true;
+      listError = null; // what a later quiet read fails with is said again
       loadingEl.hidden = false;
     }
     let d;

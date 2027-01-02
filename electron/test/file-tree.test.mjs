@@ -389,3 +389,15 @@ test("reposOf: an unknown folder or a rel outside is refused", async (t) => {
   await assert.rejects(withGit({ knows: () => false }).reposOf(d), /Unknown folder/);
   await assert.rejects(withGit().reposOf(d, ["../x"]), /Invalid path/);
 });
+
+test("reposOf asks the quick table, which the automatic check does not wait for; read and status ask the other", async (t) => {
+  const d = tree(t, ["sub/.git"]);
+  const asked = [];
+  const named = (name) => async () => (asked.push(name), local.table());
+  const git = { where: async (dir) => ({ root: dir, prefix: "" }), status: async () => [], ignored: async () => [] };
+  const files = make({ git, table: named("table"), quickTable: named("quick") });
+  const tables = async (act) => (asked.length = 0, await act(), [...new Set(asked)]);
+  assert.deepEqual(await tables(() => files.reposOf(d)), ["quick"]);
+  assert.deepEqual(await tables(() => files.read(d, "")), ["table"]);
+  assert.deepEqual(await tables(() => files.status(d, ["sub"])), ["table"]);
+});
