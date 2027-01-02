@@ -46,7 +46,7 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
     const started = Date.now();
     let app = null;
     try {
-      app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env });
+      app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env, inspect: check.inspect });
       await app.setMode(mode);
       await check.run(app);
       if (check.knownFailure && !record) {

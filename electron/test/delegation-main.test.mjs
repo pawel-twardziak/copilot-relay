@@ -16,6 +16,7 @@ import {
   modelForEffort,
   actionCardOf,
   linkCardOf,
+  quitQuestion,
   reloadWarning,
   resolveConfig,
   resolveEffort,
@@ -176,6 +177,31 @@ test("the reload warning mentions open reopen cards of the stopped sessions", ()
   assert.equal(reloadWarning(1, 0).detail, base);
   assert.equal(reloadWarning(1, 0, 1).detail, `${base} 1 open reopen request of theirs is asked again when they are resumed.`);
   assert.equal(reloadWarning(2, 0, 3).detail, `${base} 3 open reopen requests of theirs are asked again when they are resumed.`);
+});
+
+test("reloadWarning with unsaved files", () => {
+  assert.deepEqual(reloadWarning(0, 0, 0, ["a.txt"]), { message: "Reloading discards unsaved changes in 1 file.", detail: "a.txt" });
+  const all = reloadWarning(1, 2, 0, ["a.txt", "b.txt"]);
+  assert.equal(all.message, "Reloading stops 1 delegated session, discards 2 waiting requests for a new session and discards unsaved changes in 2 files.");
+  assert.equal(all.detail, `${reloadWarning(1, 2).detail}\n\na.txt\nb.txt`);
+});
+
+test("quitQuestion: none, children, files, both", () => {
+  assert.equal(quitQuestion(0, []), null);
+  assert.deepEqual(quitQuestion(1, []), { message: "1 sub-session has not reported yet.", detail: "Quitting stops their work." });
+  assert.deepEqual(quitQuestion(2, []), { message: "2 sub-sessions have not reported yet.", detail: "Quitting stops their work." });
+  assert.deepEqual(quitQuestion(0, ["a.txt"]), { message: "1 file has unsaved changes.", detail: "a.txt" });
+  assert.deepEqual(quitQuestion(0, ["a.txt", "b.txt"]), { message: "2 files have unsaved changes.", detail: "a.txt\nb.txt" });
+  assert.deepEqual(quitQuestion(1, ["a.txt"]), {
+    message: "1 sub-session has not reported yet. 1 file has unsaved changes.",
+    detail: "Quitting stops their work.\n\na.txt",
+  });
+});
+
+test('quitQuestion: 12 files name 10 and "and 2 more"', () => {
+  const names = Array.from({ length: 12 }, (_, i) => `f${i + 1}.txt`);
+  assert.deepEqual(quitQuestion(0, names), { message: "12 files have unsaved changes.", detail: [...names.slice(0, 10), "and 2 more"].join("\n") });
+  assert.equal(quitQuestion(0, names.slice(0, 10)).detail, names.slice(0, 10).join("\n"));
 });
 
 test("PendingRequests reports its size and can be emptied", () => {

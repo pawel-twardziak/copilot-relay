@@ -5142,6 +5142,7 @@ async function refresh() {
       const gone = [...ui.moved.keys()].filter((id) => !known.has(id));
       for (const id of gone) ui.moved.delete(id);
       if (gone.length) saveUi();
+      filePreview.setLive([...known, ...deleting]);
     }
     setStatus(`${sessions.length} sessions`);
   } catch (e) {
@@ -5386,6 +5387,15 @@ const sessionById = (id) => {
   return sessions.find((x) => x.sessionId === id) ?? { sessionId: id, cwd: v?.cwd, title: v?.title || tree.link.get(id)?.name };
 };
 
+/** Asks before unsaved changes made only in these sessions go with them. True: nothing to ask, or yes. */
+function mayDiscardEdits(ids) {
+  const names = filePreview.unsavedOnlyIn(ids);
+  return (
+    !names.length ||
+    confirm(`These files have unsaved changes made only in the sessions you are deleting:\n${names.join("\n")}\n\nDelete and discard the changes?`)
+  );
+}
+
 /** Delete a whole session from disk after asking; closes its view first. A session with sub-sessions asks in
  *  #delete-tree which of them go too. */
 async function deleteSessionFlow(s) {
@@ -5402,7 +5412,7 @@ async function deleteSessionFlow(s) {
         (v?.working ? "Copilot is still working in it and will be stopped.\n\n" : "") +
         DELETE_WARNING,
     );
-    if (!ok) return;
+    if (!ok || !mayDiscardEdits([s.sessionId])) return;
     const r = await deleteOne(s);
     const forgot = r.deleted ? await forgetDeleted(idx, [s.sessionId]) : null;
     setStatus(forgot ? `${r.text}; ${forgot}` : r.text, r.isError || !!forgot);
@@ -5415,11 +5425,13 @@ async function deleteSessionFlow(s) {
 
 /** Delete `s` and the sub-sessions in `checked` (the "Delete too" boxes of the delete-tree dialog or of an action
  *  card), close the unchecked ones (kept, resumable) and say on the status line how it went. ask: false closes a kept
- *  sub-session that is working without asking (the card was the question). Returns { deleted (ids, `s` first),
- *  failed ({ t, r } of the first one not deleted, or null), warnings }. */
+ *  sub-session that is working without asking (the card was the question); unsaved file changes are always asked about.
+ *  Returns { deleted (ids, `s` first), failed ({ t, r } of the first one not deleted, or null), warnings }, or null when
+ *  the user keeps those changes: nothing is deleted then. */
 async function deleteChosen(s, idx, checked, { ask = true } = {}) {
   // the chosen session first, then the checked sub-sessions deepest first; the first one not deleted stops the rest
   const order = [s, ...SessionTree.closeOrder(idx, s.sessionId, (c) => checked.has(c)).map(sessionById)];
+  if (!mayDiscardEdits(order.map((t) => t.sessionId))) return null;
   const deleted = [];
   const warnings = [];
   let failed = null;
@@ -5508,7 +5520,9 @@ async function runAction(op, id, name, checked) {
   }
   const refusal = deleteRefusal(id);
   if (refusal) return { ok: false, text: `Could not delete "${name}": ${refusal}` };
-  const { deleted, failed, warnings } = await deleteChosen(sessionById(id), tree, checked, { ask: false });
+  const done = await deleteChosen(sessionById(id), tree, checked, { ask: false });
+  if (!done) return { ok: false, text: "Kept: it has unsaved file changes." };
+  const { deleted, failed, warnings } = done;
   const reason = (r) => r.text.replace(/^Could not delete the session: /, "");
   if (!deleted.includes(id)) return { ok: false, text: `Could not delete "${name}": ${reason(failed.r)}` };
   const subs = deleted.length - 1;

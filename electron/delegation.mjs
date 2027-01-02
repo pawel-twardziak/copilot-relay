@@ -271,17 +271,33 @@ export function withDeadline(promise, deadline, message) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
+const NAMED_FILES = 10;
+const fileCount = (files) => `${files.length} ${files.length === 1 ? "file" : "files"}`;
+const namesOf = (files) => [...files.slice(0, NAMED_FILES), ...(files.length > NAMED_FILES ? [`and ${files.length - NAMED_FILES} more`] : [])].join("\n");
+
+/** The question asked before the app quits or its window closes: { message, detail }, null with nothing to lose.
+ *  `children`: how many sub-sessions have not reported; `files`: the names of the files with unsaved changes. */
+export function quitQuestion(children, files) {
+  const parts = [];
+  if (children) parts.push([`${children} ${children === 1 ? "sub-session has" : "sub-sessions have"} not reported yet.`, "Quitting stops their work."]);
+  if (files.length) parts.push([`${fileCount(files)} ${files.length === 1 ? "has" : "have"} unsaved changes.`, namesOf(files)]);
+  if (!parts.length) return null;
+  return { message: parts.map(([message]) => message).join(" "), detail: parts.map(([, detail]) => detail).join("\n\n") };
+}
+
 /** The question asked before a reload: { message, detail } (see the View menu in main.mjs). `reopens`: open reopen
- *  cards of the sessions it stops (the broker asks again when they register anew). */
-export function reloadWarning(children, requests, reopens = 0) {
+ *  cards of the sessions it stops (the broker asks again when they register anew); `files`: as in quitQuestion. */
+export function reloadWarning(children, requests, reopens = 0, files = []) {
   const stopped = children ? `stops ${children} delegated ${children === 1 ? "session" : "sessions"}` : "";
   const dropped = requests ? `discards ${requests} waiting ${requests === 1 ? "request" : "requests"} for a new session` : "";
   const asked = reopens
     ? ` ${reopens} open reopen ${reopens === 1 ? "request of theirs is" : "requests of theirs are"} asked again when they are resumed.`
     : "";
+  const lost = files.length ? `discards unsaved changes in ${fileCount(files)}` : "";
+  const cards = stopped || dropped ? `A reloaded window cannot show their cards. Stopped sessions stay in the list and can be resumed.${asked}` : "";
   return {
-    message: `Reloading ${[stopped, dropped].filter(Boolean).join(" and ")}.`,
-    detail: `A reloaded window cannot show their cards. Stopped sessions stay in the list and can be resumed.${asked}`,
+    message: `Reloading ${[stopped, dropped, lost].filter(Boolean).join(", ").replace(/, (?=[^,]*$)/, " and ")}.`,
+    detail: [cards, namesOf(files)].filter(Boolean).join("\n\n"),
   };
 }
 

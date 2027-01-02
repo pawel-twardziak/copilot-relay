@@ -90,7 +90,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   let editOn = null; // the edit of the file on show, also while its pane is hidden
   let editorIn = null; // the edit whose editor the file pane holds
   let editStarting = false;
-  let marked = ""; // the files that the list marks as unsaved
+  let marked = "[]"; // the edits with unsaved changes as the list shows them
   let mdSource = false;
   let pending = null; // { view, href, base } waiting for the user's answer to the confirmation
   let fullText = null; // text of the windowed (plain tier) file on show, for Select all + copy
@@ -316,6 +316,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     return rel != null && ChangesModel.samePath(rel, relOf(b) ?? "", PLATFORM);
   };
   const unsavedPaths = () => edits.unsaved().map((edit) => edit.path);
+  /** For ChangesModel.otherRows: a file with unsaved changes always has a row somewhere, so one of this session, or of none
+   *  that still exists, that Files does not list is offered to Other files. */
+  const otherOptions = () => {
+    const isOurs = ({ sessions }) => !sessions.length || sessions.includes(view.sessionId);
+    const inFiles = (path) => inside(path) && TreeModel.lists(treeOf(), relOf(path), PLATFORM);
+    const unsaved = edits.unsaved().filter((edit) => isOurs(edit) && !inFiles(edit.path)).map((edit) => edit.path);
+    return { unsaved, platform: PLATFORM };
+  };
+  /** All rows of Other files. */
+  const allOther = () => ChangesModel.otherRows(data, inside, otherOptions());
   /** The edit of a path of the list. (One without changes ends when its file leaves the screen.) */
   function editOf(path) {
     const known = [...(editOn ? [editOn.path] : []), ...unsavedPaths()].find((p) => sameFile(p, path));
@@ -354,7 +364,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       syncHead();
       syncWhole();
     }
-    const now = unsavedPaths().join("\n");
+    if (typed && !sel && mode === "file") sel = curSel(); // it may have a row now
+    syncMarked();
+  }
+  /** The list again when other files have unsaved changes, or the same ones of other sessions. */
+  function syncMarked() {
+    const now = JSON.stringify(edits.unsaved());
     if (now === marked) return;
     marked = now;
     drawSoon();
@@ -888,7 +903,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return { section, path, root: st?.root ?? null, rel: st?.path ?? path, file: file ?? null, agent: false };
     }
     if (section === "other") {
-      const row = ChangesModel.otherRows(data, inside).find((o) => ChangesModel.key(null, o.path) === key);
+      const row = allOther().find((o) => ChangesModel.key(null, o.path) === key);
       return row ? { section, path, root: null, rel: path, file: null, agent: row.agent } : null;
     }
     for (const r of data?.repos ?? []) {
@@ -899,9 +914,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const gitRow = (key) => findRow({ section: "git", key });
 
   const treeRows = (query) => TreeModel.rows(treeOf(), { open: openDirs(), touched: TreeModel.touchedRels(data, treeOf(), view.cwd, PLATFORM), query });
-  /** The rows of Other files ({ path, dir, name, agent }), after the filter's `query`. */
+  /** The rows of Other files ({ path, dir, name, agent, edit }), after the filter's `query`. */
   const otherRows = (query) =>
-    ChangesModel.otherRows(data, inside)
+    allOther()
       .map((o) => ({ ...o, ...ChangesModel.openedLabel(o.path, null, PLATFORM) }))
       .filter((o) => ChangesModel.pathMatches(o.path, query));
 
@@ -1034,7 +1049,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       const add = (section, key, path, title, item) => files.push({ key: { section, key, version: "uncommitted" }, path, title, item });
       for (const r of data.repos) for (const f of r.files) add("git", ChangesModel.key(r.root, f.path), data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, absPath(r.root, f.path), [r.root, f.path]);
       for (const p of data.loose) if (inside(p)) add("files", ChangesModel.key(null, p), relOf(p), p, [null, p]);
-      for (const { path } of ChangesModel.otherRows(data, inside)) add("other", ChangesModel.key(null, path), path, path, [null, path]);
+      for (const { path } of allOther()) add("other", ChangesModel.key(null, path), path, path, [null, path]);
       let state;
       try {
         const r = await api.changesSearch(dataOf, query, files.map((f) => f.item), view.cwd);
@@ -1154,7 +1169,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       locateCur();
       return selected();
     }
-    const next = ChangesModel.pickSel(data, sel, { inside, platform: PLATFORM });
+    const next = ChangesModel.pickSel(data, sel, { inside, ...otherOptions() });
     if (!next && editOn) {
       // its last row is gone (saved as HEAD has it, committed): what is being edited stays, as a link's file without a row
       sel = null;
@@ -1325,7 +1340,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (!cur) return null;
     const rel = relOf(cur.path);
     if (rel != null) return treeSel(rel);
-    const row = ChangesModel.otherRows(data, inside).find((o) => ChangesModel.samePath(o.path, cur.path, PLATFORM));
+    const row = allOther().find((o) => ChangesModel.samePath(o.path, cur.path, PLATFORM));
     return row ? { section: "other", key: ChangesModel.key(null, row.path), version: "uncommitted" } : null;
   }
   /** The file on show came from a link: mark its row and bring it into view, in Files with the folders above it opened. */
@@ -1787,10 +1802,21 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     /** Reads the first level of these session folders, each once, in the background. */
     preload: (cwds) => void store.preload(cwds),
     turnEnded,
-    /** The session is deleted: the browser detaches if it shows it, and its list and scroll positions go (its stored
-     *  record is the app's to drop, after this). */
+    /** The files with unsaved changes made only in these sessions, by what to call them. */
+    unsavedOnlyIn: (sessionIds) => FileEdits.names(edits.onlyIn(sessionIds), PLATFORM),
+    /** The sessions that exist, from a complete list: an edit that none of them has is shown in all. */
+    setLive(sessionIds) {
+      edits.setLive(sessionIds);
+      syncMarked();
+    },
+    /** The session is deleted: the browser detaches if it shows it, and its list, its scroll positions and the edits made
+     *  only in it go (its stored record is the app's to drop, after this). */
     forget(sessionId) {
       if (view?.sessionId === sessionId) detach();
+      const shownEdit = editOn;
+      edits.forget(sessionId);
+      if (shownEdit && !editOn) paintFile(); // it was on show in another session
+      syncMarked();
       scrolls.delete(sessionId);
       if (dataOf === sessionId) {
         data = dataOf = sel = null;

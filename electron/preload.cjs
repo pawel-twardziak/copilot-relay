@@ -161,6 +161,8 @@ contextBridge.exposeInMainWorld("api", {
   refreshEdit: (p, text, baseId) => call("files:refresh-edit", p, text, baseId),
   saveFile: (p, text, baseId, confirmed) => call("files:save", p, text, baseId, confirmed),
   endEdit: (p) => call("files:edit-end", p),
+  // the names of the files with unsaved changes, at every change: main asks before the page goes
+  unsavedFiles: (names) => call("files:unsaved", names),
   // one folder of a session folder (electron/file-tree.mjs): { real, entries } | { network } | { skipped } (automatic)
   treeRead: (cwd, rel, opts) => call("tree:read", cwd, rel, opts),
   // git's states below it: { files: { rel: { state, root, path } }, ignored, error }; repos: rels of folders with a .git

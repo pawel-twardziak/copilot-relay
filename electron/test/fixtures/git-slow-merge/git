@@ -1,0 +1,6 @@
+#!/bin/sh
+# A git that takes 2 s to merge files, for the UI check files-edit-quit: first on PATH; the real one does the work.
+[ "$1" = merge-file ] && sleep 2
+here=$(cd "$(dirname "$0")" && pwd)
+PATH=$(printf %s "$PATH" | tr : '\n' | grep -vxF "$here" | paste -sd: -)
+exec git "$@"

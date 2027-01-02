@@ -53,6 +53,7 @@ function setup({ text = "a\nb\nc\n", yes = true, platform = "other", load = asyn
   const changed = [];
   const saved = [];
   const questions = [];
+  const told = []; // the lists sent to main
   const waiting = (method) => (...args) => {
     calls.push([method, ...args]);
     if (answers.length) return Promise.resolve(answers.shift());
@@ -64,8 +65,9 @@ function setup({ text = "a\nb\nc\n", yes = true, platform = "other", load = asyn
     peekFile: waiting("peekFile"),
     refreshEdit: waiting("refreshEdit"),
     saveFile: waiting("saveFile"),
+    unsavedFiles: async (names) => void told.push(names),
   };
-  const t = { api, calls, open, answers, asked, changed, saved, questions, yes };
+  const t = { told, api, calls, open, answers, asked, changed, saved, questions, yes };
   const ask = (question) => (asked.push(question), t.yes);
   t.edits = FileEdits.create({ api, load, ask, platform, onChange: (path) => changed.push(path), onSaved: (path) => saved.push(path), onQuestion: (path) => questions.push(path) });
   t.of = (method) => calls.filter(([name]) => name === method);
@@ -612,4 +614,91 @@ test("Windows: one edit whatever the spelling of the path", async () => {
   await t.edits.refresh("c:/work/f.txt");
   await t.edits.save("c:/work/f.txt");
   assert.deepEqual([...t.of("refreshEdit"), ...t.of("saveFile")].map((call) => call[1]), ["C:\\Work\\F.txt", "C:\\Work\\F.txt"]);
+});
+
+test("the unsaved list is sent when it changes, and counts a running save", async () => {
+  const t = setup();
+  const a = await t.edits.start("/w/a.txt", "s1");
+  const b = await t.edits.start("/w/b.txt", "s1");
+  assert.deepEqual(t.told, [], "nothing unsaved yet");
+  a.handle.type("x");
+  a.handle.type("y");
+  assert.deepEqual(t.told, [["a.txt"]], "once, at the first key");
+  b.handle.type("x");
+  assert.deepEqual(t.told.slice(1), [["a.txt", "b.txt"]]);
+  const saving = t.edits.save("/w/a.txt");
+  await tick();
+  assert.equal(t.told.length, 2, "still unsaved while the save runs");
+  t.open[0].resolve({ status: "saved", base: base("b1", "yxa\nb\nc\n") });
+  await saving;
+  assert.deepEqual(t.told.slice(2), [["b.txt"]]);
+  b.handle.undo();
+  assert.deepEqual(t.told.slice(3), [[]]);
+});
+
+test("the whole-file question counts as unsaved for main, also with the base's own text", async () => {
+  const t = setup();
+  await t.edits.start("/w/a.txt", "s1");
+  t.answers.push({ status: "unmerged", reason: "no git", base: base("b1", "z\n") });
+  await t.edits.save("/w/a.txt");
+  assert.deepEqual(t.told, [["a.txt"]]);
+});
+
+test("names: the file's name, with as much of the path as tells two apart", () => {
+  const names = FileEdits.names;
+  assert.deepEqual(names(["/w/a.txt", "/w/b.txt"]), ["a.txt", "b.txt"]);
+  assert.deepEqual(names(["/w/one/x/a.txt", "/w/two/x/a.txt", "/w/b.txt"]), ["one/x/a.txt", "two/x/a.txt", "b.txt"]);
+  assert.deepEqual(names(["/a.txt", "/w/a.txt"]), ["/a.txt", "w/a.txt"]);
+  assert.deepEqual(names(["C:\\w\\One\\A.txt", "C:\\w\\Two\\a.txt"], "win32"), ["One\\A.txt", "Two\\a.txt"]);
+});
+
+test("onlyIn and forget: an edit of two sessions survives the first", async () => {
+  const t = setup();
+  const shared = await t.edits.start("/w/a.txt", "s1");
+  await t.edits.start("/w/a.txt", "s2");
+  const own = await t.edits.start("/w/b.txt", "s1");
+  const clean = await t.edits.start("/w/clean.txt", "s1");
+  shared.handle.type("x");
+  own.handle.type("x");
+  assert.deepEqual(t.edits.onlyIn(["s1"]), ["/w/b.txt"]);
+  assert.deepEqual(t.edits.onlyIn(["s2"]), []);
+  assert.deepEqual(t.edits.onlyIn(["s1", "s2"]), ["/w/a.txt", "/w/b.txt"], "both are going");
+  t.edits.forget("s1");
+  assert.deepEqual([t.edits.get("/w/a.txt"), t.edits.get("/w/b.txt"), t.edits.get("/w/clean.txt")], [shared, null, clean], "one without changes stays until it leaves the screen");
+  assert.deepEqual([shared.handle.text(), own.handle.destroyed, t.told.at(-1)], ["xa\nb\nc\n", 1, ["a.txt"]]);
+  assert.deepEqual(t.edits.onlyIn(["s2"]), ["/w/a.txt"], "now it is s2's alone");
+  t.edits.forget("s2");
+  assert.deepEqual([t.edits.unsaved(), t.told.at(-1)], [[], []]);
+});
+
+test("forget during a save: the save ends, its answer is dropped", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/w/a.txt", "s1");
+  edit.handle.type("x");
+  const saving = t.edits.save("/w/a.txt");
+  await tick();
+  t.edits.forget("s1");
+  t.open[0].resolve({ status: "saved", base: base("b1", "xa\nb\nc\n") });
+  await saving;
+  assert.deepEqual([t.edits.get("/w/a.txt"), t.saved, t.told.at(-1)], [null, [], []]);
+});
+
+test("an edit whose session is gone is every session's", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/w/a.txt", "s1");
+  edit.handle.type("x");
+  const sessions = () => t.edits.unsaved().map((e) => e.sessions);
+  assert.deepEqual(sessions(), [["s1"]], "not before a list says so");
+  t.edits.setLive(["s2"]);
+  assert.deepEqual(sessions(), [[]]);
+  assert.deepEqual(t.edits.onlyIn(["s2"]), [], "deleting another session does not take it");
+  t.edits.forget("s2");
+  assert.equal(t.edits.get("/w/a.txt"), edit);
+
+  // s3 is newer than the list: it counts as there
+  await t.edits.start("/w/a.txt", "s3");
+  assert.deepEqual(sessions(), [["s3"]]);
+  assert.deepEqual(t.edits.onlyIn(["s3"]), ["/w/a.txt"], "its last session that is there");
+  t.edits.setLive(["s1", "s3"]);
+  assert.deepEqual(sessions(), [["s1", "s3"]], "a later list has it again");
 });

@@ -111,11 +111,12 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, u
   return groups;
 }
 
-/** Other files: rows [{ path, dir, name, agent }]; `selKey`, `weakKey` and `unsaved` as above, key(null, path) a row's.
- *  A file the agent edited has its mark, an opened one the button that takes it off. on: { select(key), forget(path) }. */
+/** Other files: rows [{ path, dir, name, agent, edit }]; `selKey`, `weakKey` and `unsaved` as above, key(null, path) a
+ *  row's. A file the agent edited has its mark, an opened one the button that takes it off, one listed only for its
+ *  unsaved changes (`edit`) neither. on: { select(key), forget(path) }. */
 function renderOther(rows, { h, selKey, weakKey, unsaved = () => false, on }) {
   const flag = flagOf(h);
-  return rows.map(({ path, dir, name, agent }) => {
+  return rows.map(({ path, dir, name, agent, edit }) => {
     const key = ChangesModel.key(null, path);
     const forget = (e) => {
       e.stopPropagation(); // the row is not selected
@@ -129,7 +130,7 @@ function renderOther(rows, { h, selKey, weakKey, unsaved = () => false, on }) {
       dir,
       name,
       state: "",
-      tail: !agent && h("button", { class: "fp-forget", title: "Remove from the list", onclick: forget }, "✕"),
+      tail: !agent && !edit && h("button", { class: "fp-forget", title: "Remove from the list", onclick: forget }, "✕"),
     });
   });
 }

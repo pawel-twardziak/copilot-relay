@@ -109,11 +109,21 @@ function pick(data, prevKey, platform) {
 }
 
 /** The rows of Other files: the opened files outside the session folder (newest first, the first `limit`), then the
- *  files the agent edited there in no repository: [{ path, agent }]. inside(abs): whether the folder holds it. */
-function otherRows(data, inside, limit = 20) {
-  const opened = (data?.opened ?? []).filter((p) => !inside(p)).slice(0, limit);
-  const agent = (data?.loose ?? []).filter((p) => !inside(p) && !opened.includes(p));
-  return [...opened.map((path) => ({ path, agent: false })), ...agent.map((path) => ({ path, agent: true }))];
+ *  files the agent edited there in no repository: [{ path, agent }]. inside(abs): whether the folder holds it. Before them
+ *  the `unsaved` paths (of edits that Files does not list) that are neither among them nor in Git changes:
+ *  { path, agent: false, edit: true }. */
+function otherRows(data, inside, { limit = 20, unsaved = [], platform } = {}) {
+  if (!data) return [];
+  const opened = (data.opened ?? []).filter((p) => !inside(p)).slice(0, limit);
+  const agent = (data.loose ?? []).filter((p) => !inside(p) && !opened.includes(p));
+  const isListed = (path) =>
+    [...opened, ...agent].some((p) => samePath(p, path, platform)) ||
+    (data.repos ?? []).some((r) => r.files.some((f) => samePath(abs(r.root, f.path, platform), path, platform)));
+  return [
+    ...unsaved.filter((path) => !isListed(path)).map((path) => ({ path, agent: false, edit: true })),
+    ...opened.map((path) => ({ path, agent: false })),
+    ...agent.map((path) => ({ path, agent: true })),
+  ];
 }
 
 /** { root, rel } of a key (root null: rel is an absolute path); null for what is not a key. */
@@ -134,10 +144,10 @@ function migrateSel(raw, inside) {
 }
 
 /** The selection after a new list: a Git changes row that is gone goes on as the file's row in Files or Other files;
- *  null when the file has none. A row of Files stays also when its file is gone. */
-function pickSel(data, prev, { inside, platform }) {
+ *  null when the file has none. A row of Files stays also when its file is gone. `unsaved`: as for otherRows. */
+function pickSel(data, prev, { inside, platform, unsaved }) {
   if (!prev || prev.section === "files") return prev ?? null;
-  const other = (path) => otherRows(data, inside).find((o) => samePath(o.path, path, platform));
+  const other = (path) => otherRows(data, inside, { unsaved, platform }).find((o) => samePath(o.path, path, platform));
   const at = parseKey(prev.key);
   if (!at) return null;
   if (prev.section === "other") return other(at.rel) ? prev : null;

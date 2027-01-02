@@ -5356,6 +5356,253 @@ export const checks = [
     },
   },
   {
+    // the ways out with unsaved changes: closing the window, quitting and reloading ask first; Cancel keeps the window and
+    // the text, a running save ends before the app does, and a page that hangs or crashed keeps nobody in
+    name: "files-edit-quit",
+    modes: ["off"],
+    inspect: true,
+    scenario: CHANGES_SCENARIO,
+    // a merge takes 2 s (not on Windows, which starts only a git.exe)
+    env: WIN ? {} : { SHELL: "/bin/false", PATH: `${path.join(ROOT, "electron", "test", "fixtures", "git-slow-merge")}:${process.env.PATH}` },
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "one.txt");
+      mkdirSync(path.join(work, "sub"));
+      writeFileSync(file, "1\n2\n3\n4\n5\n6\n");
+      writeFileSync(path.join(work, "sub", "b.txt"), "sub\n");
+      // the keys of the menu do not come from a page: its items are clicked
+      const menu = (label) => app.inMain(`electron.Menu.getApplicationMenu().items.flatMap((i) => i.submenu.items).find((i) => i.label === ${J(label)} || i.role === ${J(label)}).click()`);
+      const quits = (of, what) => until(async () => of.mainPid() === null, what);
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("one.txt")} && !!${fpTreeRow("sub")}`, "the tree");
+      await fpEdit(app, "one.txt");
+      await fpType(app, "x");
+      const pid = app.mainPid();
+
+      app.answerDialogs("Cancel");
+      await app.inMain("electron.BrowserWindow.getAllWindows()[0].close()");
+      await until(async () => app.dialogs().length === 1, "the question at the window's close");
+      assert.deepEqual(app.dialogs(), [{ message: "1 file has unsaved changes.", detail: "one.txt" }]);
+      await menu("quit");
+      await until(async () => app.dialogs().length === 2, "the question at Quit");
+      await app.ev("new Promise((r) => setTimeout(r, 500))");
+      assert.deepEqual([app.dialogs().length, app.mainPid(), app.runtimes().length], [2, pid, 1], "each asked once; the window and the agents stay");
+      assert.ok((await app.ev(edText)).startsWith("x1\n"), "the text stays");
+
+      // two of one name, the second typed just now
+      await app.ev(`${fpTreeRow("sub")}.click()`);
+      await app.check(`!!${fpTreeRow("sub/b.txt")}`, "sub's file");
+      for (const rel of ["b.txt", "sub/b.txt"]) {
+        await fpEdit(app, rel);
+        await fpType(app, "y");
+      }
+      app.answerDialogs("Cancel");
+      await menu("Reload");
+      await until(async () => app.dialogs().length === 1, "the question at Reload");
+      assert.deepEqual(app.dialogs(), [{ message: "Reloading discards unsaved changes in 3 files.", detail: "one.txt\nwork/b.txt\nsub/b.txt" }]);
+      await app.ev("new Promise((r) => setTimeout(r, 500))");
+      assert.ok((await app.ev(edText)).startsWith("ysub"), "still there");
+
+      // after a yes main has forgotten the edits, and the file can be edited again
+      app.answerDialogs("Reload");
+      await app.ev("(window.__before = true)");
+      await menu("Reload");
+      await app.check(`typeof views !== "undefined" && !window.__before && document.readyState === "complete"`, "the reloaded window");
+      assert.equal(app.dialogs().length, 1);
+      await menu("Reload");
+      await app.ev("new Promise((r) => setTimeout(r, 500))").catch(() => {}); // the page goes meanwhile
+      await app.check(`typeof views !== "undefined" && document.readyState === "complete"`, "the window reloaded again");
+      assert.equal(app.dialogs().length, 1, "nothing to ask about now");
+      await app.ev(`openSession({ sessionId: "scripted-work", cwd: ${J(work)} })`, "the session to reopen");
+      await app.check(`${V} && !${V}.resuming`, "the reopened session");
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("one.txt")}`, "the tree again");
+      await fpEdit(app, "one.txt");
+      assert.ok((await app.ev(edText)).startsWith("1\n"), "the unsaved text is gone, as said");
+      await fpType(app, "z");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${editBarText} === "Saved."`, "the save on a new base");
+      assert.equal(readFileSync(file, "utf8"), "z1\n2\n3\n4\n5\n6\n");
+
+      // quit during a save
+      await fpType(app, "q");
+      writeFileSync(file, "z1\n2\n3\n4\n5\nsix\n");
+      await app.check(`${editBarText}?.startsWith("Changed on disk")`, "the bar");
+      app.answerDialogs("Quit");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(WIN ? "true" : `${fpBtn("save")}.disabled`, "the save to run");
+      await menu("quit");
+      await quits(app, "the app to quit");
+      if (!WIN) {
+        assert.deepEqual(app.dialogs(), [{ message: "1 file has unsaved changes.", detail: "one.txt" }], "one question, a file being saved counts");
+        assert.equal(readFileSync(file, "utf8"), "zq1\n2\n3\n4\n5\nsix\n", "the save ended");
+      }
+      await app.close({ keep: true });
+
+      // a page that hangs; one that crashed
+      let dir = app.dir;
+      for (const how of ["hangs", "crashed"]) {
+        const again = await launch({ scenario: CHANGES_SCENARIO, dir, width: 1600 });
+        try {
+          await again.startSession(work);
+          await again.check(`${V} && !${V}.busy`, "the session");
+          await fpOpen(again);
+          await again.check(`!!${fpTreeRow("one.txt")}`, "the tree");
+          await fpEdit(again, "one.txt");
+          await fpType(again, "x");
+          again.answerDialogs("Quit");
+          if (how === "hangs") await again.ev("(setTimeout(() => { for (;;); }, 0), true)");
+          else again.crash();
+          await settle();
+          again.detach();
+          process.kill(again.mainPid(), "SIGTERM");
+          await quits(again, `the app to quit when its page ${how}`);
+          if (!WIN) assert.equal(again.dialogs().length, how === "hangs" ? 1 : 0, `${how}: asked only while there is a text to lose`);
+        } finally {
+          await again.close({ keep: how === "hangs" });
+        }
+      }
+    },
+  },
+  {
+    // deleting sessions: asked about the unsaved changes that only they have, also by an action card; what another session
+    // edits too stays. An unsaved edit that no section lists, or whose session is gone, has a row in Other files
+    name: "files-edit-delete",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      // B's folder lies in A's, so both trees have its file; main deletes only sessions whose id is a UUID
+      const [A, B, C] = [HISTORY_ID, "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee", "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"];
+      const folders = { [A]: path.join(app.dir, A), [B]: path.join(app.dir, A, B), [C]: path.join(app.dir, C) };
+      for (const id of [A, B, C]) mkdirSync(folders[id]);
+      const both = path.join(folders[B], "both.txt");
+      const own = path.join(folders[A], "own.txt");
+      const outside = path.join(app.dir, WIN ? "out.txt" : "<b>out.txt");
+      for (const file of [both, own, outside]) writeFileSync(file, "text\n");
+      const show = async (id) => {
+        await app.ev(`(activate(${J(id)}), ${VC(id)}.setSlot({ tenant: "changes", hidden: false }), syncChangesHost(), true)`);
+        await app.check(`filePreview.host === ${VC(id)} && ${FP}.querySelector(".fp-loading").hidden`, "the panel");
+      };
+      const start = async (id) => {
+        await app.startSession(folders[id]);
+        await app.check(`!!${VC(id)} && !${VC(id)}.busy`, "the session");
+        await show(id);
+      };
+      const otherRow = (file) => `[...${fpSec("other")}.querySelectorAll(".fp-row")].find((r) => r.title === ${J(file)})`;
+      const others = () => app.ev(`[...${fpSec("other")}.querySelectorAll(".fp-row")].map((r) => [r.title, !!r.querySelector(".fp-forget"), r.textContent.includes("✎")])`);
+      const reread = async () => {
+        await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+        await app.check(`${FP}.querySelector(".fp-loading").hidden`, "the list");
+        await frames(app);
+      };
+      await app.resize(1600, 800);
+      await start(A);
+      await app.check(`!!${fpTreeRow("own.txt")}`, "the tree");
+      await fpEdit(app, "own.txt");
+      await fpType(app, "a");
+
+      // a file outside: its row outlives the ✕
+      await app.ev(`(filePreview.open(${VC(A)}, ${J(outside)}), true)`);
+      await app.check(`!${FP}.querySelector(".fp-confirm").hidden`, "the question for the file outside");
+      await app.ev(`${FP}.querySelector('.fp-confirm [data-act="allow"]').click()`);
+      await app.check(`!!${otherRow(outside)} && ${FP}.querySelector(".fp-path").textContent === ${J(outside)} && !${fpBtn("edit")}.disabled && !${fpBtn("edit")}.hidden`, "the file outside");
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED} && ${ED}.contains(document.activeElement)`, "its editor");
+      await fpType(app, "a");
+      assert.deepEqual(await others(), [[outside, true, true]]);
+      await app.ev(`${otherRow(outside)}.querySelector(".fp-forget").click()`);
+      await app.check(`!!${otherRow(outside)} && !${otherRow(outside)}.querySelector(".fp-forget")`, "its row without ✕");
+      await app.ev(`${otherRow(outside)}.click()`);
+      await app.check(`${ED}?.checkVisibility() && ${edText}.startsWith("atext")`, "its text from there");
+      await app.ev(`${ED}.querySelector(".cm-content").focus()`);
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`!${otherRow(outside)} && ${editBarText} === "Saved." && ${FP}.querySelector(".fp-loading").hidden`, "no row once it is saved");
+      await app.ev("new Promise((r) => setTimeout(r, 500))"); // and what was read after it
+      await fpType(app, "b");
+      await app.check(`${otherRow(outside)}?.classList.contains("active")`, "the row again, selected");
+
+      // a file that its folder no longer has
+      rmSync(own);
+      await reread();
+      await app.check(`!${fpTreeRow("own.txt")} && !!${otherRow(own)}`, "the deleted file's row");
+      assert.deepEqual(await others(), [[own, false, true], [outside, false, true]]);
+      await app.ev(`${otherRow(own)}.click()`);
+      await app.check(`${ED}?.checkVisibility() && ${FP}.querySelector(".fp-name").textContent === "own.txt" && ${edText}.startsWith("atext")`, "its text");
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+
+      // both.txt in A, then in B too
+      await app.ev(`${fpTreeRow(B)}.click()`);
+      await app.check(`!!${fpTreeRow(`${B}/both.txt`)}`, "both.txt in A's tree");
+      await fpEdit(app, `${B}/both.txt`);
+      await fpType(app, "a");
+      await start(B);
+      await app.check(`!!${fpTreeRow("both.txt")}`, "B's tree");
+      assert.deepEqual(await others(), [], "A's edits are not B's");
+      await app.ev(`${fpTreeRow("both.txt")}.click()`);
+      await app.check(`${ED}?.checkVisibility()`, "the same edit in B");
+      await app.ev(`${ED}.querySelector(".cm-content").focus()`);
+      await fpType(app, "b");
+      const shared = await app.ev(edText);
+
+      // the delete's own question is answered yes, the one about the files as `yes` says
+      const question = `These files have unsaved changes made only in the sessions you are deleting:\nown.txt\n${path.basename(outside)}\n\nDelete and discard the changes?`;
+      const answer = (yes) => app.ev(`(window.__asked = [], window.confirm = (text) => (__asked.push(text), ${yes} || !text.startsWith("These files")), true)`);
+      const remove = () => app.ev(`deleteSessionFlow({ sessionId: ${J(A)}, cwd: ${J(folders[A])}, title: "t" })`);
+      const unsaved = () => app.ev(`filePreview.unsavedOnlyIn([${J(A)}, ${J(B)}])`);
+      const all = ["own.txt", path.basename(outside), "both.txt"];
+      await answer(false);
+      await remove();
+      assert.deepEqual(await app.ev(`[__asked.length, __asked[1], views.has(${J(A)})]`), [2, question, true], "No: A stays");
+      assert.deepEqual(await unsaved(), all);
+
+      // by an action card, whose answer says why not
+      await app.ev(`(() => {
+        window.__done = [];
+        actionCalls.answer = async () => ({ result: "go", text: "" });
+        actionCalls.done = async (...a) => (window.__done.push(a), true);
+      })()`);
+      await answer(false);
+      await app.ev(`${VC(B)}.actionCard({ sessionId: ${J(B)}, requestId: "a-del", op: "delete", targetSessionId: ${J(A)}, targetName: "target", self: false, callerName: "b" })`);
+      const card = `${VC(B)}.el.querySelector(".perm.action")`;
+      await app.ev(`${card}.querySelector(".opts button.primary").click()`);
+      await app.check(`${card}.classList.contains("done")`, "the card to be done");
+      const KEPT = "Kept: it has unsaved file changes.";
+      assert.deepEqual(await app.ev(`[${card}.querySelector(".opts").textContent, __done, __asked, views.has(${J(A)})]`), [KEPT, [[B, "a-del", false, KEPT]], [question], true]);
+      assert.deepEqual(await unsaved(), all);
+
+      // a delete that fails after the yes
+      await app.ev("(window.__deleteOne = deleteOne, true)");
+      await deleteAnswers(app, `async () => ({ refused: "busy" })`);
+      await answer(true);
+      await remove();
+      assert.equal(await app.ev("__asked.length"), 2);
+      assert.deepEqual(await unsaved(), all, "the edits of a session that was not deleted stay");
+      await app.ev("(window.deleteOne = __deleteOne, true)");
+
+      await answer(true);
+      await remove();
+      assert.deepEqual(await app.ev(`[views.has(${J(A)}), __asked[1]]`), [false, question]);
+      assert.deepEqual(await unsaved(), ["both.txt"], "only what B has too");
+      assert.deepEqual([await app.ev(edText), await app.ev(`${ED}.checkVisibility()`)], [shared, true], "B's editor stays as it was");
+      assert.deepEqual([readFileSync(both, "utf8"), readFileSync(outside, "utf8"), existsSync(own)], ["text\n", "atext\n", false], "nothing was written");
+
+      // B disappears outside the app: its edit is every session's
+      await start(C);
+      assert.deepEqual(await others(), []);
+      await app.ev(`(closeViewsNow([${J(B)}]), true)`);
+      await app.check(`!views.has(${J(B)})`, "B to close");
+      await app.ev(`api.deleteSession(${J(B)})`);
+      await app.ev("refresh()");
+      await app.check(`!!${otherRow(both)}`, "both.txt's row in C");
+      assert.deepEqual(await others(), [[both, false, true]]);
+      await app.ev(`${otherRow(both)}.click()`);
+      await app.check(`${ED}?.checkVisibility()`, "its editor in C");
+      assert.equal(await app.ev(edText), shared);
+    },
+  },
+  {
     // the way into the editor: a bundle that does not load says so and is tried again, Edit keeps the place of the
     // preview, and a link with a line or a hit of the text search goes to its line in a file being edited
     name: "files-edit-open",

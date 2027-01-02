@@ -118,3 +118,16 @@ test("touchedRels: the agent's files of the repositories and outside any, inside
   assert.deepEqual([...touchedRels(data, { real: "/w/sub" }, "/w/sub", "linux")].sort(), ["a", "l"]);
   assert.deepEqual([...touchedRels(null, { real: null }, "/w", "linux")], []);
 });
+
+test("lists: whether a file has its place in the tree, as far as its folders were read", () => {
+  const t = tree(AB);
+  const lists = (rel, platform = "linux", of = t) => TreeModel.lists(of, rel, platform);
+  assert.deepEqual(["z.txt", "a/x.txt", "a/b/y.txt"].map((rel) => lists(rel)), [true, true, true]);
+  assert.deepEqual(["gone.txt", "a/gone.txt", "gone/x.txt", "Z.txt"].map((rel) => lists(rel)), [false, false, false, false]);
+  assert.equal(lists("Z.TXT", "win32"), true);
+  const unread = tree({ "": ["a/"] });
+  assert.equal(lists("a/x.txt", "linux", unread), true, "its folder was not read: nobody knows that it is gone");
+  assert.equal(lists("x.txt", "linux", tree({})), true);
+  assert.equal(lists("a/x.txt", "linux", tree({ "": ["a/"], a: folder(null, { error: "EACCES" }) })), false, "a folder that cannot be read shows nothing");
+  assert.equal(lists("z.txt", "linux", { ...tree({}), network: true }), false, "nor does a network folder");
+});

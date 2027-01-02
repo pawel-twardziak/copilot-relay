@@ -7,12 +7,26 @@
 
 const MERGED = "Merged with changes on disk.";
 
+/** What to call these files in a question: each by its name, with as much of its path as tells it from the others. */
+function names(paths, platform) {
+  const win = platform === "win32";
+  const tail = (path, count) => path.split(win ? /(?<=[/\\])/ : /(?<=\/)/).slice(-count).join("");
+  const same = (a, b) => (win ? a.toLowerCase() === b.toLowerCase() : a === b);
+  return paths.map((path, i) => {
+    let count = 1;
+    while (tail(path, count) !== path && paths.some((other, j) => j !== i && same(tail(other, count), tail(path, count)))) count++;
+    return tail(path, count);
+  });
+}
+
 /**
- * api: editFile, peekFile, refreshEdit, saveFile, endEdit of the preload. load() -> FileEditor, called at each start.
+ * api: editFile, peekFile, refreshEdit, saveFile, endEdit, unsavedFiles of the preload. load() -> FileEditor, called at each start.
  * ask(text) -> boolean. onChange(path, typed): anything of its edit changed, or the edit
  * ended (get gives null then); typed: the user changed the text.
  * onSaved(path): a save went well, what was read of the disk is old. onQuestion(path): a save or refresh left something
  * to choose, conflicts or `whole`.
+ *
+ * Main asks before the page goes: unsavedFiles gives it the names of the files with unsaved changes at every change.
  *
  * An Edit is { path, sessions, handle, busy, note, bar, whole }: sessions, a Set of the ids it was made in; handle, its
  * editor; busy while a save or refresh runs; note, what the last one came to, { text, error } or null (ofLook: a failed
@@ -21,9 +35,11 @@ const MERGED = "Merged with changes on disk.";
  * null: the editor is locked then. Open conflicts are in the handle's facts(). With either of them nothing is saved or
  * refreshed.
  */
-function create({ api, load, ask, onChange, onSaved = () => {}, onQuestion = () => {}, platform }) {
+function create({ api, load, ask, onChange: notify, onSaved = () => {}, onQuestion = () => {}, platform }) {
   const edits = new Map(); // by keyOf(path)
   const starting = new Map(); // keyOf(path) -> { sessions, promise }
+  let gone = new Set(); // the sessions of edits that the last complete list did not have
+  let told = "[]"; // the names main has
   const keyOf = (path) => (platform === "win32" ? path.replace(/\\/g, "/").toLowerCase() : path);
   const nameOf = (path) => path.split(platform === "win32" ? /[/\\]/ : "/").pop();
   const get = (path) => edits.get(keyOf(path)) ?? null;
@@ -32,6 +48,18 @@ function create({ api, load, ask, onChange, onSaved = () => {}, onQuestion = () 
   const isAsking = (edit) => !!edit.whole || edit.handle.facts().conflicts.length > 0;
   /** The disk's text that the edit last came to know. */
   const knownBase = (edit) => edit.whole?.base.id ?? edit.handle.facts().baseId;
+
+  function onChange(path, typed) {
+    tellMain();
+    notify(path, typed);
+  }
+
+  function tellMain() {
+    const now = names(unsaved().map((edit) => edit.path), platform);
+    if (JSON.stringify(now) === told) return;
+    told = JSON.stringify(now);
+    api.unsavedFiles(now).catch(() => {});
+  }
 
   function end(edit) {
     edits.delete(keyOf(edit.path));
@@ -250,12 +278,31 @@ function create({ api, load, ask, onChange, onSaved = () => {}, onQuestion = () 
     if (!edit.busy && !isDirty(edit)) end(edit);
   }
 
-  const unsaved = () => [...edits.values()].filter(isDirty).map(({ path, sessions }) => ({ path, sessions: [...sessions] }));
+  const liveOf = (edit) => [...edit.sessions].filter((id) => !gone.has(id));
 
-  return { start, get, save, refresh, decide, cancel, diskChanged, leave, unsaved };
+  /** The edits with unsaved changes (also while a save of them runs): { path, sessions: the ids that still exist }. */
+  const unsaved = () => [...edits.values()].filter(isDirty).map((edit) => ({ path: edit.path, sessions: liveOf(edit) }));
+
+  /** The unsaved paths that no session but these would have. */
+  const onlyIn = (sessionIds) => unsaved().filter(({ sessions }) => sessions.length && sessions.every((id) => sessionIds.includes(id))).map((edit) => edit.path);
+
+  /** The session was deleted: the unsaved changes made only in it are discarded. */
+  function forget(sessionId) {
+    const lost = onlyIn([sessionId]);
+    for (const edit of edits.values()) edit.sessions.delete(sessionId);
+    for (const path of lost) end(get(path));
+  }
+
+  /** The sessions that exist, from a complete list. A session that it lacks no longer has its edits, a newer one does. */
+  function setLive(sessionIds) {
+    const live = new Set(sessionIds);
+    gone = new Set([...edits.values()].flatMap((edit) => [...edit.sessions]).filter((id) => !live.has(id)));
+  }
+
+  return { start, get, save, refresh, decide, cancel, diskChanged, leave, unsaved, onlyIn, forget, setLive };
 }
 
-const FileEdits = { create };
+const FileEdits = { create, names };
 globalThis.FileEdits = FileEdits;
 if (typeof module !== "undefined") module.exports = FileEdits;
 })();

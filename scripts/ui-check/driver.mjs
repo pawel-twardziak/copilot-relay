@@ -74,7 +74,7 @@ async function stopChild(child) {
 }
 
 // ---------- Linux: xvfb, process groups, /proc ----------
-// The functions take a launch (`l`): { tmp, namesFile, brokerLog, pidDir, port, started, proc }, started being
+// The functions take a launch (`l`): { tmp, namesFile, brokerLog, pidDir, port, args, started, proc }, started being
 // Date.now() just before startApp and proc what startApp returned.
 
 /** The processes running `script` (an argument ending with it) with this launch's names file in their environment. */
@@ -100,7 +100,7 @@ const linux = {
    *  process group: stopApp() stops xvfb and Electron together (the runtimes lead groups of their own, see runtimesOf). */
   startApp(l, env) {
     const electron = path.join(ROOT, "electron", "node_modules", ".bin", "electron");
-    return spawn("xvfb-run", ["-a", electron, "electron", "--ozone-platform=x11", `--remote-debugging-port=${l.port}`], {
+    return spawn("xvfb-run", ["-a", electron, "electron", "--ozone-platform=x11", `--remote-debugging-port=${l.port}`, ...l.args], {
       cwd: ROOT,
       env,
       detached: true,
@@ -226,7 +226,7 @@ const windows = {
    *  nothing here), which also keeps the app's single-instance lock apart from a Copilot Sessions the user runs. */
   startApp(l, env) {
     const electron = path.join(ROOT, "electron", "node_modules", "electron", "dist", "electron.exe");
-    return spawn(electron, [path.join(ROOT, "electron"), `--remote-debugging-port=${l.port}`, `--user-data-dir=${path.join(l.tmp, "config", "copilot-relay-desktop")}`], {
+    return spawn(electron, [path.join(ROOT, "electron"), `--remote-debugging-port=${l.port}`, `--user-data-dir=${path.join(l.tmp, "config", "copilot-relay-desktop")}`, ...l.args], {
       cwd: ROOT,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -294,12 +294,12 @@ function startBroker(env, config) {
   });
 }
 
-/** A CDP connection to the app's page. */
-async function attach(port) {
+/** A CDP connection to the app's page, or with `type` "node" to its main process (started with --inspect). */
+async function attach(port, type = "page") {
   const page = await until(async () => {
     const targets = await (await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(2000) })).json();
-    return targets.find((t) => t.type === "page" && !t.url.startsWith("devtools"));
-  }, "the app's page");
+    return targets.find((t) => t.type === type && !t.url.startsWith("devtools"));
+  }, type === "page" ? "the app's page" : "the app's main process");
   const ws = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timed out after ${TIMEOUT_MS / 1000} s attaching to the page`)), TIMEOUT_MS);
@@ -339,10 +339,10 @@ async function attach(port) {
  * only for those). Copilot's home folder is <dir>/copilot-home: the runtime stores each session in
  * session-state/<id>/ there (events.jsonl, scripted-runtime.json). broker: start a broker on the app's relay port
  * first (the app reaches it only with settings.relay true); without it nothing listens there. env: more variables for
- * the app's environment.
+ * the app's environment. inspect: main can be driven too (inMain).
  * @returns the driver; every method that waits throws after 20 s.
  */
-export async function launch({ scenario, settings = {}, width = 1280, height = 800, dir = null, sessionId: scriptedId = null, broker = false, env: extraEnv = {} }) {
+export async function launch({ scenario, settings = {}, width = 1280, height = 800, dir = null, sessionId: scriptedId = null, broker = false, env: extraEnv = {}, inspect = false }) {
   // dir: the folder of an earlier launch kept with close({ keep: true }); this launch uses its settings and stored UI
   // state, and removes it
   const tmp = dir ?? mkdtempSync(path.join(os.tmpdir(), "ui-check-"));
@@ -378,10 +378,15 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
   }
   // the launch as the platform's functions see it; pidDir: where the runtimes record themselves (Windows); started:
   // before the app's processes, all created after it (Windows: a broker created earlier is not the launch's)
-  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "runtime-pids"), port, started: Date.now(), proc: null };
+  const l = { tmp, namesFile, brokerLog, pidDir: path.join(tmp, "runtime-pids"), port, args: [], started: Date.now(), proc: null };
+  const inspectPort = inspect ? await freePort() : null;
+  if (inspect) l.args.push(`--inspect=127.0.0.1:${inspectPort}`);
+  // the questions main asks before something is lost (quit, close, reload), answered here: no dialog waits for a click
+  const answersFile = path.join(tmp, "dialog-answers.json");
+  writeFileSync(answersFile, JSON.stringify({ asked: [] }));
   // the app on the double: the fake SDK module (read by main only in an unpackaged app), the runtime's scenario
   const double = { COPILOT_RELAY_SDK_MODULE: SDK_MODULE, SCRIPTED_SCENARIO: path.resolve(scenario) };
-  const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), ...double, ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
+  const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), COPILOT_RELAY_ANSWERS_FILE: answersFile, ...double, ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
   let output = "";
   const keep = (d) => (output = (output + d).slice(-4000));
   proc.stdout.on("data", keep);
@@ -467,6 +472,22 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         const { data } = await cdp("Page.captureScreenshot", { format: "png" }, "taking a screenshot");
         writeFileSync(file, Buffer.from(data, "base64"));
       },
+      /** Main's questions from now on are answered with the button `label` (at the start: with their first one). */
+      answerDialogs: (label) => writeFileSync(answersFile, JSON.stringify({ answer: label, asked: [] })),
+      /** What main asked since then: [{ message, detail }]. */
+      dialogs: () => JSON.parse(readFileSync(answersFile, "utf8")).asked,
+      /** Runs a statement in the main process a moment later (with inspect), `electron` being its module: a menu item's
+       *  click or the window's close, which no key or call from the page reaches. */
+      async inMain(statement) {
+        const main = await attach(inspectPort, "node");
+        const r = await main.cdp("Runtime.evaluate", { expression: `{ const electron = require("electron"); setTimeout(() => { ${statement}; }); }`, includeCommandLineAPI: true }, statement);
+        main.ws.close(); // the app does not exit while it is connected
+        if (r.exceptionDetails) throw new Error(`in main: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+      },
+      /** Lets go of the page for good: with a debugger on it Chromium waits for a page that hangs, for ever. */
+      detach: () => ws.close(),
+      /** The page's process dies. */
+      crash: () => void cdp("Page.crash").catch(() => {}),
       /** The pid of the app's main process (Electron's, not a helper's), or null. */
       mainPid: () => platform.mainPid(l),
       /** The scripted runtimes of this launch that still run: one per Copilot command in use (all sessions of a
