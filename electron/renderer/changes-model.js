@@ -108,6 +108,46 @@ function pick(data, prevKey, platform) {
   return opened.length ? key(null, opened[0]) : null;
 }
 
+/** The rows of Other files: the opened files outside the session folder (newest first, the first `limit`), then the
+ *  files the agent edited there in no repository: [{ path, agent }]. inside(abs): whether the folder holds it. */
+function otherRows(data, inside, limit = 20) {
+  const opened = (data?.opened ?? []).filter((p) => !inside(p)).slice(0, limit);
+  const agent = (data?.loose ?? []).filter((p) => !inside(p) && !opened.includes(p));
+  return [...opened.map((path) => ({ path, agent: false })), ...agent.map((path) => ({ path, agent: true }))];
+}
+
+/** { root, rel } of a key (root null: rel is an absolute path); null for what is not a key. */
+function parseKey(text) {
+  try {
+    const at = JSON.parse(text);
+    if (Array.isArray(at) && (at[0] === null || typeof at[0] === "string") && typeof at[1] === "string") return { root: at[0], rel: at[1] };
+  } catch {}
+  return null;
+}
+
+/** A stored selection with its section ("files" | "git" | "other"), which earlier versions did not store. */
+function migrateSel(raw, inside) {
+  if (!raw || raw.section) return raw ?? null;
+  const at = parseKey(raw.key);
+  if (!at) return null;
+  return { section: at.root != null ? "git" : inside(at.rel) ? "files" : "other", key: raw.key, version: raw.version };
+}
+
+/** The selection after a new list: a Git changes row that is gone goes on as the file's row in Files or Other files;
+ *  null when the file has none. A row of Files stays also when its file is gone. */
+function pickSel(data, prev, { inside, platform }) {
+  if (!prev || prev.section === "files") return prev ?? null;
+  const other = (path) => otherRows(data, inside).find((o) => samePath(o.path, path, platform));
+  const at = parseKey(prev.key);
+  if (!at) return null;
+  if (prev.section === "other") return other(at.rel) ? prev : null;
+  if ((data?.repos ?? []).some((r) => r.root === at.root && r.files.some((f) => f.path === at.rel))) return prev;
+  const path = abs(at.root, at.rel, platform);
+  if (inside(path)) return { section: "files", key: key(null, path), version: "uncommitted" };
+  const row = other(path);
+  return row ? { section: "other", key: key(null, row.path), version: "uncommitted" } : null;
+}
+
 /** "electron/main.mjs" -> { dir: "electron/", name: "main.mjs" }. */
 function splitName(rel) {
   const i = rel.lastIndexOf("/");
@@ -167,7 +207,7 @@ function step(keys, current, dir) {
   return keys[i + dir] ?? null;
 }
 
-const ChangesModel = { step, key, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
+const ChangesModel = { step, key, parseKey, otherRows, migrateSel, pickSel, pick, viewFor, samePath, openedShown, pathMatches, filterData, openedLabel, commitLabel, keepVersion, splitName, locate, abs, clampRatio, parsePrefs };
 globalThis.ChangesModel = ChangesModel;
 if (typeof module !== "undefined") module.exports = ChangesModel;
 })();

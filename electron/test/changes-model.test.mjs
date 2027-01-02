@@ -183,3 +183,51 @@ test("step walks the keys and stops at the ends", () => {
   assert.equal(step(k, null, -1), null);
   assert.equal(step([], null, 1), null);
 });
+
+// --- the selection and the other files by section --------------------------------------------------------------
+
+const inside = (p) => p.startsWith("/w/");
+const K = (path) => ChangesModel.key(null, path);
+const files = (...paths) => paths.map((path) => ({ path }));
+
+test("otherRows: outside only, newest first, then the agent's files", () => {
+  const data = { repos: [{ root: "/r", files: files("in-git.txt") }], loose: ["/w/l.txt", "/o/agent.txt", "/o/both.txt"], opened: ["/o/new.txt", "/w/a.txt", "/r/in-git.txt", "/o/both.txt"] };
+  assert.deepEqual(ChangesModel.otherRows(data, inside), [
+    { path: "/o/new.txt", agent: false },
+    { path: "/r/in-git.txt", agent: false }, // also in Git changes: it stays listed
+    { path: "/o/both.txt", agent: false },
+    { path: "/o/agent.txt", agent: true },
+  ]);
+  const many = { repos: [], loose: ["/o/l"], opened: Array.from({ length: 30 }, (_, i) => `/o/${i}`) };
+  const rows = ChangesModel.otherRows(many, inside);
+  assert.equal(rows.length, 21);
+  assert.deepEqual([rows[0].path, rows[19].path, rows[20].path], ["/o/0", "/o/19", "/o/l"]);
+  assert.deepEqual(ChangesModel.otherRows(null, inside), []);
+});
+
+test("migrateSel: the section of a selection stored without one", () => {
+  const of = (key) => ChangesModel.migrateSel({ key, version: "uncommitted" }, inside)?.section;
+  assert.equal(of(ChangesModel.key("/r", "a")), "git");
+  assert.equal(of(K("/w/a")), "files");
+  assert.equal(of(K("/o/a")), "other");
+  for (const bad of ["rubbish", "[1]", "{}", "[null,3]"]) assert.equal(of(bad), undefined, bad);
+  assert.equal(ChangesModel.migrateSel(null, inside), null);
+  const whole = { section: "other", key: K("/w/a"), version: "uncommitted" };
+  assert.deepEqual(ChangesModel.migrateSel(whole, inside), whole);
+});
+
+test("pickSel: keeps what is listed, follows a file to its other row, never picks a first one", () => {
+  const data = { repos: [{ root: "/w", files: files("a.txt") }, { root: "/o", files: files("b.txt") }], loose: [], opened: ["/o/gone.txt"] };
+  const pick = (sel) => ChangesModel.pickSel(data, sel, { inside, platform: "linux" });
+  const git = (root, rel, version = "uncommitted") => ({ section: "git", key: ChangesModel.key(root, rel), version });
+  assert.equal(pick(null), null);
+  assert.deepEqual(pick(git("/w", "a.txt", "abc")), git("/w", "a.txt", "abc"));
+  assert.deepEqual(pick(git("/w", "gone.txt", "abc")), { section: "files", key: K("/w/gone.txt"), version: "uncommitted" });
+  assert.deepEqual(pick(git("/o", "gone.txt")), { section: "other", key: K("/o/gone.txt"), version: "uncommitted" });
+  assert.equal(pick(git("/o", "nowhere.txt")), null);
+  const inTree = { section: "files", key: K("/w/deleted"), version: "uncommitted" };
+  assert.deepEqual(pick(inTree), inTree);
+  const other = { section: "other", key: K("/o/gone.txt"), version: "uncommitted" };
+  assert.deepEqual(pick(other), other);
+  assert.equal(pick({ ...other, key: K("/o/x") }), null);
+});
