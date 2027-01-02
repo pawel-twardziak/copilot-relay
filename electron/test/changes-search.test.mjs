@@ -115,3 +115,14 @@ test("a newer query cancels the older one", async (t) => {
   assert.equal(first.cancelled, true);
   assert.equal(second.matches, 1);
 });
+
+test("the session's folder goes to the record: its repository is searched before it is recorded", async (t) => {
+  const root = path.join(tempDir(t), "repo");
+  mkdirSync(root);
+  writeFileSync(path.join(root, "a.txt"), "needle");
+  const session = async (id, cwd) => ({ repos: cwd === root ? [{ root }] : [], loose: [], opened: [] });
+  const search = createChangesSearch({ session, allowRule: async () => () => true });
+  t.after(() => search.close());
+  assert.equal((await search.search("s", "needle", [[root, "a.txt"]], root)).total, 1);
+  assert.equal((await search.search("s", "needle", [[root, "a.txt"]])).total, 0);
+});

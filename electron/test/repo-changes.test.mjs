@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { FILE_LIMIT, checkRel, createChanges } from "../repo-changes.mjs";
+import { createFileTree } from "../file-tree.mjs";
 import { createGit } from "../repo-git.mjs";
 import { createRecordStore } from "../repo-records.mjs";
 import { gitIn, isolatedRun, repoWithRemote } from "./git-helper.mjs";
@@ -317,4 +318,53 @@ test("list: the session's opened files, as stored", async (t) => {
   const { store, changes } = setup(t);
   store.addOpened(SID, "/x/a.txt");
   assert.deepEqual((await changes.list(SID)).opened, ["/x/a.txt"]);
+});
+
+// --- the session folder's repository before it is recorded ---------------------------------------------------
+
+const withTree = (t) => {
+  const table = async () => ({ mounts: [], fixedDrives: [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((d) => `${d}:`) });
+  return setup(t, { opts: { tree: createFileTree({ knows: () => true, table, git }) } });
+};
+
+test("the session folder's repository is listed though not recorded", async (t) => {
+  const r = await repoWithRemote(t);
+  write(r.repo, "README.md", "edited");
+  const { store, changes } = withTree(t);
+  const { repos } = await changes.list(SID, r.repo);
+  assert.equal(repos.length, 1);
+  const [v] = repos;
+  assert.deepEqual([v.unrecorded, v.at, v.source], [true, null, "none"]);
+  assert.deepEqual(v.files, [{ path: "README.md", state: "M", uncommitted: true, committed: false, touched: false, dirtyAtStart: false }]);
+  assert.deepEqual(store.session(SID).repos, []);
+  assert.deepEqual((await changes.list(SID)).repos, [], "without the folder");
+});
+
+test("a recorded session repository is listed once, as recorded", async (t) => {
+  const r = await repoWithRemote(t);
+  const { store, changes } = withTree(t);
+  const [listed] = (await changes.list(SID, r.repo)).repos;
+  store.addRepo(SID, rec(listed.root, { base: await headOf(r) }));
+  const { repos } = await changes.list(SID, r.repo);
+  assert.deepEqual(repos.map((v) => v.unrecorded), [false]);
+});
+
+test("a failed look for the session's repository leaves the recorded ones", async (t) => {
+  const r = await repoWithRemote(t);
+  const { store, changes } = setup(t, { opts: { tree: { repoOf: async () => { throw new Error("boom"); }, knowsRoot: () => false } } });
+  store.addRepo(SID, rec(r.repo));
+  assert.equal((await changes.list(SID, "/x")).repos.length, 1);
+});
+
+test("an unrecorded repository gives its uncommitted diff only", async (t) => {
+  const r = await repoWithRemote(t);
+  const sha = await commit(r, { "b.txt": "b" }, "b");
+  write(r.repo, "README.md", "edited");
+  const { changes } = withTree(t);
+  const { root } = (await changes.list(SID, r.repo)).repos[0];
+  assert.match((await changes.diff(SID, root, "README.md", "uncommitted", r.repo)).text, /\+edited/);
+  await assert.rejects(changes.diff(SID, root, "b.txt", sha, r.repo), /not listed/);
+  await assert.rejects(changes.diff(SID, root, "README.md", "uncommitted"), /not listed/);
+  await assert.rejects(changes.diff(SID, path.dirname(root), "README.md", "uncommitted", r.repo), /not listed/);
+  await assert.rejects(changes.diff(SID, root, "../x", "uncommitted", r.repo), /Invalid path/);
 });

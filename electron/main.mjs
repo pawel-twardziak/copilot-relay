@@ -50,6 +50,7 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { createFileTree } from "./file-tree.mjs";
 import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
@@ -183,7 +184,9 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 // click through a folder dialog, so it has the click rule of files:read.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
-const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked });
+// The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
+const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
+const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked, tree: fileTree });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2748,9 +2751,15 @@ function knownSession(sessionId) {
   return sessionId;
 }
 
-handle("changes:list", async (sessionId) => changes.list(knownSession(sessionId)));
+/** The session folder the window names with a changes:* call, when main knows it from a session. */
+const knownFolder = (cwd) => (knownFolders.has(cwd) ? cwd : null);
+handle("changes:list", async (sessionId, cwd) => {
+  const folder = knownFolder(cwd);
+  await tracker.settled(knownSession(sessionId)); // a list asked for as a turn ends has the turn's last edits
+  return changes.list(sessionId, folder);
+});
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
-handle("changes:diff", async (sessionId, root, rel, version) => changes.diff(knownSession(sessionId), root, rel, version));
+handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
 // null when the dialog is cancelled, else { root } or { message }
 handle("changes:add", async (sessionId) => {
   knownSession(sessionId);
@@ -2758,14 +2767,30 @@ handle("changes:add", async (sessionId) => {
   return r.canceled ? null : changes.add(sessionId, r.filePaths[0]);
 });
 // the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
-const changesSearch = createChangesSearch({ session: (id) => records.session(id), allowRule: automaticCheckRule });
-handle("changes:search", async (sessionId, query, items) => {
+const changesSearch = createChangesSearch({
+  // with the repository of the session's folder, which is listed also before it is recorded
+  async session(id, cwd) {
+    const record = records.session(id);
+    const root = cwd ? await fileTree.repoOf(cwd).catch(() => null) : null;
+    return root ? { ...record, repos: [...record.repos, { root }] } : record;
+  },
+  allowRule: automaticCheckRule,
+});
+handle("changes:search", async (sessionId, query, items, cwd) => {
   if (typeof query !== "string") throw new Error("Bad search request");
-  return changesSearch.search(knownSession(sessionId), query, items);
+  return changesSearch.search(knownSession(sessionId), query, items, knownFolder(cwd));
 });
 handle("changes:remove", async (sessionId, root) => {
   await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success
   tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
+});
+
+handle("tree:status", async (cwd, repos) => fileTree.status(cwd, repos));
+// a UI check holds the reads of one folder ("<its name>:<ms>"), as a slow disk does; a packaged app never reads it
+const [slowFolder, slowMs] = (!app.isPackaged && process.env.COPILOT_RELAY_TREE_DELAY?.split(":")) || [];
+handle("tree:read", async (cwd, rel, o) => {
+  if (slowFolder && path.basename(String(cwd)) === slowFolder) await new Promise((r) => setTimeout(r, Number(slowMs)));
+  return fileTree.read(cwd, rel, { automatic: o?.automatic === true });
 });
 
 // Real paths files:read has returned in this run: the only ones files:watch accepts.

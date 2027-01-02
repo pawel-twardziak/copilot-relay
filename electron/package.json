@@ -57,6 +57,7 @@
       "permission-route.mjs",
       "main-log.mjs",
       "file-access.mjs",
+      "file-tree.mjs",
       "delegation.mjs",
       "prompt-count.mjs",
       "links-cache.mjs",

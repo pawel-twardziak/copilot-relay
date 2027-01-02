@@ -12,6 +12,7 @@
   --ok: #3fb950;
   --warn: #d29922;
   --err: #f85149;
+  --dirty: #e3a03c; /* a file with uncommitted changes in the file tree */
   --user: #1f2a3a;
   --edge: #6e7681; /* the Communication graph's lines */
   --shadow: rgba(0, 0, 0, .35); /* the Communication graph's boxes */
@@ -667,7 +668,31 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-filter { margin: 0 8px 6px; min-width: 0; }
 .fp-loading { padding: 4px 12px; color: var(--muted); font-size: 12px; }
 .fp-loading[hidden] { display: none; }
-.fp-items { overflow-y: auto; flex: 1; }
+.fp-items { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* the three sections: every header stays in view and an open section scrolls by itself. The open ones share the height
+   (Files twice the share of another), and one with less content than its share leaves the rest to the others */
+.fp-sec { flex: none; min-height: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border); }
+.fp-sec:not(.shut) { flex: 1 1 0; min-height: 80px; max-height: max-content; }
+.fp-sec[data-section="files"]:not(.shut) { flex-grow: 2; }
+.fp-sec-head { flex: none; display: flex; align-items: center; gap: 4px; padding: 5px 8px; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; cursor: pointer; }
+.fp-sec-head:hover { color: var(--text); }
+.fp-sec-name { flex: 1; }
+.fp-sec-head button { padding: 0 6px; border: none; background: none; color: inherit; }
+.fp-sec-body { flex: 1; min-height: 0; overflow-y: auto; }
+.fp-sec.shut .fp-sec-body { display: none; }
+.fp-tree-row, .fp-tree-note, .fp-tree-more { padding: 2px 8px 2px calc(8px + var(--depth) * 12px); border-left: 2px solid transparent; }
+.fp-tree-row { display: flex; align-items: center; gap: 4px; cursor: pointer; white-space: nowrap; }
+.fp-tree-row:hover, .fp-tree-more:hover { background: var(--panel-2); }
+.fp-tree-row.active { background: var(--panel-2); border-left-color: var(--accent); }
+.fp-tree-row.current { border-left-color: var(--muted); }
+.fp-tree-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fp-tree-mark { flex: none; color: var(--muted); font-size: 11px; }
+.fp-tree-state { flex: none; margin-left: auto; padding-left: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.fp-tree-row.dirty .fp-tree-name, .fp-tree-state { color: var(--dirty); }
+.fp-tree-row.ignored { opacity: .5; }
+.fp-tree-note { color: var(--muted); font-size: 12px; text-indent: 1.2em; overflow-wrap: anywhere; }
+.fp-tree-note.err { color: var(--err); }
+.fp-tree-more { color: var(--accent); font-size: 12px; text-indent: 1.2em; cursor: pointer; }
 .fp-empty { padding: 12px; color: var(--muted); }
 .fp-empty p { margin: 0 0 10px; }
 .fp-group-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px; cursor: pointer; font-weight: 600; }
@@ -697,11 +722,8 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; color: var(--muted); }
 .fp-dir > span { direction: ltr; unicode-bidi: bidi-override; }
 .fp-file { flex: 0 0 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-/* the files opened from links that the list above does not hold */
-.fp-opened { margin-top: 6px; border-top: 1px solid var(--border); }
-.fp-opened-title { padding: 6px 8px 3px 12px; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; cursor: default; }
 .fp-hits { margin-top: 6px; padding: 0 4px; border-top: 1px solid var(--border); }
-.fp-hits .fp-hits-title { padding-left: 8px; }
+.fp-hits-title { padding: 6px 8px 3px; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; cursor: default; }
 .fp-hits .content-hit { word-break: break-all; } /* a long code line without spaces: the match stays in the two lines shown */
 .fp-hit-line { margin-right: 8px; color: var(--muted); font-variant-numeric: tabular-nums; opacity: .7; }
 .fp-forget { flex: none; padding: 0 4px; border: none; background: none; color: var(--muted); }

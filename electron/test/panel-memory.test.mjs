@@ -35,3 +35,13 @@ test("PanelMemory.slotOf falls back to the default", () => {
   assert.deepEqual(PanelMemory.slotOf(map, "a", def), { tenant: "changes", hidden: false, own: true });
   assert.equal(PanelMemory.parseSlot({ tenant: "x", hidden: true }), null);
 });
+
+test("PanelMemory: the selection's section and the folded sections, each validated alone", () => {
+  const read = (o) => PanelMemory.parse(JSON.stringify({ s: o })).get("s");
+  const sel = { section: "files", key: "k", version: "v" };
+  assert.deepEqual(read({ sel }), { sel });
+  assert.deepEqual(read({ sel: { ...sel, section: "x" } }), { sel: { key: "k", version: "v" } });
+  assert.deepEqual(read({ sections: { files: true, git: false, other: "no", more: true } }), { sections: { files: true, git: false } });
+  assert.equal(read({ sections: { files: 1 } }), undefined);
+  assert.equal(read({ sections: [true] }), undefined);
+});

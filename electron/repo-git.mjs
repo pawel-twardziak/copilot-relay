@@ -148,6 +148,11 @@ export function createGit(run, { timeoutMs = 10_000 } = {}) {
       const out = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { outputLimit: LIST_LIMIT, keep: "start" });
       return parseStatus(whole(out));
     },
+    /** What git ignores, from the root: a wholly ignored folder once, with a "/" at its end, else the single files. */
+    async ignored(root) {
+      const out = await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], { outputLimit: LIST_LIMIT, keep: "start" });
+      return whole(out).split("\0").filter(Boolean);
+    },
     async commitFiles(root, base) {
       const out = await logSince(root, base, ["--format=", "--name-status", "-z", ...NO_PROGRAMS]);
       return out ? parseNameStatus(whole(out)) : [];

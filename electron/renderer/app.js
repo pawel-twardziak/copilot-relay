@@ -629,7 +629,7 @@ class SessionView {
     this.cmdToken = null;
     // the Panel menu (drawPanelMenu): the slot's tenants, the one on screen ticked; hidden = not available
     const panelItem = (kind, name, title) => h("button", { role: "menuitemradio", "aria-checked": "false", title, onclick: () => this.switchPanel(kind) }, name);
-    this.changesBtn = panelItem("changes", "Changes", "Show or hide the changes in this session's repositories"); // always available
+    this.changesBtn = panelItem("changes", "Files", "Show or hide the session's files"); // always available
     this.activityBtn = panelItem("activity", "Activity", "Show or hide the activity panel"); // while the view has a panel entry
     this.commsBtn = panelItem("comms", "Communication", "Show or hide the communication panel"); // while the session belongs to a tree
     this.panelHideLine = h("hr", { role: "separator" });
@@ -1651,6 +1651,7 @@ class SessionView {
   }
 
   setBusy(b) {
+    const ended = this.busy && !b;
     this.busy = b;
     const off = b || this.dead || this.deleting; // this.deleting: the whole session is being deleted
     this.el.classList.toggle("busy", off); // disables the fork/delete actions
@@ -1665,6 +1666,7 @@ class SessionView {
     this.promptBtn.disabled = b || this.deleting;
     this.showQueueStatus();
     this.refreshWorking();
+    if (ended) filePreview.turnEnded(this);
     if (!b)
       queueMicrotask(() => {
         this.pump();
@@ -5146,6 +5148,7 @@ async function refresh() {
     setStatus(e.message, true);
   }
   renderList();
+  filePreview.preload(sessions.map((s) => s.cwd).filter(Boolean)); // in the background
   pruneMissing(known, listed, complete);
 }
 

@@ -3,6 +3,7 @@
 (() => {
 const KEY = "copilot-sessions.changes-sessions.v1";
 const TENANTS = ["activity", "comms", "changes"];
+const SECTIONS = ["files", "git", "other"]; // of the file browser's list
 
 /** `{ tenant, hidden }` when `raw` is a valid slot record, else null. */
 function parseSlot(raw) {
@@ -19,9 +20,14 @@ function parseRecord(raw) {
   if (typeof raw.maximized === "boolean") rec.maximized = raw.maximized;
   if (typeof raw.listFolded === "boolean") rec.listFolded = raw.listFolded;
   if (raw.sel === null) rec.sel = null;
-  else if (raw.sel && typeof raw.sel.key === "string" && typeof raw.sel.version === "string") rec.sel = { key: raw.sel.key, version: raw.sel.version };
+  else if (raw.sel && typeof raw.sel.key === "string" && typeof raw.sel.version === "string") {
+    rec.sel = { key: raw.sel.key, version: raw.sel.version };
+    if (SECTIONS.includes(raw.sel.section)) rec.sel.section = raw.sel.section;
+  }
   if (raw.link === null) rec.link = null;
   else if (raw.link && typeof raw.link.path === "string" && (raw.link.line === null || typeof raw.link.line === "number")) rec.link = { path: raw.link.path, line: raw.link.line };
+  const sections = SECTIONS.filter((name) => typeof raw.sections?.[name] === "boolean");
+  if (sections.length) rec.sections = Object.fromEntries(sections.map((name) => [name, raw.sections[name]])); // true: folded
   if (typeof raw.filter === "string") rec.filter = raw.filter;
   return Object.keys(rec).length ? rec : null;
 }

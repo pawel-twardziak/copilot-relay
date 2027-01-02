@@ -600,7 +600,20 @@ async function notesWritten(app, work) {
 }
 
 const FP = `document.querySelector("#file-preview")`;
-/** The changes browser's list: per group its name and rows (state letter, marks, path, selected). */
+/** A section of its list: "files", "git" or "other". */
+const fpSec = (name) => `${FP}.querySelector('.fp-sec[data-section="${name}"] .fp-sec-body')`;
+/** The rows of the Files section: path, depth, open, colour, state letter, marks, selected. */
+const fpTree = (app) => app.ev(`[...${fpSec("files")}.querySelectorAll(".fp-tree-row")].map((r) => ({
+  rel: r.dataset.rel,
+  depth: Number(r.style.getPropertyValue("--depth")),
+  open: r.querySelector(".fp-arrow").textContent === "▾",
+  dirty: r.classList.contains("dirty"),
+  ignored: r.classList.contains("ignored"),
+  state: r.querySelector(".fp-tree-state")?.textContent ?? "",
+  active: r.classList.contains("active"),
+}))`);
+const fpTreeRow = (rel) => `[...${fpSec("files")}.querySelectorAll(".fp-tree-row")].find((r) => r.dataset.rel === ${JSON.stringify(rel)})`;
+/** The Git changes section: per group its name and rows (state letter, marks, path, selected). */
 const fpGroups = (app) => app.ev(`[...${FP}.querySelectorAll(".fp-group")].map((g) => ({
   name: g.querySelector(".fp-group-name").textContent,
   rows: [...g.querySelectorAll(".fp-row")].map((r) => ({
@@ -610,16 +623,16 @@ const fpGroups = (app) => app.ev(`[...${FP}.querySelectorAll(".fp-group")].map((
     active: r.classList.contains("active"),
   })),
 }))`);
-const fpRow = (rel) => `[...${FP}.querySelectorAll(".fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(rel)})`;
+const fpRow = (rel) => `[...${fpSec("git")}.querySelectorAll(".fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(rel)})`;
 const fpArrow = (rel) => `${fpRow(rel)}.querySelector(".fp-arrow")`;
 /** The block of commit rows under rel's row (null when it is folded). */
 const fpCommitsOf = (rel) => `(() => { const b = ${fpRow(rel)}?.nextElementSibling; return b?.classList.contains("fp-commits") ? b : null; })()`;
 /** The commit rows under rel's row: label and selected. */
 const fpCommits = (app, rel) => app.ev(`[...(${fpCommitsOf(rel)}?.querySelectorAll(".fp-commit") ?? [])].map((c) => ({ label: c.textContent, active: c.classList.contains("active") }))`);
 const fpDiffTypes = (app) => app.ev(`[...${FP}.querySelectorAll(".fp-diff .dv-line")].map((l) => l.className.replace("dv-line ", ""))`);
-const fpListed = (app) => app.check(`!${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && ${FP}.querySelectorAll(".fp-row").length > 0`, "the list of changes");
-/** The Changes item of the header's Panel menu in the view `v` (an expression): it switches the slot to Changes, or hides / shows it. */
-const changesBtn = (v = V) => `[...${v}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Changes")`;
+const fpListed = (app) => app.check(`!${FP}.hidden && ${FP}.querySelector(".fp-loading").hidden && ${fpSec("git")}.querySelectorAll(".fp-row").length > 0`, "the list of changes");
+/** The Files item of the header's Panel menu in the view `v` (an expression): it switches the slot to the file browser, or hides / shows it. */
+const changesBtn = (v = V) => `[...${v}.el.querySelectorAll(".head button")].find((b) => b.textContent === "Files")`;
 /** The view's Changes panel on screen (its menu item, clicked only while the panel is not, since it toggles), and
  *  the list read. */
 async function fpOpen(app) {
@@ -4870,6 +4883,209 @@ export const checks = [
     },
   },
   {
+    // the session folder's tree: one level at a time, colours and letters before the agent has done anything, a diff
+    // from a row of Files, the open folders and the selection kept across a session switch and a restart, a link that
+    // opens the folders above its file
+    name: "files-tree",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      mkdirSync(path.join(work, "docs", "deep"), { recursive: true });
+      mkdirSync(path.join(work, "node_modules"));
+      writeFileSync(path.join(work, "docs", "deep", "x.md"), "# deep text\n");
+      writeFileSync(path.join(work, "node_modules", "m.js"), "m\n");
+      appendFileSync(path.join(work, ".gitignore"), "node_modules/\n");
+      await gitIn(work, ["add", "-A"]);
+      await gitIn(work, ["commit", "-q", "-m", "docs"]);
+      const A = await app.newSession();
+      const panel = `filePreview.host === ${VC(A)} && ${FP}.querySelector(".fp-loading").hidden`;
+      const contentShows = (a, text) => a.check(`${FP}.querySelector(".fp-content").textContent.includes(${J(text)})`, `the file pane to show ${text}`);
+      const rels = async (a) => (await fpTree(a)).map((r) => r.rel);
+      const TOP = ["docs", "node_modules", ".gitignore", "b.txt", "README.md"];
+      const DEEP = ["docs", "docs/deep", "docs/deep/x.md", ...TOP.slice(1)];
+
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`${panel} && !!${fpTreeRow("docs")}`, "the tree");
+      assert.deepEqual((await rels(app)).filter((r) => r !== ".scripted-agent.json"), TOP);
+      assert.ok((await fpTree(app)).every((r) => r.depth === 0 && !r.open && !r.active), "one level, nothing open or selected");
+      await contentShows(app, "Pick a file.");
+
+      await app.ev(`${fpTreeRow("docs")}.click()`);
+      await app.check(`!!${fpTreeRow("docs/deep")}`, "docs opened");
+      assert.ok(!(await rels(app)).includes("docs/deep/x.md"), "only its own level");
+      await app.ev(`${fpTreeRow("docs/deep")}.click()`);
+      await app.check(`!!${fpTreeRow("docs/deep/x.md")}`, "docs/deep opened");
+      await app.ev(`${fpTreeRow("docs/deep/x.md")}.click()`);
+      await contentShows(app, "deep text");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-view button.active").dataset.view`), "file", "File for a row of Files");
+
+      // colours with ⟳, and the diff of a repository the agent has not touched
+      writeFileSync(path.join(work, "README.md"), "# changed\n");
+      writeFileSync(path.join(work, "docs", "new.txt"), "new\n");
+      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+      await app.check(`${fpTreeRow("README.md")}?.classList.contains("dirty") && !!${fpTreeRow("docs/new.txt")}`, "README.md's colour");
+      const by = Object.fromEntries((await fpTree(app)).map((r) => [r.rel, r]));
+      assert.deepEqual([by["README.md"].state, by["docs/new.txt"].state, by.docs.state, by.docs.dirty, by["docs/deep"].dirty], ["M", "?", "•", true, false]);
+      assert.deepEqual([by.node_modules.ignored, by["b.txt"].ignored, by["b.txt"].dirty], [true, false, false]);
+      assert.equal(await app.ev(`getComputedStyle(${fpTreeRow("README.md")}.querySelector(".fp-tree-name")).color`), "rgb(227, 160, 60)");
+      assert.deepEqual((await app.ev(`api.changesList(${J(A)})`)).repos, [], "nothing recorded");
+      assert.deepEqual((await fpGroups(app)).map((g) => g.rows.map((r) => r.path)), [["README.md", "docs/new.txt"]], "the repository in Git changes all the same");
+      await app.ev(`${fpTreeRow("README.md")}.click()`);
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await app.check(`!!${FP}.querySelector(".fp-diff .dv")`, "README.md's diff");
+      const types = await fpDiffTypes(app);
+      assert.ok(types.includes("add") && types.includes("del"), `README.md's diff: ${types}`);
+
+      // another session and back: the folders are open at once, before anything is read again
+      await app.ev(`${fpTreeRow("docs/deep/x.md")}.click()`);
+      await contentShows(app, "deep text");
+      const B = randomUUID();
+      const other = path.join(app.dir, B);
+      mkdirSync(path.join(other, "docs"), { recursive: true });
+      await app.startSession(other);
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await app.check(`filePreview.host === ${VC(B)} && ${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("docs")}`, "B's tree");
+      assert.deepEqual((await fpTree(app)).filter((r) => r.open), [], "B's docs is closed");
+      const atOnce = await app.ev(`(activate(${J(A)}), [...${fpSec("files")}.querySelectorAll(".fp-tree-row")].map((r) => r.dataset.rel))`);
+      assert.ok(DEEP.every((r) => atOnce.includes(r)), `A's tree at once: ${atOnce}`);
+      await app.check(`${panel} && ${fpTreeRow("docs/deep/x.md")}?.classList.contains("active")`, "x.md still selected");
+      await contentShows(app, "deep text");
+
+      // a folded section stays folded; a link opens the closed folders above its file
+      await app.ev(`${FP}.querySelector('[data-section="other"] .fp-sec-head').click()`);
+      assert.equal(await app.ev(`${fpSec("other")}.checkVisibility()`), false, "Other files folded");
+      await app.ev(`${fpTreeRow("docs")}.click()`);
+      assert.ok(!(await rels(app)).includes("docs/deep"), "docs closed");
+      await app.ev(`${fpTreeRow("b.txt")}.click()`);
+      await app.ev(`filePreview.open(${VC(A)}, "docs/deep/x.md:1")`);
+      await app.check(`${fpTreeRow("docs/deep/x.md")}?.classList.contains("active")`, "x.md's row from the link");
+
+      await app.ev(`(() => { const v = ${VC(A)}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`); // a session without a turn is not kept
+      await app.check(`!${VC(A)}.busy && ${VC(A)}.log.textContent.includes("Wrote notes.txt.")`, "A's turn");
+      await app.close({ keep: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: 1600 });
+      try {
+        await again.ev(`openSession({ sessionId: ${J(A)}, cwd: ${J(work)} })`, "the session to reopen");
+        await again.check(`${panel} && ${fpTreeRow("docs/deep/x.md")}?.classList.contains("active")`, "x.md selected after the restart");
+        await contentShows(again, "deep text");
+        assert.equal(await again.ev(`${fpSec("other")}.checkVisibility()`), false, "Other files still folded");
+        if (process.env.FILES_SHOT) await again.screenshot(process.env.FILES_SHOT);
+      } finally {
+        await again.close();
+      }
+    },
+  },
+  {
+    // at the app's start the first level of every listed session's folder is read in the background: a slow folder holds
+    // up neither the list of sessions nor the others, git is not asked, and a folder that is gone says so only once its
+    // panel is opened
+    name: "files-start",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      writeFileSync(path.join(work, "README.md"), "# changed\n");
+      const folder = (name) => path.join(app.dir, name);
+      for (const name of ["slow", "gone"]) {
+        mkdirSync(folder(name));
+        writeFileSync(path.join(folder(name), `${name}.txt`), "x\n");
+      }
+      const ids = {};
+      for (const name of ["work", "slow", "gone"]) {
+        await app.startSession(folder(name));
+        ids[name] = `scripted-${name}`;
+        await app.check(`!!${VC(ids[name])} && !${VC(ids[name])}.busy`, `the session in ${name}`);
+        await app.ev(`(() => { const v = ${VC(ids[name])}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+        await app.check(`!${VC(ids[name])}.busy && ${VC(ids[name])}.log.textContent.includes("Wrote notes.txt.")`, `the turn in ${name}`);
+      }
+      await app.close({ keep: true });
+      rmSync(folder("gone"), { recursive: true });
+      const again = await launch({ scenario: CHANGES_SCENARIO, dir: app.dir, width: 1600, env: { COPILOT_RELAY_TREE_DELAY: "slow:5000" } });
+      try {
+        await again.check(`sessions.length === 3`, "the three sessions");
+        const listedAt = Date.now();
+        const open = (name) => again.ev(`openSession({ sessionId: ${J(ids[name])}, cwd: ${J(folder(name))} })`, `the session in ${name} to open`);
+        await again.ev(`filePreview.host === null`);
+        await open("work");
+        // the rows of the moment the panel opens: read before, and without git's colours
+        const atOnce = await again.ev(`(${VC(ids.work)}.setSlot({ tenant: "changes", hidden: false }), syncChangesHost(), [...${fpSec("files")}.querySelectorAll(".fp-tree-row")].map((r) => [r.dataset.rel, r.classList.contains("dirty")]))`);
+        assert.deepEqual(atOnce.filter(([rel]) => !rel.startsWith(".")), [["b.txt", false], ["README.md", false]], "work's first level at once, git not asked yet");
+        assert.ok(Date.now() - listedAt < 4500, "before the slow folder is read");
+        await again.check(`${fpTreeRow("README.md")}?.classList.contains("dirty")`, "git's colours once the panel is open");
+        await open("gone");
+        await again.ev(`(${VC(ids.gone)}.setSlot({ tenant: "changes", hidden: false }), syncChangesHost(), true)`);
+        await again.check(`filePreview.host === ${VC(ids.gone)} && ${fpSec("files")}.textContent.includes("Folder not found")`, "the note of the folder that is gone");
+      } finally {
+        await again.close();
+      }
+    },
+  },
+  {
+    // a turn's end reads the tree and the list again: new rows and colours without ⟳, while the file on show, the
+    // selection and the scroll positions stay
+    name: "files-refresh",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      for (let i = 0; i < 80; i++) writeFileSync(path.join(work, `a${String(i).padStart(2, "0")}.txt`), "a\n");
+      const long = (last) => Array.from({ length: 400 }, (_, i) => `line ${i + 1}`).join("\n") + `\n${last}\n`;
+      writeFileSync(path.join(work, "long.txt"), long("old end"));
+      await gitIn(work, ["add", "-A"]);
+      await gitIn(work, ["commit", "-q", "-m", "files"]);
+      await app.newSession();
+      await app.resize(1600, 800);
+      await app.ev(`${changesBtn()}.click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("long.txt")}`, "the tree");
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("old end")`, "long.txt");
+      const tree = fpSec("files");
+      const text = `${FP}.querySelector(".fp-scroll")`;
+      const at = await app.ev(`(${text}.scrollTop = 3000, ${tree}.scrollTop = 500, { text: ${text}.scrollTop, tree: ${tree}.scrollTop })`);
+      assert.ok(at.text > 1000 && at.tree > 300, `both scrolled: ${JSON.stringify(at)}`);
+      await frames(app);
+      const stays = async (when) => {
+        const now = await app.ev(`({ text: ${text}.scrollTop, tree: ${tree}.scrollTop, active: ${fpTreeRow("long.txt")}?.classList.contains("active"), loader: !${FP}.querySelector(".fp-loading").hidden })`);
+        assert.ok(Math.abs(now.text - at.text) <= 2 && Math.abs(now.tree - at.tree) <= 2, `${when}: ${JSON.stringify([at, now])}`);
+        assert.deepEqual([now.active, now.loader], [true, false], when);
+      };
+
+      writeFileSync(path.join(work, "notes.txt"), "hello\n"); // what the turn's edit says
+      assert.equal(await app.ev(`!!${fpTreeRow("notes.txt")}`), false, "not listed before the turn");
+      await app.send("Write the notes.");
+      await app.idle();
+      await app.check(`(() => { const r = ${fpTreeRow("notes.txt")}; return r?.classList.contains("dirty") && r.textContent.includes("●") && r.querySelector(".fp-tree-state").textContent === "?"; })()`, "notes.txt's row, coloured and marked");
+      await app.check(`${fpRow("notes.txt")}?.textContent.includes("●")`, "notes.txt in Git changes");
+      await frames(app);
+      await stays("after the turn");
+
+      // what is selected in a pane stays while its text is the same (⟳ reads as a turn's end does; a sent message
+      // takes the focus, and the selection with it)
+      const keeps = async (node, has) => {
+        const text = await app.ev(`(() => { const n = ${node}; getSelection().setBaseAndExtent(n, 0, n, n.childNodes.length); return getSelection().toString(); })()`);
+        assert.ok(text.includes(has), `selected: ${text.slice(0, 60)}`);
+        await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+        await fpListed(app);
+        await app.ev("new Promise((r) => setTimeout(r, 500))"); // the pane's own read has answered by now
+        assert.equal(await app.ev(`getSelection().toString()`), text, `the selection with ${has}`);
+      };
+      await keeps(`${FP}.querySelector(".fp-content .fp-text")`, "line 3");
+
+      writeFileSync(path.join(work, "long.txt"), long("new end"));
+      await app.send("Write the notes again.");
+      await app.idle();
+      await app.check(`${FP}.querySelector(".fp-content").textContent.includes("new end") && ${fpTreeRow("long.txt")}.classList.contains("dirty")`, "long.txt's new text and colour");
+      await frames(app);
+      await stays("after the change of the file on show");
+
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await app.check(`!!${FP}.querySelector(".fp-diff .dv")`, "long.txt's diff");
+      await keeps(`${FP}.querySelector(".fp-diff .dv")`, "new end");
+    },
+  },
+  {
     // the agent's first tool call records the session folder's repository (start point, the edited file touched) and
     // api.changesList serves it; the replay of a reopen records nothing: the record keeps its time, and a removed
     // repository stays removed. git runs only in the launch's work folder, isolated and with a test identity.
@@ -4986,7 +5202,8 @@ export const checks = [
       await app.ev(`${V}.log.querySelector('.diff-path[data-path="notes.txt"]').click()`);
       await app.check(`!${FP}.hidden && ${V}.row.contains(${FP}) && ${FP}.querySelector(".fp-content").textContent.includes("hello")`, "notes.txt alone, in the panel");
       await fpListed(app);
-      await app.check(`${fpRow("notes.txt")}.classList.contains("active")`, "notes.txt's row selected");
+      await app.check(`${fpTreeRow("notes.txt")}?.classList.contains("active")`, "notes.txt's row selected in Files");
+      assert.equal(await app.ev(`${fpRow("notes.txt")}.classList.contains("current")`), true, "the weaker mark in Git changes");
       assert.equal(await app.ev(`${FP}.querySelector(".fp-diff").hidden`), true, "no diff pane for a file link");
       assert.equal(await app.ev(`${FP}.querySelector(".fp-view button.active")?.dataset.view`), "file", "File for a file link");
       assert.equal(await app.ev(`${FP}.querySelector(".fp-content").hidden`), false, "the file's content");
@@ -5013,7 +5230,7 @@ export const checks = [
       const readme = await fpCommits(app, "README.md");
       assert.equal(readme.length, 1, `README.md has one commit: ${JSON.stringify(readme)}`);
       assert.ok(readme[0].label.endsWith(" third"), `README.md's commit: ${readme[0].label}`);
-      assert.equal(await app.ev(`${FP}.querySelectorAll(".fp-items .fp-note.err").length`), 0, "no error in the list");
+      assert.equal(await app.ev(`${FP}.querySelectorAll(".fp-items .err").length`), 0, "no error in the list");
     },
   },
   {
@@ -5041,7 +5258,8 @@ export const checks = [
       const type = (sel, text) => app.ev(`(() => { const i = ${FP}.querySelector(${JSON.stringify(sel)}); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       const key = (k, mods = {}) => app.ev(`(document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: ${JSON.stringify(k)}, bubbles: true, cancelable: true, ...${JSON.stringify(mods)} })), true)`);
       const counter = (text, what) => app.check(`!${bar}.hidden && ${bar}.querySelector(".find-count").textContent === ${JSON.stringify(text)}`, `the counter ${text} (${what})`);
-      const paths = () => app.ev(`[...${FP}.querySelectorAll(".fp-row-path")].map((p) => p.textContent)`);
+      const paths = () => app.ev(`[...${fpSec("git")}.querySelectorAll(".fp-row-path")].map((p) => p.textContent)`);
+      const treePaths = () => app.ev(`[...${fpSec("files")}.querySelectorAll(".fp-tree-row")].map((r) => r.dataset.rel)`);
       const current = (pane) => fpCurrent(app, pane);
 
       await fpOpen(app);
@@ -5050,8 +5268,16 @@ export const checks = [
       // by path
       await type(".fp-filter", "SRC/");
       assert.deepEqual(await paths(), ["src/code.js"], "the list filtered by path");
+      assert.deepEqual(await treePaths(), [], "src is not opened: nothing in Files");
+      assert.equal(await app.ev(`${fpSec("files")}.textContent`), "Only opened folders are filtered.");
+      await type(".fp-filter", "");
+      await app.ev(`${fpTreeRow("src")}.click()`);
+      await app.check(`!!${fpTreeRow("src/code.js")}`, "src opened");
+      await app.ev(`${fpTreeRow("src")}.click()`);
+      await type(".fp-filter", "SRC/");
+      assert.deepEqual(await treePaths(), ["src", "src/code.js"], "the folder read before, though it is closed");
       await type(".fp-filter", "zzzz");
-      await app.check(`${FP}.querySelector(".fp-items").textContent === "No matches"`, "No matches");
+      await app.check(`${fpSec("git")}.textContent === "No matches"`, "No matches");
 
       // by text
       await type(".fp-filter", "needle");
@@ -5293,7 +5519,7 @@ export const checks = [
       await app.ev(`${V}.log.querySelector('.diff-path[data-path="notes.txt"]').click()`);
       await contentShows("hello");
       await fpListed(app);
-      await app.check(`${fpRow("notes.txt")}.classList.contains("active")`, "notes.txt's row selected");
+      await app.check(`${fpTreeRow("notes.txt")}?.classList.contains("active")`, "notes.txt's row selected in Files");
       assert.equal(await active(), "file", "File for a file link");
       assert.equal((await panes()).diff, 0, "no diff pane for a file link");
       assert.equal((await stored()).view, "both", "stored: still Both");
@@ -5592,7 +5818,7 @@ export const checks = [
     },
   },
   {
-    // a file opened from a link that the session did not change is listed under Opened files, newest first, until
+    // a file opened from a link is selected in Files, or listed under Other files when it is outside the session folder, until
     // the session changes it or its ✕; its row shows the file as File, read without the confirmation only while it is
     // still the file that was opened
     name: "changes-opened",
@@ -5612,8 +5838,8 @@ export const checks = [
       const open = (href) => app.ev(`filePreview.open(${V}, ${JSON.stringify(href)})`);
       const openBrowser = () => fpOpen(app);
       const closeBrowser = () => fpHide(app);
-      const openedRows = () => app.ev(`[...${FP}.querySelectorAll(".fp-opened .fp-row")].map((r) => r.querySelector(".fp-row-path").textContent)`);
-      const openedRow = (label) => `[...${FP}.querySelectorAll(".fp-opened .fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(label)})`;
+      const openedRows = () => app.ev(`[...${fpSec("other")}.querySelectorAll(".fp-row")].map((r) => r.querySelector(".fp-row-path").textContent)`);
+      const openedRow = (label) => `[...${fpSec("other")}.querySelectorAll(".fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(label)})`;
       const groupRow = (rel) => `[...${FP}.querySelectorAll(".fp-group .fp-row")].find((r) => r.querySelector(".fp-row-path").textContent === ${JSON.stringify(rel)})`;
       const contentShows = (text) => app.check(`${FP}.querySelector(".fp-content").textContent.includes(${JSON.stringify(text)})`, `the file pane to show ${text}`);
       const active = () => app.ev(`[...${FP}.querySelectorAll(".fp-view button.active")].map((b) => b.dataset.view).join()`);
@@ -5621,29 +5847,29 @@ export const checks = [
       const confirmShown = `!${FP}.querySelector(".fp-confirm").hidden`;
       const recorded = () => app.ev(`api.changesList(${JSON.stringify(id)}).then((l) => l.opened)`);
 
-      // a file of the repository without changes: listed under Opened files and selected there
+      // a file of the session folder without changes: selected in Files, and not in Other files
       const before = await stored();
       await open("README.md");
       await app.check(`${FP}.querySelector(".fp-content .fp-md h1")?.textContent === "work"`, "README.md rendered");
-      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${openedRow("README.md")}?.classList.contains("active")`, "README.md's opened row selected");
-      assert.deepStrictEqual(await openedRows(), ["README.md"], "the opened files after README.md");
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("README.md")}?.classList.contains("active")`, "README.md's row selected in Files");
+      assert.deepStrictEqual(await openedRows(), [], "the other files after README.md");
       assert.equal(await active(), "file", "File for an opened file");
       assert.equal(await stored(), before, "the stored view unchanged");
 
-      // a file of the changes list: recorded, but selected in its group and not listed under Opened files
+      // a changed file: selected in Files too, with the weaker mark in its group
       await open("notes.txt");
       await contentShows("hello");
-      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${groupRow("notes.txt")}?.classList.contains("active")`, "notes.txt's row selected in its group");
-      assert.deepStrictEqual(await openedRows(), ["README.md"], "notes.txt is not an opened row");
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("notes.txt")}?.classList.contains("active") && ${groupRow("notes.txt")}?.classList.contains("current")`, "notes.txt's rows marked");
+      assert.deepStrictEqual(await openedRows(), [], "notes.txt is not among the other files");
       assert.equal((await recorded())[0], path.join(real, "notes.txt"), "notes.txt recorded first");
 
-      // a file outside the session folder: after the confirmation it is the newest opened row, by its absolute path
+      // a file outside the session folder: after the confirmation it is a row of Other files, by its absolute path
       await open(path.join(app.dir, "outside.txt"));
       await app.check(confirmShown, "the confirmation for outside.txt");
       await app.ev(`${FP}.querySelector('[data-act="allow"]').click()`);
       await contentShows("from outside");
       await app.check(`${FP}.querySelector(".fp-loading").hidden && (${openedRow(outside)})?.classList.contains("active") === true`, "outside.txt's opened row selected");
-      assert.deepStrictEqual(await openedRows(), [outside, "README.md"], "the opened files, newest first");
+      assert.deepStrictEqual(await openedRows(), [outside], "the other files");
       await closeBrowser();
       await openBrowser();
       await app.ev(`${openedRow(outside)}.click()`);
@@ -5655,11 +5881,12 @@ export const checks = [
       await app.check(`${FP}.querySelector(".fp-diff .fp-msg")?.textContent === "No changes."`, "No changes. for an opened file");
       assert.equal(JSON.parse(await stored()).view, "diff", "stored: Diff");
 
-      // changed by the session: README.md moves to its group
+      // changed: README.md gets its row in Git changes and its colour in Files
       writeFileSync(path.join(work, "README.md"), "# changed\n");
       await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
       await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${groupRow("README.md")}`, "README.md in its group");
-      assert.deepStrictEqual(await openedRows(), [outside], "README.md is no longer an opened row");
+      await app.check(`${fpTreeRow("README.md")}.classList.contains("dirty")`, "README.md's colour");
+      assert.equal(await app.ev(`${fpTreeRow("README.md")}.querySelector(".fp-tree-state").textContent`), "M", "README.md's letter");
 
       // deleted: the row says so and stays listed
       await fpSelect(app, "README.md"); // outside.txt is not on show
@@ -5669,23 +5896,27 @@ export const checks = [
       assert.equal(await active(), "file", "File again for an opened file");
       assert.deepStrictEqual(await openedRows(), [outside], "the deleted file is still listed");
 
-      // ✕ on another opened row: the file on show stays
-      await open("b.txt"); // committed, unchanged: an opened row
-      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${openedRow("b.txt")}?.classList.contains("active")`, "b.txt's opened row selected");
+      // ✕ on another row: the file on show stays
+      writeFileSync(path.join(app.dir, "third.txt"), "third\n");
+      const third = realpathSync(path.join(app.dir, "third.txt"));
+      await open(third);
+      await app.check(confirmShown, "the confirmation for third.txt");
+      await app.ev(`${FP}.querySelector('[data-act="allow"]').click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${openedRow(third)}?.classList.contains("active")`, "third.txt's row selected");
+      assert.deepStrictEqual(await openedRows(), [third, outside], "the other files, newest first");
       await app.ev(`${openedRow(outside)}.click()`);
       await contentShows("This file is deleted.");
-      await app.ev(`${openedRow("b.txt")}.querySelector(".fp-forget").click()`);
-      await app.check(`${FP}.querySelector(".fp-loading").hidden && !${openedRow("b.txt")}`, "b.txt's row to go");
+      await app.ev(`${openedRow(third)}.querySelector(".fp-forget").click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !${openedRow(third)}`, "third.txt's row to go");
       assert.equal(await app.ev(`${openedRow(outside)}.classList.contains("active")`), true, "outside.txt's row still selected");
       await contentShows("This file is deleted.");
 
-      // ✕ takes it off the list, and the file on show from it off show: the first changed file is selected
+      // ✕ takes it off the list, and the file on show from it off show: nothing is selected
       await app.ev(`${openedRow(outside)}.querySelector(".fp-forget").click()`);
       await app.check(`${FP}.querySelector(".fp-loading").hidden && !${openedRow(outside)}`, "outside.txt's row to go");
       assert.ok(!(await recorded()).includes(outside), "outside.txt no longer recorded");
-      await app.check(`!!${groupRow("README.md")}?.classList.contains("active") && !!${FP}.querySelector(".fp-diff .dv")`, "README.md selected with its diff after the ✕");
-      assert.equal(await app.ev(`${FP}.querySelector(".fp-name").textContent`), "README.md", "README.md on show");
-      assert.equal(await app.ev(`${FP}.querySelector(".fp-content").textContent.includes("This file is deleted.")`), false, "outside.txt's note is gone");
+      await contentShows("Pick a file.");
+      assert.equal(await app.ev(`${FP}.querySelector(".fp-name").textContent`), "", "no name");
 
       // a path on show that now leads outside the session folder: not shown, and its row asks the confirmation, as a
       // link does
@@ -5694,10 +5925,11 @@ export const checks = [
         const secretShown = `${FP}.textContent.includes("second outside")`;
         await open("ig.txt");
         await contentShows("ignored");
+        await app.check(`${fpTreeRow("ig.txt")}?.classList.contains("ignored")`, "ig.txt greyed");
         assert.equal(await app.ev(confirmShown), false, "no confirmation for ig.txt");
-        await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${openedRow("ig.txt")}`, "ig.txt's opened row");
+        await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${fpTreeRow("ig.txt")}`, "ig.txt's row");
         await fpSelect(app, "README.md");
-        await app.ev(`${openedRow("ig.txt")}.click()`); // on show from its opened row, so watched
+        await app.ev(`${fpTreeRow("ig.txt")}.click()`); // on show from its row, so watched
         await contentShows("ignored");
         writeFileSync(path.join(app.dir, "second.txt"), "second outside\n");
         const second = realpathSync(path.join(app.dir, "second.txt"));
@@ -5707,7 +5939,7 @@ export const checks = [
         assert.equal(await app.ev(secretShown), false, "the outside file is not shown by the watcher");
         await contentShows(leadsOut);
         assert.equal(await app.ev(confirmShown), false, "no confirmation from the watcher");
-        await app.ev(`${openedRow("ig.txt")}.click()`);
+        await app.ev(`${fpTreeRow("ig.txt")}.click()`);
         await app.check(confirmShown, "the confirmation for ig.txt's new target");
         assert.equal(await app.ev(`${FP}.querySelector(".fp-confirm-path").textContent`), second, "the confirmation names the file the path leads to");
         assert.equal(await app.ev(secretShown), false, "the outside file is not shown");
@@ -5717,15 +5949,18 @@ export const checks = [
         // the browser opened again with ig.txt's row selected: an automatic selection shows the note and asks nothing
         await closeBrowser();
         await openBrowser();
-        await app.check(`!!${openedRow("ig.txt")}?.classList.contains("active")`, "ig.txt's row selected again");
+        await app.check(`!!${fpTreeRow("ig.txt")}?.classList.contains("active")`, "ig.txt's row selected again");
         await contentShows(leadsOut);
         assert.equal(await app.ev(confirmShown), false, "no confirmation when the browser opens");
         assert.equal(await app.ev(secretShown), false, "the outside file is not shown when the browser opens");
       }
 
-      // the opened files are kept for the session
+      // the other files are kept for the session
+      await open(third);
+      await app.check(confirmShown, "the confirmation for third.txt again");
+      await app.ev(`${FP}.querySelector('[data-act="allow"]').click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && !!${openedRow(third)}`, "third.txt's row again");
       const listed = await openedRows();
-      assert.ok(listed.length > 0 || process.platform === "win32", "opened rows before the reload");
       await closeBrowser();
       await app.reload();
       await openBrowser();
@@ -6186,7 +6421,7 @@ export const checks = [
         await fpListed(again);
         await again.ev("new Promise((r) => setTimeout(r, 500))"); // the restore's answers have come by now
         assert.deepStrictEqual(
-          await again.ev(`({ name: ${FP}.querySelector(".fp-name").textContent, view: ${FP}.querySelector(".fp-view button.active")?.dataset.view, row: !!${fpRow("notes.txt")}?.classList.contains("active"), text: ${FP}.querySelector(".fp-content").textContent.includes("hello") })`),
+          await again.ev(`({ name: ${FP}.querySelector(".fp-name").textContent, view: ${FP}.querySelector(".fp-view button.active")?.dataset.view, row: !!${fpTreeRow("notes.txt")}?.classList.contains("active"), text: ${FP}.querySelector(".fp-content").textContent.includes("hello") })`),
           { name: "notes.txt", view: "file", row: true, text: true },
           "the link wins over A's stored selection",
         );
@@ -8276,7 +8511,7 @@ export const checks = [
       assert.ok(await app.ev(`!!document.querySelector(${J(BTN)})`), "the Panel button in the header");
       await app.click(BTN);
       assert.deepEqual(await state(), { label: "Panel: Activity ▾", open: true, ticked: ["Activity"], hide: true }, "opened");
-      assert.deepEqual(await listed(), ["Changes", "Activity", "Communication", "Hide panel"]);
+      assert.deepEqual(await listed(), ["Files", "Activity", "Communication", "Hide panel"]);
       assert.equal(await app.ev(`document.activeElement === ${P}.changesBtn`), true, "the focus on the first item");
       await app.pressEscape();
       assert.equal((await state()).open, false, "Esc closes it");
@@ -8322,7 +8557,7 @@ export const checks = [
       await app.click(BTN);
       await app.ev(`(${P}.commsBtn.focus(), ${card}.click())`);
       await app.check(`tree.parentOf.get(${J(kid)}) == null && ${P}.commsBtn.hidden`, "Communication gone from the menu");
-      assert.deepEqual(await listed(), ["Changes", "Activity"]);
+      assert.deepEqual(await listed(), ["Files", "Activity"]);
       assert.equal(await app.ev(`document.activeElement === ${P}.changesBtn`), true, "the focus on an item still listed");
       await app.pressEscape();
       assert.equal((await state()).open, false, "Esc closes the menu");

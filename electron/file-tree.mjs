@@ -1,0 +1,214 @@
+// The file tree of a session folder: one folder is read at a time, when the window asks for it. Network locations are
+// never touched, and no path or link leads out of the session folder. Main process only, no electron import.
+import { lstat, readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";
+import { isInside } from "./paths.mjs";
+import { checkRel } from "./repo-changes.mjs";
+import { sameRoot } from "./repo-records.mjs";
+
+const MAX_CONCURRENT = 16;
+const MAX_GIT = 4; // repositories asked at a time, for all folders together
+// as a file manager sorts: no case, f2 before f10; equal names of another case by their text
+const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+const byName = (a, b) => (a.kind === b.kind ? collator.compare(a.name, b.name) || (a.name < b.name ? -1 : 1) : a.kind === "dir" ? -1 : 1);
+
+/** fn over items, at most MAX_CONCURRENT at a time; the results in the items' order. */
+async function mapLimited(items, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT, items.length) }, worker));
+  return out;
+}
+
+/** run(fn): fn's result, with at most `max` of them running; the others wait in order. */
+function limiter(max) {
+  let running = 0;
+  const waiting = [];
+  return async (fn) => {
+    if (running < max) running++;
+    else await new Promise((go) => waiting.push(go)); // takes over the place of the one that ended
+    try {
+      return await fn();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else running--;
+    }
+  };
+}
+
+/**
+ * knows(cwd): whether it is a session's folder (no other folder is read); table(): the network locations
+ * (createLocationTable's get; null when they cannot be read); git: createGit's object.
+ */
+export function createFileTree({ knows, table, git, platform = process.platform }) {
+  const reported = new Map(); // a session folder -> the roots status and repoOf gave for it in this run
+  const gitSlot = limiter(MAX_GIT);
+  const asking = new Map(); // a root -> { running, next }: the answers of statesOf on their way (next: null or a promise)
+
+  /** A repository's states and ignored entries (settled results). Who asks while an answer is on its way shares the one
+   *  that starts after it: refreshes that overlap do not pile up git processes, and nobody gets an older state. */
+  function statesOf(root) {
+    const ask = () => gitSlot(() => Promise.allSettled([git.status(root), git.ignored(root)]));
+    const start = () => {
+      const mine = { running: ask(), next: null };
+      asking.set(root, mine);
+      mine.running.then(() => mine.next ?? asking.delete(root));
+      return mine.running;
+    };
+    const was = asking.get(root);
+    return was ? (was.next ??= was.running.then(start)) : start();
+  }
+
+  /** The real path of a folder or link, or what stands in its way: { real } (null: it does not exist) or { network }. */
+  async function realOf(p, locations) {
+    let refused = false;
+    const allow = (x) => {
+      const ok = !isRemote(x) && (!locations || !isNetworkLocation(x, locations, platform));
+      if (!ok) refused = true;
+      return ok;
+    };
+    try {
+      return { real: await localRealpath(p, { allow }) };
+    } catch (e) {
+      // localRealpath itself refuses a link whose target is a UNC path
+      if (refused || /^Network paths are not opened/.test(e.message)) return { network: true };
+      throw e;
+    }
+  }
+
+  /** What a directory entry is: null for what is neither a file nor a folder (a socket, a device). */
+  async function entryOf(dirent, dir, root, locations) {
+    const { name } = dirent;
+    const at = path.join(dir, name);
+    if (dirent.isSymbolicLink()) {
+      const link = (kind, outside) => ({ name, kind, link: true, outside, repo: false });
+      try {
+        const { real, network } = await realOf(at, locations);
+        if (network) return link("file", true);
+        if (!real) return link("file", false); // a broken link
+        const st = await stat(real);
+        if (!st.isDirectory() && !st.isFile()) return null;
+        return link(st.isDirectory() ? "dir" : "file", !isInside(real, root, platform));
+      } catch {
+        return link("file", false); // a loop, or unreadable: opening it says why
+      }
+    }
+    if (dirent.isFile()) return { name, kind: "file", link: false, outside: false, repo: false };
+    if (!dirent.isDirectory()) return null;
+    // a network location mounted here: listed by its name alone, its server is not asked
+    if (locations && isNetworkLocation(at, locations, platform)) return { name, kind: "dir", link: false, outside: false, repo: false };
+    const repo = await lstat(path.join(at, ".git")).then(() => true, () => false); // a file in a worktree or a submodule
+    return { name, kind: "dir", link: false, outside: false, repo };
+  }
+
+  /** The session folder's real path, or null when it is gone or on a network location. */
+  async function realFolder(cwd) {
+    if (!knows(cwd)) throw new Error("Unknown folder");
+    if (isRemote(cwd)) return null;
+    return (await realOf(path.resolve(cwd), await table())).real ?? null;
+  }
+
+  /** The root of the repository `dir` is in, remembered as one of cwd's; null outside a repository. */
+  async function rootAt(cwd, dir) {
+    const root = (await gitSlot(() => git.where(dir)))?.root ?? null;
+    if (root) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(root);
+    return root;
+  }
+
+  /** `p` of the repository `root` by its path in the real folder `dir`: "" for the folder itself or one it is in,
+   *  null for what lies beside it. */
+  function relOf(dir, root, p) {
+    const rel = path.relative(dir, path.join(root, p));
+    if (rel === "" || /^\.\.([\\/]\.\.)*$/.test(rel)) return "";
+    return rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel.split(path.sep).join("/");
+  }
+
+  return {
+    /**
+     * Git's view of the session folder: { files: { rel: { state, root, path } }, ignored: [rel], error }. The
+     * repositories asked: the one the folder is in, and those at `repos` (rels of folders with a .git). `root` and
+     * `path` name the file for its diff; an ignored "" means the whole folder.
+     */
+    async status(cwd, repos) {
+      const files = {};
+      const ignored = new Set();
+      let error = null;
+      const rels = (Array.isArray(repos) ? repos : []).map(checkRel);
+      const dir = await realFolder(cwd);
+      if (!dir) return { files, ignored: [], error };
+      const locations = await table();
+      const roots = [];
+      await mapLimited(["", ...rels], async (rel) => {
+        try {
+          const { real } = rel === "" ? { real: dir } : await realOf(path.join(dir, rel), locations);
+          if (!real || !isInside(real, dir, platform)) return;
+          const root = await rootAt(cwd, real);
+          if (root && !roots.some((r) => sameRoot(r, root, platform))) roots.push(root);
+        } catch (e) {
+          if (e.code !== "NOCWD") error ??= e.message; // NOCWD: the folder went meanwhile
+        }
+      });
+      await mapLimited(roots, async (root) => {
+        const [states, hidden] = await statesOf(root);
+        if (states.status === "rejected") error ??= states.reason?.message ?? String(states.reason);
+        else {
+          for (const f of states.value) {
+            const rel = relOf(dir, root, f.path);
+            if (rel) files[rel] = { state: f.state, root, path: f.path };
+          }
+        }
+        // without them nothing is greyed; the colours still show
+        for (const p of hidden.status === "fulfilled" ? hidden.value : []) {
+          const rel = relOf(dir, root, p);
+          if (rel != null) ignored.add(rel);
+        }
+      });
+      return { files, ignored: ignored.has("") ? [""] : [...ignored], error };
+    },
+
+    /** The root of the repository the session folder is in; null for none, or for a network folder. */
+    async repoOf(cwd) {
+      const dir = await realFolder(cwd);
+      return dir ? rootAt(cwd, dir) : null;
+    },
+
+    /** Whether status or repoOf gave this root for the folder in this run. */
+    knowsRoot: (cwd, root) => [...(reported.get(cwd) ?? [])].some((r) => sameRoot(r, root, platform)),
+
+    /**
+     * The entries of the folder `rel` ("" or a path with "/") of the session folder: { real, entries }, `real` the
+     * session folder's real path; { network: true } for a folder on a network location. automatic: nobody asked for
+     * it (the app's start), so without the locations nothing is read: { skipped: true }.
+     */
+    async read(cwd, rel, { automatic = false } = {}) {
+      if (!knows(cwd)) throw new Error("Unknown folder");
+      if (rel !== "") checkRel(rel);
+      if (isRemote(cwd)) return { network: true };
+      const locations = await table();
+      if (automatic && !locations) return { skipped: true };
+      const root = await realOf(path.resolve(cwd), locations);
+      if (root.network) return { network: true };
+      if (!root.real) throw new Error(`Folder not found: ${cwd}`);
+      const missing = () => new Error(`Folder not found: ${path.join(cwd, rel)}`);
+      const folder = rel === "" ? root : await realOf(path.join(root.real, rel), locations);
+      if (folder.network) throw new Error("Network folders are not read.");
+      if (folder.real && !isInside(folder.real, root.real, platform)) throw new Error("This folder leads outside the session folder.");
+      if (!folder.real) throw missing();
+      let dirents;
+      try {
+        dirents = await readdir(folder.real, { withFileTypes: true });
+      } catch (e) {
+        throw e.code === "ENOENT" || e.code === "ENOTDIR" ? missing() : e;
+      }
+      const entries = await mapLimited(dirents.filter((d) => d.name !== ".git"), (d) => entryOf(d, folder.real, root.real, locations));
+      return { real: root.real, entries: entries.filter(Boolean).sort(byName) };
+    },
+  };
+}

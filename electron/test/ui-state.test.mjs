@@ -319,7 +319,7 @@ test("panelLayout: changes is narrow below 840 px and its drawer takes the row",
 test("panelMenu: the label and tick follow the panel on screen, items their availability", () => {
   const { panelMenu } = UiState;
   assert.deepEqual(panelMenu({ kind: "changes", shown: true, activity: false, comms: false }), {
-    label: "Panel: Changes ▾", checked: "changes", hidden: { changes: false, activity: true, comms: true, hide: false },
+    label: "Panel: Files ▾", checked: "changes", hidden: { changes: false, activity: true, comms: true, hide: false },
   });
   assert.equal(panelMenu({ kind: "activity", shown: true, activity: true, comms: true }).label, "Panel: Activity ▾");
   assert.equal(panelMenu({ kind: "comms", shown: true, activity: true, comms: true }).label, "Panel: Communication ▾");

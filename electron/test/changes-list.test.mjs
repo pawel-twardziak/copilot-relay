@@ -23,7 +23,7 @@ const draw = (over = {}) => ({ tag: "root", props: {}, kids: ChangesList.render(
 
 test("an arrow only for a file with commits; folded shows none of them", () => {
   const root = draw();
-  assert.deepEqual(all(root, "fp-row").map((r) => text(all(r, "fp-arrow")[0])), ["▸", "", ""]);
+  assert.deepEqual(all(root, "fp-row").map((r) => text(all(r, "fp-arrow")[0])), ["▸", ""]);
   assert.equal(all(root, "fp-commit").length, 0);
 });
 
@@ -60,26 +60,45 @@ test("the arrow unfolds without selecting; the row and a commit select", () => {
   assert.deepEqual(calls, [["unfold", KA], ["select", KA], ["commit", KA, "a1b2c3d4"]]);
 });
 
-test("opened files: a block of its own, absent when empty; a row selects, its button forgets", () => {
-  assert.equal(all(draw(), "fp-opened").length, 0);
+test("other files: a row selects, its button forgets; the agent's has its mark and no button", () => {
   const calls = [];
   const on = { select: (k) => calls.push(["select", k]), forget: (p) => calls.push(["forget", p]) };
-  const KO = ChangesModel.key(null, "/else/c.txt");
-  const root = draw({ on, sel: { key: KO, version: "uncommitted" }, opened: [{ path: "/w/docs/b.md", dir: "docs/", name: "b.md" }, { path: "/else/c.txt", dir: "/else/", name: "c.txt" }] });
-  const [block] = all(root, "fp-opened");
-  assert.equal(text(all(block, "fp-opened-title")[0]), "Opened files");
-  assert.deepEqual(all(block, "fp-row-path").map(text), ["docs/b.md", "/else/c.txt"]);
-  assert.deepEqual(all(block, "active").map((r) => text(all(r, "fp-row-path")[0])), ["/else/c.txt"]);
-  all(block, "fp-row")[0].props.onclick({});
+  const K = (p) => ChangesModel.key(null, p);
+  const rows = [{ path: "/else/b.md", dir: "/else/", name: "b.md", agent: false }, { path: "/else/c.txt", dir: "/else/", name: "c.txt", agent: true }];
+  const draw = (over) => ({ tag: "root", props: {}, kids: ChangesList.renderOther(rows, { h, selKey: null, weakKey: null, on, ...over }) });
+  const root = draw({ selKey: K("/else/c.txt"), weakKey: K("/else/b.md") });
+  assert.deepEqual(all(root, "fp-row-path").map(text), ["/else/b.md", "/else/c.txt"]);
+  assert.deepEqual(all(root, "fp-flags").map(text), ["", "●"]);
+  assert.deepEqual(all(root, "active").map((r) => text(all(r, "fp-row-path")[0])), ["/else/c.txt"]);
+  assert.deepEqual(all(root, "current").map((r) => text(all(r, "fp-row-path")[0])), ["/else/b.md"]);
+  all(root, "fp-row")[0].props.onclick({});
   let stopped = false;
-  all(block, "fp-forget")[1].props.onclick({ stopPropagation: () => (stopped = true) });
+  assert.equal(all(root, "fp-forget").length, 1);
+  all(root, "fp-forget")[0].props.onclick({ stopPropagation: () => (stopped = true) });
   assert.equal(stopped, true);
-  assert.deepEqual(calls, [["select", ChangesModel.key(null, "/w/docs/b.md")], ["forget", "/else/c.txt"]]);
+  assert.deepEqual(calls, [["select", K("/else/b.md")], ["forget", "/else/b.md"]]);
+});
+
+test("a repository that is not recorded has no remove button and says when tracking starts", () => {
+  const of = (unrecorded) => {
+    const d = { repos: [{ ...data.repos[0], at: null, unrecorded }], loose: [] };
+    const root = { tag: "root", props: {}, kids: ChangesList.render(d, { h, sel: null, isShut: () => false, isUnfolded: () => false, commitsOf: () => undefined, on: {} }) };
+    return all(root, "fp-group-head")[0];
+  };
+  const remove = (head) => head.kids.filter((k) => k.tag === "button").length;
+  assert.equal(remove(of(true)), 0);
+  assert.ok(of(true).props.title.endsWith("Tracking starts with the agent's first tool call."));
+  assert.equal(remove(of(false)), 1);
+});
+
+test("a file selected in another section has the weaker mark", () => {
+  const root = draw({ weakKey: KA });
+  assert.deepEqual([all(root, "active").length, all(root, "current").length], [0, 1]);
 });
 
 test("filtering: groups are open and have no fold, and nothing left is not the empty state", () => {
   const root = draw({ filtering: true, isShut: () => true });
-  assert.deepEqual(all(root, "fp-row").length, 3);
+  assert.deepEqual(all(root, "fp-row").length, 2);
   assert.deepEqual(all(root, "fp-fold"), []);
   assert.equal(all(root, "fp-group-head")[0].props.onclick, null);
   const none = { tag: "root", props: {}, kids: ChangesList.render({ repos: [], loose: [] }, { h, sel: null, filtering: true, isShut: () => false, isUnfolded: () => false, commitsOf: () => undefined, on: {} }) };

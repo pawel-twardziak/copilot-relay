@@ -238,16 +238,28 @@
       <div class="viewer-cap"></div>
     </div>
 
-    <div id="file-preview" hidden tabindex="-1" aria-label="Changes">
+    <div id="file-preview" hidden tabindex="-1" aria-label="Files">
       <aside class="fp-list">
         <div class="fp-list-title">
-          <span>Changes</span>
-          <button data-act="refresh" title="Read the repositories again">⟳</button>
-          <button data-act="add" title="Add a repository">+</button>
+          <span>Files</span>
+          <button data-act="refresh" title="Read the files and the repositories again">⟳</button>
         </div>
         <input class="fp-filter" type="search" placeholder="Filter by path or text in files…" spellcheck="false" aria-label="Filter the files by path or text" />
-        <div class="fp-loading" hidden>Reading changes…</div>
-        <div class="fp-items"></div>
+        <div class="fp-loading" hidden>Reading…</div>
+        <div class="fp-items">
+          <section class="fp-sec" data-section="files">
+            <div class="fp-sec-head" role="button" tabindex="0"><span class="fp-fold"></span><span class="fp-sec-name">Files</span></div>
+            <div class="fp-sec-body"></div>
+          </section>
+          <section class="fp-sec" data-section="git">
+            <div class="fp-sec-head" role="button" tabindex="0"><span class="fp-fold"></span><span class="fp-sec-name">Git changes</span><button data-act="add" title="Add a repository">+</button></div>
+            <div class="fp-sec-body"></div>
+          </section>
+          <section class="fp-sec" data-section="other">
+            <div class="fp-sec-head" role="button" tabindex="0"><span class="fp-fold"></span><span class="fp-sec-name">Other files</span></div>
+            <div class="fp-sec-body"></div>
+          </section>
+        </div>
       </aside>
       <section class="fp-main">
         <header class="fp-head">
@@ -268,7 +280,7 @@
             </div>
             <button data-act="system" title="Open in the system app">↗</button>
             <button data-act="max" title="Maximise">⤢</button>
-            <button data-act="close" title="Hide the changes panel (Esc)">»</button>
+            <button data-act="close" title="Hide the files panel (Esc)">»</button>
           </div>
         </header>
         <div class="fp-panes">
@@ -324,6 +336,9 @@
     <script src="diff-view.js"></script>
     <script src="changes-model.js"></script>
     <script src="changes-list.js"></script>
+    <script src="tree-store.js"></script>
+    <script src="tree-model.js"></script>
+    <script src="tree-list.js"></script>
     <script src="pane-find.js"></script>
     <script src="file-preview.js"></script>
     <script src="broker-restart.js"></script>
