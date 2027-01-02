@@ -267,7 +267,7 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   sections (all across restarts of the app), and the open folders and scroll positions (until the app closes).
 - The head: **☰** folds the 260-px file list (it folds by itself under a 640-px panel and then opens as an
   overlay); **‹ ›** step through the files of the selected file's section while it is folded; **⤢** maximises the browser over the chat (the message
-  box stays; `Esc` or ⤢ goes back, a permission card turns it off); **Edit** (see [Editing files](#editing-files));
+  box stays; `Esc` or ⤢ goes back, but not `Esc` while the focus is in the editor; a permission card turns it off); **Edit** (see [Editing files](#editing-files));
   **↗** opens the file in the system app. **Both**
   needs a wide enough panel (720 px of panes); otherwise the diff shows.
 - Keys act only while the focus is in the panel: `Ctrl/Cmd+F` finds in the diff or file there (in the chat
@@ -307,6 +307,7 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   characters, finds text in the files of the other two sections as they are on disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
 - `Esc` steps back, one thing per press: a confirmation, the list overlay, the filter, the find bar, the maximised
   view, and last it hides the panel. `Ctrl/Cmd+A` selects the text of the pane that has the focus.
+  In the editor `Esc` only closes its search.
 - Limits: a diff up to 2 MB (a larger one says so; **File** still works) and at most 20000 lines shown, 2000
   files per repository. Git is only read: nothing is written to a repository (not even `index.lock`), and a
   repository's config cannot make the app run an fsmonitor hook, an external diff, a textconv driver or a signature
@@ -356,7 +357,7 @@ search, and `Tab` indents as the file already does.
   lists, extended attributes or Windows alternate data streams. A change made in the instant between the last
   comparison and the write is overwritten.
 - **Backups**: before a write in place the old content is copied to `edit-backups` in the app's settings folder (see
-  [Prebuilt downloads](#prebuilt-downloads-windows-linux) for its path), and the copy is removed afterwards. It stays
+  [Finding the Copilot CLI](#finding-the-copilot-cli) for its path), and the copy is removed afterwards. It stays
   when the old content could not be put back after a failed write, or another program wrote the file meanwhile (the
   error names the copy), and when the app dies during the write. The app never clears that folder.
 
@@ -520,9 +521,9 @@ an ordinary session: it appears in the list, you can open it, read what it did, 
   leave the tree after the next complete refresh of the list.
 - **Reloading the window** (**View → Reload**, Ctrl+R) stops delegated sessions, after a confirmation, because a
   reloaded window cannot show their cards. Waiting requests for a new session are dropped too. Stopped children stay
-  resumable. With no child open and no waiting request, a reload asks nothing.
-- **Quitting** while a child has not reported asks for confirmation; **Cancel** keeps everything running. Children are
-  never resumed automatically.
+  resumable. With no child open, no waiting request and no unsaved file changes, a reload asks nothing.
+- **Quitting** while a child has not reported, or with unsaved file changes (see [Editing files](#editing-files)), asks
+  for confirmation; **Cancel** keeps everything running. Children are never resumed automatically.
 - `create_session`, `report_result`, `adopt_session`, `release_session`, `insert_input`, `close_session`,
   `set_pinned` and `delete_session` exist only for sessions opened in this app, not for terminal sessions or sessions
   started from the broker's web GUI.
@@ -832,8 +833,8 @@ item is looked at again. The last line counts the results and gives the time. It
 (`xvfb-run`); all checks take about 4 minutes. On Windows it runs on your desktop while you work, out of your way: its
 window is off the screen, is never activated and has no taskbar button, and its notifications only go to its log (the
 checks set `COPILOT_RELAY_UI_CHECK=1`; a packaged app ignores it). Two checks still write to the clipboard
-(`header-more-menu`, `header-session-id`). Three POSIX-only checks pass there without checking anything
-(`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`), and `changes-opened` leaves out
+(`header-more-menu`, `header-session-id`). Four POSIX-only checks pass there without checking anything
+(`new-session-start-stopped`, `new-session-start-deadline`, `signal-kills-copilots`, `files-edit-reload-late`), and `changes-opened` leaves out
 its symlink part (a symlink needs a privilege on Windows); the run prints `ok` for them, not `skip`. All checks take
 about 10 minutes on Windows.
 

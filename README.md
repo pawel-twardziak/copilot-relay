@@ -112,7 +112,7 @@ are held instead of going to a paid model. It needs a Copilot CLI with the built
 [Local models](electron/README.md#copilot-relay) (**⚙ Settings → Local models (Ollama)**).
 
 ```bash
-npm run app:install   # once
+npm run app:install   # once, and again after a pull that changes the packages
 npm run app
 ```
 

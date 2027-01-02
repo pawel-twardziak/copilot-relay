@@ -16,19 +16,21 @@ numbers are those of `edc4068`.
    - the removal of a new file that could not be written compares `dev` and `ino` (`isAt`, `file-write.mjs:62`); if
      `handle.stat` and `lstat` differ there, the file stays;
    - sign-out and shutdown with unsaved edits: whether the window's `close` comes at all is not known (`confirmLeaving`,
-     `main.mjs:3104`);
+     `main.mjs:3105`);
    - `Ctrl+S`, `Ctrl+F` and the conflict buttons in the real window. `files-edit-reload-late` is skipped there (it needs
      `SIGSTOP`).
 
    Proposal: one pass over this list on the corp PC before the feature is relied on there.
 2. **Nothing was run on macOS.** To try: Finder tags and other extended attributes after a save (a rename drops them),
    the `Cmd` keys (`Cmd+S`, `Cmd+F`, `Cmd+Z`, `Cmd+Q`, `Cmd+W`), closing the window and opening a new one (`closed` in
-   `createWindow`, `main.mjs:3070`, then `activate`), and quit, where `before-quit` comes before `close`.
+   `createWindow`, `main.mjs:3070`, then `activate`), and quit, where `before-quit` comes before `close`. Proposal: one
+   pass over this list on a Mac before a macOS build is offered.
 3. **Unsaved text is lost without a question** when the window's page crashes (`render-process-gone`, `main.mjs:3042`),
    when it is reloaded from inside the developer tools (`did-navigate`, `main.mjs:3041`, runs after the fact), and when
    the app is killed (a second `SIGTERM` ends it also with the question open, seen on Linux). The spec excludes edits
-   that survive a crash. Proposal: a `beforeunload` guard in the page covers the developer tools. For a crash the owner
-   decides whether drafts on disk are wanted.
+   that survive a crash. Proposal: a `beforeunload` guard in the page covers the developer tools. Take care: in Electron
+   such a guard also silently cancels closing the window and **View → Reload** unless main handles
+   `will-prevent-unload`. For a crash the owner decides whether drafts on disk are wanted.
 4. **A rename does not keep access lists and extended attributes on Linux either** (`replaceByRename`,
    `file-write.mjs:96`). With a POSIX ACL the group bits of the mode are the mask, so the owning group can gain access
    (header of the file). Node has no call that reads them. Proposal: decide whether every save should be a write in
@@ -37,8 +39,10 @@ numbers are those of `edc4068`.
    a write in place: the file is half written, its old content is in `userData/edit-backups`, and nothing says so.
    Nothing ever clears the folder. Proposal: at start, log and show the files left there, with **Open folder**.
 6. **A file that grew large is read whole** by **Refresh** and **Save** (`readDisk` with `whole`, `file-edit.mjs:76`,
-   called at lines 119 and 167). A log that an edit was opened on while small can make main read gigabytes only to
-   answer "not-text". Proposal: over a limit such as 20 MB do not read it; build the token from size and time.
+   called at lines 119 and 167). A log that an edit was opened on while small can make main read up to 2 GiB (above
+   that `readFile` refuses with `ERR_FS_FILE_TOO_LARGE`) only to answer "not-text". Measured in review: a 1.9 GB file
+   takes about 0.75 s to read and 0.8 s of blocking hash. Proposal: over a limit refuse **Save** and **Refresh** with a
+   clear error. The disk check compares bytes, never times.
 
 ## B. Window and wording
 
@@ -123,7 +127,8 @@ Quit, reload and delete (`main.mjs`, `confirmedReload`, line 3117):
    (`scripts/build-editor.mjs`); the packaging test does not see an import whose name is not a literal.
 5. **The UI driver's `close()` leaves the app running** when reading the answers file throws (`scripts/ui-check/driver.mjs:402`).
 6. **`EDIT_MAX` repeats `HIGHLIGHT_MAX`** (`edit-text.mjs:6`, `file-access.mjs:211`).
-7. **Comment lines over 130 characters** (`editor/state.mjs`, lines 27, 41 and 139).
-8. **Flaky UI checks:** `log-keeps-place` (also alone, and on `main`, see older backlogs), `baseline-live` and
+7. **A comment line over 130 characters** (`editor/state.mjs:27`).
+8. **Flaky UI checks:** `log-keeps-place` (also alone; on 2027-01-02 it passed 5 of 8 on `main` and 4 of 8 on this
+   branch, the same assertion), `baseline-live` and
    `context-on-load` (parallel runs only: Xvfb did not come up). `action-card`, `comms-narrow` and
    `signal-kills-copilots` (in parallel) fail on `main` too, as does the port race of `broker-shutdown.test.mjs`.
