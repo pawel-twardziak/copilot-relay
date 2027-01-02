@@ -654,6 +654,31 @@ async function fpSelect(app, rel) {
   await app.check(`${fpRow(rel)}.classList.contains("active") && !!${FP}.querySelector(".fp-diff .dv, .fp-diff .fp-msg")`, `the diff of ${rel}`);
 }
 
+/** The file editor in the file pane. */
+const ED = `${FP}.querySelector(".fp-content > .cm-editor")`;
+const fpBtn = (act) => `${FP}.querySelector('.fp-head [data-act="${act}"]')`;
+const editBarText = `(${FP}.querySelector(".fp-edit-bar").checkVisibility() ? [...${FP}.querySelectorAll(".fp-edit-bar > *")].filter((e) => e.checkVisibility() && e.textContent).map((e) => e.textContent).join("|") : null)`;
+/** Opens the Files row of rel and starts its edit. */
+async function fpEdit(app, rel) {
+  await app.ev(`${fpTreeRow(rel)}.click()`);
+  await app.check(`${FP}.querySelector(".fp-name").textContent === ${JSON.stringify(rel.split("/").pop())} && !${fpBtn("edit")}.disabled`, `${rel} to be editable`);
+  await app.ev(`${fpBtn("edit")}.click()`);
+  await app.check(`!!${ED} && ${ED}.contains(document.activeElement)`, `the editor of ${rel}, focused`);
+}
+/** Puts the cursor at the start of line n of the editor (which must be on screen) with a real click. */
+async function fpClickLine(app, n) {
+  const [x, y] = await app.ev(`(() => { const r = [...${ED}.querySelectorAll(".cm-line")][${n - 1}].getBoundingClientRect(); return [r.left + 1, r.top + r.height / 2]; })()`);
+  await app.clickAt(x, y);
+  await frames(app);
+}
+const edText = `[...${ED}.querySelectorAll(".cm-line")].map((l) => l.textContent).join("\\n")`;
+/** Types word into the editor, letter by letter. */
+async function fpType(app, word) {
+  for (const letter of word) await app.pressLetter(letter);
+}
+/** window.confirm answers `yes` and keeps what it was asked in __asked. */
+const answerConfirm = (app, yes) => app.ev(`(window.__asked = [], window.confirm = (text) => (__asked.push(text), ${yes}), true)`);
+
 /** The current match of the changes browser's find bar: its text and line, whether it is inside its pane's visible part
  *  (beside the sticky line numbers), and how far its middle is below the pane's. */
 const fpCurrent = (app, pane) => app.ev(`(() => {
@@ -5083,6 +5108,290 @@ export const checks = [
       await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
       await app.check(`!!${FP}.querySelector(".fp-diff .dv")`, "long.txt's diff");
       await keeps(`${FP}.querySelector(".fp-diff .dv")`, "new end");
+    },
+  },
+  {
+    // editing a file: the marks of unsaved changes, the bytes a save writes, Cancel, what cannot be edited, and the
+    // editor's bundle loaded only at the first Edit
+    name: "files-edit",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const win = path.join(work, "win.txt");
+      writeFileSync(win, "\ufeffone\r\ntwo\r\n");
+      writeFileSync(path.join(work, "latin.txt"), Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
+      await gitIn(work, ["add", "-A"]);
+      await gitIn(work, ["commit", "-q", "-m", "files"]);
+      writeFileSync(path.join(work, "b.txt"), "b\nB\n"); // in Git changes from the start
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("win.txt")} && ${fpTreeRow("b.txt")}.classList.contains("dirty")`, "the tree with its colours");
+      const loaded = `!!document.querySelector('script[src="vendor/editor.js"]')`;
+      const shown = (act) => app.ev(`!${fpBtn(act)}.hidden`);
+
+      await app.ev(`${fpTreeRow("latin.txt")}.click()`);
+      await app.check(`${fpBtn("edit")}.title === "This file is not valid UTF-8." && ${fpBtn("edit")}.disabled`, "why latin.txt cannot be edited");
+      assert.equal(await app.ev(loaded), false, "the editor is not loaded before the first Edit");
+
+      await fpEdit(app, "win.txt");
+      assert.equal(await app.ev(loaded), true);
+      assert.deepEqual([await shown("edit"), await shown("save"), await shown("edit-refresh"), await shown("cancel")], [false, true, true, true]);
+      assert.equal(await app.ev(editBarText), "");
+      await fpType(app, "xy");
+      await app.check(`${fpTreeRow("win.txt")}.textContent.includes("✎") && ${editBarText} === "Unsaved changes"`, "win.txt marked as unsaved");
+      assert.equal(readFileSync(win, "utf8"), "\ufeffone\r\ntwo\r\n");
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`!${fpTreeRow("win.txt")}.textContent.includes("✎") && ${fpTreeRow("win.txt")}.classList.contains("dirty") && !!${fpRow("win.txt")}`, "win.txt saved: no mark, orange, in Git changes");
+      assert.equal(readFileSync(win, "utf8"), "\ufeffxyone\r\ntwo\r\n", "the BOM and the line ends stay");
+      await app.ev("new Promise((r) => setTimeout(r, 600))"); // the watcher has reported the app's own write by now
+      assert.equal(await app.ev(editBarText), "Saved.", "no bar for the app's own write");
+      assert.equal(await app.ev(`${ED}.contains(document.activeElement)`), true, "the focus is in the text after Save");
+
+      // the diff beside it, the buttons staying
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await app.check(`${FP}.querySelector(".fp-diff")?.textContent.includes("xyone")`, "the saved change in the diff");
+      assert.equal(await shown("save"), true);
+
+      // from Git changes: the mark there, and Cancel
+      await app.ev(`${fpRow("b.txt")}.click()`);
+      await app.check(`!${fpBtn("edit")}.hidden && !${fpBtn("edit")}.disabled && ${FP}.querySelector(".fp-view .active").dataset.view === "diff"`, "b.txt's diff");
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED}?.checkVisibility() && ${ED}.contains(document.activeElement)`, "b.txt's editor, in File view");
+      await fpType(app, "q");
+      await app.check(`${fpRow("b.txt")}.textContent.includes("✎") && ${fpTreeRow("b.txt")}.textContent.includes("✎")`, "the mark in both sections");
+      await answerConfirm(app, false);
+      await app.ev(`${fpBtn("cancel")}.click()`);
+      assert.deepEqual([await app.ev("__asked"), (await app.ev(edText)).startsWith("qb")], [["Discard your changes to b.txt?"], true], "No: still editing");
+      await answerConfirm(app, true);
+      await app.ev(`${fpBtn("cancel")}.click()`);
+      await app.check(`!${ED} && ${FP}.querySelector(".fp-content .fp-text")?.textContent === "b\\nB" && !${fpRow("b.txt")}.textContent.includes("✎")`, "the preview again");
+      assert.equal(readFileSync(path.join(work, "b.txt"), "utf8"), "b\nB\n");
+      assert.deepEqual([await shown("edit"), await shown("save")], [true, false]);
+
+      // a Markdown file as its source
+      await app.ev(`${fpTreeRow("README.md")}.click()`);
+      await app.check(`!!${FP}.querySelector(".fp-content .fp-md") && !${fpBtn("edit")}.disabled && !${fpBtn("md")}.hidden`, "README.md rendered");
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED}`, "README.md's editor");
+      assert.ok((await app.ev(edText)).startsWith("# work"));
+      assert.equal(await shown("md"), false);
+      await app.ev(`${fpBtn("cancel")}.click()`);
+      await app.check(`!!${FP}.querySelector(".fp-content .fp-md")`, "README.md rendered again");
+
+      // deleted on disk: asked before it is created again
+      await fpEdit(app, "win.txt");
+      await fpType(app, "z");
+      rmSync(win);
+      await app.check(`${editBarText} === "Deleted on disk|Unsaved changes"`, "the bar of a deleted file");
+      await answerConfirm(app, false);
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`__asked.length === 1 && !${fpBtn("save")}.disabled`, "the question");
+      assert.deepEqual([await app.ev("__asked[0]"), existsSync(win)], ["win.txt was deleted on disk. Create it again with your text?", false]);
+      await answerConfirm(app, true);
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${editBarText} === "Saved."`, "win.txt created again");
+      assert.equal(readFileSync(win, "utf8"), "\ufeffzxyone\r\ntwo\r\n");
+    },
+  },
+  {
+    // an unsaved edit outlives another file, another session and a hidden panel: its text, its scroll position, its undo
+    name: "files-edit-switch",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const long = Array.from({ length: 400 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+      writeFileSync(path.join(work, "long.txt"), long);
+      const A = await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("long.txt")}`, "the tree");
+      await fpEdit(app, "long.txt");
+      await fpType(app, "abc");
+      const scroller = `${ED}.querySelector(".cm-scroller")`;
+      await frames(app); // the typing scrolls to the cursor
+      await app.ev(`${scroller}.scrollTop = 3000`);
+      await frames(app);
+      await frames(app);
+      // what is at the top of the editor: its position in px alone would hide a wrong place in the text
+      const top = () => app.ev(`(() => { const t = ${scroller}.getBoundingClientRect().top; const l = [...${ED}.querySelectorAll(".cm-line")].find((x) => x.getBoundingClientRect().bottom > t + 1); return [l.textContent, Math.round(l.getBoundingClientRect().top - t)]; })()`);
+      const at = await top();
+      assert.match(at[0], /^line 1[5-7]\d$/);
+      const same = async (when) => {
+        await frames(app);
+        await frames(app);
+        assert.deepEqual(await top(), at, when);
+        assert.equal(await app.ev(editBarText), "Unsaved changes", when);
+      };
+
+      await app.ev(`${fpTreeRow("b.txt")}.click()`);
+      await app.check(`!${ED} && ${FP}.querySelector(".fp-content").textContent.includes("b") && ${fpBtn("save")}.hidden`, "b.txt");
+      assert.ok(await app.ev(`${fpTreeRow("long.txt")}.textContent.includes("✎")`), "marked while another file shows");
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      await app.check(`!!${ED}`, "long.txt's editor again");
+      await same("after another file");
+
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await frames(app);
+      await app.ev(`${FP}.querySelector('[data-view="file"]').click()`);
+      await same("after the diff");
+
+      const B = randomUUID();
+      mkdirSync(path.join(app.dir, B));
+      await app.startSession(path.join(app.dir, B));
+      await app.check(`!!${VC(B)} && !${VC(B)}.busy`, "the second session");
+      await app.ev(`${VC(B)}.setSlot({ tenant: "changes", hidden: false })`);
+      await app.check(`filePreview.host === ${VC(B)} && ${FP}.querySelector(".fp-loading").hidden && !${ED}`, "B's panel");
+      await app.ev(`activate(${J(A)})`);
+      await app.check(`filePreview.host === ${VC(A)} && !!${ED}`, "long.txt's editor in A again");
+      await same("after another session");
+
+      await fpHide(app);
+      await fpOpen(app);
+      await app.check(`!!${ED}`, "long.txt's editor after the panel was hidden");
+      await same("after the panel was hidden");
+
+      await app.ev(`${ED}.querySelector(".cm-content").focus({ preventScroll: true })`);
+      await app.pressLetter("z", { ctrl: true });
+      await app.check(`${editBarText} === "" && !${fpTreeRow("long.txt")}.textContent.includes("✎")`, "Ctrl+Z takes the typing back");
+      assert.equal(readFileSync(path.join(work, "long.txt"), "utf8"), long);
+    },
+  },
+  {
+    // the disk changes during an edit: a bar over unsaved changes and a merge at the save, whose undo leads to another
+    // merge and not over the disk's line; without unsaved changes the new text at the same place
+    name: "files-edit-disk",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "long.txt");
+      const lines = Array.from({ length: 300 }, (_, i) => `line ${i + 1}`);
+      const textOf = (over = {}) => lines.map((l, i) => over[i + 1] ?? l).join("\n") + "\n";
+      writeFileSync(file, textOf());
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("long.txt")}`, "the tree");
+      await fpEdit(app, "long.txt");
+      const undo = async () => app.pressLetter("z", { ctrl: true });
+
+      await fpType(app, "my");
+      writeFileSync(file, textOf({ 5: "line 5 of the disk" }));
+      await app.check(`${editBarText} === "Changed on disk|Refresh|Unsaved changes"`, "the bar");
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+      assert.ok((await app.ev(edText)).startsWith("myline 1\nline 2\nline 3\nline 4\nline 5\n"), "the text is not replaced");
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${editBarText} === "Merged with changes on disk."`, "the merge");
+      const merged = textOf({ 1: "myline 1", 5: "line 5 of the disk" });
+      assert.equal(readFileSync(file, "utf8"), merged);
+      assert.ok((await app.ev(edText)).startsWith("myline 1\nline 2\nline 3\nline 4\nline 5 of the disk\n"));
+      await app.ev("new Promise((r) => setTimeout(r, 600))");
+      assert.equal(await app.ev(editBarText), "Merged with changes on disk.", "no bar for the app's own write");
+
+      await undo();
+      await app.check(`${edText}.startsWith("myline 1\\nline 2\\nline 3\\nline 4\\nline 5\\n")`, "the merge undone");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${edText}.includes("line 5 of the disk") && !${fpBtn("save")}.disabled`, "the disk's line again");
+      assert.equal(readFileSync(file, "utf8"), merged);
+
+      // Refresh in the bar: merged, not written
+      await fpType(app, "x");
+      const other = textOf({ 1: "myline 1", 5: "line 5 of the disk", 9: "nine" });
+      writeFileSync(file, other);
+      await app.check(`${editBarText}?.startsWith("Changed on disk")`, "the bar again");
+      await app.click("#file-preview .fp-edit-bar button");
+      await app.check(`${editBarText} === "Merged with changes on disk." && ${edText}.includes("\\nnine\\n")`, "the disk's line in the text");
+      assert.equal(readFileSync(file, "utf8"), other);
+
+      // an overlap writes nothing
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${editBarText} === "Saved."`, "saved");
+      await fpType(app, "k");
+      const theirs = readFileSync(file, "utf8").replace(/^.*\n/, "theirs\n");
+      writeFileSync(file, theirs);
+      await app.ev(`${fpBtn("save")}.click()`);
+      await app.check(`${editBarText}?.endsWith("Changes on disk overlap with yours. Nothing was saved.")`, "the note of an overlap");
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT.replace(".png", "-overlap.png"));
+      assert.equal(readFileSync(file, "utf8"), theirs);
+      await answerConfirm(app, true);
+      await app.ev(`${fpBtn("cancel")}.click()`);
+      await app.check(`!${ED} && ${FP}.querySelector(".fp-content").textContent.includes("theirs")`, "the disk's text in the preview");
+
+      // nothing typed: the new text, at the same place
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED}`, "the editor");
+      const scroller = `${ED}.querySelector(".cm-scroller")`;
+      await app.ev(`${scroller}.scrollTop = 2000`);
+      await frames(app);
+      const first = `(() => { const t = ${scroller}.getBoundingClientRect().top; return [...${ED}.querySelectorAll(".cm-line")].find((x) => x.getBoundingClientRect().bottom > t + 1).textContent; })()`;
+      const at = await app.ev(first);
+      writeFileSync(file, theirs.replace("line 120\n", "line 120 changed\n"));
+      await app.check(`${edText}.includes("line 120 changed")`, "the new text");
+      await frames(app);
+      assert.deepEqual([await app.ev(first), await app.ev(editBarText)], [at, ""]);
+    },
+  },
+  {
+    // the editor gets its own keys, by real presses, and the chat none of them; the text size scales it once
+    name: "files-edit-keys",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "keys.txt");
+      writeFileSync(file, Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("keys.txt")}`, "the tree");
+      await fpEdit(app, "keys.txt");
+      await app.ev(`(() => { window.__seen = []; document.addEventListener("keydown", (e) => __seen.push(e.key)); })()`);
+
+      await app.pressEscape();
+      await frames(app);
+      assert.deepEqual(await app.ev(`[!!${ED}, ${FP}.hidden, ${ED}.contains(document.activeElement)]`), [true, false, true], "Esc leaves the editor and the panel as they are");
+      await app.pressLetter("a");
+      assert.ok((await app.ev(edText)).startsWith("aline 1\n"));
+      assert.equal(await app.ev(`${V}.input.value`), "", "the letter is not in the message box");
+      assert.deepEqual(await app.ev("__seen"), [], "no key of the editor reaches the page");
+
+      const search = `${ED}.querySelector(".cm-search")`;
+      const own = `${FP}.querySelector(".find-bar")`;
+      await app.pressLetter("f", { ctrl: true });
+      await app.check(`!!${search} && ${search}.contains(document.activeElement)`, "the editor's search");
+      assert.equal(await app.ev(`${own}.hidden`), true, "not the panel's find bar");
+      await app.pressEscape();
+      await app.check(`!${search} && ${ED}.contains(document.activeElement) && !${FP}.hidden`, "Esc closes the editor's search only");
+      await app.ev(`${fpBtn("max")}.focus()`);
+      await app.pressLetter("f", { ctrl: true });
+      await app.check(`!!${search} && ${own}.hidden`, "the editor's search from the panel's head");
+      await app.pressEscape();
+
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${editBarText} === "Saved."`, "Ctrl+S in the editor");
+      assert.ok(readFileSync(file, "utf8").startsWith("aline 1\n"));
+      await app.pressLetter("b");
+      await app.ev(`${fpTreeRow("keys.txt")}.closest(".fp-items").querySelector('[tabindex="0"]').focus()`);
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`${editBarText} === "Saved."`, "Ctrl+S in the list");
+      assert.ok(readFileSync(file, "utf8").includes("b"));
+
+      // the text size
+      const height = () => app.ev(`${ED}.querySelectorAll(".cm-line")[3].getBoundingClientRect().height`);
+      const before = await height();
+      await app.ev(`${ED}.querySelector(".cm-content").focus()`);
+      for (let i = 0; i < 5; i++) await sizeGesture(app, "in");
+      await frames(app);
+      assert.equal(await app.ev(`${fpBtn("scale")}.textContent`), "150 %");
+      assert.ok(Math.abs((await height()) / before - 1.5) < 0.05, `scaled once: ${before} -> ${await height()}`);
+      if (process.env.FILES_SHOT) await app.screenshot(process.env.FILES_SHOT);
+      await fpClickLine(app, 15);
+      await app.pressLetter("k");
+      assert.equal((await app.ev(edText)).split("\n")[14], "kline 15", "a click puts the cursor on its line");
     },
   },
   {

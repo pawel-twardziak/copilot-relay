@@ -65,10 +65,12 @@ const conflictLines = EditorView.decorations.compute([standField], (state) => {
  */
 export function create({ name, base, onChange, onSave }) {
   let keptScroll = null;
+  let seenScroll = null; // of the last scroll event: a hidden editor reads 0
   let shownAt = null; // where the last showConflict put the cursor
 
   const onUpdate = EditorView.updateListener.of((update) => {
     if (keptScroll) keptScroll = keptScroll.map(update.changes);
+    if (seenScroll) seenScroll = seenScroll.map(update.changes);
     if (update.docChanged || update.startState.field(standField) !== update.state.field(standField)) onChange();
   });
   const save = () => {
@@ -95,6 +97,7 @@ export function create({ name, base, onChange, onSave }) {
     state: createState({ base, extensions }),
     dispatchTransactions: (transactions, target) => target.update(accepted(transactions)),
   });
+  view.scrollDOM.addEventListener("scroll", () => (seenScroll = view.scrollSnapshot()), { passive: true });
   const handle = handleOf(view);
 
   return {
@@ -118,9 +121,10 @@ export function create({ name, base, onChange, onSave }) {
     /** For a change of the text size or of the room from outside. */
     measure: () => view.requestMeasure(),
 
-    /** Around taking `dom` off the page, which loses its scroll position; the text may change in between. */
+    /** Around taking `dom` off the page, which loses its scroll position; the text may change in between. The page may
+     *  have hidden it before. */
     keepScroll() {
-      keptScroll = view.scrollSnapshot();
+      keptScroll = view.dom.checkVisibility() ? view.scrollSnapshot() : seenScroll;
     },
     restoreScroll() {
       if (keptScroll) view.dispatch({ effects: keptScroll });

@@ -1,0 +1,379 @@
+// Tests for the edits of the files panel (electron/renderer/file-edits.js), with the editor's real state in place of its
+// view and an api whose answers the test gives (those of electron/file-edit.mjs).
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { isolateHistory } from "@codemirror/commands";
+import { accepted, createState, handleOf, standField } from "../editor/state.mjs";
+
+const FileEdits = createRequire(import.meta.url)("../renderer/file-edits.js");
+
+/** The bundle's FileEditor without a page; type() is the user's: an undo step of its own, refused while locked. */
+const FileEditor = {
+  create({ name, base, onChange, onSave }) {
+    let state = createState({ base });
+    const target = {
+      get state() {
+        return state;
+      },
+      dispatch(tr) {
+        const before = state;
+        for (const taken of accepted([tr])) state = taken.state;
+        if (!before.doc.eq(state.doc) || before.field(standField) !== state.field(standField)) onChange();
+      },
+    };
+    const handle = handleOf(target);
+    return {
+      ...handle,
+      name,
+      onSave,
+      destroyed: 0,
+      destroy() {
+        this.destroyed++;
+      },
+      type: (insert, from = 0, to = from) =>
+        target.dispatch(state.update({ userEvent: "input.type", changes: { from, to, insert }, annotations: isolateHistory.of("full") })),
+    };
+  },
+};
+
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const base = (id, text) => ({ id, text });
+
+/** FileEdits over an api whose every call waits for answer(); `answers` are given at once, in order. */
+function setup({ text = "a\nb\nc\n", yes = true, platform = "other", load = async () => FileEditor } = {}) {
+  const calls = []; // [method, ...arguments]
+  const open = []; // the calls without an answer yet: { call, resolve, reject }
+  const answers = [];
+  const asked = [];
+  const changed = [];
+  const saved = [];
+  const waiting = (method) => (...args) => {
+    calls.push([method, ...args]);
+    if (answers.length) return Promise.resolve(answers.shift());
+    return new Promise((resolve, reject) => open.push({ call: [method, ...args], resolve, reject }));
+  };
+  const api = {
+    editFile: async (path) => (calls.push(["editFile", path]), { base: base("b0", text) }),
+    endEdit: async (path) => void calls.push(["endEdit", path]),
+    peekFile: waiting("peekFile"),
+    refreshEdit: waiting("refreshEdit"),
+    saveFile: waiting("saveFile"),
+  };
+  const t = { api, calls, open, answers, asked, changed, saved, yes };
+  const ask = (question) => (asked.push(question), t.yes);
+  t.edits = FileEdits.create({ api, load, ask, platform, onChange: (path) => changed.push(path), onSaved: (path) => saved.push(path) });
+  t.of = (method) => calls.filter(([name]) => name === method);
+  return t;
+}
+const stand = ({ handle }) => [handle.text(), handle.facts().baseId, handle.facts().dirty];
+
+test("save: saved, merged, equal: the base, the text and the note", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/r/f.txt", "s1");
+  assert.deepEqual([edit.path, [...edit.sessions], edit.busy, edit.note, edit.bar], ["/r/f.txt", ["s1"], false, null, null]);
+  assert.equal(edit.handle.name, "f.txt");
+
+  edit.handle.type("1");
+  // the disk's text may differ from the sent one (a lone surrogate): the edit is saved all the same
+  t.answers.push({ status: "saved", base: base("b1", "other") });
+  await t.edits.save("/r/f.txt");
+  assert.deepEqual(t.of("saveFile")[0].slice(1, 4), ["/r/f.txt", "1a\nb\nc\n", "b0"]);
+  assert.deepEqual([stand(edit), edit.note.text, t.saved], [["1a\nb\nc\n", "b1", false], "Saved.", ["/r/f.txt"]]);
+  edit.handle.type("2");
+  assert.equal(edit.note, null, "typing takes the note away");
+
+  t.answers.push({ status: "merged", text: "21a\nb\nC\n", base: base("b2", "1a\nb\nC\n"), saved: base("b3", "21a\nb\nC\n") });
+  await t.edits.save("/r/f.txt");
+  assert.deepEqual([stand(edit), edit.note.text], [["21a\nb\nC\n", "b3", false], "Merged with changes on disk."]);
+  edit.handle.undo();
+  assert.deepEqual(stand(edit), ["21a\nb\nc\n", "b1", true], "the merge is one step, back to its base");
+  edit.handle.redo();
+
+  edit.handle.type("3");
+  t.answers.push({ status: "equal", base: base("b4", "321a\nb\nC\n") });
+  await t.edits.save("/r/f.txt");
+  assert.deepEqual([stand(edit), edit.note.text], [["321a\nb\nC\n", "b4", false], "Saved."]);
+  edit.handle.undo();
+  edit.handle.undo();
+  assert.deepEqual(stand(edit), ["21a\nb\nC\n", "b3", false], "my typing undone stands on the older base");
+});
+
+test("a save without changes, and only the disk's line ends changed: the base moves without an undo step", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  t.answers.push({ status: "merged", text: "1a\nb\nc\n", base: base("b1", "a\nb\nc\n") });
+  await t.edits.refresh("/f");
+  assert.deepEqual(stand(edit), ["1a\nb\nc\n", "b1", true]);
+  t.answers.push({ status: "merged", text: "1a\nb\nc\n", base: base("b2", "a\nb\nc\n"), saved: base("b3", "1a\nb\nc\n") });
+  await t.edits.save("/f");
+  assert.deepEqual(stand(edit), ["1a\nb\nc\n", "b3", false]);
+  t.answers.push({ status: "equal", base: base("b3", "1a\nb\nc\n") });
+  await t.edits.save("/f");
+  edit.handle.undo();
+  assert.deepEqual(stand(edit), ["a\nb\nc\n", "b3", true], "one undo takes my typing back");
+});
+
+test("a merge that gives my own text, with the disk's change in it, is an undo step", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("A", 0, 1);
+  edit.handle.type("C", 4, 5);
+  t.answers.push({ status: "merged", text: "A\nb\nC\n", base: base("b1", "A\nb\nc\n") });
+  await t.edits.refresh("/f");
+  for (let i = 0; i < 3; i++) edit.handle.undo();
+  assert.deepEqual(stand(edit), ["a\nb\nc\n", "b0", false], "the next save finds the disk's A again");
+});
+
+test("a failed save keeps the edit unsaved and shows the error", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  const saving = t.edits.save("/f");
+  t.open[0].reject(new Error("EACCES: no"));
+  await saving;
+  assert.deepEqual([stand(edit), edit.note, edit.busy], [["1a\nb\nc\n", "b0", true], { text: "EACCES: no", error: true }, false]);
+  edit.handle.type("2");
+  assert.deepEqual([edit.handle.text(), edit.note?.text, t.saved], ["21a\nb\nc\n", "EACCES: no", []], "unlocked; the error stays");
+});
+
+test("refresh: Up to date; merged into the text, still unsaved", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  t.answers.push({ status: "same" });
+  await t.edits.refresh("/f");
+  assert.deepEqual([stand(edit), edit.note.text], [["1a\nb\nc\n", "b0", true], "Up to date"]);
+  t.answers.push({ status: "merged", text: "1a\nb\nC\n", base: base("b1", "a\nb\nC\n") });
+  await t.edits.refresh("/f");
+  assert.deepEqual([stand(edit), edit.note.text, t.saved], [["1a\nb\nC\n", "b1", true], "Merged with changes on disk.", []]);
+});
+
+test("changes that overlap: a note, and nothing else of the edit changes", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  for (const answer of [{ status: "conflicts", pieces: [], endNewline: true }, { status: "unmerged", reason: "no git" }]) {
+    for (const act of ["save", "refresh"]) {
+      t.answers.push({ ...answer, base: base("b1", "x\n") });
+      await t.edits[act]("/f");
+      assert.deepEqual([stand(edit), edit.note.text], [["1a\nb\nc\n", "b0", true], "Changes on disk overlap with yours. Nothing was saved."]);
+    }
+  }
+  assert.deepEqual(t.saved, []);
+});
+
+test("deleted: no answer writes nothing; yes saves with the token", async () => {
+  const t = setup({ yes: false });
+  const edit = await t.edits.start("/r/f.txt", "s1");
+  edit.handle.type("1");
+  t.answers.push({ status: "deleted", token: "deleted" });
+  await t.edits.save("/r/f.txt");
+  assert.deepEqual(t.asked, ["f.txt was deleted on disk. Create it again with your text?"]);
+  assert.deepEqual([t.of("saveFile").length, stand(edit), edit.bar], [1, ["1a\nb\nc\n", "b0", true], "deleted"]);
+
+  t.yes = true;
+  // what the disk holds changed between the questions: asked again, about that
+  t.answers.push({ status: "deleted", token: "deleted" }, { status: "not-text", token: "t1" }, { status: "saved", base: base("b1", "1a\nb\nc\n") });
+  await t.edits.save("/r/f.txt");
+  assert.deepEqual(t.asked.slice(2), ["f.txt is no longer a text file on disk. Overwrite it with your text?"]);
+  assert.deepEqual(t.of("saveFile").slice(1).map((call) => call[4]), [undefined, "deleted", "t1"]);
+  assert.deepEqual([stand(edit), edit.bar], [["1a\nb\nc\n", "b1", false], null]);
+
+  t.answers.push({ status: "deleted", token: "deleted" }, { status: "not-text", token: "t2" });
+  const asked = t.asked.length;
+  await t.edits.refresh("/r/f.txt");
+  assert.deepEqual([edit.bar, edit.note.text], ["deleted", "Save creates it again with your text."]);
+  await t.edits.refresh("/r/f.txt");
+  assert.deepEqual([edit.bar, edit.note.text], ["changed", "f.txt is no longer a text file on disk."]);
+  assert.equal(t.asked.length, asked, "a refresh asks nothing");
+});
+
+test("diskChanged: unsaved -> the bar and the same text; saved -> the new text", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  t.answers.push("changed", { status: "merged", text: "a\nb\nC\n", base: base("b1", "a\nb\nC\n") });
+  await t.edits.diskChanged("/f");
+  assert.deepEqual([stand(edit), edit.bar, edit.note], [["a\nb\nC\n", "b1", false], null, null]);
+
+  edit.handle.type("1");
+  for (const [answer, bar] of [["changed", "changed"], ["deleted", "deleted"], ["not-text", "changed"], ["same", null]]) {
+    t.answers.push(answer);
+    await t.edits.diskChanged("/f");
+    assert.deepEqual([stand(edit), edit.bar], [["1a\nb\nC\n", "b1", true], bar], answer);
+  }
+  assert.deepEqual(t.of("peekFile").at(-1), ["peekFile", "/f", "b1"]);
+  assert.equal(t.of("refreshEdit").length, 1);
+  t.answers.push("changed", { status: "merged", text: "1a\nB\nC\n", base: base("b2", "a\nB\nC\n") });
+  await t.edits.diskChanged("/f");
+  await t.edits.refresh("/f");
+  assert.equal(edit.bar, null, "a refresh takes the bar away");
+});
+
+test("a look at the disk does not lock the editor, and its answer counts only for the base it was asked for", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  const looking = t.edits.diskChanged("/f");
+  edit.handle.type("1"); // typed while main looks
+  assert.equal(edit.handle.text(), "1a\nb\nc\n");
+  t.answers.push({ status: "saved", base: base("b1", "1a\nb\nc\n") });
+  await t.edits.save("/f");
+  edit.handle.type("2");
+  t.answers.push("same");
+  t.open[0].resolve("changed"); // from before the save
+  await looking;
+  assert.deepEqual([edit.bar, t.of("peekFile").at(-1)[2], stand(edit)], [null, "b1", ["21a\nb\nc\n", "b1", true]]);
+});
+
+test("diskChanged during a save shows no bar for the app's own write", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  const saving = t.edits.save("/f");
+  t.edits.diskChanged("/f");
+  t.edits.diskChanged("/f");
+  await tick();
+  assert.equal(t.of("peekFile").length, 0, "waits for the save");
+  t.answers.push("same");
+  t.open[0].resolve({ status: "saved", base: base("b1", "1a\nb\nc\n") });
+  await saving;
+  assert.deepEqual(t.of("peekFile"), [["peekFile", "/f", "b1"]], "one look, with the saved base");
+  assert.deepEqual([edit.bar, edit.note.text], [null, "Saved."]);
+});
+
+test("the answer of a slow save lands in its own edit after a switch", async () => {
+  const t = setup();
+  const one = await t.edits.start("/one", "s1");
+  const two = await t.edits.start("/two", "s1");
+  one.handle.type("1");
+  two.handle.type("2");
+  const saves = [t.edits.save("/one"), t.edits.save("/two")];
+  t.edits.leave("/one"); // the user is on /two
+  t.open[1].resolve({ status: "merged", text: "2a\nb\nTWO\n", base: base("t1", "a\nb\nTWO\n"), saved: base("t2", "2a\nb\nTWO\n") });
+  await saves[1];
+  assert.deepEqual([stand(one), one.busy], [["1a\nb\nc\n", "b0", true], true]);
+  assert.deepEqual(stand(two), ["2a\nb\nTWO\n", "t2", false]);
+  t.open[0].reject(new Error("no"));
+  await saves[0];
+  assert.deepEqual([stand(one), one.note.text, two.note.text], [["1a\nb\nc\n", "b0", true], "no", "Merged with changes on disk."]);
+});
+
+test("locked while a save runs", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  const saving = t.edits.save("/f");
+  assert.equal(edit.busy, true);
+  edit.handle.type("2");
+  edit.handle.undo();
+  assert.equal(edit.handle.text(), "1a\nb\nc\n");
+  await Promise.all([t.edits.save("/f"), t.edits.refresh("/f")]);
+  edit.handle.onSave();
+  assert.equal(t.edits.cancel("/f"), false);
+  assert.deepEqual([t.open.length, t.asked, t.edits.get("/f") === edit], [1, [], true], "no second call, no question");
+  assert.deepEqual(t.edits.unsaved(), [{ path: "/f", sessions: ["s1"] }], "unsaved until the answer");
+  t.open[0].resolve({ status: "saved", base: base("b1", "1a\nb\nc\n") });
+  await saving;
+  edit.handle.type("2");
+  assert.deepEqual([edit.handle.text(), edit.busy], ["21a\nb\nc\n", false]);
+});
+
+test("leave ends a saved edit and keeps an unsaved one with its undo", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  t.edits.leave("/f");
+  assert.equal(t.edits.get("/f"), edit);
+  edit.handle.undo();
+  assert.deepEqual(stand(edit), ["a\nb\nc\n", "b0", false]);
+  t.edits.leave("/f");
+  assert.deepEqual([t.edits.get("/f"), edit.handle.destroyed, t.of("endEdit")], [null, 1, [["endEdit", "/f"]]]);
+  t.edits.leave("/f");
+  assert.equal(t.of("endEdit").length, 1);
+});
+
+test("an edit left during its save ends with it, unless it came back", async () => {
+  for (const back of [false, true]) {
+    const t = setup();
+    const edit = await t.edits.start("/f", "s1");
+    edit.handle.type("1");
+    const saving = t.edits.save("/f");
+    t.edits.leave("/f");
+    assert.equal(t.edits.get("/f"), edit, "its answer is still to come");
+    if (back) t.edits.diskChanged("/f");
+    t.answers.push("same");
+    t.open[0].resolve({ status: "saved", base: base("b1", "1a\nb\nc\n") });
+    await saving;
+    assert.equal(t.edits.get("/f"), back ? edit : null);
+    assert.deepEqual(t.saved, ["/f"]);
+  }
+});
+
+test("an answer after the end of its edit is dropped", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  const looking = t.edits.diskChanged("/f");
+  t.edits.leave("/f");
+  const again = await t.edits.start("/f", "s1");
+  again.handle.type("1");
+  t.open[0].resolve("changed");
+  await looking;
+  assert.deepEqual([edit.bar, again.bar, t.of("refreshEdit").length], [null, null, 0]);
+});
+
+test("cancel asks only with unsaved changes", async () => {
+  const t = setup({ yes: false });
+  const edit = await t.edits.start("/r/f.txt", "s1");
+  edit.handle.type("1");
+  assert.equal(t.edits.cancel("/r/f.txt"), false);
+  assert.deepEqual([t.asked, t.edits.get("/r/f.txt")], [["Discard your changes to f.txt?"], edit]);
+  t.yes = true;
+  assert.equal(t.edits.cancel("/r/f.txt"), true);
+  assert.deepEqual([t.edits.get("/r/f.txt"), t.of("endEdit").length, t.edits.unsaved(), t.changed.at(-1)], [null, 1, [], "/r/f.txt"]);
+  await t.edits.start("/r/f.txt", "s1");
+  assert.equal(t.edits.cancel("/r/f.txt"), true);
+  assert.equal(t.asked.length, 2, "nothing to lose, nothing asked");
+});
+
+test("two sessions on one path share the edit", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  assert.equal(await t.edits.start("/f", "s2"), edit);
+  assert.deepEqual(t.edits.unsaved(), [{ path: "/f", sessions: ["s1", "s2"] }]);
+  assert.equal(t.of("editFile").length, 1);
+});
+
+test("two starts at once make one edit", async () => {
+  const t = setup();
+  const [a, b] = await Promise.all([t.edits.start("/f", "s1"), t.edits.start("/f", "s2")]);
+  assert.ok(a === b);
+  assert.deepEqual([[...a.sessions], t.of("editFile").length], [["s1", "s2"], 1]);
+});
+
+test("a start that fails: the error, nothing left behind, and the next one tries again", async () => {
+  let broken = true;
+  const t = setup({
+    load: async () => {
+      if (broken) throw new Error("The editor could not be loaded.");
+      return FileEditor;
+    },
+  });
+  await assert.rejects(t.edits.start("/f", "s1"), /could not be loaded/);
+  assert.deepEqual([t.calls, t.edits.get("/f")], [[], null]);
+  broken = false;
+  const { editFile } = t.api;
+  t.api.editFile = async () => ({ refused: "This file is not valid UTF-8." });
+  await assert.rejects(t.edits.start("/f", "s1"), /^Error: This file is not valid UTF-8\.$/);
+  assert.deepEqual(t.of("endEdit"), [["endEdit", "/f"]]);
+  t.api.editFile = editFile;
+  assert.ok(await t.edits.start("/f", "s1"));
+});
+
+test("Windows: one edit whatever the spelling of the path", async () => {
+  const t = setup({ platform: "win32" });
+  const edit = await t.edits.start("C:\\Work\\F.txt", "s1");
+  assert.equal(t.edits.get("c:/work/f.txt"), edit);
+  assert.equal(edit.handle.name, "F.txt");
+});

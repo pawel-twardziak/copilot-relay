@@ -43,6 +43,14 @@ test("a new editor stands on its base, clean; typing makes it dirty, typing back
   assert.deepEqual(stand(h), ["a\n", "b0", false]);
 });
 
+test("baseText is the base's text, whatever was typed", () => {
+  const h = edit("a\n");
+  h.type(0, "1");
+  assert.equal(h.baseText(), "a\n");
+  h.applySaved(base("b1", "1a\n"));
+  assert.equal(h.baseText(), "1a\n");
+});
+
 test("undo of a merge brings back the older base, also after a save", () => {
   const h = edit("a\nb\n");
   h.type(0, "1");

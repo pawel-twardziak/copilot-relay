@@ -6,9 +6,10 @@
 
 /**
  * selRel: the selected file's rel (null: none here); weakRel: the file's that is selected in another section.
+ * unsaved(rel): has the file unsaved changes in the editor.
  * on: { toggle(rel) of a folder, select(rel) of a file, more(rel) of a folder with more entries }.
  */
-function render(rows, { h, selRel, weakRel, on }) {
+function render(rows, { h, selRel, weakRel, unsaved = () => false, on }) {
   const mark = (text, cls, title) => h("span", { class: cls, title }, text);
   return rows.map((r) => {
     const style = `--depth:${r.depth}`;
@@ -29,6 +30,7 @@ function render(rows, { h, selRel, weakRel, on }) {
       h("span", { class: "fp-arrow" }, dir && !closed && (r.open ? "▾" : "▸")),
       h("span", { class: "fp-tree-name" }, r.name),
       r.link && mark("↗", "fp-tree-mark", "A link"),
+      !dir && unsaved(r.rel) && mark("✎", "fp-tree-mark", "Unsaved changes"),
       r.touched && mark("●", "fp-tree-mark", dir ? "Holds a file edited by the agent" : "Edited by the agent"),
       dir ? r.dirty && mark("•", "fp-tree-state", "Holds uncommitted changes") : r.state && mark(r.state, "fp-tree-state", "Uncommitted"),
     );

@@ -4,8 +4,9 @@
 // outside the session folder. One element for the window: app.js attaches it to the active view's row while that
 // view's slot shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds the state.
 // Diff, File and Both choose the panes: the diff, the file on disk, or the two side by side; the file on show is
-// watched. The field above the list filters it by path and finds text in the files of the last two sections; Ctrl+F
-// finds text in the diff or the file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once.
+// watched. Edit puts an editor in the file pane (file-edits.js keeps the edits, editor/ is the editor). The field above
+// the list filters it by path and finds text in the files of the last two sections; Ctrl+F finds text in the diff or the
+// file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once.
 // File and diff text reach the DOM only as textContent, as escaped highlight.js output, or through md() (marked +
 // DOMPurify).
 "use strict";
@@ -37,6 +38,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const splitEl = el.querySelector(".fp-split");
   const content = el.querySelector(".fp-content");
   const mdBtn = el.querySelector('[data-act="md"]');
+  const editBtn = el.querySelector('[data-act="edit"]');
+  const editingBtns = ["save", "edit-refresh", "cancel"].map((act) => el.querySelector(`.fp-head [data-act="${act}"]`));
+  const editBar = el.querySelector(".fp-edit-bar");
+  const editDisk = editBar.querySelector(".fp-edit-disk");
+  const editBarBtn = editBar.querySelector("button");
+  const editNote = editBar.querySelector(".fp-edit-note");
   const scaleBtn = el.querySelector('[data-act="scale"]');
   const viewEl = el.querySelector(".fp-view");
   const bothBtn = viewEl.querySelector('[data-view="both"]');
@@ -75,7 +82,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const unfolded = new Set(); // `${sessionId}\n${key}` of the files that show their commits
   // key -> "loading", { error } or the file's commits, for the list on show; every list answer empties it
   const commitCache = new Map();
-  let cur = null; // { path, line, result, note } of the file on show; in "change" mode the selected row's file
+  let cur = null; // { path, line, result, note } of the file on show; in "change" mode the selected row's file; set by setCur
+  const edits = FileEdits.create({ api, load: loadEditor, ask: (text) => confirm(text), onChange: editChanged, onSaved: () => view && turnEnded(view), platform: PLATFORM });
+  let editOn = null; // the edit of the file on show, also while its pane is hidden
+  let editorIn = null; // the edit whose editor the file pane holds
+  let editStarting = false;
+  let marked = ""; // the files that the list marks as unsaved
   let mdSource = false;
   let pending = null; // { view, href, base } waiting for the user's answer to the confirmation
   let fullText = null; // text of the windowed (plain tier) file on show, for Select all + copy
@@ -116,7 +128,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     errEl.textContent = text;
     errEl.hidden = false;
   };
-  const message = (text) => content.replaceChildren(h("div", { class: "fp-msg" }, text));
+  /** What the file pane holds. An editor taken out keeps its scroll position for its next showing. */
+  function setContent(...nodes) {
+    editorIn?.handle.keepScroll();
+    editorIn = null;
+    content.replaceChildren(...nodes);
+  }
+  const message = (text) => setContent(h("div", { class: "fp-msg" }, text));
   const fileScroller = () => content.querySelector(".fp-scroll, .fp-md");
   for (const body of Object.values(bodyEl)) body.addEventListener("scroll", () => lastScroll.set(body, body.scrollTop), { passive: true });
   diffEl.addEventListener("scroll", () => diffEl.firstChild && lastScroll.set(diffEl.firstChild, diffEl.scrollTop), { passive: true });
@@ -125,15 +143,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
    *  scroll event's (0: none for that content). */
   const scrollOf = (pane, of) => (el.checkVisibility() ? pane.scrollTop : (lastScroll.get(of) ?? 0));
   const isMd = (r) => /\.(md|markdown)$/i.test(r?.name ?? "") && r.tier === "highlight";
-  /** The Markdown toggle: shown for a Markdown file in the content pane while that pane shows. */
-  const syncMd = () => {
-    mdBtn.hidden = content.hidden || !isMd(cur?.result);
+  /** The head's buttons for the file on show. The Markdown toggle: for a Markdown file while the file pane shows it. */
+  const syncHead = () => {
+    mdBtn.hidden = content.hidden || !!editOn || !isMd(cur?.result);
     mdBtn.textContent = mdSource ? "Show rendered" : "Show source";
+    syncEdit();
   };
   const setHeader = (name, path) => {
     nameEl.textContent = name;
     pathEl.textContent = pathEl.title = path; // cut with an ellipsis: the whole path in its title
-    syncMd();
+    syncHead();
   };
   /** What is on show: mode `m`, in the view the stored one gives for a row of `kind` (ChangesModel.viewFor). Leaving
    *  both modes drops the file and the diff on show. */
@@ -143,9 +162,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     wantKind = kind;
     shown = fit(want);
     if (m == null) {
-      cur = null;
       fullText = null;
-      content.replaceChildren();
+      setContent();
+      setCur(null);
       diffEl.replaceChildren();
       diffOf = undefined;
       watch(null);
@@ -161,7 +180,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     diffEl.style.flex = shown === "both" ? `0 0 ${prefs.ratio * 100}%` : "";
     viewEl.hidden = shown == null;
     for (const b of viewEl.querySelectorAll("button")) b.classList.toggle("active", b.dataset.view === shown);
-    syncMd();
+    syncHead();
     if (diff && diffOf !== sel) loadDiff(sel?.version);
     find.sync();
   }
@@ -193,6 +212,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     scaleBtn.hidden = prefs.scale === 1;
     // more or fewer lines fit now: the windowed view and the find bar follow a scroll
     for (const p of [diffEl, content.querySelector(".fp-scroll")]) p?.dispatchEvent(new Event("scroll"));
+    editorIn?.handle.measure();
   }
   /** dir: 1 bigger, -1 smaller, 0 back to 100 %. */
   function changeScale(dir) {
@@ -265,6 +285,144 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (sel !== mine) return;
     renderList();
     bodyEl.files.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+  }
+
+  // --- editing --------------------------------------------------------------------------------------------
+
+  let editorLoad = null;
+  /** The editor's bundle, at the first edit: the app's start does not pay for it. A failed load is tried again. */
+  function loadEditor() {
+    editorLoad ??= new Promise((resolve, reject) => {
+      const script = h("script", { src: "vendor/editor.js" });
+      const failed = () => {
+        script.remove();
+        editorLoad = null;
+        reject(new Error("The editor could not be loaded."));
+      };
+      script.onerror = failed;
+      script.onload = () => (globalThis.FileEditor ? resolve(globalThis.FileEditor) : failed());
+      document.head.append(script);
+    });
+    return editorLoad;
+  }
+
+  /** One file under two paths? A session folder can be reached through a link, an edit has the real path. */
+  const sameFile = (a, b) => {
+    if (ChangesModel.samePath(a, b, PLATFORM)) return true;
+    const rel = relOf(a);
+    return rel != null && ChangesModel.samePath(rel, relOf(b) ?? "", PLATFORM);
+  };
+  const unsavedPaths = () => edits.unsaved().map((edit) => edit.path);
+  /** The edit of a path of the list. (One without changes ends when its file leaves the screen.) */
+  function editOf(path) {
+    const known = [...(editOn ? [editOn.path] : []), ...unsavedPaths()].find((p) => sameFile(p, path));
+    return edits.get(known ?? path);
+  }
+
+  /** `next` is the file on show, null for none: its edit comes on screen with it, and the one before leaves. */
+  function setCur(next) {
+    cur = next;
+    const edit = cur && editOf(cur.path);
+    if (edit) cur.path = edit.path;
+    if (edit !== editOn) {
+      if (editOn) edits.leave(editOn.path);
+      editOn = edit;
+      if (edit) {
+        watch(edit.path); // whatever a read of it comes to
+        edits.diskChanged(edit.path); // it was not watched before
+        if (shown === "diff" && (sel?.version ?? "uncommitted") === "uncommitted") showFile();
+      }
+    }
+    syncHead();
+  }
+  /** The file pane alone for this showing; the stored view stays. */
+  function showFile() {
+    want = "file";
+    refit();
+  }
+
+  /** `typed`: the user changed the text, in the session on show. */
+  function editChanged(path, typed) {
+    const edit = edits.get(path);
+    if (!edit && editorIn?.path === path) editorIn = null; // ended, its editor is gone
+    if (editOn?.path === path) {
+      editOn = edit;
+      if (edit && typed) edit.sessions.add(view.sessionId);
+      syncHead();
+    }
+    const now = unsavedPaths().join("\n");
+    if (now === marked) return;
+    marked = now;
+    drawSoon();
+  }
+
+  /** Why the file on show cannot be edited, null when it can. */
+  function editRefusal() {
+    if (!cur?.result) return cur?.note ?? "This file is still being read.";
+    return cur.result.tier === "too-large" ? "Files over 2 MB cannot be edited." : cur.result.notEditable;
+  }
+
+  function syncEdit() {
+    const refusal = editRefusal();
+    editBtn.hidden = !cur || !!editOn;
+    editBtn.disabled = editStarting || refusal != null;
+    editBtn.title = refusal ?? "Edit this file";
+    for (const b of editingBtns) b.hidden = !editOn;
+    editBar.hidden = !editOn;
+    if (!editOn) return;
+    const { busy, bar, note, handle } = editOn;
+    for (const b of [...editingBtns, editBarBtn]) b.disabled = busy;
+    editDisk.textContent = { changed: "Changed on disk", deleted: "Deleted on disk" }[bar] ?? "";
+    editBarBtn.hidden = bar !== "changed";
+    editNote.textContent = note?.text ?? (handle.facts().dirty ? "Unsaved changes" : "");
+    editNote.classList.toggle("err", !!note?.error);
+  }
+
+  /** The editor of the file on show, in the file pane. */
+  function showEditor() {
+    fullText = null;
+    allSelected = false;
+    if (find.isOpen && searchedPane() === "file") find.close(); // the editor has its own search
+    if (editorIn === editOn) return;
+    setContent(editOn.handle.dom);
+    editorIn = editOn;
+    editOn.handle.restoreScroll();
+  }
+
+  async function startEdit() {
+    const { path } = cur;
+    const focused = document.activeElement;
+    errEl.hidden = true;
+    editStarting = true;
+    syncHead();
+    let edit = null;
+    try {
+      edit = await edits.start(path, view.sessionId);
+    } catch (e) {
+      if (cur?.path === path) fail(e.message);
+    }
+    editStarting = false;
+    syncHead();
+    if (!edit) return;
+    if (cur?.path !== path) return edits.leave(path); // the user has moved on
+    setCur(cur);
+    if (shown === "diff") showFile();
+    paintFile();
+    // the button is gone; a focus that the user moved elsewhere meanwhile stays
+    if ([focused, document.body].includes(document.activeElement) || contains(document.activeElement)) edit.handle.focus();
+  }
+
+  /** Save, Refresh or Cancel. A disabled or hidden button would lose the focus: it goes into the text. */
+  function actOnEdit(act) {
+    if (!editOn) return;
+    const { path } = editOn;
+    if (act === "cancel") {
+      if (edits.cancel(path)) paintFile();
+    } else if (act === "save") edits.save(path);
+    else edits.refresh(path);
+    if (content.hidden) focusPane();
+    else if (editOn) editOn.handle.focus();
+    else focusPane();
   }
 
   // --- one file's content -------------------------------------------------------------------------------
@@ -401,14 +559,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (isMd(result) && !mdSource) {
       const box = markdownView(result.text);
       box._find = PaneFind.markdownSource(`rendered\n${result.path}`, box);
-      content.replaceChildren(box);
+      setContent(box);
       if (top != null) box.scrollTop = top;
       restoreScroll();
       return refocus();
     }
     const language = result.tier === "highlight" ? FileLinks.previewLanguage(result.name) : null;
     const { scroll, reveal } = codeView(result.text, language, line, result.tier === "plain", `file\n${result.path}`);
-    content.replaceChildren(scroll);
+    setContent(scroll);
     reveal(top);
     restoreScroll();
     refocus();
@@ -434,12 +592,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       r = await api.readFile(v.cwd, filePath, { viewingCwd: v.cwd, confirmed: true });
     } catch (e) {
       if (my !== seq) return;
-      cur = { path: filePath, line: null, result: null, note: null };
+      setCur({ path: filePath, line: null, result: null, note: null });
       showUnavailable(filePath, readNote(e));
-      return watch(filePath); // it may come back
+      return watch(cur.path); // it may come back
     }
     if (my !== seq) return;
-    cur = { path: r.path ?? filePath, line: null, result: r, note: null };
+    setCur({ path: r.path ?? filePath, line: null, result: r, note: null });
     watch(cur.path);
     if (notText(r)) showUnavailable(filePath, "This file is not a text file.");
     else {
@@ -473,7 +631,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   async function loadOpened(my, recorded, ask, line = null) {
     setMode("file", "nodiff");
     const v = view;
-    cur = { path: recorded, line, result: null, note: null };
+    setCur({ path: recorded, line, result: null, note: null });
     mdSource = line != null;
     setHeader(baseName(recorded), recorded);
     paintFile(); // empty while it is read
@@ -483,7 +641,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     } catch (e) {
       if (my !== seq) return;
       showUnavailable(recorded, readNote(e));
-      return watch(recorded); // it may come back
+      return watch(cur.path); // it may come back
     }
     if (my !== seq) return;
     if (r.elsewhere) {
@@ -491,7 +649,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return ask && askConfirm(v, recorded, v.cwd, r.elsewhere);
     }
     if (notText(r)) return showUnavailable(recorded, "This file is not a text file.");
-    cur = { path: r.path, line, result: r, note: null };
+    setCur({ path: r.path, line, result: r, note: null });
     watch(cur.path);
     setHeader(r.name, cur.path);
     paintFile();
@@ -500,10 +658,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** What the content pane shows of cur, when it shows. */
   function paintFile(keepScroll = false) {
     if (!mode || content.hidden || !cur) return;
+    if (editOn) return showEditor(); // whatever the read said
     if (cur.result) return renderFile(cur.result, cur.line, keepScroll);
     fullText = null;
     if (cur.note) message(cur.note);
-    else content.replaceChildren(); // still reading
+    else setContent(); // still reading
   }
 
   /** The note for a listed file that cannot be read, from the read's error. */
@@ -513,23 +672,24 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   async function loadPaneFile(my, root, rel) {
     const v = view;
     const abs = absPath(root, rel);
-    cur = { path: abs, line: null, result: null, note: null };
     mdSource = false;
     fullText = null;
-    content.replaceChildren();
     watch(null);
-    syncMd();
+    setCur({ path: abs, line: null, result: null, note: null });
+    if (!editOn) setContent();
+    paintFile();
     let r;
     try {
       r = await api.readFile(root, abs, { viewingCwd: v.cwd, confirmed: true });
     } catch (e) {
       if (my !== seq) return;
       cur.note = readNote(e);
+      syncHead();
       return paintFile();
     }
     if (my !== seq) return;
     const ok = !notText(r);
-    cur = { path: r.path ?? abs, line: null, result: ok ? r : null, note: ok ? null : "This file is not a text file." };
+    setCur({ path: r.path ?? abs, line: null, result: ok ? r : null, note: ok ? null : "This file is not a text file." });
     watch(cur.path);
     paintFile();
   }
@@ -690,11 +850,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       sectionEl[name].querySelector(".fp-fold").textContent = shut[name] ? "▸" : "▾";
     }
     const at = findRow(sel);
+    const edited = unsavedPaths();
+    const unsaved = (path) => edited.some((p) => sameFile(p, path));
     // the selected file's rows in the other sections have the weaker mark
     const listed = at && data && at.section !== "git" ? ChangesModel.locate(data, at.path, PLATFORM) : null;
     const weakKey = (section) => (at && at.section !== section ? ChangesModel.key(null, at.path) : null);
-    drawFiles(query, at);
-    drawGit(query, listed && ChangesModel.key(listed.root, listed.rel));
+    drawFiles(query, at, unsaved);
+    drawGit(query, listed && ChangesModel.key(listed.root, listed.rel), unsaved);
     const other = otherRows(query);
     const onOther = {
       select(key) {
@@ -703,14 +865,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       },
       forget: (path) => forgetOpened(path),
     };
-    const rows = ChangesList.renderOther(other, { h, selKey: sel?.section === "other" ? sel.key : null, weakKey: weakKey("other"), on: onOther });
+    const rows = ChangesList.renderOther(other, { h, selKey: sel?.section === "other" ? sel.key : null, weakKey: weakKey("other"), unsaved, on: onOther });
     bodyEl.other.replaceChildren(...(rows.length ? rows : data ? [note(query ? "No matches" : "None")] : []));
     syncSteps();
     restoreListScroll();
   }
   const note = (text, cls = "") => h("div", { class: `fp-tree-note${cls}` }, text);
 
-  function drawFiles(query, at) {
+  function drawFiles(query, at, unsaved) {
     const tree = treeOf();
     if (tree.network) return bodyEl.files.replaceChildren(note("Network folders are not read."));
     const on = {
@@ -723,13 +885,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     };
     const rel = at && relOf(at.path);
     const isSel = at?.section === "files";
-    const nodes = TreeList.render(treeRows(query), { h, selRel: isSel ? rel : null, weakRel: isSel ? null : rel, on });
+    const nodes = TreeList.render(treeRows(query), { h, selRel: isSel ? rel : null, weakRel: isSel ? null : rel, unsaved: (r) => unsaved(absPath(view.cwd, r)), on });
     if (tree.status.error) nodes.unshift(note(tree.status.error, " err"));
     if (query) nodes.push(note("Only opened folders are filtered."));
     bodyEl.files.replaceChildren(...nodes);
   }
 
-  function drawGit(query, weakKey) {
+  function drawGit(query, weakKey, unsaved) {
     const fold = (id) => `${dataOf}\n${id}`; // a group's root or a file's key
     const uncommitted = (key) => ({ section: "git", key, version: "uncommitted" });
     // a pick in the list's overlay closes it
@@ -763,6 +925,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       isShut: (root) => collapsed.has(fold(root)),
       isUnfolded: (key) => unfolded.has(fold(key)),
       commitsOf: (key) => commitCache.get(key),
+      unsaved,
       filtering: query !== "",
       on,
     });
@@ -839,7 +1002,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const shows = select(target, { byClick: true, kind: "hit" });
     const my = seq;
     await shows;
-    if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden || !cur?.result) return;
+    if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden || !cur?.result || editOn) return; // the editor has its own search
     if (isMd(cur.result) && !mdSource) {
       mdSource = true;
       paintFile();
@@ -978,7 +1141,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   let attachRead = null; // what the last attach reads: a promise, settled once it is done or dropped
 
-  /** A turn of v ended: what the agent changed shows without ⟳. After an attach's read still running, which restores
+  /** A turn of v ended, or an edit was saved: what changed shows without ⟳. After an attach's read still running, which restores
    *  what the session showed; a view still opening reads everything once it is open. */
   async function turnEnded(v) {
     if (view !== v || v.opening) return;
@@ -1183,7 +1346,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     filterEl.value = rec.filter ?? "";
     if (rec.link) {
       setMode("file", "nodiff");
-      cur = { path: rec.link.path, line: rec.link.line, result: null, note: null };
+      setCur({ path: rec.link.path, line: rec.link.line, result: null, note: null });
       setHeader(baseName(cur.path), cur.path);
     }
     restore = { seq: my, armed: false, ...scrolls.get(v.sessionId) };
@@ -1247,7 +1410,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     my = ++seq; // after an attach's restore: the link wins
     setMode("file", "nodiff");
     mdSource = line != null;
-    cur = { path: r.path, line, result: r, note: null };
+    setCur({ path: r.path, line, result: r, note: null });
     watch(r.path);
     paintFile();
     sel = null;
@@ -1261,9 +1424,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     return true;
   }
 
-  /** The watched file changed: read it again (readSame: a path that now leads outside the folder shows a note, not the
-   *  file, and asks nothing) and show it in place, and with its row's Uncommitted selected its diff too (now if the
-   *  diff pane shows, else when it next shows). The list, the mark and the scroll positions stay. */
+  /** The watched file changed: an edit of it looks at the disk, and the file is read again (readSame: a path that now
+   *  leads outside the folder shows a note, not the file, and asks nothing) and shown in place, and with its row's
+   *  Uncommitted selected its diff too (now if the diff pane shows, else when it next shows). The list, the mark and the
+   *  scroll positions stay. */
   async function refresh(changed) {
     if (el.hidden || !view || !mode || cur?.path !== changed) return;
     // the selected row is cur's file
@@ -1274,6 +1438,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         else loadDiff("uncommitted", true);
       }
     }
+    if (editOn) edits.diskChanged(editOn.path);
     const my = seq;
     const mine = ++refreshSeq;
     const v = view;
@@ -1286,6 +1451,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       if (mode === "file") return showUnavailable(changed, readNote(e));
       cur.result = null;
       cur.note = readNote(e);
+      syncHead();
       return paintFile();
     }
     if (stale()) return;
@@ -1293,18 +1459,21 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       if (mode === "file") return showUnavailable(changed, LEADS_OUT);
       cur.result = null;
       cur.note = LEADS_OUT;
+      syncHead();
       return paintFile();
     }
     if (!notText(r)) {
       const was = cur.result;
       cur.result = r;
+      cur.note = null;
+      syncHead();
       // the same text: what is drawn stays, with the text selected in it
       if (was && was.text === r.text && was.tier === r.tier) return;
-      cur.note = null;
     } else if (mode === "file") return showUnavailable(changed, "This file is no longer a text file.");
     else {
       cur.result = null;
       cur.note = "This file is no longer a text file.";
+      syncHead();
     }
     paintFile(true);
   }
@@ -1354,7 +1523,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   // --- the find bar ---------------------------------------------------------------------------------------
 
   const searchedPane = () => (content.hidden ? "diff" : diffEl.hidden ? "file" : findPane);
-  const focusPane = () => (searchedPane() === "diff" ? diffEl : content.querySelector(".fp-scroll, .fp-md") ?? el).focus({ preventScroll: true });
+  const focusPane = () => {
+    if (searchedPane() === "file" && editorIn) return editorIn.handle.focus();
+    (searchedPane() === "diff" ? diffEl : content.querySelector(".fp-scroll, .fp-md") ?? el).focus({ preventScroll: true });
+  };
   const find = new PaneFind([diffEl, content], {
     source: () => (searchedPane() === "diff" ? diffEl.querySelector(".dv") : content.querySelector(".fp-scroll, .fp-md"))?._find ?? null,
     label: () => (searchedPane() === "diff" ? "Find in diff" : "Find in file"),
@@ -1365,7 +1537,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const workIn = (pane) => {
     if (findPane === pane) return;
     findPane = pane;
-    find.follow();
+    if (pane === "file" && editOn) find.close(); // the editor has its own search
+    else find.follow();
   };
   for (const type of ["pointerdown", "focusin"]) {
     diffEl.addEventListener(type, () => workIn("diff"));
@@ -1384,6 +1557,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     else if (act === "next" && view) stepFile(1);
     else if (act === "max" && view) setMaximized(!maximized());
     else if (act === "refresh" && view) reloadList();
+    else if (act === "edit" && cur?.result) startEdit();
+    else if (["save", "edit-refresh", "cancel"].includes(act)) actOnEdit(act);
     else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
       if (cur?.path) api.openLink(view.cwd, cur.path).catch((err) => fail(err.message));
@@ -1407,15 +1582,28 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const MAC = /Mac/.test(navigator.platform); // there Ctrl+F moves the caret
   const ZOOM_KEY = /^(\+|=|-|_|0)$/;
   const ZOOM_CODE = /^Numpad(Add|Subtract|0)$/;
+  /** The keys of the app, also in the browser. */
+  const isAppKey = (e) => {
+    if (e.key === "Control") return true; // the app tracks which Ctrl is down
+    if (!e.ctrlKey && !e.metaKey) return false;
+    if (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code)) return true; // they come back as changeScale
+    return !e.altKey && e.key.toLowerCase() === "n"; // a new session
+  };
+  const inEditor = (e) => !!editorIn?.handle.dom.contains(e.target);
   // the keys typed in the browser are its own: no chat shortcut acts on them, and no key typed elsewhere reaches it.
-  // Default actions (copy, select all, scrolling, Tab) are left alone; only Ctrl+F, Esc, the find bar's keys and Enter
-  // or Space on a search hit are handled here (no listener further in gets a key).
+  // Default actions (copy, select all, scrolling, Tab) are left alone; only Ctrl+S, Ctrl+F, Esc, the find bar's keys and
+  // Enter or Space on a search hit are handled here (no listener further in gets a key, but the editor gets its own).
   el.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Control") return; // the app tracks which Ctrl is down
-      if ((e.ctrlKey || e.metaKey) && (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code))) return; // the app's: they come back as changeScale
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "n") return; // the app's: a new session
+      if (isAppKey(e)) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s" && editOn && confirmEl.hidden) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) edits.save(editOn.path);
+        return;
+      }
+      if (inEditor(e)) return; // stopped on its way out, below
       e.stopImmediatePropagation();
       if (e.isComposing) return;
       const typing = e.target === filterEl || e.target === find.input;
@@ -1427,7 +1615,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         e.preventDefault();
         allSelected = false;
         if (!confirmEl.hidden) return;
-        if (shown) find.open();
+        if (editorIn && searchedPane() === "file") editorIn.handle.openSearch();
+        else if (shown) find.open();
         else filterEl.focus(); // nothing to search in yet
         return;
       }
@@ -1467,6 +1656,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     },
     true, // before the listeners inside the browser
   );
+  content.addEventListener("keydown", (e) => {
+    if (inEditor(e) && !isAppKey(e)) e.stopPropagation();
+  });
 
   el.addEventListener("mousedown", () => (allSelected = false));
   // Select all on the windowed view only covers the rendered lines: copy then supplies the whole file

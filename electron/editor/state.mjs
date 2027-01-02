@@ -133,6 +133,7 @@ export function handleOf(target) {
   return {
     text: () => target.state.doc.toString(),
     facts: () => facts(target.state),
+    baseText: () => target.state.field(standField).base.doc.toString(),
 
     /** The text was written. Not in the history: undo goes on past it, on this base. */
     applySaved: (base) => dispatch({ effects: setStand.of({ base: baseOf(base) }), annotations: Transaction.addToHistory.of(false) }),

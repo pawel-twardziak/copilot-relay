@@ -732,7 +732,15 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-panes > * { flex: 1; min-width: 0; }
 .fp-diff { overflow: auto; outline: none; }
 /* text size of the changes browser (Left Ctrl + wheel / + / - / 0): on what scrolls, so its scroll offsets stay in unzoomed px */
-.fp-diff, .fp-content > * { zoom: var(--fp-scale, 1); }
+.fp-diff, .fp-content > :not(.cm-editor) { zoom: var(--fp-scale, 1); } /* the editor scales its font (editor/index.mjs) */
+.fp-content > .cm-editor { flex: 1; }
+.fp-edit-bar { flex: none; display: flex; align-items: center; min-height: 30px; padding: 2px 12px; border-bottom: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; }
+.fp-edit-bar[hidden], .fp-edit-bar button[hidden] { display: none; }
+.fp-edit-bar button { flex: none; margin-right: 8px; padding: 2px 8px; }
+.fp-edit-disk { flex: none; color: var(--warn); }
+.fp-edit-disk:not(:empty) { margin-right: 8px; }
+.fp-edit-note { min-width: 0; overflow-wrap: anywhere; }
+.fp-edit-note.err { color: var(--err); }
 .fp-diff[hidden], .fp-content[hidden], .fp-split[hidden] { display: none; }
 .fp-panes > .fp-split { flex: none; width: 1px; background: var(--border); position: relative; cursor: col-resize; }
 .fp-split::before { content: ""; position: absolute; top: 0; bottom: 0; left: -3px; right: -3px; z-index: 1; } /* what you grab */

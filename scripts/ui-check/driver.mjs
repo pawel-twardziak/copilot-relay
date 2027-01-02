@@ -490,6 +490,17 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         const [x, y] = await ev(`(() => { const b = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
         await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y }, `moving the pointer to ${selector}`);
       },
+      /** A real click at a point of the window. */
+      async clickAt(x, y) {
+        for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }, `clicking at ${x},${y}`);
+      },
+      /** A real press of a letter key on the focused element; without ctrl it types the letter. */
+      async pressLetter(letter, { ctrl = false, shift = false } = {}) {
+        const code = letter.toUpperCase();
+        const key = { key: shift ? code : letter, code: `Key${code}`, windowsVirtualKeyCode: code.charCodeAt(0), nativeVirtualKeyCode: code.charCodeAt(0), modifiers: (ctrl ? 2 : 0) + (shift ? 8 : 0) };
+        await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...key, ...(ctrl ? {} : { text: key.key }) }, `pressing ${letter}`);
+        await cdp("Input.dispatchKeyEvent", { type: "keyUp", ...key }, `releasing ${letter}`);
+      },
       /** A real Escape key press on the focused element (a modal dialog's own cancel handling). */
       async pressEscape() {
         const key = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };

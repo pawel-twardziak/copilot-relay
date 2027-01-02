@@ -27,6 +27,12 @@ test("colours and marks", () => {
   assert.deepEqual([text(dir), text(file)], ["▸a●•", "f●M"]);
 });
 
+test("a file with unsaved changes has its mark, a folder never", () => {
+  const nodes = draw([row("a", { type: "dir" }), row("a/f", { state: "M" }), row("g")], { unsaved: (rel) => rel !== "g" });
+  assert.deepEqual(nodes.map(text), ["▸a", "f✎M", "g"]);
+  assert.equal(nodes[1].kids.find((k) => text(k) === "✎").props.title, "Unsaved changes");
+});
+
 test("links: a mark; a folder that leads outside has no arrow and does nothing", () => {
   const calls = [];
   const [link, out] = draw([row("l", { link: true }), row("o", { type: "dir", link: true, outside: true })], { on: { toggle: () => calls.push("toggle") } });
