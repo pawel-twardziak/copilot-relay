@@ -5061,12 +5061,28 @@ export const checks = [
       await frames(app);
       await stays("after the turn");
 
+      // what is selected in a pane stays while its text is the same (⟳ reads as a turn's end does; a sent message
+      // takes the focus, and the selection with it)
+      const keeps = async (node, has) => {
+        const text = await app.ev(`(() => { const n = ${node}; getSelection().setBaseAndExtent(n, 0, n, n.childNodes.length); return getSelection().toString(); })()`);
+        assert.ok(text.includes(has), `selected: ${text.slice(0, 60)}`);
+        await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+        await fpListed(app);
+        await app.ev("new Promise((r) => setTimeout(r, 500))"); // the pane's own read has answered by now
+        assert.equal(await app.ev(`getSelection().toString()`), text, `the selection with ${has}`);
+      };
+      await keeps(`${FP}.querySelector(".fp-content .fp-text")`, "line 3");
+
       writeFileSync(path.join(work, "long.txt"), long("new end"));
       await app.send("Write the notes again.");
       await app.idle();
       await app.check(`${FP}.querySelector(".fp-content").textContent.includes("new end") && ${fpTreeRow("long.txt")}.classList.contains("dirty")`, "long.txt's new text and colour");
       await frames(app);
       await stays("after the change of the file on show");
+
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await app.check(`!!${FP}.querySelector(".fp-diff .dv")`, "long.txt's diff");
+      await keeps(`${FP}.querySelector(".fp-diff .dv")`, "new end");
     },
   },
   {

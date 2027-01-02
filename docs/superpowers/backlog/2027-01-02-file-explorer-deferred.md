@@ -3,6 +3,10 @@
 What `feat/file-explorer` leaves open. Spec: `docs/superpowers/specs/2027-01-02-file-explorer-design.md`, plan:
 `docs/superpowers/plans/2027-01-02-file-explorer-stage1.md`. Stage 2 (editing, saving, conflicts) gets its own plan.
 
+Fixed on the branch (final review): a network location mounted inside a listed folder is not looked into; git runs for
+at most 4 repositories at a time and overlapping refreshes share an answer (`statesOf` in `file-tree.mjs`); text
+selected in the file or the diff stays when a refresh reads the same text.
+
 ## A. Worth doing first
 
 - **Checks nobody has run**: the unit tests and the UI checks ran on Linux only.
@@ -14,6 +18,13 @@ What `feat/file-explorer` leaves open. Spec: `docs/superpowers/specs/2027-01-02-
   - a packaged build: `file-tree.mjs` is in `build.files`, but no package was built.
 - **Finding a file by name in the whole folder.** The filter sees only the folders read so far, by the owner's accepted
   design. Proposal: `git ls-files` plus untracked names, asked on demand, as a fourth kind of result.
+- **Many repositories under one session folder** (`status` in `file-tree.mjs`, `turnEnded` in `file-preview.js`). Every
+  refresh, so every turn's end, still asks git about each repository in the folders read so far, 4 at a time: with
+  dozens of big ones the colours come late. Not timed with real repositories. Proposal: at a turn's end ask only the
+  containing repository and those under open folders.
+- **Git changes waits for the session folder's first level** (`loadList` in `file-preview.js`): it awaits
+  `store.open(cwd, "")` with the list, and `tree:read` has no timeout, so a hanging folder hides Git changes too.
+  Proposal: draw the list when it comes and run the selection step again once the root is read.
 
 ## B. Window and wording
 
@@ -21,11 +32,23 @@ What `feat/file-explorer` leaves open. Spec: `docs/superpowers/specs/2027-01-02-
   section). Proposal: leave the head without a title once stage 2 settles its buttons.
 - Rows of the tree are not reachable with the keyboard (`tree-list.js`), as the rows of Git changes before it. Proposal:
   one tab stop per section with arrow keys.
+- A broken link in the tree opens as "This file is deleted." (`readNote` in `file-preview.js`).
 
 ## C. Small behaviour
 
 - Git changes waits for the start points being recorded (`tracker.settled` in `changes:list`): with a very slow
   `git status` at the agent's first call, the list shows its loader that much longer.
+- A session folder that is gone is read again after every turn (`preload` in `tree-store.js` forgets an automatic read
+  that failed; `refresh` in `app.js` calls it). Proposal: remember the failure until the session's tree is shown.
+- A session folder given through a symbolic link (`file-preview.js`), by reading, no UI check covers it:
+  - the weaker mark in Git changes is missing for a file selected in Files (`ChangesModel.locate` compares by text), and
+    ‹ › do not start from a selection made by a search hit (its key has the real path);
+  - a selection stored by an older version can be dropped when the panel attaches before the folder's real path is known
+    (`migrateSel` in `attach`). Proposal: migrate in `afterAttach`.
+- ⟳ pressed while an attach still reads leaves `restore.treeRead` unset (`readAll`): a section whose stored scroll
+  position is out of reach now jumps to its end at every redraw until the next selection.
+- The tree asks `git status` in every repository found in a folder that was read, also one the agent never touched; the
+  safe flags apply, but a repository's own clean filters can run there.
 
 ## D. Tests and housekeeping
 

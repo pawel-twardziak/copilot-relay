@@ -8,6 +8,7 @@ import { checkRel } from "./repo-changes.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 const MAX_CONCURRENT = 16;
+const MAX_GIT = 4; // repositories asked at a time, for all folders together
 // as a file manager sorts: no case, f2 before f10; equal names of another case by their text
 const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const byName = (a, b) => (a.kind === b.kind ? collator.compare(a.name, b.name) || (a.name < b.name ? -1 : 1) : a.kind === "dir" ? -1 : 1);
@@ -26,12 +27,44 @@ async function mapLimited(items, fn) {
   return out;
 }
 
+/** run(fn): fn's result, with at most `max` of them running; the others wait in order. */
+function limiter(max) {
+  let running = 0;
+  const waiting = [];
+  return async (fn) => {
+    if (running < max) running++;
+    else await new Promise((go) => waiting.push(go)); // takes over the place of the one that ended
+    try {
+      return await fn();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else running--;
+    }
+  };
+}
+
 /**
  * knows(cwd): whether it is a session's folder (no other folder is read); table(): the network locations
  * (createLocationTable's get; null when they cannot be read); git: createGit's object.
  */
 export function createFileTree({ knows, table, git, platform = process.platform }) {
   const reported = new Map(); // a session folder -> the roots status and repoOf gave for it in this run
+  const gitSlot = limiter(MAX_GIT);
+  const asking = new Map(); // a root -> { running, next }: the answers of statesOf on their way (next: null or a promise)
+
+  /** A repository's states and ignored entries (settled results). Who asks while an answer is on its way shares the one
+   *  that starts after it: refreshes that overlap do not pile up git processes, and nobody gets an older state. */
+  function statesOf(root) {
+    const ask = () => gitSlot(() => Promise.allSettled([git.status(root), git.ignored(root)]));
+    const start = () => {
+      const mine = { running: ask(), next: null };
+      asking.set(root, mine);
+      mine.running.then(() => mine.next ?? asking.delete(root));
+      return mine.running;
+    };
+    const was = asking.get(root);
+    return was ? (was.next ??= was.running.then(start)) : start();
+  }
 
   /** The real path of a folder or link, or what stands in its way: { real } (null: it does not exist) or { network }. */
   async function realOf(p, locations) {
@@ -69,6 +102,8 @@ export function createFileTree({ knows, table, git, platform = process.platform 
     }
     if (dirent.isFile()) return { name, kind: "file", link: false, outside: false, repo: false };
     if (!dirent.isDirectory()) return null;
+    // a network location mounted here: listed by its name alone, its server is not asked
+    if (locations && isNetworkLocation(at, locations, platform)) return { name, kind: "dir", link: false, outside: false, repo: false };
     const repo = await lstat(path.join(at, ".git")).then(() => true, () => false); // a file in a worktree or a submodule
     return { name, kind: "dir", link: false, outside: false, repo };
   }
@@ -82,7 +117,7 @@ export function createFileTree({ knows, table, git, platform = process.platform 
 
   /** The root of the repository `dir` is in, remembered as one of cwd's; null outside a repository. */
   async function rootAt(cwd, dir) {
-    const root = (await git.where(dir))?.root ?? null;
+    const root = (await gitSlot(() => git.where(dir)))?.root ?? null;
     if (root) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(root);
     return root;
   }
@@ -121,7 +156,7 @@ export function createFileTree({ knows, table, git, platform = process.platform 
         }
       });
       await mapLimited(roots, async (root) => {
-        const [states, hidden] = await Promise.allSettled([git.status(root), git.ignored(root)]);
+        const [states, hidden] = await statesOf(root);
         if (states.status === "rejected") error ??= states.reason?.message ?? String(states.reason);
         else {
           for (const f of states.value) {
@@ -163,7 +198,8 @@ export function createFileTree({ knows, table, git, platform = process.platform 
       if (!root.real) throw new Error(`Folder not found: ${cwd}`);
       const missing = () => new Error(`Folder not found: ${path.join(cwd, rel)}`);
       const folder = rel === "" ? root : await realOf(path.join(root.real, rel), locations);
-      if (folder.network || (folder.real && !isInside(folder.real, root.real, platform))) throw new Error("This folder leads outside the session folder.");
+      if (folder.network) throw new Error("Network folders are not read.");
+      if (folder.real && !isInside(folder.real, root.real, platform)) throw new Error("This folder leads outside the session folder.");
       if (!folder.real) throw missing();
       let dirents;
       try {

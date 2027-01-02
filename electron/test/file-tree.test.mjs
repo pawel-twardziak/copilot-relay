@@ -255,3 +255,35 @@ test("a repository is known only after status or repoOf, and per folder", async 
   await ft.status(e, ["in"]);
   assert.equal(ft.knowsRoot(e, path.join(e, "in")), true);
 });
+
+test("a network location mounted inside the folder is listed and not looked into", posix, async (t) => {
+  const d = tree(t, ["share/.git/HEAD", "near/.git/HEAD"]);
+  const table = async () => ({ mounts: [path.join(d, "share")], fixedDrives: drives });
+  const { entries } = await make({ table }).read(d, "", { automatic: true });
+  assert.deepEqual(entries.map((e) => [e.name, e.kind, e.repo]), [["near", "dir", true], ["share", "dir", false]]);
+  await assert.rejects(make({ table }).read(d, "share"), /^Error: Network folders are not read\./);
+});
+
+test("git work: a few repositories at a time, and one status of a repository at a time", async (t) => {
+  const rels = Array.from({ length: 12 }, (_, i) => `r${i}`);
+  const d = tree(t, rels.map((r) => `${r}/x`));
+  let now = 0;
+  let most = 0;
+  const perRoot = new Map();
+  const step = (fn) => async (root) => {
+    most = Math.max(most, ++now);
+    await new Promise((r) => setTimeout(r, 2));
+    now--;
+    return fn(root);
+  };
+  const git = {
+    where: step((dir) => (dir === d ? null : { root: dir, prefix: "" })),
+    status: step((root) => (perRoot.set(root, (perRoot.get(root) ?? 0) + 1), [{ path: "x", state: `${perRoot.get(root)}` }])),
+    ignored: async () => [],
+  };
+  const files = make({ git });
+  const answers = await Promise.all(Array.from({ length: 5 }, () => files.status(d, rels)));
+  assert.ok(most <= 4, `at once: ${most}`);
+  assert.deepEqual([...perRoot.values()], rels.map(() => 2), "the running one, and one more for everybody who asked meanwhile");
+  assert.equal(answers[4].files["r0/x"].state, "2", "the last one asked has an answer that began after it");
+});

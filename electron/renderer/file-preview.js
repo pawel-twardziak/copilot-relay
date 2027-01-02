@@ -224,6 +224,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const found = findRow(at);
     return `${found?.root ?? ""}\n${found?.file?.state ?? ""}`;
   };
+  let diffText = null; // the text of the diff drawn in the diff pane (its rows are replaced by any other answer)
   let diffFacts = ""; // gitFacts of the diff the diff pane holds or reads
 
   let drawing = false;
@@ -1105,10 +1106,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       diffEl.replaceChildren();
     }
     const { scrollTop, scrollLeft } = diffEl;
-    const showDiff = (parsed) => {
+    const showDiff = (parsed, text) => {
+      // the same diff again: what is drawn stays, with the text selected in it
+      if (keep && diffText === text && diffEl.querySelector(".dv")) return restoreScroll();
       const dv = DiffView.render(parsed, h);
       dv._find = PaneFind.diffSource(`diff\n${sel.key}\n${id}`, dv, diffEl);
       show(dv);
+      diffText = text;
     };
     const show = (node) => {
       diffEl.replaceChildren(node);
@@ -1131,7 +1135,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       const parsed = DiffView.parse(r.text);
       if (parsed.binary) say("Binary file.");
       else if (!parsed.lines.length) say("No changes."); // a mode change, a pure rename, a submodule
-      else showDiff(parsed);
+      else showDiff(parsed, r.text);
     } catch (e) {
       if (!stale()) say(e.message);
     }
@@ -1146,7 +1150,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     else if (r.tier === "too-large") say(`${r.name} is ${sizeText(r.size)}, too large to preview (the limit is 20 MB). Use ↗ (Open in the system app).`);
     else {
       const parsed = DiffView.added(r.text);
-      if (parsed.lines.length) showDiff(parsed);
+      if (parsed.lines.length) showDiff(parsed, `added\n${r.text}`);
       else say("Empty file.");
     }
   }
@@ -1292,7 +1296,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return paintFile();
     }
     if (!notText(r)) {
+      const was = cur.result;
       cur.result = r;
+      // the same text: what is drawn stays, with the text selected in it
+      if (was && was.text === r.text && was.tier === r.tier) return;
       cur.note = null;
     } else if (mode === "file") return showUnavailable(changed, "This file is no longer a text file.");
     else {
