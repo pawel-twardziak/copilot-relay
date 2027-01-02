@@ -103,10 +103,6 @@ export function createRepoTracker({ store, git, allow, nearestDir = defaultNeare
     },
     /** Resolves once what the session's updates so far have to record is recorded (never rejects). */
     settled: (sessionId) => chains.get(sessionId) ?? Promise.resolve(),
-    /** A removed repository returns at the agent's next edit there: forget the seen paths, keep the folder flag. */
-    forgetSeen(sessionId) {
-      seen.delete(sessionId);
-    },
     closed(sessionId) {
       seen.delete(sessionId);
       folderDone.delete(sessionId);

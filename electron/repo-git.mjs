@@ -152,14 +152,6 @@ export function createGit(run, { timeoutMs = 10_000 } = {}) {
       }
     },
     head,
-    async headAt(root, isoTime) {
-      try {
-        return (await git(root, ["rev-parse", "--verify", `HEAD@{${isoTime}}`])).stdout.trim();
-      } catch (err) {
-        if (err.code === "EXIT") return null; // no reflog entry, no commit, a time git cannot read
-        throw err;
-      }
-    },
     async status(root) {
       const out = await git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { outputLimit: LIST_LIMIT, keep: "start" });
       return parseStatus(whole(out));

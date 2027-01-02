@@ -242,3 +242,13 @@ test("more raises a folder's limit, which a refresh keeps", async () => {
   await s.answer("", [file("f")]);
   assert.equal(s.store.get("/a").folders.get("").limit, 4000);
 });
+
+test("repos: the folders with a .git among everything read", async () => {
+  const s = setup();
+  assert.deepEqual(s.store.repos("/a"), [], "an unread folder");
+  s.store.open("/a", "");
+  await s.answer("", [dir("a", { repo: true }), dir("c"), file("f")]);
+  s.store.open("/a", "c");
+  await s.answer("c", [dir("deep", { repo: true }), dir("plain")]);
+  assert.deepEqual(s.store.repos("/a"), ["a", "c/deep"]);
+});

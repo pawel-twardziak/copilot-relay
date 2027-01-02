@@ -15,7 +15,7 @@ import { routePermission, routePlanExit, routeQuestion } from "./permission-rout
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
-import { copilotHome, countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
+import { copilotHome, countUserMessages, isSessionId, messageTimes, readEvents, sessionDir, sessionStateDir } from "./history.mjs";
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
@@ -184,12 +184,12 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 // Changes browser: the repositories each session worked in, recorded from its live tool calls (see repo-track.mjs),
 // and what the window reads of them (repo-changes.mjs). Git is read-only; the trigger's calls get 5 s, the window's 10 s.
 // The trigger follows the agent's paths, and the window's periodic check follows the recorded roots, so both have the
-// automatic-check rule. It is the one `allow` of changes, also for a repository added by hand.
+// automatic-check rule.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
 // The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
 const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
-const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowAutomatic, tree: fileTree });
+const changes = createChanges({ store: records, git: createGit(runProgram), allow: allowAutomatic, tree: fileTree });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2761,12 +2761,6 @@ handle("changes:signature", async (sessionId, cwd, rels) => {
 });
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
 handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
-// null when the dialog is cancelled, else { root } or { message }
-handle("changes:add", async (sessionId) => {
-  knownSession(sessionId);
-  const r = await dialog.showOpenDialog(win, { title: "Repository to add", properties: ["openDirectory"] });
-  return r.canceled ? null : changes.add(sessionId, r.filePaths[0]);
-});
 // the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
 const changesSearch = createChangesSearch({
   // with the repositories of the session's folder, which are listed also before they are recorded
@@ -2783,11 +2777,6 @@ handle("changes:search", async (sessionId, query, items, cwd) => {
   if (typeof query !== "string") throw new Error("Bad search request");
   return changesSearch.search(knownSession(sessionId), query, items, knownFolder(cwd));
 });
-handle("changes:remove", async (sessionId, root) => {
-  await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success
-  tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
-});
-
 handle("tree:status", async (cwd, repos) => fileTree.status(cwd, repos));
 // a UI check holds the reads of one folder ("<its name>:<ms>"), as a slow disk does; a packaged app never reads it
 const [slowFolder, slowMs] = (!app.isPackaged && process.env.COPILOT_RELAY_TREE_DELAY?.split(":")) || [];

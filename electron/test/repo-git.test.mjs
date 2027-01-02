@@ -159,25 +159,6 @@ test("a path with pathspec characters is a plain name", async (t) => {
   assert.doesNotMatch(text, /sibling|app\/i\//);
 });
 
-test("headAt: where HEAD was at a time; before the first commit the first", async (t) => {
-  const repo = tempDir(t);
-  await gitIn(repo, ["init", "-b", "main"]);
-  const at = async (date, file) => {
-    writeFileSync(path.join(repo, file), file);
-    await gitIn(repo, ["add", "."]);
-    await gitIn(repo, ["commit", "-m", file], { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date });
-    return (await gitIn(repo, ["rev-parse", "HEAD"])).trim();
-  };
-  const first = await at("2026-01-10T10:00:00Z", "one.txt");
-  const second = await at("2026-01-20T10:00:00Z", "two.txt");
-  assert.equal(await git.headAt(repo, "2026-01-15T00:00:00.000Z"), first);
-  assert.equal(await git.headAt(repo, "2026-01-21T00:00:00.000Z"), second);
-  assert.equal(await git.headAt(repo, "2025-06-01T00:00:00.000Z"), first);
-  const empty = tempDir(t);
-  await gitIn(empty, ["init", "-b", "main"]);
-  assert.equal(await git.headAt(empty, "2026-01-15T00:00:00.000Z"), null);
-});
-
 test("tooLarge: a diff over the limit gives no text", async (t) => {
   const r = await repoWithRemote(t);
   await commit(r, { "big.txt": "small\n" }, "big");
@@ -364,7 +345,6 @@ test("every call carries the read-only flags and environment", async () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   await g.where("/r/sub");
   await g.head("/r");
-  await g.headAt("/r", "2026-01-15T00:00:00.000Z");
   await g.status("/r");
   await g.commitFiles("/r", sha);
   await g.commitFiles("/r", null);
@@ -372,7 +352,7 @@ test("every call carries the read-only flags and environment", async () => {
   await g.diffUncommitted("/r", "a b.txt");
   await g.diffCommit("/r", sha, "a b.txt");
   await g.ignored("/r");
-  assert.equal(calls.length, 10);
+  assert.equal(calls.length, 9);
   const pair = (args, a, b) => args.some((x, i) => x === a && args[i + 1] === b);
   for (const { program, args, opts } of calls) {
     const name = sub(args);
@@ -400,7 +380,7 @@ test("every call carries the read-only flags and environment", async () => {
     if (name === "show") assert.ok(args.includes("--diff-merges=first-parent"));
     if (["log", "diff", "show"].includes(name) && !args.includes("--name-status")) assert.deepEqual(args.slice(-2), ["--", "a b.txt"]);
   }
-  assert.deepEqual(calls.map((c) => sub(c.args)), ["rev-parse", "rev-parse", "rev-parse", "status", "log", "log", "log", "diff", "show", "ls-files"]);
+  assert.deepEqual(calls.map((c) => sub(c.args)), ["rev-parse", "rev-parse", "status", "log", "log", "log", "diff", "show", "ls-files"]);
 });
 
 test("a list cut by the output limit loses its half entry", async () => {

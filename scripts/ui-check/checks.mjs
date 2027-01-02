@@ -6182,8 +6182,8 @@ export const checks = [
   },
   {
     // the agent's first tool call records the session folder's repository (start point, the edited file touched) and
-    // api.changesList serves it; the replay of a reopen records nothing: the record keeps its time, and a removed
-    // repository stays removed. git runs only in the launch's work folder, isolated and with a test identity.
+    // api.changesList serves it; the replay of a reopen records nothing: one repository, the record keeps its time.
+    // git runs only in the launch's work folder, isolated and with a test identity.
     name: "changes-records",
     modes: ["off"],
     scenario: CHANGES_SCENARIO,
@@ -6209,21 +6209,10 @@ export const checks = [
       assert.deepStrictEqual((await app.ev(list)).opened, [readme], "after the replay");
       await app.ev(`api.changesForgetOpened(${JSON.stringify(id)}, ${JSON.stringify(readme)})`);
       assert.deepStrictEqual((await app.ev(list)).opened, [], "forgotten");
-      // removed while the session runs: the agent's next edit there records it again, with a later start point
-      await app.ev(`api.changesRemove(${JSON.stringify(id)}, ${JSON.stringify(repo.root)})`);
-      await app.send("Write the notes again.");
-      await app.idle();
-      await app.check(`${list}.then((l) => l.repos[0]?.files.some((f) => f.path === "notes.txt" && f.touched))`, "the repository to come back");
-      const back = (await app.ev(list)).repos;
-      assert.equal(back.length, 1, "one repository after the second edit");
-      assert.ok(back[0].at > repo.at, `a later start point: ${back[0].at} after ${repo.at}`);
       await app.reload();
-      const replayed = await app.ev(list);
-      assert.equal(replayed.repos.length, 1, "one repository after the replay");
-      assert.equal(replayed.repos[0].at, back[0].at, "the start point's time after the replay");
-      await app.ev(`api.changesRemove(${JSON.stringify(id)}, ${JSON.stringify(repo.root)})`);
-      await app.reload();
-      assert.deepStrictEqual((await app.ev(list)).repos, [], "a removed repository after another replay");
+      const replayed = (await app.ev(list)).repos;
+      assert.equal(replayed.length, 1, "one repository after the replay");
+      assert.equal(replayed[0].at, repo.at, "the start point's time after the replay");
     },
   },
   {

@@ -999,8 +999,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         if (!collapsed.delete(fold(root))) collapsed.add(fold(root));
         renderList();
       },
-      remove: (root) => removeRepo(root),
-      add: () => addRepo(),
     };
     const rows = ChangesList.render(ChangesModel.filterData(data, query), {
       h,
@@ -1026,7 +1024,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** A section's header folds it, for the session (stored). */
   for (const name of SECTIONS) {
     sectionEl[name].querySelector(".fp-sec-head").addEventListener("click", (e) => {
-      if (!view || e.target.closest("button")) return;
+      if (!view) return;
       const was = memory.get(view.sessionId).sections ?? {};
       memory.set(view.sessionId, { sections: { ...was, [name]: !was[name] } });
       renderList();
@@ -1138,7 +1136,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     let d;
     try {
       // the first level gives the folder's real path, by which a file is inside it
-      [d] = await Promise.all([api.changesList(v.sessionId, v.cwd), store.open(v.cwd, "")]);
+      [d] = await Promise.all([api.changesList(v.sessionId, v.cwd, store.repos(v.cwd)), store.open(v.cwd, "")]);
     } catch (e) {
       if (my !== listSeq) return false;
       loadingEl.hidden = true;
@@ -1258,11 +1256,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (read && mine && sel === mine && cur) refresh(cur.path);
   }
 
-  function removeRepo(root) {
-    const v = view;
-    api.changesRemove(v.sessionId, root).then(() => view === v && reloadList()).catch((e) => fail(e.message));
-  }
-
   /** ✕ on an opened file's row: it leaves the session's opened files. When its file is on show it leaves the show too,
    *  and the list's answer picks the selection. */
   function forgetOpened(path) {
@@ -1278,19 +1271,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
           setHeader("", "");
         }
         reloadList();
-      })
-      .catch((e) => fail(e.message));
-  }
-
-  function addRepo() {
-    const v = view;
-    errEl.hidden = true;
-    api
-      .changesAdd(v.sessionId)
-      .then((r) => {
-        if (!r || view !== v) return; // the dialog was cancelled, or the browser moved on
-        if (r.message) fail(r.message);
-        else reloadList();
       })
       .catch((e) => fail(e.message));
   }
@@ -1671,7 +1651,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     else if (act === "edit" && cur?.result) startEdit();
     else if (["save", "edit-refresh", "cancel", "keep-mine", "take-disk"].includes(act)) actOnEdit(act);
     else if (act === "conflict-prev" || act === "conflict-next") stepConflict(act === "conflict-next" ? 1 : -1, e.detail === 0);
-    else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
       if (cur?.path) api.openLink(view.cwd, cur.path).catch((err) => fail(err.message));
     } else if (act === "scale") {

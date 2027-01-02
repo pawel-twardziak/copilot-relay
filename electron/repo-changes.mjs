@@ -1,5 +1,5 @@
-// What the changes window shows for a session: the changed files per repository, a file's commits and one diff,
-// plus adding and removing a repository by hand. Reads the recorded repositories (repo-records) through repo-git.
+// What the changes window shows for a session: the changed files per repository, a file's commits and one diff.
+// Reads the recorded repositories (repo-records) and those of the session folder through repo-git.
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { isInside } from "./paths.mjs";
@@ -27,7 +27,7 @@ const onlyWithChanges = (rec) => rec.source === "none" && rec.place === "inside"
 
 /** allow(root): whether a recorded root may be checked without a click. tree: the file tree (file-tree.mjs), which
  *  finds the repositories of a session's folder, recorded or not. */
-export function createChanges({ store, git, createdAt, allow, tree = null, now = () => new Date() }) {
+export function createChanges({ store, git, allow, tree = null }) {
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
     if (!rec) throw new Error(NOT_LISTED);
@@ -191,29 +191,6 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
         res = await git.diffCommit(rec.root, version, rel);
       }
       return res.tooLarge ? { tooLarge: true } : { text: res.text };
-    },
-
-    async add(sessionId, dir) {
-      if (typeof dir !== "string" || !path.isAbsolute(dir)) throw new Error("Invalid folder");
-      if (!(await allow(dir))) return { message: "Network folders are not read." };
-      const found = await git.where(dir).catch((err) => {
-        if (err?.code === "NOCWD") return null;
-        throw err;
-      });
-      if (!found) return { message: `${dir} is not inside a git repository.` };
-      const { root } = found;
-      if (store.repo(sessionId, root)) return { message: `${folderName(root)} is already listed.` };
-      const created = createdAt(sessionId);
-      const base = (created && (await git.headAt(root, created))) ?? (await git.head(root));
-      const added = store.addRepo(sessionId, {
-        root, source: "manual", base, at: now().toISOString(), dirtyAtStart: [], touched: [],
-      });
-      return added ? { root } : { message: `${folderName(root)} is already listed.` };
-    },
-
-    async remove(sessionId, root) {
-      record(sessionId, root);
-      store.removeRepo(sessionId, root);
     },
   };
 }

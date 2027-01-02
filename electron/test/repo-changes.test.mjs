@@ -35,7 +35,7 @@ const rec = (root, extra = {}) => ({ root, source: "auto", base: null, at: "2026
 
 function setup(t, over = {}) {
   const store = createRecordStore(path.join(tempDir(t), "records.json"));
-  const changes = createChanges({ store, git: over.git ?? git, createdAt: () => null, allow: () => true, ...over.opts });
+  const changes = createChanges({ store, git: over.git ?? git, allow: () => true, ...over.opts });
   return { store, changes };
 }
 const byPath = (view) => Object.fromEntries(view.files.map((f) => [f.path, f]));
@@ -152,7 +152,6 @@ test("commits and diff: an unrecorded root and a bad rel reject", async (t) => {
   const { store, changes } = setup(t);
   await assert.rejects(changes.commits(SID, r.repo, "README.md"), /not listed for this session/);
   await assert.rejects(changes.diff(SID, r.repo, "README.md", "uncommitted"), /not listed for this session/);
-  await assert.rejects(changes.remove(SID, r.repo), /not listed for this session/);
   store.addRepo(SID, rec(r.repo));
   for (const bad of ["../x", "/etc/passwd", "", "a/../../x"]) {
     await assert.rejects(changes.commits(SID, r.repo, bad), /Invalid path/);
@@ -190,59 +189,6 @@ test("diff: too large passes through; uncommitted without a commit is added", as
   const s2 = setup(t);
   s2.store.addRepo(SID, rec(dir));
   assert.deepEqual(await s2.changes.diff(SID, dir, "n.txt", "uncommitted"), { added: true });
-});
-
-test("add: base from createdAt, current HEAD, duplicates, no repository, network folders", async (t) => {
-  const repo = tempDir(t);
-  await gitIn(repo, ["init", "-b", "main"]);
-  const at = async (date, file) => {
-    write(repo, file, file);
-    await gitIn(repo, ["add", "."]);
-    await gitIn(repo, ["commit", "-m", file], { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date });
-    return (await gitIn(repo, ["rev-parse", "HEAD"])).trim();
-  };
-  const first = await at("2026-01-10T10:00:00Z", "one.txt");
-  const second = await at("2026-01-20T10:00:00Z", "two.txt");
-  const sub = path.join(repo, "sub");
-  mkdirSync(sub);
-  const root = realpathSync.native(repo);
-
-  let created = "2026-01-15T00:00:00.000Z";
-  const { store, changes } = setup(t, { opts: { createdAt: () => created, now: () => new Date("2026-02-01T00:00:00Z") } });
-  assert.deepEqual(await changes.add(SID, sub), { root });
-  const r1 = store.repo(SID, root);
-  assert.equal(r1.base, first);
-  assert.equal(r1.source, "manual");
-  assert.equal(r1.at, "2026-02-01T00:00:00.000Z");
-  assert.deepEqual([r1.dirtyAtStart, r1.touched], [[], []]);
-  const dup = await changes.add(SID, repo);
-  assert.match(dup.message, /is already listed\.$/);
-  assert.equal(store.session(SID).repos.length, 1);
-
-  created = null;
-  assert.deepEqual(await changes.add("s2", repo), { root });
-  assert.equal(store.repo("s2", root).base, second);
-
-  const none = tempDir(t);
-  assert.equal((await changes.add(SID, none)).message, `${none} is not inside a git repository.`);
-  const missing = path.join(none, "missing");
-  assert.equal((await changes.add(SID, missing)).message, `${missing} is not inside a git repository.`);
-
-  let calls = 0;
-  const spy = { where: () => (calls++, null), head: () => (calls++, null), headAt: () => (calls++, null) };
-  const denied = setup(t, { git: spy, opts: { allow: async () => false } });
-  assert.deepEqual(await denied.changes.add(SID, repo), { message: "Network folders are not read." });
-  assert.equal(calls, 0);
-});
-
-test("remove: drops the record; list no longer has it", async (t) => {
-  const r = await repoWithRemote(t);
-  const { store, changes } = setup(t);
-  store.addRepo(SID, rec(r.repo));
-  assert.equal((await changes.list(SID)).repos.length, 1);
-  await changes.remove(SID, r.repo);
-  assert.equal(store.repo(SID, r.repo), null);
-  assert.deepEqual((await changes.list(SID)).repos, []);
 });
 
 const MADE_UP = "0123456789abcdef0123456789abcdef01234567";
@@ -291,29 +237,6 @@ test("list: the state is the status state when uncommitted, else the commit stat
 
 test("checkRel: Windows and odd paths are rejected", () => {
   for (const bad of ["C:\\x", "..\\x", "a\0b", undefined, 5, null]) assert.throws(() => checkRel(bad), /Invalid path/);
-});
-
-test("add: a bad folder is refused before any call; git's real error is not hidden", async (t) => {
-  let calls = 0;
-  const spy = { where: () => (calls++, null), head: () => (calls++, null), headAt: () => (calls++, null) };
-  const guarded = setup(t, { git: spy, opts: { allow: () => (calls++, true) } });
-  for (const bad of [undefined, "", "rel/dir"]) await assert.rejects(guarded.changes.add(SID, bad), /Invalid folder/);
-  assert.equal(calls, 0);
-
-  const dubious = Object.assign(new Error("fatal: detected dubious ownership"), { code: "EGIT" });
-  const failing = setup(t, { git: { ...spy, where: () => Promise.reject(dubious) } });
-  await assert.rejects(failing.changes.add(SID, path.resolve("x")), /dubious ownership/);
-});
-
-test("add: a listed root is detected before the start point is read", async (t) => {
-  const r = await repoWithRemote(t);
-  let reads = 0;
-  const counting = { ...git, head: (root) => (reads++, git.head(root)), headAt: (...a) => (reads++, git.headAt(...a)) };
-  const { store, changes } = setup(t, { git: counting });
-  store.addRepo(SID, rec(realpathSync.native(r.repo)));
-  const res = await changes.add(SID, r.repo);
-  assert.equal(res.message, "repo is already listed.");
-  assert.equal(reads, 0);
 });
 
 test("list: the session's opened files, as stored", async (t) => {

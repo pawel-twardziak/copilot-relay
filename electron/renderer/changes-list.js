@@ -22,13 +22,14 @@ const flagOf = (h) => (text, title) => h("span", { class: "fp-flag", title }, te
 const UNSAVED = ["✎", "Unsaved changes"];
 
 /**
- * Git changes: the nodes for data { repos }, built with the app's element helper h. `sel` ({ key, version } or null, key a
- * ChangesModel.key, version "uncommitted" or a commit's sha) marks the selected row, `weakKey` the row of the file that
+ * Git changes: the nodes for data { repos, quiet, error }, built with the app's element helper h. `sel` ({ key, version }
+ * or null, key a ChangesModel.key, version "uncommitted" or a commit's sha) marks the selected row, `weakKey` the row of the file that
  * is selected in another section, `isShut(root)` tells a folded group, `isUnfolded(key)` a file that shows its commits,
  * and `commitsOf(key)` gives them: undefined or "loading" while they are read, { error }, or
  * [{ sha, subject, author, date }]. `unsaved(absPath)` tells a file with unsaved changes in the editor (the
  * path with "/" on Windows too). `filtering`: data holds only what the filter field left: every group is open, and no
- * empty state shows. on: { select(key), commit(key, sha), unfold(key), toggle(root), remove(root), add() }.
+ * empty state shows. `error` (git could not tell the session folder's own repository) shows above the groups.
+ * on: { select(key), commit(key, sha), unfold(key), toggle(root) }.
  */
 function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, unsaved = () => false, filtering = false, on }) {
   const flag = flagOf(h);
@@ -51,13 +52,9 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, u
     return h("div", { class: "fp-commits" }, body);
   }
 
-  /** A collapsible group; `removable` adds the button that removes it from the list. */
-  function group(root, name, title, removable, body) {
+  /** A collapsible group; `outside` marks a repository that is not in the session folder. */
+  function group(root, name, title, outside, body) {
     const shut = !filtering && isShut(root);
-    const remove = (e) => {
-      e.stopPropagation();
-      on.remove(root);
-    };
     return h(
       "div",
       { class: "fp-group" },
@@ -66,7 +63,7 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, u
         { class: "fp-group-head", title, onclick: filtering ? null : () => on.toggle(root) },
         !filtering && h("span", { class: "fp-fold" }, shut ? "▸" : "▾"),
         h("span", { class: "fp-group-name" }, name),
-        removable && h("button", { title: "Remove from the list", onclick: remove }, "✕"),
+        outside && h("span", { class: "fp-group-place" }, "outside the session folder"),
       ),
       !shut && body,
     );
@@ -99,14 +96,19 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, u
       if (r.truncated) body.push(note("Only the first 2000 files are shown."));
     }
     const since = r.at ? `\nSince ${new Date(r.at).toLocaleString("en-GB")}` : "";
-    const tracking = r.unrecorded ? "\nTracking starts with the agent's first tool call." : "";
-    return group(r.root, r.name, r.root + since + tracking, !r.unrecorded, body);
+    // the session folder's own repository is recorded at the first tool call, one inside it at the first edit there
+    const first = r.place === "inside" ? "edit here" : "tool call";
+    const tracking = r.unrecorded ? `\nTracking starts with the agent's first ${first}.` : "";
+    return group(r.root, r.name, r.root + since + tracking, r.place === "outside", body);
   }
 
   if (!data) return [];
   const groups = data.repos.map(repoGroup);
-  if (!groups.length && !filtering) {
-    groups.push(h("div", { class: "fp-empty" }, h("p", {}, "No repository is recorded for this session yet."), h("button", { onclick: () => on.add() }, "+ Add repository")));
+  if (data.error) {
+    if (groups.length || !filtering) groups.unshift(note(data.error, " err"));
+  } else if (!groups.length && !filtering) {
+    const empty = data.quiet ? "No changes in the repositories of the session folder." : "No git repository in the session folder.";
+    groups.push(h("div", { class: "fp-empty" }, empty));
   }
   return groups;
 }

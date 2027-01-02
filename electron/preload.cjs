@@ -169,8 +169,7 @@ contextBridge.exposeInMainWorld("api", {
   treeStatus: (cwd, repos) => call("tree:status", cwd, repos),
   // the changes browser (electron/repo-changes.mjs): { repos, loose, opened, quiet, error, signature } of a session
   // (rels: folders with a .git below its folder), that signature alone as of now, a file's commits since the start
-  // point, one diff (version "uncommitted" or a commit sha), adding a repository by a folder dialog (null when
-  // cancelled, else { root } or { message }) and removing one;
+  // point and one diff (version "uncommitted" or a commit sha);
   // changesOpened records a file opened from a link (its real path), changesForgetOpened takes it off the list;
   // changesSearch looks for text in listed files ([root, rel] each), see electron/changes-search.mjs
   changesList: (sessionId, cwd, rels) => call("changes:list", sessionId, cwd, rels),
@@ -178,8 +177,6 @@ contextBridge.exposeInMainWorld("api", {
   changesCommits: (sessionId, root, rel) => call("changes:commits", sessionId, root, rel),
   changesDiff: (sessionId, root, rel, version, cwd) => call("changes:diff", sessionId, root, rel, version, cwd),
   changesSearch: (sessionId, query, items, cwd) => call("changes:search", sessionId, query, items, cwd),
-  changesAdd: (sessionId) => call("changes:add", sessionId),
-  changesRemove: (sessionId, root) => call("changes:remove", sessionId, root),
   changesOpened: (sessionId, p) => call("changes:opened", sessionId, p),
   changesForgetOpened: (sessionId, p) => call("changes:forget-opened", sessionId, p),
   buildInfo: () => call("app:build-info"),

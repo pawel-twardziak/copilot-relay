@@ -89,16 +89,39 @@ test("a file with unsaved changes has its mark in Git changes and in Other files
   assert.deepEqual(flags({ tag: "root", props: {}, kids: ChangesList.renderOther(rows, { h, selKey: null, weakKey: null, unsaved, on: {} }) }), ["✎●", ""]);
 });
 
-test("a repository that is not recorded has no remove button and says when tracking starts", () => {
-  const of = (unrecorded) => {
-    const d = { repos: [{ ...data.repos[0], at: null, unrecorded }], loose: [] };
-    const root = { tag: "root", props: {}, kids: ChangesList.render(d, { h, sel: null, isShut: () => false, isUnfolded: () => false, commitsOf: () => undefined, on: {} }) };
-    return all(root, "fp-group-head")[0];
-  };
-  const remove = (head) => head.kids.filter((k) => k.tag === "button").length;
-  assert.equal(remove(of(true)), 0);
-  assert.ok(of(true).props.title.endsWith("Tracking starts with the agent's first tool call."));
-  assert.equal(remove(of(false)), 1);
+const drawData = (d, over = {}) => ({ tag: "root", props: {}, kids: ChangesList.render(d, { h, sel: null, isShut: () => false, isUnfolded: () => false, commitsOf: () => undefined, on: {}, ...over }) });
+const headOf = (extra) => all(drawData({ repos: [{ ...data.repos[0], at: null, ...extra }], loose: [] }), "fp-group-head")[0];
+
+test("no group head has a button, recorded or not", () => {
+  for (const unrecorded of [true, false]) assert.equal(headOf({ unrecorded, place: "own" }).kids.filter((k) => k.tag === "button").length, 0);
+});
+
+test("a repository outside the session folder says so, the others have no such mark", () => {
+  assert.deepEqual(all(headOf({ place: "outside" }), "fp-group-place").map(text), ["outside the session folder"]);
+  for (const place of ["own", "inside"]) assert.deepEqual(all(headOf({ place }), "fp-group-place"), []);
+});
+
+test("a repository that is not recorded says when tracking starts", () => {
+  const title = (place) => headOf({ place, unrecorded: true }).props.title;
+  assert.ok(title("own").endsWith("Tracking starts with the agent's first tool call."));
+  assert.ok(title("inside").endsWith("Tracking starts with the agent's first edit here."));
+  assert.doesNotMatch(headOf({ place: "own", unrecorded: false }).props.title, /Tracking/);
+});
+
+test("the empty state: no repository, or only quiet ones; no button", () => {
+  const empty = (quiet) => drawData({ repos: [], loose: [], quiet, error: null });
+  assert.equal(text(empty(0)), "No git repository in the session folder.");
+  assert.equal(text(empty(2)), "No changes in the repositories of the session folder.");
+  for (const quiet of [0, 2]) assert.deepEqual(empty(quiet).kids.flatMap((k) => [k, ...k.kids]).filter((k) => k.tag === "button"), []);
+});
+
+test("git's error about the session folder's repository shows above the groups, and alone it replaces the empty text", () => {
+  const alone = drawData({ repos: [], loose: [], quiet: 0, error: "dubious ownership" });
+  assert.equal(text(alone), "dubious ownership");
+  assert.deepEqual(all(alone, "err").map((n) => n.props.class), ["fp-note err"]);
+  const above = drawData({ ...data, quiet: 0, error: "dubious ownership" });
+  assert.deepEqual(above.kids.map((k) => k.props.class), ["fp-note err", "fp-group"]);
+  assert.deepEqual(drawData({ repos: [], loose: [], error: "dubious ownership" }, { filtering: true }).kids, [], "a filter that leaves nothing");
 });
 
 test("a file selected in another section has the weaker mark", () => {

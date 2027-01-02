@@ -254,8 +254,8 @@ show there can also be edited and saved, see [Editing files](#editing-files).
     **Show more** adds as many. A link to a file here opens the folders above it. A link that leads outside the session
     folder (`↗`) cannot be opened as a folder. A session folder on a network location is not read
     (`Network folders are not read.`).
-  - **Git changes**: the changed files of the session's repositories and their commits, see below. `+` in its header adds
-    a repository.
+  - **Git changes**: the changed files of the repositories of the session folder and of those the agent worked in, and
+    their commits, see below.
   - **Other files**: files outside the session folder that you opened from links in the chat or the agent edited outside
     any repository (`●`). It keeps the 200 newest opened ones per session and lists the newest 20; **✕** on a row takes
     an opened file off. A row whose file now leads elsewhere says so instead of showing it. A file with unsaved changes
@@ -275,9 +275,18 @@ show there can also be edited and saved, see [Editing files](#editing-files).
 - What starts the tracking: the first file the agent edits in a repository records that repository with a start
   point (its `HEAD` commit and the files that already had uncommitted changes). If the session folder is inside a
   repository, that one is recorded at the agent's first tool call of any kind. Only live tool calls count: an old
-  session that you open records nothing until the agent works again. Until then **Git changes** still shows the
-  uncommitted changes of the session folder's repository, without commits.
-- What **Git changes** lists, one group per repository: every file with uncommitted changes now, and every file changed by a
+  session that you open records nothing until the agent works again. Until then **Git changes** shows only uncommitted
+  changes, without commits.
+- Which repositories **Git changes** lists follows from the folder and the agent's work; there is nothing to add or
+  remove by hand. In this order:
+  1. the repository that contains the session folder, always;
+  2. those inside the session folder: its direct subfolders with a `.git`, and deeper ones once their parent folder was
+     opened in **Files** or the agent edited there (the whole tree is not searched). One that the agent has not worked in
+     is listed only while it has uncommitted changes, or git reports an error for it;
+  3. those outside the session folder where the agent edited a file, marked **outside the session folder**.
+
+  A repository added by hand in an earlier version shows only if one of these lists it.
+- In each repository's group: every file with uncommitted changes now, and every file changed by a
   commit since the start point, whether the agent changed it or not. Files that git ignores are not listed.
 - Each row has git's state letter (`M` modified, `A` added, `D` deleted, `R` renamed, `?` untracked) and marks:
   `●` edited by the agent, `⏱` changed before the session (its uncommitted diff then also holds those earlier
@@ -299,10 +308,6 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   with unsaved changes keeps your text: the panel says **Changed on disk** and offers **Refresh**. The list follows at
   the end of a turn, after a save and with ⟳. The selected file's rows in the other sections have a weaker mark, so its
   commits are one click away.
-- `+` adds a repository through a folder dialog; its start point is where `HEAD` was when the session was created.
-  `✕` on a group removes the repository from the list; one recorded automatically comes back, with a new start
-  point, at the agent's next edit there. The session folder's own repository stays listed with its uncommitted changes:
-  only its start point and commits go.
 - The field above the list filters all sections by path (**Files**: only the folders read so far) and, from 2
   characters, finds text in the files of the other two sections as they are on disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
 - `Esc` steps back, one thing per press: a confirmation, the list overlay, the filter, the find bar, the maximised
@@ -314,7 +319,7 @@ show there can also be edited and saved, see [Editing files](#editing-files).
   check (clean and process filters such as git-lfs still run). In a partial clone a commit's diff may show git's
   error instead of fetching the missing objects.
 - A file outside the session's folder is not opened from a link without your confirmation; the files of the list
-  are shown without it (the agent edited them, or you added their repository). A binary file inside the
+  are shown without it (they are in a listed repository, or the agent edited them). A binary file inside the
   folder skips the preview and goes straight to the usual open behaviour. A plain-text `file://` URL is not linked. Paths on a network
   location (NFS, SMB, mapped drives) are never checked or read automatically and are not linked; file text from the agent
   never makes the app touch one.
