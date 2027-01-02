@@ -1,7 +1,7 @@
 // Tests for the safe write of one file, on real files; a stub replaces only the call a test is about.
 import assert from "node:assert/strict";
 import * as realFs from "node:fs/promises";
-import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -17,7 +17,7 @@ const NEW = Buffer.from("new text, which is longer than the old one\n");
 const fail = (code) => Object.assign(new Error(`${code}: stub`), { code });
 
 // A folder with one file that holds OLD, and a writer whose backup folder does not exist yet.
-function setup(t, { fs = {} } = {}) {
+function setup(t, { fs = {}, ...opts } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), "write-test-"));
   const dir = path.join(root, "work");
   const backupDir = path.join(root, "state", "backup");
@@ -28,7 +28,7 @@ function setup(t, { fs = {} } = {}) {
     chmodSync(dir, 0o700);
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  const replaceFile = createFileWriter({ backupDir, fs: { ...realFs, ...fs } });
+  const replaceFile = createFileWriter({ backupDir, fs: { ...realFs, ...fs }, ...opts });
   const backups = () => (existsSync(backupDir) ? readdirSync(backupDir) : []);
   return { dir, backupDir, file, replaceFile, backups };
 }
@@ -97,16 +97,19 @@ test("disk changes while the temporary file is written: no rename", async (t) =>
   assert.equal(readFileSync(file, "utf8"), "the agent's");
   assert.deepEqual(readdirSync(dir), ["a.txt"]);
 });
-test("disk changes before a write in place: nothing is written", async (t) => {
-  const rename = async (_, to) => {
-    writeFileSync(to, "the agent's");
-    throw fail("EBUSY");
-  };
-  const { dir, file, replaceFile, backups } = setup(t, { fs: { rename } });
-  assert.deepEqual(await replaceFile(file, NEW, OLD), { changed: true });
-  assert.equal(readFileSync(file, "utf8"), "the agent's");
-  assert.deepEqual(readdirSync(dir), ["a.txt"]);
-  assert.deepEqual(backups(), []);
+test("disk changes while the copy for a write in place is made: nothing is written", async (t) => {
+  let copies = 0;
+  const open = openWith((handle, opened) => {
+    if (path.dirname(opened) !== s.backupDir) return;
+    copies++;
+    writeFileSync(s.file, "the agent's");
+  });
+  const s = setup(t, { fs: { open } });
+  linkSync(s.file, path.join(s.dir, "b.txt"));
+  assert.deepEqual(await s.replaceFile(s.file, NEW, OLD), { changed: true });
+  assert.equal(copies, 1);
+  assert.equal(readFileSync(s.file, "utf8"), "the agent's");
+  assert.deepEqual(s.backups(), []);
 });
 test("a file that is gone is { changed }, at any moment", async (t) => {
   const gone = setup(t);
@@ -140,6 +143,32 @@ test("creating fails half way: the new file is removed", async (t) => {
   });
   const { dir, replaceFile } = setup(t, { fs: { open } });
   await assert.rejects(replaceFile(path.join(dir, "b.txt"), NEW, null), { code: "ENOSPC" });
+  assert.deepEqual(readdirSync(dir), ["a.txt"]);
+});
+test("creating fails after another file took the name: that one stays", async (t) => {
+  const open = openWith((handle, file) => {
+    handle.sync = async () => {
+      writeFileSync(`${file}.agent`, "the agent's");
+      renameSync(`${file}.agent`, file);
+      throw fail("ENOSPC");
+    };
+  });
+  const { dir, replaceFile } = setup(t, { fs: { open } });
+  const file = path.join(dir, "b.txt");
+  await assert.rejects(replaceFile(file, NEW, null), { code: "ENOSPC" });
+  assert.equal(readFileSync(file, "utf8"), "the agent's");
+});
+test("Windows: a file that cannot be opened for writing is not replaced", async (t) => {
+  let renames = 0;
+  const open = async (file, flags, mode) => {
+    if (flags === "r+") throw fail("EPERM");
+    return realFs.open(file, flags, mode);
+  };
+  const rename = (...args) => (renames++, realFs.rename(...args));
+  const { dir, file, replaceFile } = setup(t, { platform: "win32", fs: { open, rename } });
+  await assert.rejects(replaceFile(file, NEW, OLD), { code: "EPERM" });
+  assert.equal(renames, 0);
+  assert.deepEqual(readFileSync(file), OLD);
   assert.deepEqual(readdirSync(dir), ["a.txt"]);
 });
 test("a read-only file is refused and unchanged", { skip: notAsRoot }, async (t) => {
@@ -252,6 +281,49 @@ test("in place fails half way: the old bytes are back", async (t) => {
   assert.deepEqual(readFileSync(file), OLD);
   assert.deepEqual(backups(), []);
 });
+test("in place fails after the last byte: the old bytes are back", async (t) => {
+  const open = openWith((handle, file, flags) => {
+    if (flags !== "r+") return;
+    const sync = handle.sync.bind(handle);
+    let calls = 0;
+    handle.sync = async () => {
+      if (++calls === 1) throw fail("EIO");
+      return sync();
+    };
+  });
+  const { dir, file, replaceFile, backups } = setup(t, { fs: { open } });
+  linkSync(file, path.join(dir, "b.txt"));
+  await assert.rejects(replaceFile(file, Buffer.from("x"), OLD), { code: "EIO" });
+  assert.deepEqual(readFileSync(file), OLD);
+  assert.deepEqual(backups(), []);
+});
+test("another program writes during a write in place that fails: its bytes and the copy stay", async (t) => {
+  const broken = Buffer.concat([NEW.subarray(0, 10), OLD.subarray(10)]);
+  for (const theirs of [Buffer.from("the agent's"), Buffer.concat([broken, Buffer.from("one more line\n")])]) {
+    const open = openWith((handle, file, flags) => {
+      if (flags !== "r+") return;
+      const write = handle.write.bind(handle);
+      let calls = 0;
+      handle.write = async (bytes, offset, length, position) => {
+        calls++;
+        if (calls === 1) return write(bytes, offset, 10, position);
+        if (calls > 2) return write(bytes, offset, length, position);
+        writeFileSync(file, theirs);
+        throw fail("ENOSPC");
+      };
+    });
+    const { dir, backupDir, file, replaceFile, backups } = setup(t, { fs: { open } });
+    linkSync(file, path.join(dir, "b.txt"));
+    const err = await replaceFile(file, NEW, OLD).then(() => assert.fail("no error"), (e) => e);
+    assert.deepEqual(readFileSync(file), theirs);
+    assert.equal(backups().length, 1);
+    const copy = path.join(backupDir, backups()[0]);
+    assert.deepEqual(readFileSync(copy), OLD);
+    assert.match(err.message, /another program/i);
+    assert.ok(err.message.includes(copy), err.message);
+    assert.equal(err.cause.code, "ENOSPC");
+  }
+});
 test("putting back fails too: the error names the copy, which stays", async (t) => {
   const { dir, backupDir, file, replaceFile, backups } = setup(t, { fs: { open: failsHalfWay({ forGood: true }) } });
   linkSync(file, path.join(dir, "b.txt"));
@@ -277,6 +349,19 @@ test("no copy, no write in place", async (t) => {
   writeFileSync(backupDir, "a file where the folder should be");
   await assert.rejects(replaceFile(file, NEW, OLD), { code: "EEXIST" });
   assert.deepEqual(readFileSync(file), OLD);
+});
+test("a temporary file that is held for a moment is removed", async (t) => {
+  let calls = 0;
+  const rm = async (...args) => {
+    if (++calls <= 2) throw fail("EBUSY");
+    return realFs.rm(...args);
+  };
+  const rename = async () => {
+    throw fail("EIO");
+  };
+  const { dir, file, replaceFile } = setup(t, { fs: { rm, rename } });
+  await assert.rejects(replaceFile(file, NEW, OLD), { code: "EIO" });
+  assert.deepEqual(readdirSync(dir), ["a.txt"]);
 });
 test("a temporary file or a copy that cannot be removed does not hide the outcome", async (t) => {
   const rm = async () => {

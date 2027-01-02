@@ -1,17 +1,23 @@
 // Replaces the bytes of one file without losing the old ones. Main process only, no electron import. Anything else may
 // write the same file meanwhile, so the disk is compared with the bytes the caller knows right before it is touched.
 // Known limits:
-// - a change in the instant between that last comparison and the rename (or the write in place) is overwritten;
+// - a change in the instant between that last comparison and the rename, the write in place or the putting back of the
+//   old bytes is overwritten;
 // - a crash during a write in place leaves the file half written; its old bytes are then in backupDir;
-// - ACLs, extended attributes and alternate data streams are not kept by a rename.
+// - ACLs, extended attributes and alternate data streams are not kept by a rename. With a POSIX ACL the group
+//   bits of the mode are the ACL's mask, so the owning group can gain access by it.
 import { randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 // The folder takes no new file, or the file cannot be replaced (open on Windows, a mount point): it may still be writable.
 const IN_PLACE_CODES = new Set(["EACCES", "EPERM", "EBUSY", "EROFS"]);
 // Of the file's name in that of a temporary file or a copy, so that the whole stays below 255 bytes.
 const NAME_PART = 60;
+// On Windows a scanner may hold a new file for a moment. (The retries of fs.rm are documented for folders only.)
+const REMOVE_TRIES = 5;
+const REMOVE_DELAY_MS = 100;
 
 const uniqueName = (file) => `${path.basename(file).slice(0, NAME_PART)}.${randomBytes(6).toString("hex")}`;
 
@@ -27,20 +33,43 @@ async function overwrite(handle, bytes) {
   await handle.sync();
 }
 
+// Can a write of `bytes` over `old` that failed leave this: a start of the new bytes, then the rest of the old ones (or
+// nothing, once the file was truncated)?
+function isBrokenWrite(disk, bytes, old) {
+  let same = 0;
+  while (same < disk.length && same < bytes.length && disk[same] === bytes[same]) same++;
+  return disk.subarray(same).equals(old.subarray(same)) || (same === bytes.length && same === disk.length);
+}
+
 /**
  * replaceFile(path, bytes, expected): path is a real path, expected the bytes the disk must still hold, or null for
  * "no file". Resolves to { written: true } or { changed: true } (nothing written); throws with the file as it was. When
- * even the old bytes cannot be put back, the error names their copy in backupDir (made on demand).
+ * the old bytes cannot be put back, or another program wrote the file while a write in place failed, the error names
+ * their copy in backupDir (made on demand).
  */
 export function createFileWriter({ backupDir, platform = process.platform, fs = nodeFs }) {
   // What is left behind must not hide whether the file was written.
-  const remove = (file) => fs.rm(file, { force: true }).catch(() => {});
+  async function remove(file) {
+    for (let tries = 1; tries <= REMOVE_TRIES; tries++) {
+      try {
+        return await fs.rm(file, { force: true });
+      } catch {
+        if (tries < REMOVE_TRIES) await delay(REMOVE_DELAY_MS);
+      }
+    }
+  }
 
-  // A new file with these bytes; removed again when they cannot be written. prepare(handle) runs before the sync.
+  const isAt = (file, { dev, ino }) =>
+    fs.lstat(file, { bigint: true }).then((stats) => stats.dev === dev && stats.ino === ino, () => false);
+
+  // A new file with these bytes. When they cannot be written it is removed, unless another file took its name.
+  // prepare(handle) runs before the sync.
   async function writeNew(file, bytes, mode, prepare = () => {}) {
     const handle = await fs.open(file, "wx", mode);
+    let created;
     try {
       try {
+        created = await handle.stat({ bigint: true });
         await writeAll(handle, bytes);
         await prepare(handle);
         await handle.sync();
@@ -48,7 +77,7 @@ export function createFileWriter({ backupDir, platform = process.platform, fs = 
         await handle.close();
       }
     } catch (err) {
-      await remove(file);
+      if (created && await isAt(file, created)) await remove(file);
       throw err;
     }
   }
@@ -102,11 +131,16 @@ export function createFileWriter({ backupDir, platform = process.platform, fs = 
         try {
           await overwrite(handle, bytes);
         } catch (err) {
-          await overwrite(handle, expected).catch(() => {
-            keepCopy = true;
-            throw new Error(`Cannot write ${file}: ${err.message}. Its previous content is in ${copy}`, { cause: err });
-          });
-          throw err;
+          keepCopy = true;
+          let theirs = "";
+          try {
+            if (isBrokenWrite(await fs.readFile(file), bytes, expected)) {
+              await overwrite(handle, expected);
+              keepCopy = false;
+            } else theirs = " Another program changed it meanwhile.";
+          } catch {} // the copy stays
+          if (!keepCopy) throw err;
+          throw new Error(`Cannot write ${file}: ${err.message}.${theirs} Its previous content is in ${copy}`, { cause: err });
         }
         return { written: true };
       } finally {
@@ -119,6 +153,8 @@ export function createFileWriter({ backupDir, platform = process.platform, fs = 
 
   async function replaceExisting(file, bytes, expected) {
     await fs.access(file, nodeFs.constants.W_OK); // a rename would replace a read-only file too
+    // On Windows that sees the read-only attribute alone, not an ACL that denies writing.
+    if (platform === "win32") await (await fs.open(file, "r+")).close();
     const stats = await fs.stat(file);
     if (!(await fs.readFile(file)).equals(expected)) return { changed: true };
     // A rename would part hard links and give the file to another owner.
