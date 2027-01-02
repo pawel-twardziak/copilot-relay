@@ -6,6 +6,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { createFileTree } from "../file-tree.mjs";
+import { createGit } from "../repo-git.mjs";
+import { dirLinkKinds, linkDirSync } from "./fixtures/links.mjs";
+import { gitIn, isolatedRun } from "./git-helper.mjs";
 
 const win = process.platform === "win32";
 const posix = { skip: win ? "POSIX only" : false };
@@ -129,4 +132,126 @@ test("a missing folder, and a file in its place", async (t) => {
   await assert.rejects(make().read(path.join(d, "no"), ""), /^Error: Folder not found/);
   await assert.rejects(make().read(d, "no"), /^Error: Folder not found/);
   await assert.rejects(make().read(d, "x"), /^Error: Folder not found/);
+});
+
+// --- status: git's states by path in the session folder ------------------------------------------------------
+
+const git = createGit(isolatedRun);
+const withGit = (over = {}) => make({ git, ...over });
+const put = (dir, rel, text) => {
+  mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+  writeFileSync(path.join(dir, rel), text);
+};
+/** A repository at dir with these files committed. */
+async function repoAt(dir, files) {
+  for (const f of files) put(dir, f, `${f}\n`);
+  await gitIn(dir, ["init", "-q", "-b", "main"]);
+  await gitIn(dir, ["add", "-A"]);
+  await gitIn(dir, ["commit", "-q", "-m", "first"]);
+  return dir;
+}
+const EMPTY = { files: {}, ignored: [], error: null };
+const states = (s) => Object.fromEntries(Object.entries(s.files).map(([rel, f]) => [rel, f.state]));
+
+test("states of modified, added, renamed, untracked and deleted files, by rel", async (t) => {
+  const d = await repoAt(tree(t, []), ["README.md", "old.txt", "gone/y.txt", ".gitignore"]);
+  put(d, "README.md", "changed\n");
+  put(d, "new/u.txt", "u\n");
+  put(d, "added.txt", "another text altogether\n");
+  rmSync(path.join(d, "gone/y.txt"));
+  await gitIn(d, ["mv", "old.txt", "moved.txt"]);
+  await gitIn(d, ["add", "added.txt"]);
+  const s = await withGit().status(d, []);
+  assert.deepEqual(s.files["README.md"], { state: "M", root: path.resolve(d), path: "README.md" });
+  assert.deepEqual(states(s), { "README.md": "M", "added.txt": "A", "gone/y.txt": "D", "moved.txt": "R", "new/u.txt": "?" });
+  assert.equal(s.error, null);
+});
+
+test("the session folder is a subfolder of the repository", async (t) => {
+  const repo = await repoAt(tree(t, []), ["sub/x.txt", "other/o.txt"]);
+  put(repo, ".gitignore", "*.log\n");
+  put(repo, "sub/x.txt", "changed\n");
+  put(repo, "other/o.txt", "changed\n");
+  put(repo, "sub/deep/a.log", "");
+  put(repo, "other/b.log", "");
+  const s = await withGit().status(path.join(repo, "sub"), []);
+  assert.deepEqual(s.files, { "x.txt": { state: "M", root: path.resolve(repo), path: "sub/x.txt" } });
+  assert.ok(s.ignored.length > 0 && s.ignored.every((rel) => rel === "deep" || rel === "deep/a.log"), s.ignored.join()); // git names the folder too when all in it is ignored
+});
+
+for (const kind of dirLinkKinds()) {
+  test(`the session folder is a ${kind} to the repository`, async (t) => {
+    const repo = await repoAt(tree(t, []), ["a/x.txt"]);
+    put(repo, "a/x.txt", "changed\n");
+    const link = path.join(repo, "..", "link");
+    linkDirSync(repo, link, kind);
+    assert.deepEqual(states(await withGit().status(link, [])), { "a/x.txt": "M" });
+  });
+}
+
+test("the session folder lies in an ignored folder, or is one", async (t) => {
+  const repo = await repoAt(tree(t, []), ["x.txt"]);
+  put(repo, ".gitignore", "out/\n");
+  put(repo, "out/deep/f.txt", "");
+  assert.deepEqual((await withGit().status(path.join(repo, "out/deep"), [])).ignored, [""]);
+  assert.deepEqual((await withGit().status(path.join(repo, "out"), [])).ignored, [""]);
+});
+
+test("a parent of two repositories", async (t) => {
+  const d = tree(t, ["one/", "two/"]);
+  for (const [name, file] of [["one", "a.txt"], ["two", "b.txt"]]) {
+    await repoAt(path.join(d, name), [file]);
+    put(d, `${name}/${file}`, "changed\n");
+  }
+  const ft = withGit();
+  assert.deepEqual(await ft.status(d, []), EMPTY);
+  const s = await ft.status(d, ["one", "two"]);
+  assert.deepEqual(s.files, {
+    "one/a.txt": { state: "M", root: path.join(d, "one"), path: "a.txt" },
+    "two/b.txt": { state: "M", root: path.join(d, "two"), path: "b.txt" },
+  });
+});
+
+test("ignored entries fail alone; a failed status is an error", async (t) => {
+  const d = await repoAt(tree(t, []), ["x.txt"]);
+  put(d, "x.txt", "changed\n");
+  const noIgnored = await withGit({ git: { ...git, ignored: async () => { throw new Error("slow"); } } }).status(d, []);
+  assert.deepEqual([states(noIgnored), noIgnored.ignored, noIgnored.error], [{ "x.txt": "M" }, [], null]);
+  const noStatus = await withGit({ git: { ...git, status: async () => { throw new Error("boom"); } } }).status(d, []);
+  assert.deepEqual([noStatus.files, noStatus.error], [{}, "boom"]);
+});
+
+test("no repository gives nothing; no git is an error", async (t) => {
+  const d = tree(t, ["x"]);
+  assert.deepEqual(await withGit().status(d, []), EMPTY);
+  const s = await withGit({ git: { ...git, where: async () => { throw new Error("git was not found"); } } }).status(d, []);
+  assert.deepEqual(s, { ...EMPTY, error: "git was not found" });
+});
+
+test("a network folder runs no git", posix, async (t) => {
+  const d = tree(t, ["x"]);
+  const where = async () => assert.fail("git ran");
+  const ft = withGit({ git: { ...git, where }, table: async () => ({ mounts: [d] }) });
+  assert.deepEqual(await ft.status(d, []), EMPTY);
+  assert.equal(await ft.repoOf(d), null);
+});
+
+test("an unknown folder or a repository outside is refused", async (t) => {
+  const d = tree(t, ["x"]);
+  await assert.rejects(withGit({ knows: () => false }).status(d, []), /Unknown folder/);
+  await assert.rejects(withGit().status(d, ["../other"]), /Invalid path/);
+});
+
+test("a repository is known only after status or repoOf, and per folder", async (t) => {
+  const d = await repoAt(tree(t, []), ["x.txt"]);
+  const e = tree(t, ["y"]);
+  const ft = withGit();
+  assert.equal(ft.knowsRoot(d, d), false);
+  assert.equal(await ft.repoOf(d), path.resolve(d));
+  assert.equal(ft.knowsRoot(d, d), true);
+  assert.equal(ft.knowsRoot(e, d), false);
+  assert.equal(await ft.repoOf(e), null);
+  await repoAt(path.join(e, "in"), ["z"]);
+  await ft.status(e, ["in"]);
+  assert.equal(ft.knowsRoot(e, path.join(e, "in")), true);
 });

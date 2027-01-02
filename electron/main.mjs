@@ -184,7 +184,9 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 // click through a folder dialog, so it has the click rule of files:read.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
-const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked });
+// The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
+const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
+const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked, tree: fileTree });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2749,9 +2751,11 @@ function knownSession(sessionId) {
   return sessionId;
 }
 
-handle("changes:list", async (sessionId) => changes.list(knownSession(sessionId)));
+/** The session folder the window names with a changes:* call, when main knows it from a session. */
+const knownFolder = (cwd) => (knownFolders.has(cwd) ? cwd : null);
+handle("changes:list", async (sessionId, cwd) => changes.list(knownSession(sessionId), knownFolder(cwd)));
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
-handle("changes:diff", async (sessionId, root, rel, version) => changes.diff(knownSession(sessionId), root, rel, version));
+handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
 // null when the dialog is cancelled, else { root } or { message }
 handle("changes:add", async (sessionId) => {
   knownSession(sessionId);
@@ -2769,8 +2773,7 @@ handle("changes:remove", async (sessionId, root) => {
   tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
 });
 
-// The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
-const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
+handle("tree:status", async (cwd, repos) => fileTree.status(cwd, repos));
 handle("tree:read", async (cwd, rel, o) => fileTree.read(cwd, rel, { automatic: o?.automatic === true }));
 
 // Real paths files:read has returned in this run: the only ones files:watch accepts.

@@ -5,6 +5,7 @@ import path from "node:path";
 import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";
 import { isInside } from "./paths.mjs";
 import { checkRel } from "./repo-changes.mjs";
+import { sameRoot } from "./repo-records.mjs";
 
 const MAX_CONCURRENT = 16;
 // as a file manager sorts: no case, f2 before f10; equal names of another case by their text
@@ -30,6 +31,8 @@ async function mapLimited(items, fn) {
  * (createLocationTable's get; null when they cannot be read); git: createGit's object.
  */
 export function createFileTree({ knows, table, git, platform = process.platform }) {
+  const reported = new Map(); // a session folder -> the roots status and repoOf gave for it in this run
+
   /** The real path of a folder or link, or what stands in its way: { real } (null: it does not exist) or { network }. */
   async function realOf(p, locations) {
     let refused = false;
@@ -70,7 +73,80 @@ export function createFileTree({ knows, table, git, platform = process.platform 
     return { name, kind: "dir", link: false, outside: false, repo };
   }
 
+  /** The session folder's real path, or null when it is gone or on a network location. */
+  async function realFolder(cwd) {
+    if (!knows(cwd)) throw new Error("Unknown folder");
+    if (isRemote(cwd)) return null;
+    return (await realOf(path.resolve(cwd), await table())).real ?? null;
+  }
+
+  /** The root of the repository `dir` is in, remembered as one of cwd's; null outside a repository. */
+  async function rootAt(cwd, dir) {
+    const root = (await git.where(dir))?.root ?? null;
+    if (root) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(root);
+    return root;
+  }
+
+  /** `p` of the repository `root` by its path in the real folder `dir`: "" for the folder itself or one it is in,
+   *  null for what lies beside it. */
+  function relOf(dir, root, p) {
+    const rel = path.relative(dir, path.join(root, p));
+    if (rel === "" || /^\.\.([\\/]\.\.)*$/.test(rel)) return "";
+    return rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel.split(path.sep).join("/");
+  }
+
   return {
+    /**
+     * Git's view of the session folder: { files: { rel: { state, root, path } }, ignored: [rel], error }. The
+     * repositories asked: the one the folder is in, and those at `repos` (rels of folders with a .git). `root` and
+     * `path` name the file for its diff; an ignored "" means the whole folder.
+     */
+    async status(cwd, repos) {
+      const files = {};
+      const ignored = new Set();
+      let error = null;
+      const rels = (Array.isArray(repos) ? repos : []).map(checkRel);
+      const dir = await realFolder(cwd);
+      if (!dir) return { files, ignored: [], error };
+      const locations = await table();
+      const roots = [];
+      await mapLimited(["", ...rels], async (rel) => {
+        try {
+          const { real } = rel === "" ? { real: dir } : await realOf(path.join(dir, rel), locations);
+          if (!real || !isInside(real, dir, platform)) return;
+          const root = await rootAt(cwd, real);
+          if (root && !roots.some((r) => sameRoot(r, root, platform))) roots.push(root);
+        } catch (e) {
+          if (e.code !== "NOCWD") error ??= e.message; // NOCWD: the folder went meanwhile
+        }
+      });
+      await mapLimited(roots, async (root) => {
+        const [states, hidden] = await Promise.allSettled([git.status(root), git.ignored(root)]);
+        if (states.status === "rejected") error ??= states.reason?.message ?? String(states.reason);
+        else {
+          for (const f of states.value) {
+            const rel = relOf(dir, root, f.path);
+            if (rel) files[rel] = { state: f.state, root, path: f.path };
+          }
+        }
+        // without them nothing is greyed; the colours still show
+        for (const p of hidden.status === "fulfilled" ? hidden.value : []) {
+          const rel = relOf(dir, root, p);
+          if (rel != null) ignored.add(rel);
+        }
+      });
+      return { files, ignored: ignored.has("") ? [""] : [...ignored], error };
+    },
+
+    /** The root of the repository the session folder is in; null for none, or for a network folder. */
+    async repoOf(cwd) {
+      const dir = await realFolder(cwd);
+      return dir ? rootAt(cwd, dir) : null;
+    },
+
+    /** Whether status or repoOf gave this root for the folder in this run. */
+    knowsRoot: (cwd, root) => [...(reported.get(cwd) ?? [])].some((r) => sameRoot(r, root, platform)),
+
     /**
      * The entries of the folder `rel` ("" or a path with "/") of the session folder: { real, entries }, `real` the
      * session folder's real path; { network: true } for a folder on a network location. automatic: nobody asked for

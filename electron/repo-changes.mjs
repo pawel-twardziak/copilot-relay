@@ -16,7 +16,8 @@ export function checkRel(rel) {
 
 const folderName = (root) => path.basename(root.replace(/[\\/]+$/, "")) || root;
 
-export function createChanges({ store, git, createdAt, allow, now = () => new Date() }) {
+/** tree: the file tree (file-tree.mjs), which knows the repository of a session's folder before it is recorded. */
+export function createChanges({ store, git, createdAt, allow, tree = null, now = () => new Date() }) {
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
     if (!rec) throw new Error(NOT_LISTED);
@@ -26,14 +27,14 @@ export function createChanges({ store, git, createdAt, allow, now = () => new Da
   async function view(rec) {
     const base = {
       root: rec.root, name: folderName(rec.root), source: rec.source, at: rec.at,
-      noCommits: false, error: null, note: null, truncated: false, files: [],
+      unrecorded: rec.source === "none", noCommits: false, error: null, note: null, truncated: false, files: [],
     };
     try {
       const [head, status] = await Promise.all([git.head(rec.root), git.status(rec.root)]);
       let committed = [];
       let note = null;
       try {
-        committed = await git.commitFiles(rec.root, rec.base);
+        if (!base.unrecorded) committed = await git.commitFiles(rec.root, rec.base); // no start point, no commits
       } catch (err) {
         note = err?.code === "NOBASE" ? NOBASE_NOTE : `The commits since the start point could not be read: ${err?.message ?? err}`;
       }
@@ -56,9 +57,20 @@ export function createChanges({ store, git, createdAt, allow, now = () => new Da
     }
   }
 
+  /** The repository of the session's folder when it is not recorded (the agent has done nothing yet), as a record that
+   *  is not stored; null when it is, when there is none, or when git cannot tell. */
+  async function unrecorded(sessionId, cwd) {
+    if (!cwd || !tree) return null;
+    const root = await tree.repoOf(cwd).catch(() => null);
+    return root && !store.repo(sessionId, root) ? { root, source: "none", base: null, at: null, dirtyAtStart: [], touched: [] } : null;
+  }
+
   return {
-    async list(sessionId) {
+    /** cwd: the session's folder, whose repository is then listed also before it is recorded. */
+    async list(sessionId, cwd = null) {
+      const extra = await unrecorded(sessionId, cwd);
       const { repos, loose, opened } = store.session(sessionId);
+      if (extra) repos.unshift(extra);
       return { repos: await Promise.all(repos.map(view)), loose, opened };
     },
 
@@ -72,8 +84,10 @@ export function createChanges({ store, git, createdAt, allow, now = () => new Da
       }
     },
 
-    async diff(sessionId, root, rel, version) {
-      const rec = record(sessionId, root);
+    /** cwd: the session's folder; a repository its tree reported gives its uncommitted diffs without a record. */
+    async diff(sessionId, root, rel, version, cwd = null) {
+      const free = version === "uncommitted" && cwd && typeof root === "string" && !store.repo(sessionId, root) && tree?.knowsRoot(cwd, root);
+      const rec = free ? { root } : record(sessionId, root);
       checkRel(rel);
       let res;
       if (version === "uncommitted") {

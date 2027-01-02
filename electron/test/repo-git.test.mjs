@@ -349,7 +349,7 @@ function recordingRun() {
       else if (!args[i].startsWith("--")) return args[i];
     }
   };
-  const out = { "rev-parse": "/r\nsub/\n", status: " M a.txt\0", log: "", diff: "", show: "" };
+  const out = { "rev-parse": "/r\nsub/\n", status: " M a.txt\0", log: "", diff: "", show: "", "ls-files": "" };
   const run = async (program, args, opts) => {
     calls.push({ program, args, opts });
     const name = sub(args);
@@ -371,7 +371,8 @@ test("every call carries the read-only flags and environment", async () => {
   await g.fileCommits("/r", sha, "a b.txt");
   await g.diffUncommitted("/r", "a b.txt");
   await g.diffCommit("/r", sha, "a b.txt");
-  assert.equal(calls.length, 9);
+  await g.ignored("/r");
+  assert.equal(calls.length, 10);
   const pair = (args, a, b) => args.some((x, i) => x === a && args[i + 1] === b);
   for (const { program, args, opts } of calls) {
     const name = sub(args);
@@ -399,7 +400,7 @@ test("every call carries the read-only flags and environment", async () => {
     if (name === "show") assert.ok(args.includes("--diff-merges=first-parent"));
     if (["log", "diff", "show"].includes(name) && !args.includes("--name-status")) assert.deepEqual(args.slice(-2), ["--", "a b.txt"]);
   }
-  assert.deepEqual(calls.map((c) => sub(c.args)), ["rev-parse", "rev-parse", "rev-parse", "status", "log", "log", "log", "diff", "show"]);
+  assert.deepEqual(calls.map((c) => sub(c.args)), ["rev-parse", "rev-parse", "rev-parse", "status", "log", "log", "log", "diff", "show", "ls-files"]);
 });
 
 test("a list cut by the output limit loses its half entry", async () => {
@@ -429,4 +430,13 @@ test("a missing git rejects with ENOENT; a commit id that is not hex is refused"
   await assert.rejects(never.commitFiles("/r", "--output=/tmp/x"), /Not a commit id/);
   await assert.rejects(never.fileCommits("/r", "HEAD~1", "a.txt"), /Not a commit id/);
   await assert.rejects(never.diffCommit("/r", "-p", "a.txt"), /Not a commit id/);
+});
+
+test("ignored: a wholly ignored folder is one entry, single files are named", async (t) => {
+  const r = await repoWithRemote(t);
+  write(r.repo, ".gitignore", "ig/\n*.log\n");
+  write(r.repo, "ig/a/b.txt", "");
+  write(r.repo, "src/x.log", "");
+  write(r.repo, "src/x.js", "");
+  assert.deepEqual((await git.ignored(r.repo)).sort(), ["ig/", "src/x.log"]);
 });
