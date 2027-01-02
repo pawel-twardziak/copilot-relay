@@ -372,9 +372,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (!editOn) return;
     const { busy, bar, note, handle } = editOn;
     for (const b of [...editingBtns, editBarBtn]) b.disabled = busy;
-    editDisk.textContent = { changed: "Changed on disk", deleted: "Deleted on disk" }[bar] ?? "";
+    const disk = { changed: "Changed on disk", deleted: "Deleted on disk" }[bar] ?? "";
+    if (editDisk.textContent !== disk) editDisk.textContent = disk;
     editBarBtn.hidden = bar !== "changed";
-    editNote.textContent = note?.text ?? (handle.facts().dirty ? "Unsaved changes" : "");
+    const text = note?.text ?? (handle.facts().dirty ? "Unsaved changes" : "");
+    if (editNote.textContent !== text) editNote.textContent = text; // a live region: read out at every write
     editNote.classList.toggle("err", !!note?.error);
   }
 
@@ -387,6 +389,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     setContent(editOn.handle.dom);
     editorIn = editOn;
     editOn.handle.restoreScroll();
+  }
+
+  /** The first line in view of the file pane's source, 1 for anything else. */
+  function previewLine() {
+    const scroll = content.querySelector(".fp-scroll");
+    if (!scroll?.checkVisibility()) return 1;
+    // with all lines rendered a line is not exactly LINE_H at every size (see changeScale)
+    const flat = scroll.querySelector(".fp-flat");
+    const height = flat ? flat.offsetHeight / linesOf(cur.result.text).length : LINE_H;
+    return Math.floor(scroll.scrollTop / height + 0.05) + 1;
   }
 
   async function startEdit() {
@@ -405,9 +417,11 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     syncHead();
     if (!edit) return;
     if (cur?.path !== path) return edits.leave(path); // the user has moved on
+    const line = previewLine();
     setCur(cur);
     if (shown === "diff") showFile();
     paintFile();
+    edit.handle.showLine(line, "start");
     // the button is gone; a focus that the user moved elsewhere meanwhile stays
     if ([focused, document.body].includes(document.activeElement) || contains(document.activeElement)) edit.handle.focus();
   }
@@ -999,10 +1013,18 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
    *  and the find bar with the text at the hit (null: at the first match). */
   async function openHit(target, hit) {
     const query = hitsQuery;
+    const hits = hitsState;
     const shows = select(target, { byClick: true, kind: "hit" });
     const my = seq;
     await shows;
-    if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden || !cur?.result || editOn) return; // the editor has its own search
+    if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden) return;
+    if (editOn) {
+      // its own search has no way in from here: the line of the hit, or of the file's first one
+      const line = (hit ?? hits?.result?.files.find((f) => f.key === target)?.hits[0])?.line;
+      if (line) editOn.handle.showLine(line);
+      return;
+    }
+    if (!cur?.result) return;
     if (isMd(cur.result) && !mdSource) {
       mdSource = true;
       paintFile();
@@ -1071,15 +1093,22 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   }
 
   /** After a list: what is on show stays, its rows marked again; a Git changes row that is gone goes on as the file's row
-   *  in another section, or nothing is selected; no first file is picked. A selected commit is kept while its file's
-   *  commits still hold it, else the file's uncommitted version is shown. `selected` runs once the selection is made
-   *  (not when it was dropped). */
+   *  in another section, or nothing is selected (an edit stays on show all the same); no first file is picked. A selected
+   *  commit is kept while its file's commits still hold it, else the file's uncommitted version is shown. `selected` runs
+   *  once the selection is made (not when it was dropped). */
   function afterList(reads, selected = () => {}) {
     if (mode === "file" && !sel) {
       locateCur();
       return selected();
     }
     const next = ChangesModel.pickSel(data, sel, { inside, platform: PLATFORM });
+    if (!next && editOn) {
+      // its last row is gone (saved as HEAD has it, committed): what is being edited stays, as a link's file without a row
+      sel = null;
+      setMode("file", "nodiff");
+      locateCur();
+      return selected();
+    }
     if (next !== sel || (!mode && next?.version === "uncommitted") || !next) {
       select(next);
       return selected();
@@ -1102,7 +1131,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (my !== seq) return afterList(reads);
     if (mode === "file") {
       if (!sel) sel = curSel();
-      if (!sel || !findRow(sel)) setMode(null);
+      if (!findRow(sel)) sel = null;
+      if (!sel && !editOn) setMode(null);
       else loadOpened(my, cur.path, false, cur.line);
     }
     const r = restore;
@@ -1220,6 +1250,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     errEl.hidden = true;
     setHeader(ChangesModel.splitName(found.rel).name, found.path);
     setMode("change", kind ?? (sel.version === "uncommitted" ? "change" : "commit")); // reads the diff if its pane shows
+    if (byClick && shown === "diff" && sel.version === "uncommitted" && editOf(found.path)) showFile();
     return loadPaneFile(my, found.root, found.rel);
   }
 
@@ -1413,6 +1444,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     setCur({ path: r.path, line, result: r, note: null });
     watch(r.path);
     paintFile();
+    if (editOn && line != null) editOn.handle.showLine(line);
     sel = null;
     renderList();
     try {
@@ -1589,6 +1621,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (ZOOM_KEY.test(e.key) || ZOOM_CODE.test(e.code)) return true; // they come back as changeScale
     return !e.altKey && e.key.toLowerCase() === "n"; // a new session
   };
+  let editorKey = null; // the keydown on its way through the editor, whose Esc removes its target (the search panel)
   const inEditor = (e) => !!editorIn?.handle.dom.contains(e.target);
   // the keys typed in the browser are its own: no chat shortcut acts on them, and no key typed elsewhere reaches it.
   // Default actions (copy, select all, scrolling, Tab) are left alone; only Ctrl+S, Ctrl+F, Esc, the find bar's keys and
@@ -1603,7 +1636,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         if (!e.repeat) edits.save(editOn.path);
         return;
       }
-      if (inEditor(e)) return; // stopped on its way out, below
+      if (inEditor(e)) {
+        editorKey = e; // stopped on its way out, below
+        return;
+      }
       e.stopImmediatePropagation();
       if (e.isComposing) return;
       const typing = e.target === filterEl || e.target === find.input;
@@ -1657,7 +1693,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     true, // before the listeners inside the browser
   );
   content.addEventListener("keydown", (e) => {
-    if (inEditor(e) && !isAppKey(e)) e.stopPropagation();
+    if (editorKey === e) e.stopPropagation();
   });
 
   el.addEventListener("mousedown", () => (allSelected = false));

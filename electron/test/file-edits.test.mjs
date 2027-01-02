@@ -211,6 +211,74 @@ test("diskChanged: unsaved -> the bar and the same text; saved -> the new text",
   assert.equal(edit.bar, null, "a refresh takes the bar away");
 });
 
+test("the error of a look goes with the next look that works, that of a save does not", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  const look = async (settle) => {
+    const looking = t.edits.diskChanged("/f");
+    settle(t.open.pop());
+    await looking;
+  };
+  await look((call) => call.reject(new Error("no disk")));
+  assert.deepEqual([edit.note.text, edit.note.error], ["no disk", true]);
+  const changes = t.changed.length;
+  await look((call) => call.resolve("same"));
+  assert.deepEqual([edit.note, t.changed.length], [null, changes + 1]);
+
+  const saving = t.edits.save("/f");
+  t.open.pop().reject(new Error("EACCES"));
+  await saving;
+  await look((call) => call.resolve("same"));
+  await look((call) => call.resolve("changed"));
+  assert.deepEqual([edit.note.text, edit.bar], ["EACCES", "changed"]);
+  edit.handle.undo();
+  t.answers.push("changed", { status: "merged", text: "new\n", base: base("b1", "new\n") });
+  await t.edits.diskChanged("/f");
+  assert.deepEqual([stand(edit), edit.note?.text], [["new\n", "b1", false], "EACCES"], "nor with the disk's text taken by itself");
+});
+
+test("undo and redo over a base: the bar says what the disk is to it, and a taken text is not taken again", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  const disk = base("b1", "a\nb\nC\n");
+  t.answers.push("changed", { status: "merged", text: disk.text, base: disk });
+  await t.edits.diskChanged("/f");
+  assert.deepEqual(stand(edit), [disk.text, "b1", false]);
+
+  t.answers.push("changed");
+  edit.handle.undo();
+  await tick();
+  assert.deepEqual([stand(edit), edit.bar], [["a\nb\nc\n", "b0", false], "changed"]);
+  t.answers.push("changed"); // a turn's end looks again
+  await t.edits.diskChanged("/f");
+  assert.deepEqual([stand(edit), edit.bar, t.of("refreshEdit").length], [["a\nb\nc\n", "b0", false], "changed", 1]);
+
+  t.answers.push("same");
+  edit.handle.redo();
+  await tick();
+  assert.deepEqual([stand(edit), edit.bar], [[disk.text, "b1", false], null]);
+  assert.deepEqual(t.of("peekFile").map((call) => call[2]), ["b0", "b0", "b0", "b1"]);
+  t.answers.push("changed", { status: "merged", text: "new\n", base: base("b2", "new\n") });
+  await t.edits.diskChanged("/f");
+  assert.deepEqual(stand(edit), ["new\n", "b2", false], "a later change is taken as before");
+});
+
+test("undo of a merge with my changes shows the bar; typing and its undo do not look at the disk", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  edit.handle.type("1");
+  edit.handle.undo();
+  edit.handle.redo();
+  assert.equal(t.of("peekFile").length, 0);
+  t.answers.push({ status: "merged", text: "1a\nb\nC\n", base: base("b1", "a\nb\nC\n"), saved: base("b2", "1a\nb\nC\n") });
+  await t.edits.save("/f");
+  t.answers.push("changed");
+  edit.handle.undo();
+  await tick();
+  assert.deepEqual([stand(edit), edit.bar, t.of("peekFile").length], [["1a\nb\nc\n", "b0", true], "changed", 1]);
+});
+
 test("a look at the disk does not lock the editor, and its answer counts only for the base it was asked for", async () => {
   const t = setup();
   const edit = await t.edits.start("/f", "s1");
@@ -376,4 +444,9 @@ test("Windows: one edit whatever the spelling of the path", async () => {
   const edit = await t.edits.start("C:\\Work\\F.txt", "s1");
   assert.equal(t.edits.get("c:/work/f.txt"), edit);
   assert.equal(edit.handle.name, "F.txt");
+  edit.handle.type("1");
+  t.answers.push({ status: "same" }, { status: "saved", base: base("b1", "1a\nb\nc\n") });
+  await t.edits.refresh("c:/work/f.txt");
+  await t.edits.save("c:/work/f.txt");
+  assert.deepEqual([...t.of("refreshEdit"), ...t.of("saveFile")].map((call) => call[1]), ["C:\\Work\\F.txt", "C:\\Work\\F.txt"]);
 });

@@ -15,8 +15,8 @@ const MERGED = "Merged with changes on disk.";
  * onSaved(path): a save went well, what was read of the disk is old.
  *
  * An Edit is { path, sessions, handle, busy, note, bar }: sessions, a Set of the ids it was made in; handle, its editor;
- * busy while a save or refresh runs; note, what the last one came to, { text, error } or null; bar, what the disk was
- * seen to be since: "changed", "deleted" or null.
+ * busy while a save or refresh runs; note, what the last one came to, { text, error } or null (ofLook: a failed look at
+ * the disk); bar, what the disk was seen to be since: "changed", "deleted" or null.
  */
 function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   const edits = new Map(); // by keyOf(path)
@@ -64,11 +64,17 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       api.endEdit(path).catch(() => {});
       throw new Error(refused);
     }
-    const edit = { path, sessions, handle: null, busy: false, note: null, bar: null, offScreen: false, lookAgain: false, looks: 0 };
+    const edit = { path, sessions, handle: null, busy: false, note: null, bar: null, offScreen: false, lookAgain: false, looks: 0, baseId: base.id, wentBackTo: null };
     const onEditorChange = () => {
       const typed = !edit.busy;
       if (typed && !edit.note?.error) edit.note = null; // it was about the text before; an error stays until the next try
       onChange(path, typed);
+      const { baseId } = edit.handle.facts();
+      if (baseId === edit.baseId) return;
+      edit.baseId = baseId;
+      if (!typed) return;
+      edit.wentBackTo = baseId; // undone or redone over a merge: the disk is another one to this base
+      look(edit);
     };
     edit.handle = FileEditor.create({ name: nameOf(path), base, onChange: onEditorChange, onSave: () => save(path) });
     edits.set(keyOf(path), edit);
@@ -78,11 +84,12 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
 
   /**
    * A save or refresh. The editor is locked from the reading of the text until `job` has put the answer in: what was
-   * typed in between would be gone, and a second call from the same base would conflict with the first.
+   * typed in between would be gone, and a second call from the same base would conflict with the first. `quiet`: the
+   * error of an earlier save or refresh stays.
    */
-  async function run(edit, job) {
+  async function run(edit, job, quiet = false) {
     edit.busy = true;
-    edit.note = null;
+    if (!quiet || !edit.note?.error || edit.note.ofLook) edit.note = null;
     edit.handle.setLocked(true);
     onChange(edit.path);
     let done = false;
@@ -125,9 +132,10 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   }
 
   /** Writes the text, merged with what changed on disk; asks before it replaces a file that is gone or no longer text. */
-  async function save(path) {
-    const edit = get(path);
+  async function save(anyPath) {
+    const edit = get(anyPath);
     if (!edit || edit.busy) return;
+    const { path } = edit;
     await run(edit, async () => {
       const text = edit.handle.text();
       const { baseId } = edit.handle.facts();
@@ -147,9 +155,10 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
   }
 
   /** Takes the disk's changes into the text and writes nothing. `quiet`: not asked for, so no note when it went well. */
-  async function refresh(path, { quiet = false } = {}) {
-    const edit = get(path);
+  async function refresh(anyPath, { quiet = false } = {}) {
+    const edit = get(anyPath);
     if (!edit || edit.busy) return;
+    const { path } = edit;
     await run(edit, async () => {
       const answer = await api.refreshEdit(path, edit.handle.text(), edit.handle.facts().baseId);
       if (!isOn(edit)) return false;
@@ -159,7 +168,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       else if (answer.status === "not-text") setNote(edit, `${nameOf(path)} is no longer a text file on disk.`);
       else setNote(edit, OVERLAP, true);
       return false;
-    });
+    }, quiet);
   }
 
   /** The file changed on disk, or its edit is back on screen: unsaved changes get the bar, without any the editor takes
@@ -183,17 +192,20 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       disk = await api.peekFile(path, baseId);
     } catch (e) {
       if (!isOn(edit) || mine !== edit.looks) return;
-      setNote(edit, e.message, true);
+      edit.note = { text: e.message, error: true, ofLook: true };
       return onChange(path);
     }
     if (!isOn(edit) || mine !== edit.looks) return; // a newer look answers
     if (edit.busy) return void (edit.lookAgain = true);
     if (handle.facts().baseId !== baseId) return look(edit); // saved, merged or undone meanwhile
-    if (disk === "changed" && !isDirty(edit)) return refresh(path, { quiet: true });
+    if (disk === "same") edit.wentBackTo = null;
+    // Not where an undo led: taking the disk's text again would make that undo impossible.
+    if (disk === "changed" && !isDirty(edit) && edit.wentBackTo !== baseId) return refresh(path, { quiet: true });
     const bar = disk === "same" ? null : disk === "deleted" ? "deleted" : "changed";
-    if (bar === edit.bar) return;
+    const { note } = edit;
+    if (note?.ofLook || (bar !== edit.bar && !note?.error)) edit.note = null; // also a "Saved." of an older disk
+    if (bar === edit.bar && note === edit.note) return;
     edit.bar = bar;
-    if (!edit.note?.error) edit.note = null; // "Saved." of an older disk
     onChange(path);
   }
 

@@ -118,6 +118,12 @@ export function create({ name, base, onChange, onSave }) {
       view.dispatch({ selection: { anchor: next.from }, effects: EditorView.scrollIntoView(next.from, { y: "center" }) });
     },
 
+    /** Puts the cursor at the start of a line, counted from 1, and scrolls it to `y` ("start", "center") of the view. */
+    showLine(number, y = "center") {
+      const { from } = view.state.doc.line(Math.min(Math.max(number, 1), view.state.doc.lines));
+      view.dispatch({ selection: { anchor: from }, effects: EditorView.scrollIntoView(from, { y, yMargin: 0 }) });
+    },
+
     /** For a change of the text size or of the room from outside. */
     measure: () => view.requestMeasure(),
 

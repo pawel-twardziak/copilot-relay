@@ -5162,6 +5162,12 @@ export const checks = [
       await app.check(`!!${ED}?.checkVisibility() && ${ED}.contains(document.activeElement)`, "b.txt's editor, in File view");
       await fpType(app, "q");
       await app.check(`${fpRow("b.txt")}.textContent.includes("✎") && ${fpTreeRow("b.txt")}.textContent.includes("✎")`, "the mark in both sections");
+      await app.ev(`${FP}.querySelector('[data-view="diff"]').click()`);
+      await frames(app);
+      assert.equal(await app.ev(`${ED}.checkVisibility()`), false, "Diff by its button, also while editing");
+      await app.ev(`${fpRow("b.txt")}.click()`);
+      await frames(app);
+      assert.equal(await app.ev(`${ED}?.checkVisibility()`), true, "the row of an edited file shows its editor");
       await answerConfirm(app, false);
       await app.ev(`${fpBtn("cancel")}.click()`);
       assert.deepEqual([await app.ev("__asked"), (await app.ev(edText)).startsWith("qb")], [["Discard your changes to b.txt?"], true], "No: still editing");
@@ -5261,6 +5267,92 @@ export const checks = [
     },
   },
   {
+    // a save that leaves no change to HEAD takes the file's only row away (its session's folder is a subfolder of the
+    // repository): the editor, its undo and the focus stay
+    name: "files-edit-norow",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      const file = path.join(work, "out.txt");
+      mkdirSync(path.join(work, "sub"));
+      writeFileSync(file, "aout\n");
+      await gitIn(work, ["add", "-A"]);
+      await gitIn(work, ["commit", "-q", "-m", "out"]);
+      writeFileSync(file, "out\n");
+      await app.startSession(path.join(work, "sub"));
+      const S = VC("scripted-sub");
+      await app.check(`!!${S} && !${S}.busy`, "the session in the subfolder");
+      await app.resize(1600, 800);
+      await app.ev(`${changesBtn(S)}.click()`);
+      await app.check(`!!${fpRow("out.txt")}`, "out.txt in Git changes");
+      await app.ev(`${fpRow("out.txt")}.click()`);
+      await app.check(`!${fpBtn("edit")}.disabled && !${fpBtn("edit")}.hidden`, "out.txt to be editable");
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED} && ${ED}.contains(document.activeElement)`, "the editor");
+      await app.pressLetter("a");
+      await app.pressLetter("s", { ctrl: true });
+      await app.check(`!${fpRow("out.txt")} && ${FP}.querySelector(".fp-loading").hidden`, "the row to go");
+      await app.ev("new Promise((r) => setTimeout(r, 500))"); // and what was read after it
+      assert.equal(readFileSync(file, "utf8"), "aout\n");
+      assert.deepEqual(await app.ev(`[${ED}?.checkVisibility(), ${ED}?.contains(document.activeElement), ${editBarText}]`), [true, true, "Saved."]);
+      await app.pressLetter("b");
+      assert.ok((await app.ev(edText)).startsWith("about\n"), "typing goes on");
+      await app.pressLetter("z", { ctrl: true });
+      await app.pressLetter("z", { ctrl: true });
+      assert.ok((await app.ev(edText)).startsWith("out\n"), "with the undo from before the save");
+      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+      await app.check(`${FP}.querySelector(".fp-loading").hidden && ${ED}?.checkVisibility() && ${fpBtn("save")}.checkVisibility()`, "the editor after another read of the list");
+    },
+  },
+  {
+    // the way into the editor: a bundle that does not load says so and is tried again, Edit keeps the place of the
+    // preview, and a link with a line or a hit of the text search goes to its line in a file being edited
+    name: "files-edit-open",
+    modes: ["off"],
+    scenario: CHANGES_SCENARIO,
+    async run(app) {
+      const work = await changesRepo(app);
+      writeFileSync(path.join(work, "long.txt"), Array.from({ length: 400 }, (_, i) => (i === 319 ? "the needle" : `line ${i + 1}`)).join("\n") + "\n");
+      await app.newSession();
+      await app.resize(1600, 800);
+      await fpOpen(app);
+      await app.check(`!!${fpTreeRow("long.txt")}`, "the tree");
+      await app.ev(`${fpTreeRow("long.txt")}.click()`);
+      const preview = `${FP}.querySelector(".fp-content .fp-scroll")`;
+      await app.check(`!!${preview} && !${fpBtn("edit")}.disabled`, "long.txt");
+      await app.ev(`${preview}.scrollTop = 199 * 18`);
+
+      await app.ev(`(document.head.append = (script) => { delete document.head.append; script.src = "vendor/missing.js"; document.head.append(script); }, true)`);
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!${FP}.querySelector(".fp-error").hidden && !${fpBtn("edit")}.disabled`, "the error");
+      assert.deepEqual(await app.ev(`[${FP}.querySelector(".fp-error").textContent, !!${preview}, !!document.querySelector('script[src^="vendor/"]')]`), ["The editor could not be loaded.", true, false]);
+      await app.ev(`${fpBtn("edit")}.click()`);
+      await app.check(`!!${ED} && ${ED}.contains(document.activeElement) && ${FP}.querySelector(".fp-error").hidden`, "the editor at the second try");
+
+      const scroller = `${ED}.querySelector(".cm-scroller")`;
+      const first = `(() => { const t = ${scroller}.getBoundingClientRect().top; return [...${ED}.querySelectorAll(".cm-line")].find((x) => x.getBoundingClientRect().bottom > t + 2)?.textContent; })()`;
+      await app.check(`${first} === "line 200"`, "the preview's first line first in the editor");
+      await app.pressLetter("x");
+      assert.ok((await app.ev(edText)).includes("\nxline 200\n"), "the cursor is there too");
+
+      // the cursor's line is on screen
+      const at = (text) => `(() => { const l = ${ED}?.querySelector(".cm-activeLine"), s = ${scroller}?.getBoundingClientRect(), r = l?.getBoundingClientRect(); return l?.textContent === ${J(text)} && r.top >= s.top && r.bottom <= s.bottom; })()`;
+      await app.ev(`filePreview.open(${V}, "long.txt:50")`);
+      await app.check(at("line 50"), "line 50 from a link");
+      await app.ev(`${fpTreeRow("b.txt")}.click()`);
+      await app.check(`!${ED}`, "b.txt");
+      await app.ev(`(() => { const f = ${FP}.querySelector(".fp-filter"); f.value = "needle"; f.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      await app.check(`!!${FP}.querySelector(".fp-hits .content-hit")`, "the hit");
+      await app.ev(`${FP}.querySelector(".fp-hits .content-hit").click()`);
+      await app.check(at("the needle"), "the hit's line");
+      await app.ev(`filePreview.open(${V}, "long.txt:390")`);
+      await app.check(at("line 390"), "line 390 from a link");
+      await app.ev(`${FP}.querySelector(".fp-hits .content-title").click()`);
+      await app.check(at("the needle"), "the first hit, by the file's name");
+    },
+  },
+  {
     // the disk changes during an edit: a bar over unsaved changes and a merge at the save, whose undo leads to another
     // merge and not over the disk's line; without unsaved changes the new text at the same place
     name: "files-edit-disk",
@@ -5294,6 +5386,7 @@ export const checks = [
 
       await undo();
       await app.check(`${edText}.startsWith("myline 1\\nline 2\\nline 3\\nline 4\\nline 5\\n")`, "the merge undone");
+      await app.check(`${editBarText}?.startsWith("Changed on disk")`, "the bar: the disk is not what this text stands on");
       await app.pressLetter("s", { ctrl: true });
       await app.check(`${edText}.includes("line 5 of the disk") && !${fpBtn("save")}.disabled`, "the disk's line again");
       assert.equal(readFileSync(file, "utf8"), merged);
@@ -5325,6 +5418,7 @@ export const checks = [
       await app.ev(`${fpBtn("edit")}.click()`);
       await app.check(`!!${ED}`, "the editor");
       const scroller = `${ED}.querySelector(".cm-scroller")`;
+      await frames(app); // Edit scrolls to the preview's line
       await app.ev(`${scroller}.scrollTop = 2000`);
       await frames(app);
       const first = `(() => { const t = ${scroller}.getBoundingClientRect().top; return [...${ED}.querySelectorAll(".cm-line")].find((x) => x.getBoundingClientRect().bottom > t + 1).textContent; })()`;
@@ -5357,7 +5451,6 @@ export const checks = [
       await app.pressLetter("a");
       assert.ok((await app.ev(edText)).startsWith("aline 1\n"));
       assert.equal(await app.ev(`${V}.input.value`), "", "the letter is not in the message box");
-      assert.deepEqual(await app.ev("__seen"), [], "no key of the editor reaches the page");
 
       const search = `${ED}.querySelector(".cm-search")`;
       const own = `${FP}.querySelector(".find-bar")`;
@@ -5392,6 +5485,8 @@ export const checks = [
       await fpClickLine(app, 15);
       await app.pressLetter("k");
       assert.equal((await app.ev(edText)).split("\n")[14], "kline 15", "a click puts the cursor on its line");
+      // but the Ctrl and the + of the text size
+      assert.deepEqual(await app.ev(`__seen.filter((k) => k !== "Control" && k !== "+")`), [], "no key of the editor reaches the page");
     },
   },
   {
