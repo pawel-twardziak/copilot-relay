@@ -51,6 +51,9 @@ import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
 import { createFileTree } from "./file-tree.mjs";
+import { createFileEdit } from "./file-edit.mjs";
+import { createFileWriter } from "./file-write.mjs";
+import { createMerger } from "./merge-text.mjs";
 import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
@@ -2793,7 +2796,7 @@ handle("tree:read", async (cwd, rel, o) => {
   return fileTree.read(cwd, rel, { automatic: o?.automatic === true });
 });
 
-// Real paths files:read has returned in this run: the only ones files:watch accepts.
+// Real paths files:read has returned in this run: the only ones files:watch and the edits accept.
 const readablePaths = new Set();
 // A click on a file link: the text for the preview pane, { outside } until confirmed for files outside the viewing folder
 handle("files:read", async (baseCwd, target, { viewingCwd, confirmed = false } = {}) => {
@@ -2819,6 +2822,19 @@ handle("files:watch", async (p) => {
   if (typeof p !== "string" || !readablePaths.has(p)) throw new Error("This file was not opened in the preview");
   fileWatcher.set(p);
 });
+
+// Editing a file of the preview: main keeps the bytes an edit started from and compares them with the disk.
+const fileEdit = createFileEdit({
+  allowed: (p) => readablePaths.has(p),
+  isNetwork,
+  merge: createMerger({ run: runProgram, tmpRoot: app.getPath("temp") }),
+  replaceFile: createFileWriter({ backupDir: path.join(app.getPath("userData"), "edit-backups") }),
+});
+handle("files:edit", (p) => fileEdit.edit(p));
+handle("files:peek", (p, baseId) => fileEdit.peek(p, baseId));
+handle("files:refresh-edit", (p, text, baseId) => fileEdit.refresh(p, text, baseId));
+handle("files:save", (p, text, baseId, confirmed) => fileEdit.save(p, text, baseId, confirmed));
+handle("files:edit-end", (p) => fileEdit.end(p));
 
 handle("paste:saveImage", async (bytes, mime) => {
   if (!(bytes instanceof Uint8Array) || !bytes.length) throw new Error("Empty image");
@@ -3081,7 +3097,9 @@ async function confirmedReload(reload) {
     pendingRequests.clear();
     keeper.replan(); // the parents' cards are gone
   } else windowReloads++;
-  if (!parent.isDestroyed()) reload(parent.webContents);
+  if (parent.isDestroyed()) return;
+  fileEdit.endAll(); // the edits go with the page
+  reload(parent.webContents);
 }
 
 function notifyIfUnfocused(title, body) {
@@ -3214,12 +3232,13 @@ if (!app.requestSingleInstanceLock()) {
     else leavingConfirmed = false; // the app keeps running and everything was stopped: the next quit asks afresh
   });
   // quitting waits for the stop of the runtimes that killAll started (the backend removes its prompt folders itself)
-  let runtimesAwaited = false;
+  // and for the saves of edited files
+  let stopsAwaited = false;
   app.on("will-quit", (e) => {
-    if (runtimesAwaited || !runtimeStopPending) return;
-    runtimesAwaited = true;
+    if (stopsAwaited || !(runtimeStopPending || fileEdit.saving())) return;
+    stopsAwaited = true;
     e.preventDefault();
-    runtimeStopping.then(() => app.quit());
+    Promise.all([runtimeStopping, fileEdit.idle()]).then(() => app.quit());
   });
   app.on("quit", () => void contentSearch.close());
   app.on("quit", () => void changesSearch.close());

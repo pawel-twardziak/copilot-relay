@@ -62,6 +62,7 @@
       "line-diff.mjs",
       "merge-text.mjs",
       "file-write.mjs",
+      "file-edit.mjs",
       "delegation.mjs",
       "prompt-count.mjs",
       "links-cache.mjs",
