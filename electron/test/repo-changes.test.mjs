@@ -481,7 +481,7 @@ test("signature: failing git calls resolve, the same whichever of them fails fir
   assert.equal((await changes.list(SID)).repos[0].error, "head failed");
 });
 
-test("signature: at most 4 repositories are read at a time, for list and signature together", async (t) => {
+test("signature: at most 4 git processes read the repositories at a time, for list and signature together", async (t) => {
   let running = 0;
   let most = 0;
   let calls = 0;
@@ -502,7 +502,7 @@ test("signature: at most 4 repositories are read at a time, for list and signatu
   assert.deepEqual([calls, most], [36, 4]);
 });
 
-test("signature: one limiter for the changes and the file tree, at most 4 git processes at a time", { timeout: 10_000 }, async (t) => {
+test("signature: one limiter for the changes and the file tree, at most 4 git processes in the background, 6 with clicks", { timeout: 10_000 }, async (t) => {
   let running = 0;
   let most = 0;
   const running_ = (result) => async () => {
@@ -529,12 +529,32 @@ test("signature: one limiter for the changes and the file tree, at most 4 git pr
   const { store, changes } = setup(t, { git: counting, opts: { tree, slot } });
   const roots = rels.map((rel) => path.join(realpathSync.native(work), rel));
   for (const root of roots) store.addRepo(SID, rec(root));
+  const background = () => [changes.list(SID, work), changes.signature(SID, work), tree.status(work, rels)];
+  await Promise.all(background());
+  assert.equal(most, 4);
   await Promise.all([
-    changes.list(SID, work), changes.signature(SID, work), tree.status(work, rels),
+    ...background(),
     ...roots.map((root) => changes.commits(SID, root, "f.txt")),
     ...roots.map((root) => changes.diff(SID, root, "f.txt", "uncommitted")),
   ]);
-  assert.equal(most, 4);
+  assert.equal(most, 6);
+});
+
+test("commits and diff: they do not wait behind background git calls that never answer", { timeout: 5000 }, async (t) => {
+  let held = 0;
+  const hanging = {
+    head: async () => "a".repeat(40),
+    status: () => (held++, new Promise(() => {})),
+    fileCommits: async () => [],
+    diffUncommitted: async () => ({ text: "the diff" }),
+  };
+  const { store, changes } = setup(t, { git: hanging });
+  const roots = Array.from({ length: 4 }, (_, i) => path.resolve(`repo${i}`));
+  for (const root of roots) store.addRepo(SID, rec(root));
+  changes.signature(SID); // never answers
+  while (held < 4) await new Promise((done) => setTimeout(done, 5));
+  assert.deepEqual(await changes.commits(SID, roots[0], "f.txt"), []);
+  assert.deepEqual(await changes.diff(SID, roots[0], "f.txt", "uncommitted"), { text: "the diff" });
 });
 
 test("signature: a recorded root that allow refuses gets no git call, and list agrees", async (t) => {

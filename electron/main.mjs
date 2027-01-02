@@ -188,7 +188,7 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
 // The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
-const gitSlot = limiter(4); // the window's git processes, of the changes and the file tree together
+const gitSlot = limiter(4); // the window's background git processes, of the changes and the file tree together
 const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), quickTable: () => locations.latest(), git: createGit(runProgram), slot: gitSlot });
 const changes = createChanges({ store: records, git: createGit(runProgram), allow: (p) => allowAutomatic(p, locations.latest()), tree: fileTree, slot: gitSlot });
 

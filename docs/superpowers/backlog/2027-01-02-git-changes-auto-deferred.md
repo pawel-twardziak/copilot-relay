@@ -3,7 +3,7 @@
 **Sources:** the task reviews of `feat/git-changes-auto` (Tasks 1 to 4), the final review and the implementers' reports.
 Spec: `docs/superpowers/specs/2027-01-02-git-changes-auto-design.md`, plan:
 `docs/superpowers/plans/2027-01-02-git-changes-auto.md`. The findings fixed on the branch are not listed. Line numbers
-are those of `e496e6d`.
+are those of the branch's last code commit.
 
 ## A. Worth doing first
 
@@ -14,12 +14,15 @@ are those of `e496e6d`.
    is up to 50 s. To measure on the corp PC. Proposal: a longer TTL for the poll, or a remembered failure.
 2. **Network locations, two gaps in the automatic check:**
    - without a location table a session folder on a mapped drive is checked every 3 s: `reposOf`
-     (`electron/file-tree.mjs:198`) has no `automatic && !locations` guard, `read` (line 229) has one;
+     (`electron/file-tree.mjs:199`) has no `automatic && !locations` guard, `read` (line 230) has one;
    - a recorded repository whose place became a network location later is not asked by the check (the signature refuses
      it), but `list` still reads it on a reload that another difference caused (`readRefused` of `gather`,
-     `electron/repo-changes.mjs:124`).
+     `electron/repo-changes.mjs:128`).
 
-   The check decides with the last table read, so a drive mapped since is seen as one only after the next read.
+   The check decides with the last table read, whose age has no limit: while the reads fail it stays. A mount made
+   since (Linux, macOS), or a drive mapped on a letter that was a fixed drive before, is seen as a network location only
+   after a read that succeeds. A new drive letter on Windows counts as one at once (`isNetworkLocation`,
+   `electron/file-access.mjs:63`: a drive not in `fixedDrives`).
    Proposal: an `automatic` flag for `reposOf` and for `list`.
 3. **The content search restarts on every quiet reload** (`scheduleHits(0)` in `loadList`,
    `electron/renderer/file-preview.js:1199`). With a slow search and an agent that writes all the time, new hits never
@@ -33,16 +36,16 @@ are those of `e496e6d`.
    session folder" takes the rest (`group`, `changes-list.js:56`; `.fp-group-place`, `style.css`). The full path is in
    the tooltip. Proposal: the mark on a second line.
 3. **A repository inside the folder that git refuses to open** (ownership) is left out without a word and is not counted
-   in `quiet` (the `catch` in `reposOf`, `file-tree.mjs:198`).
+   in `quiet` (the `catch` in `reposOf`, `file-tree.mjs:199`).
 
 ## C. Small behaviour
 
 1. **A third of a check's git starts is `rev-parse --show-toplevel`**, one per repository beside `HEAD` and the status
-   (`repoUnder`, `file-tree.mjs:114`). Proposal: cache it per folder by its `.git` entry.
+   (`repoUnder`, `file-tree.mjs:115`). Proposal: cache it per folder by its `.git` entry.
 2. **Slow checks after times changed without content**: with optional locks off (`GIT_ENV`, `repo-git.mjs:75`) such
    files are hashed again at every check until somebody runs a plain `git status`. The pauses grow in big repositories.
 3. **A passing failure of `git log` leaves its note on screen** until the next difference (`view`,
-   `repo-changes.mjs:47`); the signature does not know it.
+   `repo-changes.mjs:51`); the signature does not know it.
 4. **The colours of Files can lag** when the disk changes between `tree:status` and the list's own read, until the next
    difference (`loadList`, `file-preview.js:1165`). Changes git does not show (an ignored file, an empty folder) do not
    redraw Files.
@@ -55,9 +58,6 @@ are those of `e496e6d`.
    list; a deep repository whose parent was never opened in Files is not found.
 9. **On Linux a window fully covered by another one goes on polling**: Chromium reports no occlusion there
    (`canAsk`, `file-preview.js:250`, looks at `document.hidden`).
-10. **A click on a diff or on a file's commits waits its turn** behind the git processes of a running check or reload:
-    all of them share one limit of 4 (`gitSlot`, `main.mjs:191`; `limiter`, `repo-git.mjs:90`). The git calls of the
-    repository tracker and of the session's other features are not in that limit.
 
 ## D. Tests and housekeeping
 

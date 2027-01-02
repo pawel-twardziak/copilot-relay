@@ -1,5 +1,6 @@
 // The file tree of a session folder: one folder is read at a time, when the window asks for it; reposOf also reads the
-// session folder's first level at every automatic check of the changes. Network locations are never touched, and no path or link leads out of the session folder. Main process only, no electron import.
+// session folder's first level at every automatic check of the changes. Network locations are never touched, and no path
+// or link leads out of the session folder. Main process only, no electron import.
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";

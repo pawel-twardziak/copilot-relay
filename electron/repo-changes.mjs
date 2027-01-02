@@ -7,7 +7,8 @@ import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 export const FILE_LIMIT = 2000;
-const MAX_GIT = 4; // git processes at a time, when no limiter is given
+const MAX_GIT = 4; // background git processes at a time, when no limiter is given
+const MAX_CLICK_GIT = 2; // of commits and diff, which the user waits for
 const NOT_LISTED = "This repository is not listed for this session.";
 const NOBASE_NOTE = "The start point of this session no longer exists in this repository. Only uncommitted changes are shown.";
 
@@ -26,9 +27,12 @@ const folderName = (root) => path.basename(root.replace(/[\\/]+$/, "")) || root;
 const onlyWithChanges = (rec) => rec.source === "none" && rec.place === "inside";
 
 /** allow(root): whether a recorded root may be checked without a click. tree: the file tree (file-tree.mjs), which
- *  finds the repositories of a session's folder, recorded or not. slot: the limiter of git processes, which main shares
- *  with the tree; one process per slot, and none is asked for while one is held. */
+ *  finds the repositories of a session's folder, recorded or not. slot: the limiter of the background git processes
+ *  (list, signature), which main shares with the tree. commits and diff have their own, so a click does not wait behind
+ *  them. One process per slot, and none is asked for while one is held. */
 export function createChanges({ store, git, allow, tree = null, slot = limiter(MAX_GIT) }) {
+  const clickSlot = limiter(MAX_CLICK_GIT);
+
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
     if (!rec) throw new Error(NOT_LISTED);
@@ -166,7 +170,7 @@ export function createChanges({ store, git, allow, tree = null, slot = limiter(M
       const rec = record(sessionId, root);
       try {
         checkRel(rel);
-        return await slot(() => git.fileCommits(rec.root, rec.base, rel));
+        return await clickSlot(() => git.fileCommits(rec.root, rec.base, rel));
       } catch (err) {
         if (err?.code === "NOBASE") return [];
         throw err;
@@ -180,15 +184,15 @@ export function createChanges({ store, git, allow, tree = null, slot = limiter(M
       checkRel(rel);
       let res;
       if (version === "uncommitted") {
-        if ((await slot(() => git.head(rec.root))) === null) return { added: true };
-        res = await slot(() => git.diffUncommitted(rec.root, rel));
+        if ((await clickSlot(() => git.head(rec.root))) === null) return { added: true };
+        res = await clickSlot(() => git.diffUncommitted(rec.root, rel));
       } else {
         const list = typeof version === "string"
-          ? await slot(() => git.fileCommits(rec.root, rec.base, rel)).catch((err) => { if (err?.code === "NOBASE") return []; throw err; })
+          ? await clickSlot(() => git.fileCommits(rec.root, rec.base, rel)).catch((err) => { if (err?.code === "NOBASE") return []; throw err; })
           : [];
         const known = list.some((c) => c.sha === version);
         if (!known) throw new Error("Unknown version");
-        res = await slot(() => git.diffCommit(rec.root, version, rel));
+        res = await clickSlot(() => git.diffCommit(rec.root, version, rel));
       }
       return res.tooLarge ? { tooLarge: true } : { text: res.text };
     },
