@@ -35,6 +35,12 @@ test("mixed: a deleted line takes its own end with it", () => {
   assert.equal(edited("a\r\nb\nc\r\n", "b\nc\n"), "b\nc\r\n");
 });
 
+test("mixed: among repeated lines, two edits leave every untouched line's end alone", () => {
+  const parts = Array.from({ length: 40 }, (_, i) => (i % 2 ? "\n" : "}\r\n"));
+  const after = parts.toSpliced(35, 1).toSpliced(3, 0, "x\n");
+  assert.equal(edited(parts.join(""), after.join("").replaceAll("\r\n", "\n")), after.join(""));
+});
+
 test("notEditable", () => {
   const of = (buf) => notEditable(buf, buf.length);
   const MB2 = 2 * 1024 * 1024;

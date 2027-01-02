@@ -40,6 +40,27 @@ test("lineDiff: lines that occur once in both keep what is around them apart", (
   ]);
 });
 
+// no line of these occurs once, so nothing is an anchor
+const repeated = (n) => Array.from({ length: n }, (_, i) => (i % 2 ? "" : "}"));
+
+test("lineDiff: only repeated lines, two edits: only the added and the removed line are in ranges", () => {
+  const a = repeated(40);
+  const b = a.toSpliced(35, 1).toSpliced(3, 0, "x");
+  assert.deepEqual(lineDiff(a, b), [
+    { fromA: 3, toA: 3, fromB: 3, toB: 4 },
+    { fromA: 35, toA: 36, fromB: 36, toB: 36 },
+  ]);
+});
+
+test("lineDiff: 50000 repeated lines, edited at two places, under 2 s", () => {
+  const a = repeated(50000);
+  const b = a.toSpliced(49000, 1).toSpliced(1000, 0, "x");
+  const start = performance.now();
+  const ranges = lineDiff(a, b);
+  assert.ok(performance.now() - start < 2000);
+  assert.deepEqual(apply(a, b, ranges), b);
+});
+
 test("lineDiff: 50000 lines, all changed, under 2 s", () => {
   const a = Array.from({ length: 50000 }, (_, i) => `a${i}`);
   const b = Array.from({ length: 50000 }, (_, i) => `b${i}`);

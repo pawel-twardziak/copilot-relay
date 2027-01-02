@@ -1,9 +1,11 @@
 // Line diff of an edited file against the disk: which lines changed, and the same as unified diff text.
 // Also bundled into the browser, so it imports nothing.
 
-// An anchor may reveal new ones between its neighbours; deeper than this the rest is one range, which keeps the
-// work linear in the number of lines per level and never quadratic.
+// An anchor may reveal new ones between its neighbours; anchors are not looked for deeper than this, which keeps
+// their search linear in the number of lines per level and never quadratic.
 const MAX_DEPTH = 64;
+// The largest range without anchors (lines of a × lines of b) that is still compared line by line.
+const LCS_MAX = 1_000_000;
 
 /** The changed ranges that turn lines a into lines b, in order: [{ fromA, toA, fromB, toB }], half open. */
 export function lineDiff(a, b) {
@@ -24,7 +26,7 @@ function diffRange(a, b, fromA, toA, fromB, toB, depth, ranges) {
   if (fromA === toA && fromB === toB) return;
   const found = depth < MAX_DEPTH ? anchors(a, b, fromA, toA, fromB, toB) : [];
   if (!found.length) {
-    ranges.push({ fromA, toA, fromB, toB });
+    diffUnanchored(a, b, fromA, toA, fromB, toB, ranges);
     return;
   }
   for (const [i, j] of found) {
@@ -33,6 +35,43 @@ function diffRange(a, b, fromA, toA, fromB, toB, depth, ranges) {
     fromB = j + 1;
   }
   diffRange(a, b, fromA, toA, fromB, toB, depth + 1, ranges);
+}
+
+/**
+ * A range without anchors (only repeated or only new lines): the lines of a longest common subsequence stay out of
+ * the ranges, so only what was really added, removed or changed is in them. Above LCS_MAX that table would cost too
+ * much, and the whole of it is one range.
+ */
+function diffUnanchored(a, b, fromA, toA, fromB, toB, ranges) {
+  const n = toA - fromA;
+  const m = toB - fromB;
+  if (!n || !m || n * m > LCS_MAX) {
+    ranges.push({ fromA, toA, fromB, toB });
+    return;
+  }
+  // common[i * width + j]: the length of that subsequence for the lines from i of a and from j of b
+  const width = m + 1;
+  const common = new Int32Array((n + 1) * width);
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      const at = i * width + j;
+      common[at] = a[fromA + i] === b[fromB + j] ? common[at + width + 1] + 1 : Math.max(common[at + width], common[at + 1]);
+    }
+  }
+  let i = 0;
+  let j = 0;
+  let open = null; // the range being walked through
+  while (i < n || j < m) {
+    if (i < n && j < m && a[fromA + i] === b[fromB + j]) {
+      open = null;
+      i++;
+      j++;
+      continue;
+    }
+    if (!open) ranges.push((open = { fromA: fromA + i, toA: fromA + i, fromB: fromB + j, toB: fromB + j }));
+    if (j === m || (i < n && common[(i + 1) * width + j] >= common[i * width + j + 1])) open.toA = fromA + ++i;
+    else open.toB = fromB + ++j;
+  }
 }
 
 /** Patience anchors: of the lines that occur once in each range, the longest run in the same order, as [i, j]. */
