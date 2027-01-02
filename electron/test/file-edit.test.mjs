@@ -404,20 +404,24 @@ test("a running read of the network locations holds no call up once there is a t
   const reads = [];
   let now = 1000;
   const exec = () => new Promise((resolve) => reads.push(resolve));
-  const locations = createLocationTable({ platform: "darwin", exec, ttlMs: 500, now: () => now });
+  // the paths are this system's own, so on Windows the table has to be one of drives
+  const platform = process.platform === "win32" ? "win32" : "darwin";
+  const locations = createLocationTable({ platform, exec, ttlMs: 500, now: () => now });
   // as main.mjs does
-  const s = setup(t, { isNetwork: async (p) => isNetworkLocation(p, await locations.latest(), "darwin") });
+  const s = setup(t, { isNetwork: async (p) => isNetworkLocation(p, await locations.latest(), platform) });
+  const drive = (DriveType) => JSON.stringify([{ DeviceID: path.parse(s.dir).root.slice(0, 2), DriveType }]);
+  const [local, network] = platform === "win32" ? [drive(3), drive(4)] : ["", `//h/x on ${s.dir} (smbfs, nodev)\n`];
   const starting = startEdit(s);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(await Promise.race([starting, "waiting"]), "waiting", "the first table is waited for");
-  reads[0]("");
+  reads[0](local);
   const { id } = await starting;
 
   now = 2000;
   assert.equal((await s.fileEdit.save(s.file, MINE, id)).status, "saved");
   assert.equal(reads.length, 2, "a new table is being read");
   assert.equal(s.disk(), MINE);
-  reads[1](`//h/x on ${s.dir} (smbfs, nodev)\n`);
+  reads[1](network);
   await locations.get();
   await assert.rejects(s.fileEdit.peek(s.file, id), { message: `Network paths are not opened: ${s.file}` });
 });
