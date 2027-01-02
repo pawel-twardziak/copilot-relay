@@ -88,3 +88,10 @@ test("a short output is not truncated", async () => {
   const r = await runProgram(node, ["-e", "process.stdout.write('ok')"]);
   assert.deepEqual({ stdout: r.stdout, truncated: r.truncated }, { stdout: "ok", truncated: false });
 });
+test("runProgram: a failure has its exit code", async () => {
+  await assert.rejects(runProgram(node, ["-e", "process.exit(3)"]), (e) => {
+    assert.deepEqual({ code: e.code, exitCode: e.exitCode, truncated: e.truncated }, { code: "EXIT", exitCode: 3, truncated: false });
+    return true;
+  });
+  await assert.rejects(runProgram(node, ["-e", "process.stdout.write('abcdef');process.exitCode=1"], { outputLimit: 3 }), { truncated: true, stdout: "def" });
+});

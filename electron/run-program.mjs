@@ -73,7 +73,9 @@ export function runProgram(program, args, { cwd, env, timeoutMs, shell = false, 
       if (!isWin) killTree(child, "SIGKILL"); // sweep stragglers in the group
       if (code === 0) return settle(null, { stdout, stderr, truncated });
       const tail = (stderr.trim() ? stderr : stdout).slice(-400).trim();
-      settle(fail(`${name} failed (exit ${code ?? signal}): ${tail}`, "EXIT", stdout, stderr));
+      // exitCode is null after a signal.
+      const failure = fail(`${name} failed (exit ${code ?? signal}): ${tail}`, "EXIT", stdout, stderr);
+      settle(Object.assign(failure, { exitCode: code, truncated }));
     };
     child.stdout.setEncoding("utf8").on("data", (d) => { addStdout(d); });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr = cap(stderr + d); });

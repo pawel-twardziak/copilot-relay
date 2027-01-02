@@ -60,6 +60,7 @@
       "file-tree.mjs",
       "edit-text.mjs",
       "line-diff.mjs",
+      "merge-text.mjs",
       "delegation.mjs",
       "prompt-count.mjs",
       "links-cache.mjs",
