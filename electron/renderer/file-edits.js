@@ -96,7 +96,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
     try {
       done = await job();
     } catch (e) {
-      setNote(edit, e.message, true);
+      edit.note = { text: e.message, error: true, ...(quiet && { ofLook: true }) };
     }
     edit.busy = false;
     if (!isOn(edit)) return;
@@ -128,6 +128,7 @@ function create({ api, load, ask, onChange, onSaved = () => {}, platform }) {
       return false;
     }
     edit.bar = null;
+    edit.wentBackTo = null;
     return true;
   }
 

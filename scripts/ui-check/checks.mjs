@@ -5168,6 +5168,12 @@ export const checks = [
       await app.ev(`${fpRow("b.txt")}.click()`);
       await frames(app);
       assert.equal(await app.ev(`${ED}?.checkVisibility()`), true, "the row of an edited file shows its editor");
+      await app.ev(`${fpRow("win.txt")}.click()`);
+      await app.check(`${FP}.querySelector(".fp-name").textContent === "win.txt" && ${FP}.querySelector(".fp-diff").textContent.includes("xyone")`, "win.txt's diff");
+      await app.ev(`${fpRow("b.txt")}.click()`);
+      await app.check(`${ED}?.checkVisibility()`, "b.txt's editor after another row");
+      await frames(app);
+      assert.deepEqual(await app.ev(`[${FP}.querySelector(".fp-name").textContent, ${FP}.querySelector(".fp-path").textContent.endsWith("b.txt"), ${edText}.startsWith("qb")]`), ["b.txt", true, true], "the head names the file in the editor");
       await answerConfirm(app, false);
       await app.ev(`${fpBtn("cancel")}.click()`);
       assert.deepEqual([await app.ev("__asked"), (await app.ev(edText)).startsWith("qb")], [["Discard your changes to b.txt?"], true], "No: still editing");
@@ -5303,6 +5309,36 @@ export const checks = [
       assert.ok((await app.ev(edText)).startsWith("out\n"), "with the undo from before the save");
       await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
       await app.check(`${FP}.querySelector(".fp-loading").hidden && ${ED}?.checkVisibility() && ${fpBtn("save")}.checkVisibility()`, "the editor after another read of the list");
+
+      // another session and back, still without a row
+      const A = await app.newSession();
+      await app.check(`filePreview.host !== ${S}`, "the other session");
+      await app.ev(`activate("scripted-sub")`);
+      await app.check(`filePreview.host === ${S} && ${FP}.querySelector(".fp-loading").hidden && ${ED}?.checkVisibility()`, "the editor in its session again");
+      await app.ev("new Promise((r) => setTimeout(r, 500))");
+      const shown = `[${ED}?.checkVisibility(), ${FP}.querySelector(".fp-name").textContent, ${editBarText}]`;
+      assert.deepEqual(await app.ev(shown), [true, "out.txt", "Unsaved changes"], `back from ${A}`);
+
+      // on show through a commit, in Diff view, when its last row goes
+      await app.ev(`(() => { const v = ${S}; v.input.value = "Write the notes."; v.input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+      await app.check(`!${S}.busy && api.changesList("scripted-sub").then((l) => l.repos.length === 1)`, "the start point to be recorded");
+      writeFileSync(file, "aout\nmore\n");
+      await gitIn(work, ["commit", "-q", "-am", "more"]);
+      writeFileSync(path.join(work, "b.txt"), "b\nB\n");
+      const reread = `${FP}.querySelector('[data-act="refresh"]').click()`;
+      await app.ev(reread);
+      await app.check(`!!${fpRow("b.txt")} && ${fpArrow("out.txt")}?.textContent === "▸"`, "out.txt with its commit");
+      await app.ev(`${fpRow("b.txt")}.click()`);
+      await app.check(`!${ED} && ${FP}.querySelector(".fp-name").textContent === "b.txt"`, "b.txt");
+      await app.ev(`${fpArrow("out.txt")}.click()`);
+      await app.check(`${fpCommitsOf("out.txt")}?.querySelectorAll(".fp-commit").length === 1`, "the commit");
+      await app.ev(`${fpCommitsOf("out.txt")}.querySelector(".fp-commit").click()`);
+      await app.check(`${FP}.querySelector(".fp-diff").checkVisibility() && ${FP}.querySelector(".fp-diff").textContent.includes("more") && !${ED}?.checkVisibility()`, "the commit's diff");
+      await gitIn(work, ["reset", "-q", "--hard", "HEAD~1"]);
+      await app.ev(reread);
+      await app.check(`!${fpRow("out.txt")} && ${FP}.querySelector(".fp-loading").hidden`, "no row for out.txt");
+      await frames(app);
+      assert.deepEqual((await app.ev(shown)).slice(0, 2), [true, "out.txt"], "its editor is drawn");
     },
   },
   {

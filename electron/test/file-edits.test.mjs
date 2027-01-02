@@ -264,6 +264,39 @@ test("undo and redo over a base: the bar says what the disk is to it, and a take
   assert.deepEqual(stand(edit), ["new\n", "b2", false], "a later change is taken as before");
 });
 
+test("the error of an automatic refresh goes with the next look that works", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  t.answers.push("changed");
+  const looking = t.edits.diskChanged("/f");
+  await tick();
+  t.open.pop().reject(new Error("no disk"));
+  await looking;
+  assert.equal(edit.note.text, "no disk");
+  t.answers.push("same");
+  await t.edits.diskChanged("/f");
+  assert.equal(edit.note, null);
+});
+
+test("a refresh after an undo ends its bar: the next change on disk is taken by itself again", async () => {
+  const t = setup();
+  const edit = await t.edits.start("/f", "s1");
+  const merged = (id, text) => ({ status: "merged", text, base: base(id, text) });
+  t.answers.push("changed", merged("b1", "one\n"));
+  await t.edits.diskChanged("/f");
+  t.answers.push("changed");
+  edit.handle.undo();
+  await tick();
+  assert.deepEqual([edit.handle.facts().baseId, edit.bar], ["b0", "changed"]);
+  t.answers.push(merged("b1", "one\n"));
+  await t.edits.refresh("/f");
+  t.answers.push("changed", merged("b0", "a\nb\nc\n")); // the first bytes again: the same base
+  await t.edits.diskChanged("/f");
+  t.answers.push("changed", merged("b2", "two\n"));
+  await t.edits.diskChanged("/f");
+  assert.deepEqual([stand(edit), edit.bar], [["two\n", "b2", false], null]);
+});
+
 test("undo of a merge with my changes shows the bar; typing and its undo do not look at the disk", async () => {
   const t = setup();
   const edit = await t.edits.start("/f", "s1");

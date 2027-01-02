@@ -380,8 +380,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     editNote.classList.toggle("err", !!note?.error);
   }
 
-  /** The editor of the file on show, in the file pane. */
+  /** The editor of the file on show, in the file pane, and its name in the head. */
   function showEditor() {
+    setHeader(baseName(editOn.path), editOn.path);
     fullText = null;
     allSelected = false;
     if (find.isOpen && searchedPane() === "file") find.close(); // the editor has its own search
@@ -1106,6 +1107,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       // its last row is gone (saved as HEAD has it, committed): what is being edited stays, as a link's file without a row
       sel = null;
       setMode("file", "nodiff");
+      paintFile(); // a commit's diff may have hidden its pane until now
       locateCur();
       return selected();
     }
@@ -1250,8 +1252,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     errEl.hidden = true;
     setHeader(ChangesModel.splitName(found.rel).name, found.path);
     setMode("change", kind ?? (sel.version === "uncommitted" ? "change" : "commit")); // reads the diff if its pane shows
-    if (byClick && shown === "diff" && sel.version === "uncommitted" && editOf(found.path)) showFile();
-    return loadPaneFile(my, found.root, found.rel);
+    const shows = loadPaneFile(my, found.root, found.rel);
+    if (byClick && shown === "diff" && sel.version === "uncommitted" && editOn) showFile();
+    return shows;
   }
 
   /** A commit row: of the file whose diff is on show only the diff changes (the file pane keeps its file). */
