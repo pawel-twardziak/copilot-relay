@@ -153,6 +153,8 @@ contextBridge.exposeInMainWorld("api", {
   // watch the file on show (a path files:read returned; null stops); onFileChanged gets the changed path
   watchFile: (p) => call("files:watch", p),
   onFileChanged: on("files:changed"),
+  // one folder of a session folder (electron/file-tree.mjs): { real, entries } | { network } | { skipped } (automatic)
+  treeRead: (cwd, rel, opts) => call("tree:read", cwd, rel, opts),
   // the changes browser (electron/repo-changes.mjs): { repos, loose, opened } of a session, a file's commits since the
   // start point, one diff (version "uncommitted" or a commit sha), adding a repository by a folder dialog (null when
   // cancelled, else { root } or { message }) and removing one; changesOpened records a file opened from a link (its

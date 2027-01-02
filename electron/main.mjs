@@ -50,6 +50,7 @@ import { createGit } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
+import { createFileTree } from "./file-tree.mjs";
 import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
@@ -2767,6 +2768,10 @@ handle("changes:remove", async (sessionId, root) => {
   await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success
   tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
 });
+
+// The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
+const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
+handle("tree:read", async (cwd, rel, o) => fileTree.read(cwd, rel, { automatic: o?.automatic === true }));
 
 // Real paths files:read has returned in this run: the only ones files:watch accepts.
 const readablePaths = new Set();
