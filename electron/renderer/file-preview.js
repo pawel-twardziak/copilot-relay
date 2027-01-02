@@ -1,11 +1,13 @@
-// The changes browser, the panel beside the chat: the files changed in the session's repositories (main's changes:* records), their commits and
-// the git diff of the selected one; a file link from the chat opens that file alone. One element for the window, the
-// Changes tenant of a session view's panel slot: app.js attaches it to the active view's row while that view's slot
-// shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds
-// the state; changes-list.js draws the list. Diff, File and Both choose the panes: the diff, the file on disk, or the
-// two side by side; the file on show is watched. The field above the list filters it by path and finds text in its files;
-// Ctrl+F finds text in the diff or the file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once. File and
-// diff text reach the DOM only as textContent, as escaped highlight.js output, or through md() (marked + DOMPurify).
+// The file browser, the panel beside the chat (the "changes" tenant of its slot). Its list has three sections: Files, the
+// tree of the session folder, read folder by folder (TreeStore, TreeModel, TreeList); Git changes, the files changed in
+// the session's repositories with their commits (main's changes:* records, ChangesList); Other files, opened or edited
+// outside the session folder. One element for the window: app.js attaches it to the active view's row while that
+// view's slot shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds the state.
+// Diff, File and Both choose the panes: the diff, the file on disk, or the two side by side; the file on show is
+// watched. The field above the list filters it by path and finds text in the files of the last two sections; Ctrl+F
+// finds text in the diff or the file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once.
+// File and diff text reach the DOM only as textContent, as escaped highlight.js output, or through md() (marked +
+// DOMPurify).
 "use strict";
 
 const LINE_H = 18; // px, must match .fp-code line-height in style.css
@@ -17,11 +19,15 @@ const PREFS_KEY = "copilot-sessions.changes.v1"; // { view, ratio, scale } of th
 /** reveal(v): the app puts Changes on screen in v's slot (attach follows when v is the active view); hide(v): the
  *  app hides v's panel (Esc in the browser, its »/✕). memory: the session's stored record (PanelMemory): get(id) gives
  *  it ({} when none), set(id, patch) merges into it and stores it; the browser keeps `listFolded` and `maximized` there,
- *  and what it showed when it left the screen: `sel`, `link` (a file shown alone) and `filter`. */
+ *  what it showed when it left the screen: `sel`, `link` (the file of Files or Other files on show, with its line) and
+ *  `filter`, and `sections` (the folded ones). */
 function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   const el = document.querySelector("#file-preview");
   const home = el.parentNode; // where the element waits while detached
   const itemsEl = el.querySelector(".fp-items");
+  const SECTIONS = ["files", "git", "other"];
+  const sectionEl = Object.fromEntries(SECTIONS.map((name) => [name, itemsEl.querySelector(`[data-section="${name}"]`)]));
+  const bodyEl = Object.fromEntries(SECTIONS.map((name) => [name, sectionEl[name].querySelector(".fp-sec-body")]));
   const filterEl = el.querySelector(".fp-filter");
   const loadingEl = el.querySelector(".fp-loading");
   const nameEl = el.querySelector(".fp-name");
@@ -46,10 +52,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   let view = null; // the SessionView the browser is attached to; null while detached
   let data = null; // the last list of dataOf's session: { repos, loose, opened }; kept while detached, for the next show
   let dataOf = null;
-  // the selection: key (a ChangesModel.key; findRow(sel.key) gives its file) and version ("uncommitted" or a commit's sha)
+  // what the trees read, for all session folders; a change draws the list of the view on show again
+  const store = TreeStore.create({ read: api.treeRead, status: api.treeStatus, onChange: (cwd) => cwd === view?.cwd && drawSoon() });
+  const opens = new Map(); // session id -> the rels of its open folders
+  // the selection: section ("files", "git" or "other"), key (a ChangesModel.key: of a Git changes row with its repository's
+  // root, else key(null, absolute path); findRow(sel) gives its file) and version ("uncommitted" or a commit's sha)
   let sel = null;
-  // "change": a repository file's row is on show (cur is its file); "file": a file without a diff (a loose row, an
-  // opened row, a link; a link's row may be selected); null: nothing
+  // "change": a Git changes row is on show (cur is its file); "file": a row of Files or Other files, or a link's file
+  // without a row; null: nothing
   let mode = null;
   // the view this showing asks for, "diff", "file" or "both" (ChangesModel.viewFor, or a click on the control); null
   // with nothing on show. `shown` is the view on show: `want`, but the diff for Both while the panes have no room for
@@ -81,10 +91,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   let hitsSeq = 0; // a newer text, a new list, a detach or another session makes older answers stale
   let hitsTimer = null;
   let findPane = "diff"; // what Ctrl+F searches when both panes show: the one you last worked in since the selection
-  // session id -> { list, diff, file }: the scroll positions of the list, the diff pane and the file pane when the
+  // session id -> { files, git, other, diff, file }: the scroll positions of the list's sections, the diff pane and the file pane when the
   // session's browser left the screen (null: that pane was hidden); in memory only
   const scrolls = new Map();
-  // an attach's scroll positions still to apply ({ seq, armed, list, diff, file }): armed once the list picked the
+  // an attach's scroll positions still to apply ({ seq, armed, files, git, other, diff, file }): armed once the list picked the
   // restored selection (seq is then that selection's), each applied once its part is drawn (restoreScroll) and then
   // null; a newer selection or a link (seq) leaves the rest unapplied
   let restore = null;
@@ -108,7 +118,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   };
   const message = (text) => content.replaceChildren(h("div", { class: "fp-msg" }, text));
   const fileScroller = () => content.querySelector(".fp-scroll, .fp-md");
-  itemsEl.addEventListener("scroll", () => lastScroll.set(itemsEl, itemsEl.scrollTop), { passive: true });
+  for (const body of Object.values(bodyEl)) body.addEventListener("scroll", () => lastScroll.set(body, body.scrollTop), { passive: true });
   diffEl.addEventListener("scroll", () => diffEl.firstChild && lastScroll.set(diffEl.firstChild, diffEl.scrollTop), { passive: true });
   content.addEventListener("scroll", (e) => lastScroll.set(e.target, e.target.scrollTop), { capture: true, passive: true });
   /** The scroll position of `pane` (`of`: the content it scrolls): read while the browser is laid out, else its last
@@ -146,7 +156,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   function setPanes() {
     const diff = shown === "diff" || shown === "both";
     diffEl.hidden = !diff;
-    content.hidden = shown !== "file" && shown !== "both";
+    content.hidden = shown === "diff"; // with nothing on show it has the note "Pick a file."
     splitEl.hidden = shown !== "both";
     diffEl.style.flex = shown === "both" ? `0 0 ${prefs.ratio * 100}%` : "";
     viewEl.hidden = shown == null;
@@ -196,6 +206,64 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     applyScale();
     texts.forEach((t, i) => (t.closest(".fp-diff, .fp-scroll").scrollTop = places[i] * t.offsetHeight));
     content.querySelector(".fp-scroll")?._placeMark();
+  }
+
+  // --- the session folder ---------------------------------------------------------------------------------
+
+  const treeOf = () => (view ? store.get(view.cwd) : null);
+  /** The rel of an absolute path in the session folder on show, null outside it. */
+  const relOf = (path) => (view ? TreeModel.relIn(treeOf(), view.cwd, path, PLATFORM) : null);
+  const inside = (path) => relOf(path) != null;
+  const openDirs = () => opens.get(view.sessionId) ?? opens.set(view.sessionId, new Set()).get(view.sessionId);
+  /** The selection of a file in Files, by its rel. */
+  const treeSel = (rel) => ({ section: "files", key: ChangesModel.key(null, absPath(view.cwd, rel)), version: "uncommitted" });
+  const pathOf = (key) => ChangesModel.parseKey(key)?.rel ?? "";
+
+  /** What a row's diff depends on besides its file: its repository and git's letter. */
+  const gitFacts = (at) => {
+    const found = findRow(at);
+    return `${found?.root ?? ""}\n${found?.file?.state ?? ""}`;
+  };
+  let diffFacts = ""; // gitFacts of the diff the diff pane holds or reads
+
+  let drawing = false;
+  /** One redraw of the list for the changes of this moment. */
+  function drawSoon() {
+    if (drawing) return;
+    drawing = true;
+    queueMicrotask(() => {
+      drawing = false;
+      if (!view) return;
+      renderList();
+      if (mode === "file" && diffOf === sel && gitFacts(sel) !== diffFacts) {
+        // git's states came after the diff of a file of Files, or changed: the diff is another one now
+        if (diffEl.hidden) diffOf = undefined;
+        else loadDiff("uncommitted", true);
+      }
+    });
+  }
+
+  function toggleDir(rel) {
+    const dirs = openDirs();
+    if (!dirs.delete(rel)) {
+      dirs.add(rel);
+      store.open(view.cwd, rel);
+    }
+    renderList();
+  }
+
+  /** Opens the folders above a file of Files, from the top, then brings the selected row into view. */
+  async function revealRel(rel) {
+    const v = view;
+    const mine = sel;
+    for (const dir of TreeModel.parents(rel)) {
+      openDirs().add(dir);
+      await store.open(v.cwd, dir);
+      if (view !== v) return;
+    }
+    if (sel !== mine) return;
+    renderList();
+    bodyEl.files.querySelector(".active")?.scrollIntoView({ block: "nearest" });
   }
 
   // --- one file's content -------------------------------------------------------------------------------
@@ -509,6 +577,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     el.classList.toggle("list-overlay", overlay);
     listBtn.title = folded && !overlay ? "Show the file list" : "Hide the file list";
     prevBtn.hidden = nextBtn.hidden = !folded;
+    syncSteps();
     const room = panesEl.offsetWidth >= UiState.CHANGES.bothMin;
     bothBtn.disabled = !room;
     bothBtn.title = room ? "" : "Needs a wider panel";
@@ -535,31 +604,36 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   }
   panesEl.addEventListener("pointerdown", closeOverlay);
 
-  /** The keys of the file rows the list draws, in order: the files of the repositories whose group is open, the loose
-   *  files, the opened files, all after the filter (commits and search hits are not stepped through). */
-  function stepKeys() {
-    if (!data) return [];
+  /** The selections ‹ › step through: the file rows of the selected row's section (Files with nothing selected) as the
+   *  list draws them (commits and search hits are left out). */
+  function stepSels() {
+    if (!view) return [];
     const query = filterEl.value.trim();
-    const listed = ChangesModel.filterData(data, query);
-    const open = (foldId) => query !== "" || !collapsed.has(`${dataOf}\n${foldId}`); // filtering opens every group
-    const keys = [];
-    for (const r of listed.repos) if (open(r.root)) for (const f of r.files) keys.push(ChangesModel.key(r.root, f.path));
-    if (open(ChangesList.LOOSE)) for (const p of listed.loose) keys.push(ChangesModel.key(null, p));
-    for (const o of openedRows(query)) keys.push(ChangesModel.key(null, o.path));
-    return keys;
+    const section = sel?.section ?? "files";
+    if (section === "files") return treeRows(query).filter((r) => r.type === "file").map((r) => treeSel(r.rel));
+    const of = (key) => ({ section, key, version: "uncommitted" });
+    if (section === "other") return otherRows(query).map((o) => of(ChangesModel.key(null, o.path)));
+    const open = (root) => query !== "" || !collapsed.has(`${dataOf}\n${root}`); // filtering opens every group
+    const { repos } = ChangesModel.filterData(data, query) ?? { repos: [] };
+    return repos.filter((r) => open(r.root)).flatMap((r) => r.files.map((f) => of(ChangesModel.key(r.root, f.path))));
   }
-  /** ‹ ›: disabled at the ends; with nothing selected only › (the first file). */
+  /** The selection ‹ (dir -1) or › (1) leads to, null at the ends; with nothing selected only › (the first file). */
+  function stepTo(dir) {
+    const sels = stepSels();
+    const key = ChangesModel.step(sels.map((x) => x.key), sel?.key ?? null, dir);
+    return sels.find((x) => x.key === key) ?? null;
+  }
   function syncSteps() {
-    const keys = stepKeys();
-    prevBtn.disabled = ChangesModel.step(keys, sel?.key ?? null, -1) == null;
-    nextBtn.disabled = ChangesModel.step(keys, sel?.key ?? null, 1) == null;
+    if (prevBtn.hidden) return; // the column shows: the rows are walked only for the buttons
+    prevBtn.disabled = !stepTo(-1);
+    nextBtn.disabled = !stepTo(1);
   }
-  /** ‹ (dir -1) or › (1): the previous or next file of the list, as a click on its row. */
+  /** ‹ or ›: the previous or next file of the section, as a click on its row. */
   function stepFile(dir) {
-    const key = ChangesModel.step(stepKeys(), sel?.key ?? null, dir);
-    if (key == null) return;
-    select(key, "uncommitted", true, true);
-    itemsEl.querySelector(".fp-row.active")?.scrollIntoView({ block: "nearest" });
+    const to = stepTo(dir);
+    if (!to) return;
+    select(to, { byClick: true });
+    itemsEl.querySelector(".active")?.scrollIntoView({ block: "nearest" });
   }
 
   /** ⤢ in effect: the app gives the row's class (the session's stored `maximized`, a wide layout, the panel shown). */
@@ -573,22 +647,95 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   // --- the list -----------------------------------------------------------------------------------------
 
-  /** { root, rel, file, opened } of a key that is in the list, else null; root null for a loose or an opened file. */
-  function findRow(key) {
-    if (key == null || !data) return null;
-    for (const r of data.repos) for (const f of r.files) if (ChangesModel.key(r.root, f.path) === key) return { root: r.root, rel: f.path, file: f, opened: false };
-    for (const p of data.loose) if (ChangesModel.key(null, p) === key) return { root: null, rel: p, file: null, opened: false };
-    for (const p of ChangesModel.openedShown(data, PLATFORM)) if (ChangesModel.key(null, p) === key) return { root: null, rel: p, file: null, opened: true };
+  /** The file of a selection: { section, path, root, rel, file, agent }; null for a row that is not listed. root, rel and
+   *  file ({ state, uncommitted, committed… }) name it in its repository: null, its path and null for a file without git
+   *  changes. A selection in Files always has one: its file may be gone. */
+  function findRow(at) {
+    if (!at || !view) return null;
+    const { section, key } = at;
+    const path = pathOf(key);
+    if (section === "files") {
+      const st = treeOf().status.files[relOf(path)];
+      const file = st && { state: st.state, uncommitted: true, committed: false };
+      return { section, path, root: st?.root ?? null, rel: st?.path ?? path, file: file ?? null, agent: false };
+    }
+    if (section === "other") {
+      const row = ChangesModel.otherRows(data, inside).find((o) => ChangesModel.key(null, o.path) === key);
+      return row ? { section, path, root: null, rel: path, file: null, agent: row.agent } : null;
+    }
+    for (const r of data?.repos ?? []) {
+      for (const f of r.files) if (ChangesModel.key(r.root, f.path) === key) return { section, path: absPath(r.root, f.path), root: r.root, rel: f.path, file: f, agent: false };
+    }
     return null;
   }
+  const gitRow = (key) => findRow({ section: "git", key });
+
+  const treeRows = (query) => TreeModel.rows(treeOf(), { open: openDirs(), touched: TreeModel.touchedRels(data, treeOf(), view.cwd, PLATFORM), query });
+  /** The rows of Other files ({ path, dir, name, agent }), after the filter's `query`. */
+  const otherRows = (query) =>
+    ChangesModel.otherRows(data, inside)
+      .map((o) => ({ ...o, ...ChangesModel.openedLabel(o.path, null, PLATFORM) }))
+      .filter((o) => ChangesModel.pathMatches(o.path, query));
 
   function renderList() {
-    const fold = (id) => `${dataOf}\n${id}`; // a group's foldId or a file's key
+    if (!view) {
+      for (const body of Object.values(bodyEl)) body.replaceChildren();
+      return;
+    }
+    const query = filterEl.value.trim();
+    const shut = memory.get(view.sessionId).sections ?? {};
+    for (const name of SECTIONS) {
+      sectionEl[name].classList.toggle("shut", !!shut[name]);
+      sectionEl[name].querySelector(".fp-fold").textContent = shut[name] ? "▸" : "▾";
+    }
+    const at = findRow(sel);
+    // the selected file's rows in the other sections have the weaker mark
+    const listed = at && data && at.section !== "git" ? ChangesModel.locate(data, at.path, PLATFORM) : null;
+    const weakKey = (section) => (at && at.section !== section ? ChangesModel.key(null, at.path) : null);
+    drawFiles(query, at);
+    drawGit(query, listed && ChangesModel.key(listed.root, listed.rel));
+    const other = otherRows(query);
+    const onOther = {
+      select(key) {
+        closeOverlay();
+        select({ section: "other", key, version: "uncommitted" }, { byClick: true });
+      },
+      forget: (path) => forgetOpened(path),
+    };
+    const rows = ChangesList.renderOther(other, { h, selKey: sel?.section === "other" ? sel.key : null, weakKey: weakKey("other"), on: onOther });
+    bodyEl.other.replaceChildren(...(rows.length ? rows : data ? [note(query ? "No matches" : "None")] : []));
+    syncSteps();
+    restoreListScroll();
+  }
+  const note = (text, cls = "") => h("div", { class: `fp-tree-note${cls}` }, text);
+
+  function drawFiles(query, at) {
+    const tree = treeOf();
+    if (tree.network) return bodyEl.files.replaceChildren(note("Network folders are not read."));
+    const on = {
+      toggle: query ? () => {} : toggleDir, // the filter opens what it needs
+      select(rel) {
+        closeOverlay();
+        select(treeSel(rel), { byClick: true });
+      },
+      more: (rel) => store.more(view.cwd, rel),
+    };
+    const rel = at && relOf(at.path);
+    const isSel = at?.section === "files";
+    const nodes = TreeList.render(treeRows(query), { h, selRel: isSel ? rel : null, weakRel: isSel ? null : rel, on });
+    if (tree.status.error) nodes.unshift(note(tree.status.error, " err"));
+    if (query) nodes.push(note("Only opened folders are filtered."));
+    bodyEl.files.replaceChildren(...nodes);
+  }
+
+  function drawGit(query, weakKey) {
+    const fold = (id) => `${dataOf}\n${id}`; // a group's root or a file's key
+    const uncommitted = (key) => ({ section: "git", key, version: "uncommitted" });
     // a pick in the list's overlay closes it
     const on = {
       select(key) {
         closeOverlay();
-        select(key, "uncommitted", true, true);
+        select(uncommitted(key), { byClick: true });
       },
       commit(key, sha) {
         closeOverlay();
@@ -601,34 +748,42 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         }
         renderList();
       },
-      toggle(foldId) {
-        if (!collapsed.delete(fold(foldId))) collapsed.add(fold(foldId));
+      toggle(root) {
+        if (!collapsed.delete(fold(root))) collapsed.add(fold(root));
         renderList();
       },
       remove: (root) => removeRepo(root),
       add: () => addRepo(),
-      forget: (path) => forgetOpened(path),
     };
-    const isShut = (foldId) => collapsed.has(fold(foldId));
-    const isUnfolded = (key) => unfolded.has(fold(key));
-    const query = filterEl.value.trim();
-    const opened = openedRows(query);
-    const rows = ChangesList.render(ChangesModel.filterData(data, query), { h, sel, isShut, isUnfolded, commitsOf: (key) => commitCache.get(key), opened, filtering: query !== "", on });
-    const hit = (key, at) => {
+    const rows = ChangesList.render(ChangesModel.filterData(data, query), {
+      h,
+      sel: sel?.section === "git" ? sel : null,
+      weakKey,
+      isShut: (root) => collapsed.has(fold(root)),
+      isUnfolded: (key) => unfolded.has(fold(key)),
+      commitsOf: (key) => commitCache.get(key),
+      filtering: query !== "",
+      on,
+    });
+    const hit = (target, place) => {
       closeOverlay();
-      openHit(key, at);
+      openHit(target, place);
     };
     const hits = data && hitsQuery ? ChangesList.renderHits(hitsState, { h, on: { hit } }) : null;
     if (hits) rows.push(hits);
     else if (data && query && !rows.length) rows.push(h("div", { class: "fp-empty" }, "No matches"));
-    itemsEl.replaceChildren(...rows);
-    syncSteps();
+    bodyEl.git.replaceChildren(...rows);
   }
-  /** The opened files the list shows ({ path, dir, name }), after the filter's `query`. */
-  const openedRows = (query) =>
-    ChangesModel.openedShown(data, PLATFORM)
-      .map((p) => ({ path: p, ...ChangesModel.openedLabel(p, view?.cwd, PLATFORM) }))
-      .filter((o) => ChangesModel.pathMatches(o.dir + o.name, query));
+
+  /** A section's header folds it, for the session (stored). */
+  for (const name of SECTIONS) {
+    sectionEl[name].querySelector(".fp-sec-head").addEventListener("click", (e) => {
+      if (!view || e.target.closest("button")) return;
+      const was = memory.get(view.sessionId).sections ?? {};
+      memory.set(view.sessionId, { sections: { ...was, [name]: !was[name] } });
+      renderList();
+    });
+  }
 
   // --- the filter field -----------------------------------------------------------------------------------
 
@@ -644,16 +799,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     hitsQuery = query.length >= HITS_MIN ? query : "";
     if (!hitsQuery || !data) return;
     hitsTimer = setTimeout(async () => {
-      const files = [];
-      for (const r of data.repos) for (const f of r.files) files.push({ key: ChangesModel.key(r.root, f.path), path: data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, title: absPath(r.root, f.path), item: [r.root, f.path] });
-      for (const p of data.loose) files.push({ key: ChangesModel.key(null, p), path: p, title: p, item: [null, p] });
-      for (const p of ChangesModel.openedShown(data, PLATFORM)) {
-        const { dir, name } = ChangesModel.openedLabel(p, view?.cwd, PLATFORM);
-        files.push({ key: ChangesModel.key(null, p), path: dir + name, title: p, item: [null, p] });
-      }
+      const files = []; // { key: the hit's selection, path and title (shown), item (main's) }
+      const add = (section, key, path, title, item) => files.push({ key: { section, key, version: "uncommitted" }, path, title, item });
+      for (const r of data.repos) for (const f of r.files) add("git", ChangesModel.key(r.root, f.path), data.repos.length > 1 ? `${r.name}/${f.path}` : f.path, absPath(r.root, f.path), [r.root, f.path]);
+      for (const p of data.loose) if (inside(p)) add("files", ChangesModel.key(null, p), relOf(p), p, [null, p]);
+      for (const { path } of ChangesModel.otherRows(data, inside)) add("other", ChangesModel.key(null, path), path, path, [null, path]);
       let state;
       try {
-        const r = await api.changesSearch(dataOf, query, files.map((f) => f.item));
+        const r = await api.changesSearch(dataOf, query, files.map((f) => f.item), view.cwd);
         if (r.cancelled) return;
         state = { result: { ...r, files: r.files.map((f) => ({ ...f, key: files[f.id].key, path: files[f.id].path, title: files[f.id].title })) } };
       } catch (e) {
@@ -668,7 +821,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   function filterChanged() {
     scheduleHits();
     renderList();
-    itemsEl.scrollTop = 0;
+    for (const body of Object.values(bodyEl)) body.scrollTop = 0;
   }
   filterEl.addEventListener("input", filterChanged);
 
@@ -680,9 +833,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   /** A hit of the filter's text: its file in the file pane, a Markdown file as source (the hit is a place in the text),
    *  and the find bar with the text at the hit (null: at the first match). */
-  async function openHit(key, hit) {
+  async function openHit(target, hit) {
     const query = hitsQuery;
-    const shows = select(key, "uncommitted", true, true, "hit");
+    const shows = select(target, { byClick: true, kind: "hit" });
     const my = seq;
     await shows;
     if (my !== seq || el.hidden || !confirmEl.hidden || content.hidden || !cur?.result) return;
@@ -697,8 +850,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** Read a listed file's commits into commitCache and redraw. Resolves to them ({ error } when the read failed), or to
    *  undefined when the answer came for an older list or another session and was dropped. */
   async function readCommits(key) {
-    const found = findRow(key);
-    if (found?.root == null) return undefined;
+    const found = gitRow(key);
+    if (!found) return undefined;
     const my = listSeq;
     const d = data;
     commitCache.set(key, "loading");
@@ -714,22 +867,29 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     return value;
   }
 
-  /** Ask for the session's list; until it answers the loader shows above the list it had. `after(reads)` runs on the
-   *  answer, `reads` the commit reads (key -> readCommits) of the unfolded files that are still listed. */
-  async function loadList(after) {
+  /** Read everything on show again: the tree's open folders with git's states, and the session's list; until it answers
+   *  the loader shows above the list it had (not with `quiet`). `after(reads)` runs once the list is here and the
+   *  session folder's first level was read, `reads` the commit reads (key -> readCommits) of the unfolded files that are
+   *  still listed. Resolves once the tree is read too: true, or false when a newer request or another session came. */
+  async function loadList(after, quiet = false) {
     const my = ++listSeq;
     const v = view;
-    errEl.hidden = true;
-    loadingEl.hidden = false;
+    const trees = store.refresh(v.cwd, openDirs());
+    if (!quiet) {
+      errEl.hidden = true;
+      loadingEl.hidden = false;
+    }
     let d;
     try {
-      d = await api.changesList(v.sessionId);
+      // the first level gives the folder's real path, by which a file is inside it
+      [d] = await Promise.all([api.changesList(v.sessionId, v.cwd), store.open(v.cwd, "")]);
     } catch (e) {
-      if (my !== listSeq) return;
+      if (my !== listSeq) return false;
       loadingEl.hidden = true;
-      return fail(e.message);
+      fail(e.message);
+      return false;
     }
-    if (my !== listSeq) return;
+    if (my !== listSeq) return false;
     loadingEl.hidden = true;
     data = d;
     dataOf = v.sessionId;
@@ -739,40 +899,46 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const reads = new Map();
     for (const id of unfolded) {
       const key = id.startsWith(`${dataOf}\n`) ? id.slice(dataOf.length + 1) : null;
-      if (key != null && findRow(key)?.file?.committed) reads.set(key, readCommits(key));
+      if (key != null && gitRow(key)?.file.committed) reads.set(key, readCommits(key));
     }
     after(reads);
+    await trees;
+    return my === listSeq;
   }
 
-  /** After a list: the file on show from a link keeps showing and gets its row; otherwise the selection is kept or the
-   *  first file is picked. A selected commit is kept while its file's commits still hold it, else the file's
-   *  uncommitted version is shown. `selected` runs once the selection is made (not when it was dropped). */
+  /** After a list: what is on show stays, its rows marked again; a Git changes row that is gone goes on as the file's row
+   *  in another section, or nothing is selected; no first file is picked. A selected commit is kept while its file's
+   *  commits still hold it, else the file's uncommitted version is shown. `selected` runs once the selection is made
+   *  (not when it was dropped). */
   function afterList(reads, selected = () => {}) {
-    if (mode === "file") {
+    if (mode === "file" && !sel) {
       locateCur();
       return selected();
     }
-    const key = ChangesModel.pick(data, sel?.key, PLATFORM);
-    if (key == null || key !== sel?.key || sel.version === "uncommitted") {
-      select(key);
+    const next = ChangesModel.pickSel(data, sel, { inside, platform: PLATFORM });
+    if (next !== sel || (!mode && next?.version === "uncommitted") || !next) {
+      select(next);
       return selected();
     }
-    const { version } = sel;
     renderList();
+    if (next.version === "uncommitted") return selected();
+    const { key, version } = next;
     (reads.get(key) ?? readCommits(key)).then((commits) => {
       if (commits === undefined || sel?.key !== key || sel.version !== version) return; // dropped, or the user moved on
-      select(key, ChangesModel.keepVersion(version, Array.isArray(commits) ? commits : []));
+      const kept = ChangesModel.keepVersion(version, Array.isArray(commits) ? commits : []);
+      if (!mode || kept !== version) select({ ...sel, version: kept });
       selected();
     });
   }
 
-  /** After the list an attach read (`my`: its seq): the session's stored selection goes through afterList; a file it
-   *  showed alone shows again while it is listed (else the list picks, as for a selection that is gone). Then the
-   *  scroll positions follow it. A link or a newer selection meanwhile: only afterList. */
+  /** After the list an attach read (`my`: its seq): the session's stored selection goes through afterList; the file of
+   *  Files or Other files it showed is read again at its line. Then the scroll positions follow. A link or a newer
+   *  selection meanwhile: only afterList. */
   function afterAttach(my, reads) {
     if (my !== seq) return afterList(reads);
     if (mode === "file") {
-      if (curKey() == null) setMode(null);
+      if (!sel) sel = curSel();
+      if (!sel || !findRow(sel)) setMode(null);
       else loadOpened(my, cur.path, false, cur.line);
     }
     const r = restore;
@@ -787,10 +953,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** The restored scroll positions of what is drawn now, while the restored selection is on show. */
   function restoreScroll() {
     if (!restore?.armed || restore.seq !== seq) return;
-    if (restore.list != null) {
-      itemsEl.scrollTop = restore.list;
-      restore.list = null;
-    }
+    restoreListScroll();
     if (restore.diff != null && !diffEl.hidden && diffEl.firstChild) {
       diffEl.scrollTop = restore.diff;
       restore.diff = null;
@@ -801,7 +964,24 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       restore.file = null;
     }
   }
-  const reloadList = () => loadList(afterList);
+  /** The sections' restored scroll positions: each until its rows are there (`treeRead`: nothing more comes). */
+  function restoreListScroll() {
+    if (!restore?.armed || restore.seq !== seq) return;
+    for (const name of SECTIONS) {
+      const top = restore[name];
+      if (top == null) continue;
+      bodyEl[name].scrollTop = top;
+      if (restore.treeRead || Math.abs(bodyEl[name].scrollTop - top) < 2) restore[name] = null;
+    }
+  }
+
+  /** ⟳, and the list after one of its own actions: everything is read again and the file on show in place, so its scroll
+   *  position stays (refresh). `quiet`: no loader. */
+  async function reloadList(quiet = false) {
+    const mine = sel;
+    const read = await loadList(afterList, quiet === true);
+    if (read && mine && sel === mine && cur) refresh(cur.path);
+  }
 
   function removeRepo(root) {
     const v = view;
@@ -816,8 +996,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       .changesForgetOpened(v.sessionId, path)
       .then(() => {
         if (view !== v) return;
-        if (mode === "file" && sel?.key === ChangesModel.key(null, path)) {
+        if (sel?.section === "other" && sel.key === ChangesModel.key(null, path)) {
           seq++; // a read of it in flight is stale
+          sel = null;
           setMode(null);
           setHeader("", "");
         }
@@ -841,58 +1022,59 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   // --- selection ----------------------------------------------------------------------------------------
 
-  /** Select a version of a row; with showDiff its diff and its file, in the view the stored one gives for it. A loose
-   *  or an opened file shows its content. Without showDiff only the row is marked (its diff read if the diff pane
-   *  shows), and a content read in flight is left alone. `byClick`: a click on the row, the only selection that may ask
-   *  the confirmation (an opened file whose path now leads outside the session folder). `kind` (ChangesModel.viewFor)
-   *  is the row's own unless given. With showDiff it resolves once the file is read (or a newer selection came). */
-  function select(key, version = "uncommitted", showDiff = true, byClick = false, kind = version === "uncommitted" ? "change" : "commit") {
-    const my = showDiff ? ++seq : seq;
-    const found = findRow(key);
-    sel = found ? { key, version } : null;
+  /** Select `target` ({ section, key, version }; null: nothing) and show it: a Git changes row its diff and its file, in
+   *  the view the stored one gives for it, a row of Files or Other files its content. `byClick`: a click on the row, the
+   *  only selection that may ask the confirmation (a path that now leads outside the session folder). `kind`
+   *  (ChangesModel.viewFor) is the row's own unless given. Resolves once the file is read (or a newer selection came). */
+  function select(target, { byClick = false, kind } = {}) {
+    const my = ++seq;
+    const found = findRow(target);
+    sel = found ? target : null;
     renderList();
-    if (!showDiff) return setPanes();
     if (!find.isOpen) findPane = "diff"; // an open bar stays with its pane from file to file
     if (!found) {
       setMode(null);
       setHeader("", "");
+      message("Pick a file.");
       return;
     }
-    if (found.root == null) return found.opened ? loadOpened(my, found.rel, byClick) : loadContent(my, found.rel);
+    if (found.section !== "git") {
+      const shows = found.agent ? loadContent(my, found.path) : loadOpened(my, found.path, byClick);
+      if (kind === "hit") setMode("file", kind);
+      return shows;
+    }
     errEl.hidden = true;
-    setHeader(ChangesModel.splitName(found.rel).name, absPath(found.root, found.rel));
-    setMode("change", kind); // reads the diff if its pane shows
+    setHeader(ChangesModel.splitName(found.rel).name, found.path);
+    setMode("change", kind ?? (sel.version === "uncommitted" ? "change" : "commit")); // reads the diff if its pane shows
     return loadPaneFile(my, found.root, found.rel);
   }
 
   /** A commit row: of the file whose diff is on show only the diff changes (the file pane keeps its file). */
   function selectCommit(key, sha) {
-    if (mode !== "change" || sel?.key !== key) return select(key, sha);
+    const target = { section: "git", key, version: sha };
+    if (mode !== "change" || sel?.key !== key) return select(target);
     restore = null; // a newer selection (seq stays: the file pane's read goes on)
-    sel = { key, version: sha };
+    sel = target;
     renderList();
     setMode("change", "commit");
   }
 
-  /** The key of the row of the file on show from a link or a row without a diff: its row in the changes list when it is
-   *  there, else its loose or opened row; null when it is not listed. */
-  function curKey() {
-    const found = cur && ChangesModel.locate(data, cur.path, PLATFORM);
-    let key = found ? ChangesModel.key(found.root, found.rel) : null;
-    if (!findRow(key)) key = cur && data.loose.includes(cur.path) ? ChangesModel.key(null, cur.path) : null;
-    // a loose or opened row on show (its path may not be the real one)
-    if (key == null && findRow(sel?.key)?.root === null) key = sel.key;
-    if (key == null && cur) {
-      const p = ChangesModel.openedShown(data, PLATFORM).find((o) => ChangesModel.samePath(o, cur.path, PLATFORM));
-      if (p !== undefined) key = ChangesModel.key(null, p);
-    }
-    return key;
+  /** The row of the file on show that came from a link: in Files when it is in the session folder, else in Other files;
+   *  null when it has none. */
+  function curSel() {
+    if (!cur) return null;
+    const rel = relOf(cur.path);
+    if (rel != null) return treeSel(rel);
+    const row = ChangesModel.otherRows(data, inside).find((o) => ChangesModel.samePath(o.path, cur.path, PLATFORM));
+    return row ? { section: "other", key: ChangesModel.key(null, row.path), version: "uncommitted" } : null;
   }
-  /** The file on show came from a link or a row without a diff: mark its row (curKey; its diff is read if the diff pane
-   *  shows). */
+  /** The file on show came from a link: mark its row and bring it into view, in Files with the folders above it opened. */
   function locateCur() {
-    select(curKey(), "uncommitted", false);
-    itemsEl.querySelector(".fp-row.active")?.scrollIntoView({ block: "nearest" });
+    sel = curSel();
+    renderList();
+    setPanes(); // the diff follows the selection, when its pane shows
+    if (sel?.section === "files") revealRel(relOf(cur.path));
+    else itemsEl.querySelector(".active")?.scrollIntoView({ block: "nearest" });
   }
 
   // --- diff ---------------------------------------------------------------------------------------------
@@ -901,9 +1083,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
    *  that is not listed) has no changes. `keep` (the file changed on disk): the diff is replaced in place, at the same
    *  scroll position. */
   async function loadDiff(id, keep = false) {
-    const found = findRow(sel?.key);
+    const found = findRow(sel);
     const my = seq;
     const mine = ++diffSeq;
+    diffFacts = gitFacts(sel);
     const stale = () => my !== seq || mine !== diffSeq;
     const v = view;
     if (!keep) {
@@ -931,7 +1114,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     if (!keep && id === "uncommitted" && !file.uncommitted && !diskNewer.has(sel.key)) return say("No changes.");
     try {
       // an untracked file has no diff: its content is the addition
-      const r = id === "uncommitted" && file.state === "?" ? { added: true } : await api.changesDiff(v.sessionId, root, rel, id);
+      const r = id === "uncommitted" && file.state === "?" ? { added: true } : await api.changesDiff(v.sessionId, root, rel, id, v.cwd);
       if (stale()) return;
       if (r.tooLarge) return say("This diff is larger than 2 MB. Use File.");
       if (r.added) return await showAdded(stale, v, root, rel, showDiff, say);
@@ -981,7 +1164,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const my = ++seq;
     setMode(null);
     const rec = memory.get(v.sessionId);
-    sel = rec.sel ?? null;
+    sel = ChangesModel.migrateSel(rec.sel, inside);
+    if (sel?.section === "files") for (const dir of TreeModel.parents(relOf(pathOf(sel.key)) ?? "")) openDirs().add(dir);
     filterEl.value = rec.filter ?? "";
     if (rec.link) {
       setMode("file", "nodiff");
@@ -990,7 +1174,16 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     }
     restore = { seq: my, armed: false, ...scrolls.get(v.sessionId) };
     renderList();
-    const read = () => loadList((reads) => afterAttach(my, reads));
+    const mineToRestore = restore;
+    const read = async () => {
+      if (!(await loadList((reads) => afterAttach(my, reads)))) return;
+      // the tree is complete: what is left of the scroll positions is as good as it gets
+      if (restore !== mineToRestore) return;
+      restore.treeRead = true;
+      const scrolled = scrolls.get(v.sessionId)?.files != null;
+      restoreListScroll();
+      if (!scrolled && restore.seq === seq) bodyEl.files.querySelector(".active")?.scrollIntoView({ block: "nearest" });
+    };
     if (!v.opening) return read();
     const mine = listSeq; // a detach, ⟳ or a link's list read meanwhile wins
     loadingEl.hidden = false;
@@ -1042,13 +1235,14 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     cur = { path: r.path, line, result: r, note: null };
     watch(r.path);
     paintFile();
-    // its row, when it is listed
     sel = null;
     renderList();
     try {
-      await api.changesOpened(v.sessionId, r.path);
+      await Promise.all([api.changesOpened(v.sessionId, r.path), store.open(v.cwd, "")]);
     } catch {} // not recorded: the file still shows
-    if (my === seq) reloadList();
+    if (my !== seq) return true;
+    if (inside(r.path)) locateCur(); // its row in Files needs no list
+    reloadList();
     return true;
   }
 
@@ -1057,8 +1251,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
    *  diff pane shows, else when it next shows). The list, the mark and the scroll positions stay. */
   async function refresh(changed) {
     if (el.hidden || !view || !mode || cur?.path !== changed) return;
-    // a selected repository row is cur's file (in "file" mode the link's own row)
-    if (findRow(sel?.key)?.root != null) {
+    // the selected row is cur's file
+    if (sel) {
       diskNewer.add(sel.key);
       if (sel.version === "uncommitted") {
         if (diffEl.hidden) diffOf = undefined;
@@ -1106,7 +1300,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const left = restore?.seq === seq ? restore : {};
     const f = fileScroller();
     scrolls.set(id, {
-      list: left.list ?? scrollOf(itemsEl, itemsEl),
+      ...Object.fromEntries(SECTIONS.map((name) => [name, left[name] ?? scrollOf(bodyEl[name], bodyEl[name])])),
       diff: left.diff ?? (diffEl.hidden ? null : scrollOf(diffEl, diffEl.firstChild)),
       file: left.file ?? (content.hidden || !f ? null : scrollOf(f, f)),
     });
@@ -1133,6 +1327,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     overlay = false;
     el.hidden = true;
     view = null;
+    renderList();
     home.append(el);
   }
   /** Whether node is inside the browser while it is on screen. */
@@ -1289,6 +1484,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         clearFilter();
         renderList();
       }
+      opens.delete(sessionId);
       for (const fold of collapsed) if (fold.startsWith(`${sessionId}\n`)) collapsed.delete(fold);
       for (const id of unfolded) if (id.startsWith(`${sessionId}\n`)) unfolded.delete(id);
     },

@@ -31,8 +31,8 @@ export function searchItems({ repos, loose, opened }, items) {
   return out;
 }
 
-/** search(sessionId, query, items) -> { cancelled: true } (a newer query came) or { cancelled: false, files, total,
- *  matches, more }; see files-search-worker.mjs. `session(id)` gives the record, `allowRule()` resolves to the predicate of
+/** search(sessionId, query, items, cwd) -> { cancelled: true } (a newer query came) or { cancelled: false, files, total,
+ *  matches, more }; see files-search-worker.mjs. `session(id, cwd)` gives (or resolves to) the record, `allowRule()` resolves to the predicate of
  *  the paths that may be looked at without a click. */
 export function createChangesSearch({ session, allowRule, platform = process.platform }) {
   const scan = createContentSearch({ workerUrl: new URL("./files-search-worker.mjs", import.meta.url) });
@@ -41,9 +41,9 @@ export function createChangesSearch({ session, allowRule, platform = process.pla
   // macOS's own links: an agent names a loose file /tmp/x, its real path is /private/tmp/x
   const unlinked = (p) => (platform === "darwin" ? p.replace(/^\/(tmp|var|etc)(?=\/)/, "/private/$1") : p);
 
-  async function search(sessionId, query, items) {
+  async function search(sessionId, query, items, cwd = null) {
     const my = ++latest;
-    const asked = searchItems(session(sessionId), items);
+    const asked = searchItems(await session(sessionId, cwd), items);
     const allow = await allowRule();
     const realPath = (p) => localRealpath(p, { allow }).catch(() => null); // null: refused, unreadable or gone
     const roots = new Map(); // a repository's root -> the promise of its real path

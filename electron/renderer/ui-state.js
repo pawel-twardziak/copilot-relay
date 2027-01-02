@@ -249,7 +249,7 @@ function slotPanel(choice, activityAvailable, commsAvailable) {
   return ok[other] ? other : null;
 }
 
-const PANEL_NAMES = { changes: "Changes", activity: "Activity", comms: "Communication" };
+const PANEL_NAMES = { changes: "Files", activity: "Activity", comms: "Communication" };
 /** What the header's Panel button and its menu show. kind: the slot's panel (or null); shown: it is on screen;
  *  activity / comms: available. -> { label, checked (the panel on screen, or null), hidden (per item; hide: "Hide panel") } */
 function panelMenu({ kind, shown, activity, comms }) {

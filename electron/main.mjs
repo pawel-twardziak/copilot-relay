@@ -2763,10 +2763,18 @@ handle("changes:add", async (sessionId) => {
   return r.canceled ? null : changes.add(sessionId, r.filePaths[0]);
 });
 // the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
-const changesSearch = createChangesSearch({ session: (id) => records.session(id), allowRule: automaticCheckRule });
-handle("changes:search", async (sessionId, query, items) => {
+const changesSearch = createChangesSearch({
+  // with the repository of the session's folder, which is listed also before it is recorded
+  async session(id, cwd) {
+    const record = records.session(id);
+    const root = cwd ? await fileTree.repoOf(cwd).catch(() => null) : null;
+    return root ? { ...record, repos: [...record.repos, { root }] } : record;
+  },
+  allowRule: automaticCheckRule,
+});
+handle("changes:search", async (sessionId, query, items, cwd) => {
   if (typeof query !== "string") throw new Error("Bad search request");
-  return changesSearch.search(knownSession(sessionId), query, items);
+  return changesSearch.search(knownSession(sessionId), query, items, knownFolder(cwd));
 });
 handle("changes:remove", async (sessionId, root) => {
   await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success

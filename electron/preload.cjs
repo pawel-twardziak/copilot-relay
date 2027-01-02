@@ -165,7 +165,7 @@ contextBridge.exposeInMainWorld("api", {
   changesList: (sessionId, cwd) => call("changes:list", sessionId, cwd),
   changesCommits: (sessionId, root, rel) => call("changes:commits", sessionId, root, rel),
   changesDiff: (sessionId, root, rel, version, cwd) => call("changes:diff", sessionId, root, rel, version, cwd),
-  changesSearch: (sessionId, query, items) => call("changes:search", sessionId, query, items),
+  changesSearch: (sessionId, query, items, cwd) => call("changes:search", sessionId, query, items, cwd),
   changesAdd: (sessionId) => call("changes:add", sessionId),
   changesRemove: (sessionId, root) => call("changes:remove", sessionId, root),
   changesOpened: (sessionId, p) => call("changes:opened", sessionId, p),

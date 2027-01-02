@@ -629,7 +629,7 @@ class SessionView {
     this.cmdToken = null;
     // the Panel menu (drawPanelMenu): the slot's tenants, the one on screen ticked; hidden = not available
     const panelItem = (kind, name, title) => h("button", { role: "menuitemradio", "aria-checked": "false", title, onclick: () => this.switchPanel(kind) }, name);
-    this.changesBtn = panelItem("changes", "Changes", "Show or hide the changes in this session's repositories"); // always available
+    this.changesBtn = panelItem("changes", "Files", "Show or hide the session's files"); // always available
     this.activityBtn = panelItem("activity", "Activity", "Show or hide the activity panel"); // while the view has a panel entry
     this.commsBtn = panelItem("comms", "Communication", "Show or hide the communication panel"); // while the session belongs to a tree
     this.panelHideLine = h("hr", { role: "separator" });
