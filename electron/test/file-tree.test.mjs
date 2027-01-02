@@ -309,3 +309,76 @@ test("git work: a few repositories at a time, and one status of a repository at 
   assert.deepEqual([...perRoot.values()], rels.map(() => 2), "the running one, and one more for everybody who asked meanwhile");
   assert.equal(answers[4].files["r0/x"].state, "2", "the last one asked has an answer that began after it");
 });
+
+// --- reposOf: the repositories of a session folder, without the window reading the tree ------------------------
+
+const rootOf = (dir) => realpathSync.native(dir); // as git names them
+const NONE = { real: null, own: null, inside: [] };
+
+test("reposOf: the repositories of the direct subfolders, and deeper ones by rel", async (t) => {
+  const d = tree(t, ["a/", "b/", "c/deep/"]);
+  for (const rel of ["a", "b", "c/deep"]) await repoAt(path.join(d, rel), ["x.txt"]);
+  const ft = withGit();
+  const found = await ft.reposOf(d);
+  assert.deepEqual([found.real, found.own, found.inside.toSorted()], [rootOf(d), null, [rootOf(path.join(d, "a")), rootOf(path.join(d, "b"))]]);
+  assert.equal(ft.knowsRoot(d, rootOf(path.join(d, "a"))), true);
+  assert.equal((await ft.reposOf(d, ["c/deep"])).inside.length, 3);
+  assert.ok(ft.rootsOf(d).includes(rootOf(path.join(d, "c/deep"))));
+  assert.deepEqual(ft.rootsOf(path.join(d, "a")), []);
+});
+
+test("reposOf: a subfolder of a repository", async (t) => {
+  const repo = await repoAt(tree(t, []), ["sub/x.txt"]);
+  const sub = path.join(repo, "sub");
+  assert.deepEqual(await withGit().reposOf(sub), { real: rootOf(sub), own: rootOf(repo), inside: [] });
+});
+
+test("reposOf: a repository with a repository in a direct subfolder, no root twice", async (t) => {
+  const repo = await repoAt(tree(t, []), ["x.txt"]);
+  await repoAt(path.join(repo, "sub"), ["y.txt"]);
+  put(repo, "broken/.git/nothing", ""); // not a repository: git answers with the one around it
+  const found = await withGit().reposOf(repo, ["sub", "broken"]);
+  assert.deepEqual([found.own, found.inside], [rootOf(repo), [rootOf(path.join(repo, "sub"))]]);
+});
+
+for (const kind of dirLinkKinds()) {
+  test(`reposOf: a direct subfolder that is a ${kind} to a repository elsewhere is not looked into`, async (t) => {
+    const d = tree(t, ["x"]);
+    const other = await repoAt(path.join(tempDir(t), "other"), ["y.txt"]);
+    linkDirSync(other, path.join(d, "l"), kind);
+    assert.deepEqual((await withGit().reposOf(d)).inside, []);
+    assert.deepEqual((await withGit().reposOf(d, ["l"])).inside, [], "nor by rel: it leads outside");
+  });
+}
+
+test("reposOf: a network folder runs no git", posix, async (t) => {
+  const d = tree(t, ["a/.git/HEAD"]);
+  let calls = 0;
+  const ft = withGit({ git: { ...git, where: async () => (calls++, null) }, table: async () => ({ mounts: [d] }) });
+  assert.deepEqual(await ft.reposOf(d, ["a"]), NONE);
+  assert.equal(calls, 0);
+});
+
+test("reposOf: a network location mounted inside the folder is not asked", posix, async (t) => {
+  const d = tree(t, ["share/.git/HEAD"]);
+  const asked = [];
+  const ft = withGit({ git: { ...git, where: async (dir) => (asked.push(dir), null) }, table: async () => ({ mounts: [path.join(d, "share")] }) });
+  assert.deepEqual((await ft.reposOf(d, ["share"])).inside, []);
+  assert.deepEqual(asked, [d]);
+});
+
+test("reposOf: a failure at one folder leaves out that one only", async (t) => {
+  const d = tree(t, ["a/", "b/"]);
+  for (const rel of ["a", "b"]) await repoAt(path.join(d, rel), ["x.txt"]);
+  const where = async (dir) => {
+    if (path.basename(dir) !== "b") throw new Error("boom");
+    return git.where(dir);
+  };
+  assert.deepEqual(await withGit({ git: { ...git, where } }).reposOf(d), { real: rootOf(d), own: null, inside: [rootOf(path.join(d, "b"))] });
+});
+
+test("reposOf: an unknown folder or a rel outside is refused", async (t) => {
+  const d = tree(t, ["x"]);
+  await assert.rejects(withGit({ knows: () => false }).reposOf(d), /Unknown folder/);
+  await assert.rejects(withGit().reposOf(d, ["../x"]), /Invalid path/);
+});

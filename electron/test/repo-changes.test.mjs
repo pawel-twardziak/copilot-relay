@@ -1,5 +1,6 @@
 // Tests for the changes browser's reading layer, against real throwaway git repositories.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import { FILE_LIMIT, checkRel, createChanges } from "../repo-changes.mjs";
 import { createFileTree } from "../file-tree.mjs";
 import { createGit } from "../repo-git.mjs";
 import { createRecordStore } from "../repo-records.mjs";
+import { dirLinkKinds, linkDirSync } from "./fixtures/links.mjs";
 import { gitIn, isolatedRun, repoWithRemote } from "./git-helper.mjs";
 
 const git = createGit(isolatedRun);
@@ -322,9 +324,9 @@ test("list: the session's opened files, as stored", async (t) => {
 
 // --- the session folder's repository before it is recorded ---------------------------------------------------
 
-const withTree = (t) => {
+const withTree = (t, by = git) => {
   const table = async () => ({ mounts: [], fixedDrives: [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"].map((d) => `${d}:`) });
-  return setup(t, { opts: { tree: createFileTree({ knows: () => true, table, git }) } });
+  return setup(t, { git: by, opts: { tree: createFileTree({ knows: () => true, table, git: by }) } });
 };
 
 test("the session folder's repository is listed though not recorded", async (t) => {
@@ -351,7 +353,7 @@ test("a recorded session repository is listed once, as recorded", async (t) => {
 
 test("a failed look for the session's repository leaves the recorded ones", async (t) => {
   const r = await repoWithRemote(t);
-  const { store, changes } = setup(t, { opts: { tree: { repoOf: async () => { throw new Error("boom"); }, knowsRoot: () => false } } });
+  const { store, changes } = setup(t, { opts: { tree: { reposOf: async () => { throw new Error("boom"); }, knowsRoot: () => false } } });
   store.addRepo(SID, rec(r.repo));
   assert.equal((await changes.list(SID, "/x")).repos.length, 1);
 });
@@ -367,4 +369,115 @@ test("an unrecorded repository gives its uncommitted diff only", async (t) => {
   await assert.rejects(changes.diff(SID, root, "README.md", "uncommitted"), /not listed/);
   await assert.rejects(changes.diff(SID, path.dirname(root), "README.md", "uncommitted", r.repo), /not listed/);
   await assert.rejects(changes.diff(SID, root, "../x", "uncommitted", r.repo), /Invalid path/);
+});
+
+// --- which repositories are listed -------------------------------------------------------------------------------
+
+/** A repository at dir with x.txt committed; its root as git names it. */
+async function repoIn(dir) {
+  mkdirSync(dir, { recursive: true });
+  await gitIn(dir, ["init", "-q", "-b", "main"]);
+  write(dir, "x.txt", "x");
+  await gitIn(dir, ["add", "-A"]);
+  await gitIn(dir, ["commit", "-q", "-m", "first"]);
+  return realpathSync.native(dir);
+}
+const places = (data) => data.repos.map((v) => [v.root, v.place]);
+
+test("list: own first, then inside by root, then outside as recorded, each with its place", async (t) => {
+  const top = tempDir(t);
+  const own = await repoIn(path.join(top, "own"));
+  const work = path.join(own, "work");
+  const [b, a, deep] = [await repoIn(path.join(work, "b")), await repoIn(path.join(work, "a")), await repoIn(path.join(work, "c", "deep"))];
+  const [z, y] = [await repoIn(path.join(top, "z")), await repoIn(path.join(top, "y"))];
+  const { store, changes } = withTree(t);
+  for (const root of [z, deep, y, b, a]) store.addRepo(SID, rec(root));
+  const data = await changes.list(SID, work);
+  assert.deepEqual(places(data), [[own, "own"], [a, "inside"], [b, "inside"], [deep, "inside"], [z, "outside"], [y, "outside"]]);
+  assert.equal(data.quiet, 0);
+});
+
+test("list: a repository added by hand outside the folder is listed only once the agent edited there", async (t) => {
+  const top = tempDir(t);
+  const work = path.join(top, "work");
+  const within = await repoIn(path.join(work, "in"));
+  const [idle, edited] = [await repoIn(path.join(top, "idle")), await repoIn(path.join(top, "edited"))];
+  const { store, changes } = withTree(t);
+  store.addRepo(SID, rec(idle, { source: "manual" }));
+  store.addRepo(SID, rec(edited, { source: "manual", touched: ["x"] }));
+  store.addRepo(SID, rec(within, { source: "manual" }));
+  assert.deepEqual(places(await changes.list(SID, work)), [[within, "inside"], [edited, "outside"]]);
+  assert.ok(store.repo(SID, idle), "the record is kept");
+});
+
+test("list: an unrecorded repository inside the folder is listed only while it has changes", async (t) => {
+  const work = tempDir(t);
+  const inner = await repoIn(path.join(work, "in"));
+  const { store, changes } = withTree(t);
+  assert.deepEqual(await changes.list(SID, work), { repos: [], loose: [], opened: [], quiet: 1 });
+  write(inner, "u.txt", "u");
+  const dirty = await changes.list(SID, work);
+  assert.deepEqual([places(dirty), dirty.repos[0].unrecorded, dirty.quiet], [[[inner, "inside"]], true, 0]);
+  rmSync(path.join(inner, "u.txt"));
+  store.addRepo(SID, rec(inner));
+  const recorded = await changes.list(SID, work);
+  assert.deepEqual([places(recorded), recorded.quiet], [[[inner, "inside"]], 0]);
+});
+
+test("list: an unrecorded repository inside that git cannot read is listed with the error", async (t) => {
+  const work = tempDir(t);
+  const inner = await repoIn(path.join(work, "in"));
+  const broken = { ...git, status: async () => { throw new Error("boom"); } };
+  const { changes } = withTree(t, broken);
+  const data = await changes.list(SID, work);
+  assert.deepEqual([data.repos.map((v) => [v.root, v.error]), data.quiet], [[[inner, "boom"]], 0]);
+});
+
+test("list: the repository of the folder is listed also when it is clean", async (t) => {
+  const own = await repoIn(path.join(tempDir(t), "own"));
+  const { changes } = withTree(t);
+  const data = await changes.list(SID, own);
+  assert.deepEqual([places(data), data.repos[0].files, data.quiet], [[[own, "own"]], [], 0]);
+});
+
+test("list: the folder's rels reach repositories deeper down", async (t) => {
+  const work = tempDir(t);
+  const deep = await repoIn(path.join(work, "c", "deep"));
+  write(deep, "u.txt", "u");
+  const { changes } = withTree(t);
+  assert.deepEqual((await changes.list(SID, work)).repos, []);
+  assert.deepEqual(places(await changes.list(SID, work, ["c/deep"])), [[deep, "inside"]]);
+});
+
+/** The folder's Windows short name (RUNNER~1), or null where there is none. */
+function shortName(dir) {
+  const out = execFileSync("cmd", ["/d", "/s", "/c", `"for %I in ("${dir}") do @echo %~sI"`], { encoding: "utf8", windowsVerbatimArguments: true }).trim();
+  return out && out.toLowerCase() !== dir.toLowerCase() ? out : null;
+}
+
+for (const kind of [...dirLinkKinds(), ...(process.platform === "win32" ? ["short name"] : [])]) {
+  test(`list: a recorded repository is inside a session folder reached through a ${kind}`, async (t) => {
+    const top = tempDir(t);
+    const work = path.join(top, "a folder with a long name");
+    const deep = await repoIn(path.join(work, "c", "deep")); // not found by reposOf: only its path tells
+    let folder = path.join(top, "link");
+    if (kind === "short name") folder = shortName(work);
+    else linkDirSync(work, folder, kind);
+    if (!folder) return t.skip("this volume makes no short names");
+    const { store, changes } = withTree(t);
+    store.addRepo(SID, rec(deep));
+    assert.deepEqual(places(await changes.list(SID, folder)), [[deep, "inside"]]);
+  });
+}
+
+test("list: when the folder cannot be looked at, the agent's repositories are still listed", async (t) => {
+  const r = await repoWithRemote(t);
+  const m = await repoWithRemote(t, "m");
+  const { store, changes } = setup(t, { opts: { tree: { reposOf: async () => { throw new Error("boom"); }, knowsRoot: () => false } } });
+  store.addRepo(SID, rec(r.repo));
+  store.addRepo(SID, rec(m.repo, { source: "manual" }));
+  for (const cwd of ["/x", null]) {
+    const data = await changes.list(SID, cwd);
+    assert.deepEqual([places(data), data.quiet], [[[r.repo, "own"]], 0], String(cwd));
+  }
 });

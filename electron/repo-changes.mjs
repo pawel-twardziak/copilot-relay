@@ -1,6 +1,8 @@
 // What the changes window shows for a session: the changed files per repository, a file's commits and one diff,
 // plus adding and removing a repository by hand. Reads the recorded repositories (repo-records) through repo-git.
 import path from "node:path";
+import { isInside } from "./paths.mjs";
+import { sameRoot } from "./repo-records.mjs";
 
 export const FILE_LIMIT = 2000;
 const NOT_LISTED = "This repository is not listed for this session.";
@@ -16,7 +18,11 @@ export function checkRel(rel) {
 
 const folderName = (root) => path.basename(root.replace(/[\\/]+$/, "")) || root;
 
-/** tree: the file tree (file-tree.mjs), which knows the repository of a session's folder before it is recorded. */
+/** An unrecorded repository inside the session folder: listed only while it has changes, as a folder such as
+ *  ~/projects holds many the agent has not worked in. */
+const onlyWithChanges = (rec) => rec.source === "none" && rec.place === "inside";
+
+/** tree: the file tree (file-tree.mjs), which finds the repositories of a session's folder, recorded or not. */
 export function createChanges({ store, git, createdAt, allow, tree = null, now = () => new Date() }) {
   const record = (sessionId, root) => {
     const rec = store.repo(sessionId, root);
@@ -26,7 +32,7 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
 
   async function view(rec) {
     const base = {
-      root: rec.root, name: folderName(rec.root), source: rec.source, at: rec.at,
+      root: rec.root, name: folderName(rec.root), source: rec.source, at: rec.at, place: rec.place,
       unrecorded: rec.source === "none", noCommits: false, error: null, note: null, truncated: false, files: [],
     };
     try {
@@ -57,21 +63,44 @@ export function createChanges({ store, git, createdAt, allow, tree = null, now =
     }
   }
 
-  /** The repository of the session's folder when it is not recorded (the agent has done nothing yet), as a record that
-   *  is not stored; null when it is, when there is none, or when git cannot tell. */
-  async function unrecorded(sessionId, cwd) {
-    if (!cwd || !tree) return null;
-    const root = await tree.repoOf(cwd).catch(() => null);
-    return root && !store.repo(sessionId, root) ? { root, source: "none", base: null, at: null, dirtyAtStart: [], touched: [] } : null;
+  /**
+   * The records of the repositories to show, each with its `place`, in the order shown: the one the session folder is
+   * in ("own"), those "inside" the folder by root, those "outside" it as recorded. A repository found there and not
+   * recorded (the agent has done nothing in it) is a record that is not stored, source "none". One added by hand
+   * earlier, outside the folder, is left out until the agent edits there. Without the folder (none, or it cannot be
+   * looked at) there is nothing to compare with: every place is "own". rels: as tree.reposOf takes them.
+   */
+  async function shown(sessionId, cwd, rels) {
+    const found = cwd && tree ? await tree.reposOf(cwd, rels).catch(() => null) : null;
+    const { real = null, own = null, inside = [] } = found ?? {};
+    const placeOf = (root) => {
+      if (!real) return null;
+      if (own && sameRoot(root, own)) return "own";
+      return inside.some((r) => sameRoot(r, root)) || isInside(root, real) ? "inside" : "outside";
+    };
+    const recorded = store.session(sessionId).repos
+      .map((rec) => ({ ...rec, place: placeOf(rec.root) }))
+      .filter((rec) => rec.source !== "manual" || rec.touched.length > 0 || (rec.place !== null && rec.place !== "outside"))
+      .map((rec) => ({ ...rec, place: rec.place ?? "own" }));
+    const others = [own, ...inside]
+      .filter((root) => root && !store.repo(sessionId, root))
+      .map((root) => ({ root, source: "none", base: null, at: null, dirtyAtStart: [], touched: [], place: placeOf(root) }));
+    const rank = { own: 0, inside: 1, outside: 2 };
+    const byRoot = (a, b) => (a.place === "inside" ? (a.root < b.root ? -1 : 1) : 0); // called for equal places only
+    return [...others, ...recorded].sort((a, b) => rank[a.place] - rank[b.place] || byRoot(a, b));
   }
 
   return {
-    /** cwd: the session's folder, whose repository is then listed also before it is recorded. */
-    async list(sessionId, cwd = null) {
-      const extra = await unrecorded(sessionId, cwd);
-      const { repos, loose, opened } = store.session(sessionId);
-      if (extra) repos.unshift(extra);
-      return { repos: await Promise.all(repos.map(view)), loose, opened };
+    /**
+     * cwd: the session's folder, whose repositories are then listed also before they are recorded; rels: folders
+     * below it with a .git that the window knows. quiet: how many repositories were left out for having no changes.
+     */
+    async list(sessionId, cwd = null, rels = []) {
+      const records = await shown(sessionId, cwd, rels);
+      const views = await Promise.all(records.map(view));
+      const repos = views.filter((v, i) => !(onlyWithChanges(records[i]) && !v.error && v.files.length === 0));
+      const { loose, opened } = store.session(sessionId);
+      return { repos, loose, opened, quiet: views.length - repos.length };
     },
 
     async commits(sessionId, root, rel) {

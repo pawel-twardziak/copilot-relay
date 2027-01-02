@@ -2756,10 +2756,10 @@ function knownSession(sessionId) {
 
 /** The session folder the window names with a changes:* call, when main knows it from a session. */
 const knownFolder = (cwd) => (knownFolders.has(cwd) ? cwd : null);
-handle("changes:list", async (sessionId, cwd) => {
+handle("changes:list", async (sessionId, cwd, rels) => {
   const folder = knownFolder(cwd);
   await tracker.settled(knownSession(sessionId)); // a list asked for as a turn ends has the turn's last edits
-  return changes.list(sessionId, folder);
+  return changes.list(sessionId, folder, Array.isArray(rels) ? rels : []);
 });
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
 handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
@@ -2771,11 +2771,12 @@ handle("changes:add", async (sessionId) => {
 });
 // the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
 const changesSearch = createChangesSearch({
-  // with the repository of the session's folder, which is listed also before it is recorded
+  // with the repositories of the session's folder, which are listed also before they are recorded
   async session(id, cwd) {
     const record = records.session(id);
-    const root = cwd ? await fileTree.repoOf(cwd).catch(() => null) : null;
-    return root ? { ...record, repos: [...record.repos, { root }] } : record;
+    if (!cwd) return record;
+    await fileTree.repoOf(cwd).catch(() => null);
+    return { ...record, repos: [...record.repos, ...fileTree.rootsOf(cwd).map((root) => ({ root }))] };
   },
   allowRule: automaticCheckRule,
 });

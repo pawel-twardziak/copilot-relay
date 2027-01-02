@@ -17,6 +17,10 @@ agent's work, so there is nothing to add or remove by hand, and it follows the d
   2. those inside the session folder: its direct subfolders with a `.git`, and deeper ones once their parent folder was
      opened in Files or the agent edited there. The whole tree is not searched (call);
   3. those outside it where the agent edited a file, marked "outside the session folder". (Owner)
+- A session folder such as `~/projects` can hold dozens of repositories, and each would be an empty group
+  "No changes.". So a repository **inside** the folder that the agent has not worked in is listed only while it has
+  uncommitted changes (or git reports an error for it). The one that contains the session folder is always listed.
+  (Owner)
 - A repository the agent has not worked in shows uncommitted changes only. Commits are listed from the agent's first
   work there, as today (call).
 - **Repositories added by hand earlier**: shown only if one of the three rules lists them. Their records are not
