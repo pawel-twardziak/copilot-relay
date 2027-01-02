@@ -41,6 +41,10 @@ test("mixed: among repeated lines, two edits leave every untouched line's end al
   assert.equal(edited(parts.join(""), after.join("").replaceAll("\r\n", "\n")), after.join(""));
 });
 
+test("mixed: a line moved past repeated lines leaves their ends alone", () => {
+  assert.equal(edited("top\n  foo();\r\n}\r\n}\r\nend\r\n", "top\n}\n}\n  foo();\nend\n"), "top\n}\r\n}\r\n  foo();\nend\r\n");
+});
+
 test("notEditable", () => {
   const of = (buf) => notEditable(buf, buf.length);
   const MB2 = 2 * 1024 * 1024;

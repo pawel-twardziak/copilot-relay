@@ -4,7 +4,8 @@
 // An anchor may reveal new ones between its neighbours; anchors are not looked for deeper than this, which keeps
 // their search linear in the number of lines per level and never quadratic.
 const MAX_DEPTH = 64;
-// The largest range without anchors (lines of a × lines of b) that is still compared line by line.
+// The largest range (lines of a × lines of b) that is compared by its longest common subsequence; anchors are only
+// looked for in bigger ones, as a moved line taken for an anchor would count the lines it passed as changed.
 const LCS_MAX = 1_000_000;
 
 /** The changed ranges that turn lines a into lines b, in order: [{ fromA, toA, fromB, toB }], half open. */
@@ -24,9 +25,13 @@ function diffRange(a, b, fromA, toA, fromB, toB, depth, ranges) {
     toB--;
   }
   if (fromA === toA && fromB === toB) return;
+  if ((toA - fromA) * (toB - fromB) <= LCS_MAX) {
+    diffByLcs(a, b, fromA, toA, fromB, toB, ranges);
+    return;
+  }
   const found = depth < MAX_DEPTH ? anchors(a, b, fromA, toA, fromB, toB) : [];
   if (!found.length) {
-    diffUnanchored(a, b, fromA, toA, fromB, toB, ranges);
+    ranges.push({ fromA, toA, fromB, toB });
     return;
   }
   for (const [i, j] of found) {
@@ -38,14 +43,14 @@ function diffRange(a, b, fromA, toA, fromB, toB, depth, ranges) {
 }
 
 /**
- * A range without anchors (only repeated or only new lines): the lines of a longest common subsequence stay out of
- * the ranges, so only what was really added, removed or changed is in them. Above LCS_MAX that table would cost too
- * much, and the whole of it is one range.
+ * A range of at most LCS_MAX: the lines of a longest common subsequence stay out of the ranges, so only what was
+ * really added, removed or changed is in them. A bigger range would need too large a table; without anchors to split
+ * it, it stays one range.
  */
-function diffUnanchored(a, b, fromA, toA, fromB, toB, ranges) {
+function diffByLcs(a, b, fromA, toA, fromB, toB, ranges) {
   const n = toA - fromA;
   const m = toB - fromB;
-  if (!n || !m || n * m > LCS_MAX) {
+  if (!n || !m) {
     ranges.push({ fromA, toA, fromB, toB });
     return;
   }
