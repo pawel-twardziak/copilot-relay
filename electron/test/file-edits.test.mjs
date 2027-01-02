@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { isolateHistory } from "@codemirror/commands";
+import { quitQuestion } from "../delegation.mjs";
 import { accepted, createState, handleOf, standField } from "../editor/state.mjs";
 
 const FileEdits = createRequire(import.meta.url)("../renderer/file-edits.js");
@@ -663,12 +664,31 @@ test("onlyIn and forget: an edit of two sessions survives the first", async () =
   assert.deepEqual(t.edits.onlyIn(["s1"]), ["/w/b.txt"]);
   assert.deepEqual(t.edits.onlyIn(["s2"]), []);
   assert.deepEqual(t.edits.onlyIn(["s1", "s2"]), ["/w/a.txt", "/w/b.txt"], "both are going");
-  t.edits.forget("s1");
+  t.edits.forget("s1", ["/w/a.txt", "/w/b.txt"]);
   assert.deepEqual([t.edits.get("/w/a.txt"), t.edits.get("/w/b.txt"), t.edits.get("/w/clean.txt")], [shared, null, clean], "one without changes stays until it leaves the screen");
   assert.deepEqual([shared.handle.text(), own.handle.destroyed, t.told.at(-1)], ["xa\nb\nc\n", 1, ["a.txt"]]);
   assert.deepEqual(t.edits.onlyIn(["s2"]), ["/w/a.txt"], "now it is s2's alone");
-  t.edits.forget("s2");
+  t.edits.forget("s2", ["/w/a.txt"]);
   assert.deepEqual([t.edits.unsaved(), t.told.at(-1)], [[], []]);
+});
+
+test("forget: what was not named in the question stays, as every session's", async () => {
+  const t = setup();
+  const named = await t.edits.start("/w/named.txt", "s1");
+  const later = await t.edits.start("/w/later.txt", "s1");
+  named.handle.type("x");
+  const asked = t.edits.onlyIn(["s1"]);
+  later.handle.type("x");
+  t.edits.forget("s1", asked);
+  assert.equal(t.edits.get("/w/named.txt"), null);
+  assert.deepEqual(t.edits.unsaved(), [{ path: "/w/later.txt", sessions: [] }]);
+});
+
+test("listOf: ten names, then how many more", () => {
+  const names = Array.from({ length: 12 }, (_, i) => `f${i + 1}.txt`);
+  assert.equal(FileEdits.listOf(names), [...names.slice(0, 10), "and 2 more"].join("\n"));
+  assert.equal(FileEdits.listOf(names.slice(0, 10)), names.slice(0, 10).join("\n"));
+  for (const count of [1, 10, 11, 12]) assert.equal(quitQuestion(0, names.slice(0, count)).detail, FileEdits.listOf(names.slice(0, count)), "main's rule is the same");
 });
 
 test("forget during a save: the save ends, its answer is dropped", async () => {
@@ -677,7 +697,7 @@ test("forget during a save: the save ends, its answer is dropped", async () => {
   edit.handle.type("x");
   const saving = t.edits.save("/w/a.txt");
   await tick();
-  t.edits.forget("s1");
+  t.edits.forget("s1", ["/w/a.txt"]);
   t.open[0].resolve({ status: "saved", base: base("b1", "xa\nb\nc\n") });
   await saving;
   assert.deepEqual([t.edits.get("/w/a.txt"), t.saved, t.told.at(-1)], [null, [], []]);

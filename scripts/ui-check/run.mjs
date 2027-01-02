@@ -49,6 +49,7 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
       app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env, inspect: check.inspect });
       await app.setMode(mode);
       await check.run(app);
+      await app.close();
       if (check.knownFailure && !record) {
         counts["ok?"]++;
         failures.push([label, new Error(`passed, but is listed as a known failure: ${check.knownFailure.item}`)]);
@@ -70,7 +71,7 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
         console.log(`FAIL  ${label}: ${first}${known ? ` (listed as a known failure, ${known.item}, but not this one)` : ""}`);
       }
     } finally {
-      await app?.close();
+      await app?.close().catch(() => {}); // the check has failed already
     }
   }
 }

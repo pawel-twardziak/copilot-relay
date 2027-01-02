@@ -3118,12 +3118,19 @@ async function confirmedReload(reload) {
   const parent = win && !win.isDestroyed() ? win : null;
   if (!parent) return;
   const children = [...open].filter(([, e]) => e.parentSessionId).map(([id]) => id);
-  if (children.length || pendingRequests.size || unsavedFiles.length) {
+  const asked = unsavedFiles;
+  if (children.length || pendingRequests.size || asked.length) {
     const reopens = [...reopenCards.values()].filter((c) => children.includes(c.sessionId)).length;
-    if (!confirmLoss("Reload", reloadWarning(children.length, pendingRequests.size, reopens, unsavedFiles))) return;
+    if (!confirmLoss("Reload", reloadWarning(children.length, pendingRequests.size, reopens, asked))) return;
     // counted before the children are closed: a start that fails during that wait must already see the reload
     windowReloads++;
     await Promise.all(children.map((id) => closeEntry(id).catch(() => {})));
+    // typed during that wait: not what the yes was for
+    if (unsavedFiles.some((name) => !asked.includes(name)) && !confirmLoss("Reload", reloadWarning(0, 0, 0, unsavedFiles))) {
+      windowReloads--; // the page and its cards stay
+      for (const sessionId of children) send("session:exit", { sessionId, code: null, signal: "stopped for the reload" });
+      return;
+    }
     pendingRequests.clear();
     keeper.replan(); // the parents' cards are gone
   } else windowReloads++;

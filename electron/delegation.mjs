@@ -271,8 +271,10 @@ export function withDeadline(promise, deadline, message) {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
-const NAMED_FILES = 10;
 const fileCount = (files) => `${files.length} ${files.length === 1 ? "file" : "files"}`;
+
+const NAMED_FILES = 10;
+/** As FileEdits.listOf in the window (renderer/file-edits.js): the broker loads this module, so it takes nothing from there. */
 const namesOf = (files) => [...files.slice(0, NAMED_FILES), ...(files.length > NAMED_FILES ? [`and ${files.length - NAMED_FILES} more`] : [])].join("\n");
 
 /** The question asked before the app quits or its window closes: { message, detail }, null with nothing to lose.

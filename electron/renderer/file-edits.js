@@ -19,6 +19,10 @@ function names(paths, platform) {
   });
 }
 
+const LISTED = 10;
+/** Names for a question, one a line, the first ten. Main's questions do the same (electron/delegation.mjs). */
+const listOf = (all) => [...all.slice(0, LISTED), ...(all.length > LISTED ? [`and ${all.length - LISTED} more`] : [])].join("\n");
+
 /**
  * api: editFile, peekFile, refreshEdit, saveFile, endEdit, unsavedFiles of the preload. load() -> FileEditor, called at each start.
  * ask(text) -> boolean. onChange(path, typed): anything of its edit changed, or the edit
@@ -286,9 +290,11 @@ function create({ api, load, ask, onChange: notify, onSaved = () => {}, onQuesti
   /** The unsaved paths that no session but these would have. */
   const onlyIn = (sessionIds) => unsaved().filter(({ sessions }) => sessions.length && sessions.every((id) => sessionIds.includes(id))).map((edit) => edit.path);
 
-  /** The session was deleted: the unsaved changes made only in it are discarded. */
-  function forget(sessionId) {
-    const lost = onlyIn([sessionId]);
+  /** The session was deleted: of the unsaved changes made only in it those of the paths `discard` go, which the user was
+   *  asked about. Any others (typed since) stay, and are every session's. */
+  function forget(sessionId, discard = []) {
+    const asked = new Set(discard.map(keyOf));
+    const lost = onlyIn([sessionId]).filter((path) => asked.has(keyOf(path)));
     for (const edit of edits.values()) edit.sessions.delete(sessionId);
     for (const path of lost) end(get(path));
   }
@@ -302,7 +308,7 @@ function create({ api, load, ask, onChange: notify, onSaved = () => {}, onQuesti
   return { start, get, save, refresh, decide, cancel, diskChanged, leave, unsaved, onlyIn, forget, setLive };
 }
 
-const FileEdits = { create, names };
+const FileEdits = { create, names, listOf };
 globalThis.FileEdits = FileEdits;
 if (typeof module !== "undefined") module.exports = FileEdits;
 })();

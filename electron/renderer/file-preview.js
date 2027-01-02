@@ -258,6 +258,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     queueMicrotask(() => {
       drawing = false;
       if (!view) return;
+      if (data && sel?.section === "other" && !findRow(sel)) followCur();
       renderList();
       if (mode === "file" && diffOf === sel && gitFacts(sel) !== diffFacts) {
         // git's states came after the diff of a file of Files, or changed: the diff is another one now
@@ -1343,6 +1344,13 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const row = allOther().find((o) => ChangesModel.samePath(o.path, cur.path, PLATFORM));
     return row ? { section: "other", key: ChangesModel.key(null, row.path), version: "uncommitted" } : null;
   }
+  /** The row of the file on show has left Other files: its row in Files is selected, when it has that now. */
+  function followCur() {
+    const next = curSel();
+    if (!next) return;
+    sel = next;
+    setPanes(); // as in locateCur
+  }
   /** The file on show came from a link: mark its row and bring it into view, in Files with the folders above it opened. */
   function locateCur() {
     sel = curSel();
@@ -1802,19 +1810,19 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     /** Reads the first level of these session folders, each once, in the background. */
     preload: (cwds) => void store.preload(cwds),
     turnEnded,
-    /** The files with unsaved changes made only in these sessions, by what to call them. */
-    unsavedOnlyIn: (sessionIds) => FileEdits.names(edits.onlyIn(sessionIds), PLATFORM),
+    /** The paths of the files with unsaved changes made only in these sessions. */
+    unsavedOnlyIn: edits.onlyIn,
     /** The sessions that exist, from a complete list: an edit that none of them has is shown in all. */
     setLive(sessionIds) {
       edits.setLive(sessionIds);
       syncMarked();
     },
-    /** The session is deleted: the browser detaches if it shows it, and its list, its scroll positions and the edits made
-     *  only in it go (its stored record is the app's to drop, after this). */
-    forget(sessionId) {
+    /** The session is deleted: the browser detaches if it shows it, and its list and its scroll positions go, and
+     *  the edits made only in it of the paths `discard` (its stored record is the app's to drop, after this). */
+    forget(sessionId, discard) {
       if (view?.sessionId === sessionId) detach();
       const shownEdit = editOn;
-      edits.forget(sessionId);
+      edits.forget(sessionId, discard);
       if (shownEdit && !editOn) paintFile(); // it was on show in another session
       syncMarked();
       scrolls.delete(sessionId);

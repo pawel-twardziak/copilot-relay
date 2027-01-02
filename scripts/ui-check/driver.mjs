@@ -384,6 +384,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
   // the questions main asks before something is lost (quit, close, reload), answered here: no dialog waits for a click
   const answersFile = path.join(tmp, "dialog-answers.json");
   writeFileSync(answersFile, JSON.stringify({ asked: [] }));
+  let expected = false; // the check answers the questions itself
   // the app on the double: the fake SDK module (read by main only in an unpackaged app), the runtime's scenario
   const double = { COPILOT_RELAY_SDK_MODULE: SDK_MODULE, SCRIPTED_SCENARIO: path.resolve(scenario) };
   const proc = (l.proc = platform.startApp(l, { ...env, ...relayEnv, ...platform.appEnv(l), COPILOT_HOME: path.join(tmp, "copilot-home"), COPILOT_RELAY_ANSWERS_FILE: answersFile, ...double, ...extraEnv, ...(scriptedId ? { SCRIPTED_SESSION_ID: scriptedId } : {}) }));
@@ -398,6 +399,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
   async function close({ keep = false } = {}) {
     if (closed) return;
     closed = true;
+    const unexpected = expected ? [] : JSON.parse(readFileSync(answersFile, "utf8")).asked;
     // kept for another launch: first the app quits as when you close its window, which writes its localStorage to
     // disk (killed, it loses what it wrote in the last seconds)
     if (keep && ws?.readyState === WebSocket.OPEN) {
@@ -413,6 +415,7 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
     rmSync(l.pidDir, { recursive: true, force: true }); // all gone: a later launch with this dir must not see their pids
     // the retries: Windows releases the handles of a process that was just killed a moment later
     if (!keep) rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    if (unexpected.length) throw new Error(`main asked, and the check did not call answerDialogs: ${unexpected.map((q) => `${q.message} ${q.detail}`).join(" | ")}`);
   }
 
   try {
@@ -472,8 +475,12 @@ export async function launch({ scenario, settings = {}, width = 1280, height = 8
         const { data } = await cdp("Page.captureScreenshot", { format: "png" }, "taking a screenshot");
         writeFileSync(file, Buffer.from(data, "base64"));
       },
-      /** Main's questions from now on are answered with the button `label` (at the start: with their first one). */
-      answerDialogs: (label) => writeFileSync(answersFile, JSON.stringify({ answer: label, asked: [] })),
+      /** Main's questions from now on are answered with the button `label`. Without a call one is answered with its first
+       *  button, and close() fails for it: no check passes over a question it does not know of. */
+      answerDialogs(label) {
+        expected = true;
+        writeFileSync(answersFile, JSON.stringify({ answer: label, asked: [] }));
+      },
       /** What main asked since then: [{ message, detail }]. */
       dialogs: () => JSON.parse(readFileSync(answersFile, "utf8")).asked,
       /** Runs a statement in the main process a moment later (with inspect), `electron` being its module: a menu item's
