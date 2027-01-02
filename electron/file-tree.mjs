@@ -1,14 +1,16 @@
-// The file tree of a session folder: one folder is read at a time, when the window asks for it. Network locations are
-// never touched, and no path or link leads out of the session folder. Main process only, no electron import.
-import { lstat, readdir, stat } from "node:fs/promises";
+// The file tree of a session folder: one folder is read at a time, when the window asks for it; reposOf also reads the
+// session folder's first level at every automatic check of the changes. Network locations are never touched, and no path
+// or link leads out of the session folder. Main process only, no electron import.
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { isNetworkLocation, isRemote, localRealpath } from "./file-access.mjs";
 import { isInside } from "./paths.mjs";
 import { checkRel } from "./repo-changes.mjs";
+import { limiter } from "./repo-git.mjs";
 import { sameRoot } from "./repo-records.mjs";
 
 const MAX_CONCURRENT = 16;
-const MAX_GIT = 4; // repositories asked at a time, for all folders together
+const MAX_GIT = 4; // git processes at a time, when no limiter is given
 // as a file manager sorts: no case, f2 before f10; equal names of another case by their text
 const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const byName = (a, b) => (a.kind === b.kind ? collator.compare(a.name, b.name) || (a.name < b.name ? -1 : 1) : a.kind === "dir" ? -1 : 1);
@@ -27,35 +29,19 @@ async function mapLimited(items, fn) {
   return out;
 }
 
-/** run(fn): fn's result, with at most `max` of them running; the others wait in order. */
-function limiter(max) {
-  let running = 0;
-  const waiting = [];
-  return async (fn) => {
-    if (running < max) running++;
-    else await new Promise((go) => waiting.push(go)); // takes over the place of the one that ended
-    try {
-      return await fn();
-    } finally {
-      if (waiting.length) waiting.shift()();
-      else running--;
-    }
-  };
-}
-
 /**
  * knows(cwd): whether it is a session's folder (no other folder is read); table(): the network locations
- * (createLocationTable's get; null when they cannot be read); git: createGit's object.
+ * (createLocationTable's get; null when they cannot be read); quickTable: the same without waiting for a new view (its
+ * latest), for reposOf; git: createGit's object; slot: the limiter of git processes, which main shares with the changes.
  */
-export function createFileTree({ knows, table, git, platform = process.platform }) {
-  const reported = new Map(); // a session folder -> the roots status and repoOf gave for it in this run
-  const gitSlot = limiter(MAX_GIT);
+export function createFileTree({ knows, table, quickTable = table, git, slot = limiter(MAX_GIT), platform = process.platform }) {
+  const reported = new Map(); // a session folder -> the roots status, repoOf and reposOf gave for it in this run
   const asking = new Map(); // a root -> { running, next }: the answers of statesOf on their way (next: null or a promise)
 
   /** A repository's states and ignored entries (settled results). Who asks while an answer is on its way shares the one
    *  that starts after it: refreshes that overlap do not pile up git processes, and nobody gets an older state. */
   function statesOf(root) {
-    const ask = () => gitSlot(() => Promise.allSettled([git.status(root), git.ignored(root)]));
+    const ask = () => Promise.allSettled([slot(() => git.status(root)), slot(() => git.ignored(root))]);
     const start = () => {
       const mine = { running: ask(), next: null };
       asking.set(root, mine);
@@ -109,18 +95,39 @@ export function createFileTree({ knows, table, git, platform = process.platform 
   }
 
   /** The session folder's real path, or null when it is gone or on a network location. */
-  async function realFolder(cwd) {
+  async function realFolder(cwd, reading = table) {
     if (!knows(cwd)) throw new Error("Unknown folder");
     if (isRemote(cwd)) return null;
-    return (await realOf(path.resolve(cwd), await table())).real ?? null;
+    return (await realOf(path.resolve(cwd), await reading())).real ?? null;
   }
 
   /** The repository `dir` is in, { root, prefix } (createGit's where), its root remembered as one of cwd's; null
    *  outside a repository. */
   async function repoAt(cwd, dir) {
-    const repo = await gitSlot(() => git.where(dir));
+    const repo = await slot(() => git.where(dir));
     if (repo) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(repo.root);
     return repo;
+  }
+
+  /** The repository of the folder `rel` ("" for the session folder `dir` itself), as repoAt gives it and with `at`,
+   *  the rel of that folder's real path; null outside a repository, and for a folder that is gone, on a network
+   *  location or leads outside `dir`. */
+  async function repoUnder(cwd, dir, rel, locations) {
+    const { real } = rel === "" ? { real: dir } : await realOf(path.join(dir, rel), locations);
+    if (!real || !isInside(real, dir, platform)) return null;
+    const repo = await repoAt(cwd, real);
+    return repo && { ...repo, at: path.relative(dir, real).split(path.sep).join("/") };
+  }
+
+  /** The names of the direct subfolders of `dir` that have a .git; links and network locations are skipped. */
+  async function subRepos(dir, locations) {
+    const dirents = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    const names = await mapLimited(dirents, async (d) => {
+      const at = path.join(dir, d.name);
+      if (!d.isDirectory() || d.name === ".git" || (locations && isNetworkLocation(at, locations, platform))) return null;
+      return lstat(path.join(at, ".git")).then(() => d.name, () => null);
+    });
+    return names.filter(Boolean);
   }
 
   /** `p`, a path in the repository of the folder `at` (a rel, `prefix` its path there), as a rel: "" for the session
@@ -150,10 +157,7 @@ export function createFileTree({ knows, table, git, platform = process.platform 
       const locations = await table();
       const found = await mapLimited(["", ...rels], async (rel) => {
         try {
-          const { real } = rel === "" ? { real: dir } : await realOf(path.join(dir, rel), locations);
-          if (!real || !isInside(real, dir, platform)) return null;
-          const repo = await repoAt(cwd, real);
-          return repo && { ...repo, at: path.relative(dir, real).split(path.sep).join("/") };
+          return await repoUnder(cwd, dir, rel, locations);
         } catch (e) {
           if (e.code !== "NOCWD") error ??= e.message; // NOCWD: the folder went meanwhile
           return null;
@@ -185,7 +189,37 @@ export function createFileTree({ knows, table, git, platform = process.platform 
       return dir ? ((await repoAt(cwd, dir))?.root ?? null) : null;
     },
 
-    /** Whether status or repoOf gave this root for the folder in this run. */
+    /**
+     * The repositories of the session folder, without the window reading the tree: { real, own, inside, error }. `real`
+     * the folder's real path (null when it is gone or on a network location), `own` the root of the repository it is in,
+     * `inside` the other roots found in its direct subfolders and at `rels` (as status takes them), `error` why the
+     * folder's own repository could not be looked for (null also when it is in none). It takes the quick table: the
+     * automatic check's duration sets its pause, so it must not wait for the network locations to be read again.
+     */
+    async reposOf(cwd, rels = []) {
+      const given = (Array.isArray(rels) ? rels : []).map(checkRel);
+      const dir = await realFolder(cwd, quickTable);
+      if (!dir) return { real: null, own: null, inside: [], error: null };
+      const real = await realpath(dir).catch(() => dir); // allowed above; on Windows this one gives long names
+      const locations = await quickTable();
+      const subs = await subRepos(real, locations);
+      let error = null;
+      const [own, ...others] = await mapLimited(["", ...new Set([...subs, ...given])], async (rel) => {
+        try {
+          return (await repoUnder(cwd, real, rel, locations))?.root ?? null;
+        } catch (e) {
+          if (rel === "" && e.code !== "NOCWD") error = e.message;
+          return null; // this folder alone is left out
+        }
+      });
+      const inside = others.filter((r, i) => r && !(own && sameRoot(r, own, platform)) && others.findIndex((o) => o && sameRoot(o, r, platform)) === i);
+      return { real, own, inside, error };
+    },
+
+    /** The roots status, repoOf and reposOf gave for the folder in this run. */
+    rootsOf: (cwd) => [...(reported.get(cwd) ?? [])],
+
+    /** Whether status, repoOf or reposOf gave this root for the folder in this run. */
     knowsRoot: (cwd, root) => [...(reported.get(cwd) ?? [])].some((r) => sameRoot(r, root, platform)),
 
     /**

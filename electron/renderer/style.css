@@ -663,8 +663,8 @@ span.img-chip.off { border: 1px dashed var(--border); }
 #file-preview.list-overlay .fp-list { position: absolute; top: 0; bottom: 0; left: 0; z-index: 2; box-shadow: 8px 0 24px rgba(0, 0, 0, 0.45); }
 .fp-list-title { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 12px; color: var(--muted); font-size: 12px; letter-spacing: .04em; }
 .fp-list-title span { flex: 1; text-transform: uppercase; }
-.fp-list-title button, .fp-group-head button { padding: 0 6px; border: none; background: none; color: var(--muted); }
-.fp-list-title button:hover, .fp-group-head button:hover { color: var(--text); }
+.fp-list-title button { padding: 0 6px; border: none; background: none; color: var(--muted); }
+.fp-list-title button:hover { color: var(--text); }
 .fp-filter { margin: 0 8px 6px; min-width: 0; }
 .fp-loading { padding: 4px 12px; color: var(--muted); font-size: 12px; }
 .fp-loading[hidden] { display: none; }
@@ -677,7 +677,6 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-sec-head { flex: none; display: flex; align-items: center; gap: 4px; padding: 5px 8px; color: var(--muted); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; cursor: pointer; }
 .fp-sec-head:hover { color: var(--text); }
 .fp-sec-name { flex: 1; }
-.fp-sec-head button { padding: 0 6px; border: none; background: none; color: inherit; }
 .fp-sec-body { flex: 1; min-height: 0; overflow-y: auto; }
 .fp-sec.shut .fp-sec-body { display: none; }
 .fp-tree-row, .fp-tree-note, .fp-tree-more { padding: 2px 8px 2px calc(8px + var(--depth) * 12px); border-left: 2px solid transparent; }
@@ -694,11 +693,11 @@ span.img-chip.off { border: 1px dashed var(--border); }
 .fp-tree-note.err { color: var(--err); }
 .fp-tree-more { color: var(--accent); font-size: 12px; text-indent: 1.2em; cursor: pointer; }
 .fp-empty { padding: 12px; color: var(--muted); }
-.fp-empty p { margin: 0 0 10px; }
 .fp-group-head { display: flex; align-items: center; gap: 6px; padding: 5px 8px; cursor: pointer; font-weight: 600; }
 .fp-group-head:hover { background: var(--panel-2); }
 .fp-fold { flex: none; width: 1em; color: var(--muted); }
 .fp-group-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fp-group-place { flex: none; color: var(--muted); font-size: 12px; font-weight: 400; }
 .fp-note { padding: 2px 12px 6px 28px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .fp-note.err { color: var(--err); }
 .fp-row { display: flex; align-items: center; gap: 6px; padding: 3px 8px 3px 12px; cursor: pointer; border-left: 2px solid transparent; white-space: nowrap; }

@@ -111,14 +111,6 @@ export function createRecordStore(file) {
       save();
       return true;
     },
-    removeRepo(sessionId, root) {
-      const repos = data[sessionId]?.repos;
-      const i = repos ? repos.findIndex((r) => sameRoot(r.root, root)) : -1;
-      if (i === -1) return false;
-      repos.splice(i, 1);
-      save();
-      return true;
-    },
     forget(sessionId) {
       if (!(sessionId in data)) return;
       delete data[sessionId];

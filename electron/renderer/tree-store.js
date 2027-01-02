@@ -70,17 +70,22 @@ function create({ read, status, onChange }) {
     return mine.promise;
   }
 
+  /** The rels of the folders with a .git among everything read. */
+  function reposOf(cwd) {
+    const found = [];
+    for (const [rel, folder] of stateOf(cwd).tree.folders) {
+      for (const e of folder.entries ?? []) if (e.repo) found.push(rel === "" ? e.name : `${rel}/${e.name}`);
+    }
+    return found;
+  }
+
   /** Asks git's states with the repositories among everything read. */
   async function askStatus(cwd) {
     const s = stateOf(cwd);
     const mine = ++s.asked;
-    const repos = [];
-    for (const [rel, folder] of s.tree.folders) {
-      for (const e of folder.entries ?? []) if (e.repo) repos.push(rel === "" ? e.name : `${rel}/${e.name}`);
-    }
     let next;
     try {
-      next = await status(cwd, repos);
+      next = await status(cwd, reposOf(cwd));
     } catch (e) {
       next = { ...s.tree.status, error: e.message };
     }
@@ -106,6 +111,7 @@ function create({ read, status, onChange }) {
   return {
     get: (cwd) => stateOf(cwd).tree,
     open,
+    repos: reposOf,
 
     /** The first level of each folder not read yet, a few at a time: the app's start, so a failure stays silent. */
     async preload(cwds) {

@@ -13,7 +13,7 @@ function render(rows, { h, selRel, weakRel, unsaved = () => false, on }) {
   const mark = (text, cls, title) => h("span", { class: cls, title }, text);
   return rows.map((r) => {
     const style = `--depth:${r.depth}`;
-    if (r.type === "more") return h("div", { class: "fp-tree-more", role: "button", tabindex: "0", style, onclick: () => on.more(r.rel) }, r.text);
+    if (r.type === "more") return h("div", { class: "fp-tree-more", role: "button", tabindex: "0", "data-focus": `more:${r.rel}`, style, onclick: () => on.more(r.rel) }, r.text);
     if (r.type === "note" || r.type === "error") return h("div", { class: `fp-tree-note${r.type === "error" ? " err" : ""}`, style }, r.text);
     const dir = r.type === "dir";
     const closed = dir && r.outside; // never opened: it leads out of the session folder

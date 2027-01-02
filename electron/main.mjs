@@ -15,7 +15,7 @@ import { routePermission, routePlanExit, routeQuestion } from "./permission-rout
 import { commandCall, commandNames } from "./backend/sdk-commands.mjs";
 import { createCommsForward } from "./comms-forward.mjs";
 import { normalizeCommand, resolveCommand, shellLine } from "./copilot-command.mjs";
-import { copilotHome, countUserMessages, isSessionId, messageTimes, readEvents, sessionCreatedAt, sessionDir, sessionStateDir } from "./history.mjs";
+import { copilotHome, countUserMessages, isSessionId, messageTimes, readEvents, sessionDir, sessionStateDir } from "./history.mjs";
 import { createContentSearch } from "./content-search.mjs";
 import { createLastActivity } from "./last-activity.mjs";
 import { createCopilotRuntime, loadCopilotSdk } from "./copilot-runtime.mjs";
@@ -46,7 +46,7 @@ import { applySettings } from "./settings-patch.mjs";
 import { CHILD_PART, DEFAULT_PART, clearPromptDirs, composePrompt, createPromptStore, effectiveChildPart, effectiveDefaultPart, migratePromptDefault, normalizeTemplates } from "./session-prompts.mjs";
 import { createRestarter, realEffects, reconnectClients } from "./broker-restart.mjs";
 import { runProgram } from "./run-program.mjs";
-import { createGit } from "./repo-git.mjs";
+import { createGit, limiter } from "./repo-git.mjs";
 import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
@@ -183,13 +183,14 @@ const promptRoot = path.join(app.getPath("userData"), "session-prompts");
 
 // Changes browser: the repositories each session worked in, recorded from its live tool calls (see repo-track.mjs),
 // and what the window reads of them (repo-changes.mjs). Git is read-only; the trigger's calls get 5 s, the window's 10 s.
-// The trigger follows the agent's paths, so it has the automatic-check rule; a repository added by hand is the user's
-// click through a folder dialog, so it has the click rule of files:read.
+// The trigger follows the agent's paths, and the window's periodic check follows the recorded roots, so both have the
+// automatic-check rule. The check takes the location table there is: waiting for a new one would stretch its pause.
 const records = createRecordStore(path.join(app.getPath("userData"), "session-repos.json"));
 const tracker = createRepoTracker({ store: records, git: createGit(runProgram, { timeoutMs: 5000 }), allow: allowAutomatic });
 // The file tree of a session's folder (file-tree.mjs). The window names the folder: only one that main has from a session.
-const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), git: createGit(runProgram) });
-const changes = createChanges({ store: records, git: createGit(runProgram), createdAt: sessionCreatedAt, allow: allowClicked, tree: fileTree });
+const gitSlot = limiter(4); // the window's background git processes, of the changes and the file tree together
+const fileTree = createFileTree({ knows: (cwd) => knownFolders.has(cwd), table: () => locations.get(), quickTable: () => locations.latest(), git: createGit(runProgram), slot: gitSlot });
+const changes = createChanges({ store: records, git: createGit(runProgram), allow: (p) => allowAutomatic(p, locations.latest()), tree: fileTree, slot: gitSlot });
 
 function friendly(err) {
   const msg = String(err?.message ?? err);
@@ -2711,9 +2712,9 @@ const isNetwork = async (real, reading = locations.get()) => {
 
 /** Where a path the agent decides may be looked at on disk without a click: a local path and (without a location
  *  table) one inside the home or a session folder. Resolves the rule as a predicate for the current table. */
-async function automaticCheckRule() {
+async function automaticCheckRule(reading = locations.get()) {
   const home = os.homedir();
-  const table = await locations.get();
+  const table = await reading;
   // real paths too, so a symlinked home is not refused at its first hop. Only needed without a table, where just home
   // is trusted enough to resolve (resolving touches the disk); the session folders stay as text.
   const trustedRoots = new Set([home, ...knownFolders]);
@@ -2726,16 +2727,8 @@ async function automaticCheckRule() {
 
 /** One path against that rule, applied as files:check applies it (every component and link target on the way): the
  *  changes browser's trigger, which runs git where the path leads. */
-async function allowAutomatic(abs) {
-  return passesAutomaticCheck(abs, await automaticCheckRule());
-}
-
-/** A folder the user picked (changes:add): its real local path exists and is not a network location (as files:read:
- *  allowed when there is no location table). */
-async function allowClicked(dir) {
-  if (isRemote(dir)) return false; // a UNC start is refused by its text, before anything touches it
-  const real = await localRealpath(dir).catch(() => null);
-  return Boolean(real) && !(await isNetwork(real));
+async function allowAutomatic(abs, reading) {
+  return passesAutomaticCheck(abs, await automaticCheckRule(reading));
 }
 
 // Which file mentions of a message exist? Agent text decides the paths, so nothing is looked at on disk unless the
@@ -2756,26 +2749,28 @@ function knownSession(sessionId) {
 
 /** The session folder the window names with a changes:* call, when main knows it from a session. */
 const knownFolder = (cwd) => (knownFolders.has(cwd) ? cwd : null);
-handle("changes:list", async (sessionId, cwd) => {
+handle("changes:list", async (sessionId, cwd, rels) => {
   const folder = knownFolder(cwd);
   await tracker.settled(knownSession(sessionId)); // a list asked for as a turn ends has the turn's last edits
-  return changes.list(sessionId, folder);
+  return changes.list(sessionId, folder, Array.isArray(rels) ? rels : []);
+});
+// what changes:list would give as its `signature` now; asked for every few seconds while the panel is on screen
+handle("changes:signature", async (sessionId, cwd, rels) => {
+  const folder = knownFolder(cwd);
+  await tracker.settled(knownSession(sessionId));
+  return changes.signature(sessionId, folder, Array.isArray(rels) ? rels : []);
 });
 handle("changes:commits", async (sessionId, root, rel) => changes.commits(knownSession(sessionId), root, rel));
 handle("changes:diff", async (sessionId, root, rel, version, cwd) => changes.diff(knownSession(sessionId), root, rel, version, knownFolder(cwd)));
-// null when the dialog is cancelled, else { root } or { message }
-handle("changes:add", async (sessionId) => {
-  knownSession(sessionId);
-  const r = await dialog.showOpenDialog(win, { title: "Repository to add", properties: ["openDirectory"] });
-  return r.canceled ? null : changes.add(sessionId, r.filePaths[0]);
-});
 // the text of the listed files ([root, rel] each, as the window has them); a newer query cancels the older one
 const changesSearch = createChangesSearch({
-  // with the repository of the session's folder, which is listed also before it is recorded
+  // with the repositories of the session's folder, which are listed also before they are recorded
   async session(id, cwd) {
     const record = records.session(id);
-    const root = cwd ? await fileTree.repoOf(cwd).catch(() => null) : null;
-    return root ? { ...record, repos: [...record.repos, { root }] } : record;
+    if (!cwd) return record;
+    // repoOf adds the folder's own root; those inside it are in rootsOf since the changes:list that gave these files
+    await fileTree.repoOf(cwd).catch(() => null);
+    return { ...record, repos: [...record.repos, ...fileTree.rootsOf(cwd).map((root) => ({ root }))] };
   },
   allowRule: automaticCheckRule,
 });
@@ -2783,11 +2778,6 @@ handle("changes:search", async (sessionId, query, items, cwd) => {
   if (typeof query !== "string") throw new Error("Bad search request");
   return changesSearch.search(knownSession(sessionId), query, items, knownFolder(cwd));
 });
-handle("changes:remove", async (sessionId, root) => {
-  await changes.remove(knownSession(sessionId), root); // a failure reaches the window; the reset below runs only on success
-  tracker.forgetSeen(sessionId); // the agent's next edit there records the repository again, with a new start point
-});
-
 handle("tree:status", async (cwd, repos) => fileTree.status(cwd, repos));
 // a UI check holds the reads of one folder ("<its name>:<ms>"), as a slow disk does; a packaged app never reads it
 const [slowFolder, slowMs] = (!app.isPackaged && process.env.COPILOT_RELAY_TREE_DELAY?.split(":")) || [];

@@ -4,9 +4,10 @@
 // outside the session folder. One element for the window: app.js attaches it to the active view's row while that
 // view's slot shows it on screen, and detaches it otherwise (nothing read or watched then). This file holds the state.
 // Diff, File and Both choose the panes: the diff, the file on disk, or the two side by side; the file on show is
-// watched. Edit puts an editor in the file pane (file-edits.js keeps the edits, editor/ is the editor). The field above
-// the list filters it by path and finds text in the files of the last two sections; Ctrl+F finds text in the diff or the
-// file on show (pane-find.js). Loaded before app.js; app.js calls createFilePreview once.
+// watched, and the list follows the disk by itself (changes-poll.js). Edit puts an editor in the file pane
+// (file-edits.js keeps the edits, editor/ is the editor). The field above the list filters it by path and finds text in
+// the files of the last two sections; Ctrl+F finds text in the diff or the file on show (pane-find.js). Loaded before
+// app.js; app.js calls createFilePreview once.
 // File and diff text reach the DOM only as textContent, as escaped highlight.js output, or through md() (marked +
 // DOMPurify).
 "use strict";
@@ -100,6 +101,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   // a newer list request, a detach or another session makes an older list, and the commits read for it, stale
   let listSeq = 0;
   let refreshSeq = 0; // a newer refresh makes older refreshes stale
+  let readingSeq = -1; // the listSeq of a list being read: the disk is not checked meanwhile
+  let listError = null; // the error of the last list read, null when it came
   // the search for the filter's text in the listed files: its query ("": none), and its state (ChangesList.renderHits)
   let hitsQuery = "";
   let hitsState = null;
@@ -241,6 +244,17 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** The selection of a file in Files, by its rel. */
   const treeSel = (rel) => ({ section: "files", key: ChangesModel.key(null, absPath(view.cwd, rel)), version: "uncommitted" });
   const pathOf = (key) => ChangesModel.parseKey(key)?.rel ?? "";
+
+  // the disk changes also without a turn's end: while the panel is on screen and the window is visible, the
+  // repositories' signature is asked, and the list is read again, quietly, when it differs from the one drawn
+  const poll = ChangesPoll.create({
+    ask: () => api.changesSignature(view.sessionId, view.cwd, store.repos(view.cwd)),
+    // a read on its way would be dropped by a newer one, and with a disk that keeps changing none would be drawn
+    canAsk: () => !!view && !view.opening && !document.hidden && readingSeq !== listSeq,
+    onDifference: () => view && turnEnded(view),
+  });
+  addEventListener("focus", () => poll.kick());
+  document.addEventListener("visibilitychange", () => document.hidden || poll.kick());
 
   /** What a row's diff depends on besides its file: its repository and git's letter. */
   const gitFacts = (at) => {
@@ -922,11 +936,31 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       .map((o) => ({ ...o, ...ChangesModel.openedLabel(o.path, null, PLATFORM) }))
       .filter((o) => ChangesModel.pathMatches(o.path, query));
 
+  // a pointer is down in the list: a redraw would replace the pressed node, and the click would be lost
+  let pressed = false;
+  let redrawDue = false; // one was put off meanwhile
+  function release() {
+    if (!pressed) return;
+    pressed = false;
+    // after the click, which follows pointerup at once
+    if (redrawDue) setTimeout(() => redrawDue && renderList());
+  }
+  itemsEl.addEventListener("pointerdown", () => (pressed = true), true);
+  addEventListener("pointerup", release, true); // also when it is let go outside the window
+  addEventListener("pointercancel", release, true);
+  addEventListener("pointermove", (e) => e.buttons === 0 && release(), true); // a pointerup that never came
+  addEventListener("blur", release); // the window's own
+
   function renderList() {
     if (!view) {
       for (const body of Object.values(bodyEl)) body.replaceChildren();
       return;
     }
+    if (pressed) return void (redrawDue = true);
+    redrawDue = false;
+    // the nodes are replaced: the keyboard focus goes on to what stands for the same (data-focus), if it is still there
+    const focused = itemsEl.contains(document.activeElement) ? document.activeElement.closest("[data-focus]") : null;
+    const focusedIn = focused?.closest(".fp-sec").dataset.section;
     const query = filterEl.value.trim();
     const shut = memory.get(view.sessionId).sections ?? {};
     for (const name of SECTIONS) {
@@ -951,6 +985,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     };
     const rows = ChangesList.renderOther(other, { h, selKey: sel?.section === "other" ? sel.key : null, weakKey: weakKey("other"), unsaved, on: onOther });
     bodyEl.other.replaceChildren(...(rows.length ? rows : data ? [note(query ? "No matches" : "None")] : []));
+    if (focused && !focused.isConnected) bodyEl[focusedIn].querySelector(`[data-focus="${CSS.escape(focused.dataset.focus)}"]`)?.focus({ preventScroll: true });
     syncSteps();
     restoreListScroll();
   }
@@ -999,8 +1034,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
         if (!collapsed.delete(fold(root))) collapsed.add(fold(root));
         renderList();
       },
-      remove: (root) => removeRepo(root),
-      add: () => addRepo(),
     };
     const rows = ChangesList.render(ChangesModel.filterData(data, query), {
       h,
@@ -1026,7 +1059,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   /** A section's header folds it, for the session (stored). */
   for (const name of SECTIONS) {
     sectionEl[name].querySelector(".fp-sec-head").addEventListener("click", (e) => {
-      if (!view || e.target.closest("button")) return;
+      if (!view) return;
       const was = memory.get(view.sessionId).sections ?? {};
       memory.set(view.sessionId, { sections: { ...was, [name]: !was[name] } });
       renderList();
@@ -1103,14 +1136,15 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     find.openAt(query, hit);
   }
 
-  /** Read a listed file's commits into commitCache and redraw. Resolves to them ({ error } when the read failed), or to
-   *  undefined when the answer came for an older list or another session and was dropped. */
-  async function readCommits(key) {
+  /** Read a listed file's commits into commitCache and redraw; `had` (a quiet read of the list) shows until they are
+   *  here. Resolves to them ({ error } when the read failed), or to undefined when the answer came for an older list or
+   *  another session and was dropped. */
+  async function readCommits(key, had) {
     const found = gitRow(key);
     if (!found) return undefined;
     const my = listSeq;
     const d = data;
-    commitCache.set(key, "loading");
+    commitCache.set(key, had ?? "loading");
     let value;
     try {
       value = await api.changesCommits(dataOf, found.root, found.rel);
@@ -1124,38 +1158,50 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   }
 
   /** Read everything on show again: the tree's open folders with git's states, and the session's list; until it answers
-   *  the loader shows above the list it had (not with `quiet`). `after(reads)` runs once the list is here and the
-   *  session folder's first level was read, `reads` the commit reads (key -> readCommits) of the unfolded files that are
-   *  still listed. Resolves once the tree is read too: true, or false when a newer request or another session came. */
+   *  the loader shows above the list it had (not with `quiet`, which also does not repeat the last read's error).
+   *  `after(reads)` runs once the list is here and the session folder's first level was read, `reads` the commit reads
+   *  (key -> readCommits) of the unfolded files that are still listed. Resolves once the tree is read too: true, or
+   *  false when a newer request or another session came. */
   async function loadList(after, quiet = false) {
     const my = ++listSeq;
     const v = view;
+    readingSeq = my;
     const trees = store.refresh(v.cwd, openDirs());
     if (!quiet) {
       errEl.hidden = true;
+      listError = null; // what a later quiet read fails with is said again
       loadingEl.hidden = false;
     }
     let d;
     try {
       // the first level gives the folder's real path, by which a file is inside it
-      [d] = await Promise.all([api.changesList(v.sessionId, v.cwd), store.open(v.cwd, "")]);
+      [d] = await Promise.all([api.changesList(v.sessionId, v.cwd, store.repos(v.cwd)), store.open(v.cwd, "")]);
     } catch (e) {
       if (my !== listSeq) return false;
+      readingSeq = -1;
       loadingEl.hidden = true;
-      fail(e.message);
+      if (!quiet || e.message !== listError) fail(e.message);
+      listError = e.message;
+      poll.forget(); // the next check reads it again
       return false;
     }
     if (my !== listSeq) return false;
+    readingSeq = -1;
     loadingEl.hidden = true;
+    if (listError && errEl.textContent === listError) errEl.hidden = true; // a quiet read that failed before
+    listError = null;
     data = d;
     dataOf = v.sessionId;
+    poll.seen(d.signature);
+    const had = quiet ? new Map(commitCache) : new Map();
     commitCache.clear();
     diskNewer.clear();
     scheduleHits(0);
     const reads = new Map();
     for (const id of unfolded) {
       const key = id.startsWith(`${dataOf}\n`) ? id.slice(dataOf.length + 1) : null;
-      if (key != null && gitRow(key)?.file.committed) reads.set(key, readCommits(key));
+      const was = had.get(key);
+      if (key != null && gitRow(key)?.file.committed) reads.set(key, readCommits(key, Array.isArray(was) ? was : undefined));
     }
     after(reads);
     await trees;
@@ -1172,6 +1218,12 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
       return selected();
     }
     const next = ChangesModel.pickSel(data, sel, { inside, ...otherOptions() });
+    if (!next && !sel && !mode) {
+      // only a redraw: select(null) would drop a link's file that is being read
+      if (!content.firstChild) message("Pick a file.");
+      renderList();
+      return selected();
+    }
     if (!next && editOn) {
       // its last row is gone (saved as HEAD has it, committed): what is being edited stays, as a link's file without a row
       sel = null;
@@ -1242,8 +1294,9 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
 
   let attachRead = null; // what the last attach reads: a promise, settled once it is done or dropped
 
-  /** A turn of v ended, or an edit was saved: what changed shows without ⟳. After an attach's read still running, which restores
-   *  what the session showed; a view still opening reads everything once it is open. */
+  /** A turn of v ended, an edit was saved, or the disk differs from the list (poll): what changed shows without ⟳.
+   *  After an attach's read still running, which restores what the session showed; a view still opening reads everything
+   *  once it is open. */
   async function turnEnded(v) {
     if (view !== v || v.opening) return;
     await attachRead;
@@ -1256,11 +1309,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     const mine = sel;
     const read = await loadList(afterList, quiet === true);
     if (read && mine && sel === mine && cur) refresh(cur.path);
-  }
-
-  function removeRepo(root) {
-    const v = view;
-    api.changesRemove(v.sessionId, root).then(() => view === v && reloadList()).catch((e) => fail(e.message));
   }
 
   /** ✕ on an opened file's row: it leaves the session's opened files. When its file is on show it leaves the show too,
@@ -1278,19 +1326,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
           setHeader("", "");
         }
         reloadList();
-      })
-      .catch((e) => fail(e.message));
-  }
-
-  function addRepo() {
-    const v = view;
-    errEl.hidden = true;
-    api
-      .changesAdd(v.sessionId)
-      .then((r) => {
-        if (!r || view !== v) return; // the dialog was cancelled, or the browser moved on
-        if (r.message) fail(r.message);
-        else reloadList();
       })
       .catch((e) => fail(e.message));
   }
@@ -1447,6 +1482,8 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     }
     view = v;
     el.hidden = false;
+    listError = null;
+    poll.start();
     layoutList(); // the session's fold (the ResizeObserver sees no change when the width stays)
     const my = ++seq;
     setMode(null);
@@ -1610,6 +1647,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
   function detach() {
     if (!view) return;
     snapshot();
+    poll.stop();
     restore = null;
     seq++;
     listSeq++;
@@ -1671,7 +1709,6 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     else if (act === "edit" && cur?.result) startEdit();
     else if (["save", "edit-refresh", "cancel", "keep-mine", "take-disk"].includes(act)) actOnEdit(act);
     else if (act === "conflict-prev" || act === "conflict-next") stepConflict(act === "conflict-next" ? 1 : -1, e.detail === 0);
-    else if (act === "add" && view) addRepo();
     else if (act === "system" && view) {
       if (cur?.path) api.openLink(view.cwd, cur.path).catch((err) => fail(err.message));
     } else if (act === "scale") {
@@ -1808,6 +1845,10 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     },
     contains,
     changeScale,
+    /** How many checks of the disk were made. */
+    get pollCount() {
+      return poll.asked;
+    },
     /** Reads the first level of these session folders, each once, in the background. */
     preload: (cwds) => void store.preload(cwds),
     turnEnded,

@@ -57,17 +57,14 @@ test("addLoose stores a path once", (t) => {
   assert.deepEqual(store.session("s1").loose, ["/x"]);
 });
 
-test("sessions are independent: removeRepo and forget touch only their own session", (t) => {
+test("sessions are independent: touch and forget change only their own session", (t) => {
   const file = tempFile(t);
   const store = createRecordStore(file);
   store.addRepo("s1", rec("/r", { base: "one" }));
   store.addRepo("s2", rec("/r", { base: "two" }));
   store.touch("s2", "/r", "k.js");
-  assert.equal(store.removeRepo("s1", "/r"), true);
-  assert.equal(store.removeRepo("s1", "/r"), false);
-  assert.equal(store.repo("s1", "/r"), null);
+  assert.deepEqual(store.repo("s1", "/r"), rec("/r", { base: "one" }));
   assert.deepEqual(store.repo("s2", "/r"), rec("/r", { base: "two", touched: ["k.js"] }));
-  store.addRepo("s1", rec("/r"));
   store.forget("s1");
   assert.deepEqual(store.session("s1"), { repos: [], loose: [], opened: [] });
   assert.equal(store.repo("s2", "/r").base, "two");
@@ -137,14 +134,13 @@ test("addRepo without a root stores nothing", (t) => {
   assert.deepEqual(store.session("s").repos, []);
 });
 
-test("forget and removeRepo persist", (t) => {
+test("forget persists", (t) => {
   const file = tempFile(t);
   const store = createRecordStore(file);
   store.addRepo("s1", rec("/r"));
   store.addRepo("s1", rec("/q"));
   store.addRepo("s2", rec("/r"));
-  store.removeRepo("s1", "/r");
-  assert.deepEqual(createRecordStore(file).session("s1").repos.map((r) => r.root), ["/q"]);
+  assert.deepEqual(createRecordStore(file).session("s1").repos.map((r) => r.root), ["/r", "/q"]);
   store.forget("s2");
   assert.deepEqual(createRecordStore(file).session("s2"), { repos: [], loose: [], opened: [] });
 });
