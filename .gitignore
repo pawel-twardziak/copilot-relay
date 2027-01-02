@@ -5,5 +5,6 @@ workspace/*
 electron/dist/
 electron/relay-client.mjs
 electron/build-info.json
+electron/renderer/vendor/
 .superpowers/
 scripts/sdk-probe/results/

@@ -205,6 +205,29 @@ test("otherRows: outside only, newest first, then the agent's files", () => {
   assert.deepEqual(ChangesModel.otherRows(null, inside), []);
 });
 
+test("otherRows: an unsaved edit has a row only when nothing else lists it", () => {
+  const data = { repos: [{ root: "/r", files: files("in-git.txt") }], loose: ["/o/agent.txt"], opened: ["/o/new.txt"] };
+  const unsaved = ["/r/in-git.txt", "/o/agent.txt", "/o/new.txt", "/o/left.txt", "/w/deleted.txt", "/r/clean.txt"];
+  const edit = (path) => ({ path, agent: false, edit: true });
+  const listed = [{ path: "/o/new.txt", agent: false }, { path: "/o/agent.txt", agent: true }];
+  assert.deepEqual(ChangesModel.otherRows(data, inside, { unsaved }), [edit("/o/left.txt"), edit("/w/deleted.txt"), edit("/r/clean.txt"), ...listed]);
+  assert.deepEqual(ChangesModel.otherRows(data, inside), listed);
+  // opened, but past the limit
+  assert.deepEqual(ChangesModel.otherRows({ repos: [], loose: [], opened: ["/o/1", "/o/2"] }, inside, { limit: 1, unsaved: ["/o/2"] }), [edit("/o/2"), { path: "/o/1", agent: false }]);
+  assert.deepEqual(ChangesModel.otherRows(null, inside, { unsaved }), [], "not known yet what is listed");
+  const win = { repos: [{ root: "C:/r", files: files("Sub/A.txt") }], loose: [], opened: [] };
+  assert.deepEqual(ChangesModel.otherRows(win, () => false, { unsaved: ["C:\\r\\sub\\a.txt"], platform: "win32" }), []);
+});
+
+test("pickSel: an unsaved edit's row is a row of Other files", () => {
+  const data = { repos: [], loose: [], opened: [] };
+  const pick = (sel, unsaved) => ChangesModel.pickSel(data, sel, { inside, platform: "linux", unsaved });
+  const row = { section: "other", key: K("/o/e.txt"), version: "uncommitted" };
+  assert.equal(pick(row, ["/o/e.txt"]), row);
+  assert.equal(pick(row, []), null);
+  assert.deepEqual(pick({ section: "git", key: ChangesModel.key("/o", "e.txt"), version: "uncommitted" }, ["/o/e.txt"]), row);
+});
+
 test("migrateSel: the section of a selection stored without one", () => {
   const of = (key) => ChangesModel.migrateSel({ key, version: "uncommitted" }, inside)?.section;
   assert.equal(of(ChangesModel.key("/r", "a")), "git");

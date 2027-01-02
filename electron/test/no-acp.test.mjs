@@ -12,8 +12,8 @@ import { fileURLToPath } from "node:url";
 
 const ELECTRON = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO = path.join(ELECTRON, "..");
-// folders that hold no source of the app: its tests (they name the deleted things on purpose), packages, build output
-const SKIPPED = new Set(["test", "node_modules", "dist", "build", ".git"]);
+// folders that hold no source of the app: its tests (they name the deleted things on purpose), packages, build output (vendor: the editor's bundle)
+const SKIPPED = new Set(["test", "node_modules", "dist", "vendor", "build", ".git"]);
 
 /** Every script under dir, as absolute paths. */
 function scripts(dir) {

@@ -31,7 +31,7 @@ import { createHookStore, otherHooks } from "./hook-store.mjs";
 import { createHookReloader } from "./hook-reload.mjs";
 import { JobScheduler } from "./scheduler.mjs";
 import { scheduleInfo } from "./jobs.mjs";
-import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
+import { PendingRequests, actionCardOf, answerFields, cardStart, childPrompt, createdText, findModelOption, folderState, linkCardOf, modelForEffort, quitQuestion, reloadWarning, resolveConfig, resolveEffort, unreportedChildren, withDeadline } from "./delegation.mjs";
 import { agentChanged, createChainState, createPending, decideForward, fallbackSummary, originOf, relayToolsAfterSet, relayToolsFor } from "./fallback.mjs";
 import { createFallbackStore } from "./fallback-store.mjs";
 import { fallbackNote, listRelayTools, neededTool, noRelay } from "./relay-tools.mjs";
@@ -51,6 +51,9 @@ import { createRecordStore } from "./repo-records.mjs";
 import { createRepoTracker } from "./repo-track.mjs";
 import { createChanges } from "./repo-changes.mjs";
 import { createFileTree } from "./file-tree.mjs";
+import { createFileEdit } from "./file-edit.mjs";
+import { createFileWriter } from "./file-write.mjs";
+import { createMerger } from "./merge-text.mjs";
 import { createChangesSearch } from "./changes-search.mjs";
 import { startLists } from "./start-lists.mjs";
 import { createDiscoveryState, createPinStore, helperPart, normalizeLocalModels } from "./local-models.mjs";
@@ -2701,8 +2704,8 @@ const locations = createLocationTable({
   exec: (file, args) =>
     new Promise((resolve, reject) => execFile(file, args, { timeout: 5000, killSignal: "SIGKILL", windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))))),
 });
-const isNetwork = async (real) => {
-  const table = await locations.get();
+const isNetwork = async (real, reading = locations.get()) => {
+  const table = await reading;
   return table ? isNetworkLocation(real, table) : false;
 };
 
@@ -2793,7 +2796,7 @@ handle("tree:read", async (cwd, rel, o) => {
   return fileTree.read(cwd, rel, { automatic: o?.automatic === true });
 });
 
-// Real paths files:read has returned in this run: the only ones files:watch accepts.
+// Real paths files:read has returned in this run: the only ones files:watch and the edits accept.
 const readablePaths = new Set();
 // A click on a file link: the text for the preview pane, { outside } until confirmed for files outside the viewing folder
 handle("files:read", async (baseCwd, target, { viewingCwd, confirmed = false } = {}) => {
@@ -2819,6 +2822,30 @@ handle("files:watch", async (p) => {
   if (typeof p !== "string" || !readablePaths.has(p)) throw new Error("This file was not opened in the preview");
   fileWatcher.set(p);
 });
+
+// Editing a file of the preview: main keeps the bytes an edit started from and compares them with the disk.
+const fileEdit = createFileEdit({
+  allowed: (p) => readablePaths.has(p),
+  // the editor is locked during a save: it does not wait for PowerShell (files:read did, before the edit could start)
+  isNetwork: (p) => isNetwork(p, locations.latest()),
+  merge: createMerger({ run: runProgram, tmpRoot: app.getPath("temp") }),
+  replaceFile: createFileWriter({ backupDir: path.join(app.getPath("userData"), "edit-backups") }),
+});
+handle("files:edit", (p) => fileEdit.edit(p));
+handle("files:peek", (p, baseId) => fileEdit.peek(p, baseId));
+handle("files:refresh-edit", (p, text, baseId) => fileEdit.refresh(p, text, baseId));
+handle("files:save", (p, text, baseId, confirmed) => fileEdit.save(p, text, baseId, confirmed));
+handle("files:edit-end", (p) => fileEdit.end(p));
+
+let unsavedFiles = []; // the names of the files with unsaved changes, as the page last sent them
+handle("files:unsaved", (names) => {
+  unsavedFiles = Array.isArray(names) ? names.filter((name) => typeof name === "string") : [];
+});
+/** The page with the edits is gone (its window closed, another page loaded, a crash). A running save still ends. */
+function forgetEdits() {
+  fileEdit.endAll();
+  unsavedFiles = [];
+}
 
 handle("paste:saveImage", async (bytes, mime) => {
   if (!(bytes instanceof Uint8Array) || !bytes.length) throw new Error("Empty image");
@@ -3012,6 +3039,8 @@ function createWindow() {
   win.webContents.on("did-start-navigation", (details) => {
     if (details.isMainFrame && !details.isSameDocument) windowLoad++;
   });
+  win.webContents.on("did-navigate", forgetEdits); // a reload, however it came
+  win.webContents.on("render-process-gone", forgetEdits);
   win.webContents.on("zoom-changed", () => win.webContents.setZoomFactor(1));
   if (mainLog) attachRendererLog(win.webContents, mainLog);
   win.on("focus", () => quota.get().catch(() => {}));
@@ -3037,51 +3066,77 @@ function createWindow() {
   });
   win.loadFile(path.join(here, "renderer", "index.html"));
   win.on("close", (e) => {
-    if (!confirmLeavingChildren()) e.preventDefault();
+    if (!confirmLeaving()) e.preventDefault();
   });
-  win.on("closed", () => (win = null));
+  win.on("closed", () => {
+    win = null;
+    forgetEdits(); // macOS: the app goes on without a window
+  });
 }
 
-// Quitting kills every Copilot process, so a child that has not reported would be lost. The close and before-quit
-// events come in either order (macOS: before-quit first), so the answer is remembered for the rest of the quit.
+// A UI check answers the questions below through this file ({ answer: a button's label, asked: [] }, see driver.mjs),
+// without an answer with their first button; a packaged app never reads it.
+const answersFile = !app.isPackaged && process.env.COPILOT_RELAY_ANSWERS_FILE;
+function answerFromFile(options) {
+  const { answer = options.buttons[0], asked } = JSON.parse(readFileSync(answersFile, "utf8"));
+  writeFileSync(answersFile, JSON.stringify({ answer, asked: [...asked, { message: options.message, detail: options.detail }] }));
+  return options.buttons.indexOf(answer);
+}
+
+/** Asks before something is lost: `action` or Cancel. One question at a time: a way out tried while one is open (a
+ *  signal, the dock) counts as Cancel. */
+let asking = false;
+function confirmLoss(action, { message, detail }) {
+  if (asking) return false;
+  asking = true;
+  try {
+    const options = { type: "warning", buttons: [action, "Cancel"], defaultId: 1, cancelId: 1, message, detail };
+    if (answersFile) return answerFromFile(options) === 0;
+    const parent = win && !win.isDestroyed() ? win : null;
+    return (parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options)) === 0;
+  } finally {
+    asking = false;
+  }
+}
+
+// Quitting kills every Copilot process, so a child that has not reported would be lost, and the unsaved edits go with the
+// page. The close and before-quit events come in either order (macOS: before-quit first), so the answer is remembered for
+// the rest of the quit.
 let leavingConfirmed = false;
-function confirmLeavingChildren() {
+function confirmLeaving() {
   if (leavingConfirmed) return true;
-  const count = unreportedChildren(open.values()).length;
-  if (count === 0) return true;
-  const options = {
-    type: "warning",
-    buttons: ["Quit", "Cancel"],
-    defaultId: 1,
-    cancelId: 1,
-    message: `${count} ${count === 1 ? "sub-session has" : "sub-sessions have"} not reported yet.`,
-    detail: "Quitting stops their work.",
-  };
-  const parent = win && !win.isDestroyed() ? win : null;
-  const choice = parent ? dialog.showMessageBoxSync(parent, options) : dialog.showMessageBoxSync(options);
-  leavingConfirmed = choice === 0;
+  const question = quitQuestion(unreportedChildren(open.values()).length, unsavedFiles);
+  if (!question) return true;
+  leavingConfirmed = confirmLoss("Quit", question);
   return leavingConfirmed;
 }
 
 // After a reload the views are gone but main keeps every process: a child's permission card would be lost for good
 // and Close all sub-sessions would not reach it. So its work is stopped first, with the user's consent. Reopen cards
-// of sessions that stay open come back when their view is opened again (sessions:open).
+// of sessions that stay open come back when their view is opened again (sessions:open). Unsaved edits go with the page.
 let windowReloads = 0; // a reload takes every card with it: a request answered across one cannot be kept (delegation:answer)
 async function confirmedReload(reload) {
   const parent = win && !win.isDestroyed() ? win : null;
   if (!parent) return;
   const children = [...open].filter(([, e]) => e.parentSessionId).map(([id]) => id);
-  if (children.length || pendingRequests.size) {
+  const asked = unsavedFiles;
+  if (children.length || pendingRequests.size || asked.length) {
     const reopens = [...reopenCards.values()].filter((c) => children.includes(c.sessionId)).length;
-    const choice = dialog.showMessageBoxSync(parent, { type: "warning", buttons: ["Reload", "Cancel"], defaultId: 1, cancelId: 1, ...reloadWarning(children.length, pendingRequests.size, reopens) });
-    if (choice !== 0) return;
+    if (!confirmLoss("Reload", reloadWarning(children.length, pendingRequests.size, reopens, asked))) return;
     // counted before the children are closed: a start that fails during that wait must already see the reload
     windowReloads++;
     await Promise.all(children.map((id) => closeEntry(id).catch(() => {})));
+    // typed during that wait: not what the yes was for
+    if (unsavedFiles.some((name) => !asked.includes(name)) && !confirmLoss("Reload", reloadWarning(0, 0, 0, unsavedFiles))) {
+      windowReloads--; // the page and its cards stay
+      for (const sessionId of children) send("session:exit", { sessionId, code: null, signal: "stopped for the reload" });
+      return;
+    }
     pendingRequests.clear();
     keeper.replan(); // the parents' cards are gone
   } else windowReloads++;
-  if (!parent.isDestroyed()) reload(parent.webContents);
+  if (parent.isDestroyed()) return;
+  reload(parent.webContents);
 }
 
 function notifyIfUnfocused(title, body) {
@@ -3214,17 +3269,18 @@ if (!app.requestSingleInstanceLock()) {
     else leavingConfirmed = false; // the app keeps running and everything was stopped: the next quit asks afresh
   });
   // quitting waits for the stop of the runtimes that killAll started (the backend removes its prompt folders itself)
-  let runtimesAwaited = false;
+  // and for the saves of edited files
+  let stopsAwaited = false;
   app.on("will-quit", (e) => {
-    if (runtimesAwaited || !runtimeStopPending) return;
-    runtimesAwaited = true;
+    if (stopsAwaited || !(runtimeStopPending || fileEdit.saving())) return;
+    stopsAwaited = true;
     e.preventDefault();
-    runtimeStopping.then(() => app.quit());
+    Promise.all([runtimeStopping, fileEdit.idle()]).then(() => app.quit());
   });
   app.on("quit", () => void contentSearch.close());
   app.on("quit", () => void changesSearch.close());
   app.on("before-quit", (e) => {
-    if (confirmLeavingChildren()) {
+    if (confirmLeaving()) {
       killAll();
       scheduler?.abortAllSync();
     } else e.preventDefault();

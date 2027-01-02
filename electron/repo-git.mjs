@@ -72,7 +72,7 @@ const CONFIG = [
 // GIT_NO_LAZY_FETCH=1: a partial clone does not fetch a missing object from its promisor remote (a network call that
 // runs remote.*.uploadpack and writes a pack); the call fails instead. Older git ignores it.
 // LC_ALL=C: git's messages in English, by which `where`, `head` and NOBASE are recognised (git translates them).
-const ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" };
+export const GIT_ENV = { GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1", LC_ALL: "C" };
 // On calls that produce a diff: no external diff or textconv program, no colour codes.
 const NO_PROGRAMS = ["--no-ext-diff", "--no-textconv", "--no-color"];
 const NOBASE = /bad revision|unknown revision|Invalid revision range|bad object/;
@@ -92,7 +92,7 @@ export function createGit(run, { timeoutMs = 10_000 } = {}) {
   const git = (root, args, extra = {}) => run(
     "git",
     ["--literal-pathspecs", ...(root == null ? [] : ["-C", root]), ...CONFIG, ...args],
-    { env: ENV, timeoutMs, label: `git ${args[0]}`, ...extra },
+    { env: GIT_ENV, timeoutMs, label: `git ${args[0]}`, ...extra },
   );
   const failedWith = (err, pattern) => err.code === "EXIT" && pattern.test(err.stderr ?? "");
 

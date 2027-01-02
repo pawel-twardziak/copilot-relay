@@ -153,6 +153,16 @@ contextBridge.exposeInMainWorld("api", {
   // watch the file on show (a path files:read returned; null stops); onFileChanged gets the changed path
   watchFile: (p) => call("files:watch", p),
   onFileChanged: on("files:changed"),
+  // editing a file (a path files:read returned), see electron/file-edit.mjs: editFile starts an edit ({ base: { id, text } }
+  // or { refused }), peekFile compares the disk with a base, refreshEdit merges the disk's changes into the text,
+  // saveFile writes it (confirmed: the token of a "deleted" or "not-text" answer), endEdit drops the edit's bases
+  editFile: (p) => call("files:edit", p),
+  peekFile: (p, baseId) => call("files:peek", p, baseId),
+  refreshEdit: (p, text, baseId) => call("files:refresh-edit", p, text, baseId),
+  saveFile: (p, text, baseId, confirmed) => call("files:save", p, text, baseId, confirmed),
+  endEdit: (p) => call("files:edit-end", p),
+  // the names of the files with unsaved changes, at every change: main asks before the page goes
+  unsavedFiles: (names) => call("files:unsaved", names),
   // one folder of a session folder (electron/file-tree.mjs): { real, entries } | { network } | { skipped } (automatic)
   treeRead: (cwd, rel, opts) => call("tree:read", cwd, rel, opts),
   // git's states below it: { files: { rel: { state, root, path } }, ignored, error }; repos: rels of folders with a .git

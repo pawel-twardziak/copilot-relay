@@ -8,6 +8,7 @@
 import { copyFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildEditor } from "../../electron/scripts/build-editor.mjs";
 import { checks, PANEL_SCENARIO, setRecording } from "./checks.mjs";
 import { launch } from "./driver.mjs";
 
@@ -17,6 +18,12 @@ const DEFAULT_MODES = ["off", "subagents", "all"];
 // electron/package.json): without it every check with a broker fails, and an old copy would check old code
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 copyFileSync(path.join(ROOT, "extension", "copilot-relay", "relay-client.mjs"), path.join(ROOT, "electron", "relay-client.mjs"));
+// the file editor's bundle, which `npm start` makes too
+await buildEditor().catch((err) => {
+  if (err.code !== "NOT_INSTALLED") throw err;
+  console.error(err.message);
+  process.exit(1);
+});
 
 const args = process.argv.slice(2);
 const record = args.includes("--record");
@@ -39,9 +46,10 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
     const started = Date.now();
     let app = null;
     try {
-      app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env });
+      app = await launch({ scenario: check.scenario ?? PANEL_SCENARIO, settings: check.settings, sessionId: check.sessionId, broker: check.broker, env: check.env, inspect: check.inspect });
       await app.setMode(mode);
       await check.run(app);
+      await app.close();
       if (check.knownFailure && !record) {
         counts["ok?"]++;
         failures.push([label, new Error(`passed, but is listed as a known failure: ${check.knownFailure.item}`)]);
@@ -63,7 +71,7 @@ for (const check of checks.filter((c) => (!names.length || names.includes(c.name
         console.log(`FAIL  ${label}: ${first}${known ? ` (listed as a known failure, ${known.item}, but not this one)` : ""}`);
       }
     } finally {
-      await app?.close();
+      await app?.close().catch(() => {}); // the check has failed already
     }
   }
 }

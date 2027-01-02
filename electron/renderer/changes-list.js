@@ -19,16 +19,18 @@ function fileRow(h, { mark, title, select, flags, dir, name, state, arrow = "", 
   );
 }
 const flagOf = (h) => (text, title) => h("span", { class: "fp-flag", title }, text);
+const UNSAVED = ["✎", "Unsaved changes"];
 
 /**
  * Git changes: the nodes for data { repos }, built with the app's element helper h. `sel` ({ key, version } or null, key a
  * ChangesModel.key, version "uncommitted" or a commit's sha) marks the selected row, `weakKey` the row of the file that
  * is selected in another section, `isShut(root)` tells a folded group, `isUnfolded(key)` a file that shows its commits,
  * and `commitsOf(key)` gives them: undefined or "loading" while they are read, { error }, or
- * [{ sha, subject, author, date }]. `filtering`: data holds only what the filter field left: every group is open, and no
+ * [{ sha, subject, author, date }]. `unsaved(absPath)` tells a file with unsaved changes in the editor (the
+ * path with "/" on Windows too). `filtering`: data holds only what the filter field left: every group is open, and no
  * empty state shows. on: { select(key), commit(key, sha), unfold(key), toggle(root), remove(root), add() }.
  */
-function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, filtering = false, on }) {
+function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, unsaved = () => false, filtering = false, on }) {
   const flag = flagOf(h);
   const note = (text, cls = "") => h("div", { class: `fp-note${cls}` }, text);
 
@@ -78,6 +80,7 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, f
       for (const f of r.files) {
         const { dir, name } = ChangesModel.splitName(f.path);
         const flags = [
+          unsaved(ChangesModel.abs(r.root, f.path)) && flag(...UNSAVED),
           f.touched && flag("●", "Edited by the agent"),
           f.dirtyAtStart && flag("⏱", "Changed before the session"),
           f.committed && !f.uncommitted && flag("✓", "Committed, no uncommitted change now"),
@@ -108,11 +111,12 @@ function render(data, { h, sel, weakKey = null, isShut, isUnfolded, commitsOf, f
   return groups;
 }
 
-/** Other files: rows [{ path, dir, name, agent }]; `selKey` and `weakKey` as above, key(null, path) a row's. A file the
- *  agent edited has its mark, an opened one the button that takes it off. on: { select(key), forget(path) }. */
-function renderOther(rows, { h, selKey, weakKey, on }) {
+/** Other files: rows [{ path, dir, name, agent, edit }]; `selKey`, `weakKey` and `unsaved` as above, key(null, path) a
+ *  row's. A file the agent edited has its mark, an opened one the button that takes it off, one listed only for its
+ *  unsaved changes (`edit`) neither. on: { select(key), forget(path) }. */
+function renderOther(rows, { h, selKey, weakKey, unsaved = () => false, on }) {
   const flag = flagOf(h);
-  return rows.map(({ path, dir, name, agent }) => {
+  return rows.map(({ path, dir, name, agent, edit }) => {
     const key = ChangesModel.key(null, path);
     const forget = (e) => {
       e.stopPropagation(); // the row is not selected
@@ -122,11 +126,11 @@ function renderOther(rows, { h, selKey, weakKey, on }) {
       mark: selKey === key ? " active" : weakKey === key ? " current" : "",
       title: path,
       select: () => on.select(key),
-      flags: [agent && flag("●", "Edited by the agent")],
+      flags: [unsaved(path) && flag(...UNSAVED), agent && flag("●", "Edited by the agent")],
       dir,
       name,
       state: "",
-      tail: !agent && h("button", { class: "fp-forget", title: "Remove from the list", onclick: forget }, "✕"),
+      tail: !agent && !edit && h("button", { class: "fp-forget", title: "Remove from the list", onclick: forget }, "✕"),
     });
   });
 }

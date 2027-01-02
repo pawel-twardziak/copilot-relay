@@ -433,11 +433,11 @@ test("quitting: the handles are closed first, the runtimes stop after the backen
   const at = main.indexOf('app.on("will-quit", (e) => {');
   assert.notEqual(at, -1, "will-quit");
   const quit = main.slice(at, main.indexOf("\n  });", at));
-  assert.match(quit, /\{\n\s+if \(runtimesAwaited \|\| !runtimeStopPending\) return;\n\s+runtimesAwaited = true;\n\s+e\.preventDefault\(\);\n\s+runtimeStopping\.then\(\(\) => app\.quit\(\)\);$/);
-  assert.match(main, /\n {2}let runtimesAwaited = false;\n {2}app\.on\("will-quit", /);
+  assert.match(quit, /\{\n\s+if \(stopsAwaited \|\| !\(runtimeStopPending \|\| fileEdit\.saving\(\)\)\) return;\n\s+stopsAwaited = true;\n\s+e\.preventDefault\(\);\n\s+Promise\.all\(\[runtimeStopping, fileEdit\.idle\(\)\]\)\.then\(\(\) => app\.quit\(\)\);$/);
+  assert.match(main, /\n {2}let stopsAwaited = false;\n {2}app\.on\("will-quit", /);
   // and killAll runs before it: in before-quit, once the user confirmed leaving the delegated children
   const before = main.slice(main.indexOf('app.on("before-quit", (e) => {'));
-  assert.match(before, /^app\.on\("before-quit", \(e\) => \{\n\s+if \(confirmLeavingChildren\(\)\) \{\n\s+killAll\(\);/);
+  assert.match(before, /^app\.on\("before-quit", \(e\) => \{\n\s+if \(confirmLeaving\(\)\) \{\n\s+killAll\(\);/);
 });
 
 test("a restart for a new context window or setup is refused while the session is busy, deleted, opening or cut", () => {

@@ -31,6 +31,8 @@ jobs:
             electron/package-lock.json
       # the broker's install as users and the app's broker update run it: no bundled runtime, no koffi build
       - run: npm ci --omit=optional --ignore-scripts
-      # runtime deps of the desktop app's modules under test (croner); --omit=dev skips the Electron binary
-      - run: npm ci --prefix electron --omit=dev
+      # the desktop app's modules under test need its runtime deps (croner), the editor and its build the dev ones
+      # (CodeMirror, esbuild). No Electron binary comes with them: its package has no install script and downloads it
+      # at the first start only
+      - run: npm ci --prefix electron
       - run: npm test

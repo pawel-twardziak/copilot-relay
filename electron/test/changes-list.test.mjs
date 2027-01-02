@@ -79,6 +79,16 @@ test("other files: a row selects, its button forgets; the agent's has its mark a
   assert.deepEqual(calls, [["select", K("/else/b.md")], ["forget", "/else/b.md"]]);
 });
 
+test("a file with unsaved changes has its mark in Git changes and in Other files, found by its absolute path", () => {
+  const unsaved = (path) => path === "/r/b.txt" || path === "/else/b.md";
+  const flags = (root) => all(root, "fp-flags").map(text);
+  const git = draw({ unsaved });
+  assert.deepEqual(flags(git), ["", "✎"]);
+  assert.equal(all(git, "fp-flag")[0].props.title, "Unsaved changes");
+  const rows = [{ path: "/else/b.md", dir: "/else/", name: "b.md", agent: true }, { path: "/else/c.txt", dir: "/else/", name: "c.txt", agent: false }];
+  assert.deepEqual(flags({ tag: "root", props: {}, kids: ChangesList.renderOther(rows, { h, selKey: null, weakKey: null, unsaved, on: {} }) }), ["✎●", ""]);
+});
+
 test("a repository that is not recorded has no remove button and says when tracking starts", () => {
   const of = (unrecorded) => {
     const d = { repos: [{ ...data.repos[0], at: null, unrecorded }], loose: [] };

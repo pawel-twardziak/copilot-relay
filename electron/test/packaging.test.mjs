@@ -1,7 +1,8 @@
 // The packaged app contains only the files listed in package.json's build.files: every module main.mjs loads,
 // directly or through other modules, has to be listed, or the installed app fails at start (ERR_MODULE_NOT_FOUND).
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -39,6 +40,18 @@ test("every file build.files names exists: a deleted module leaves the list too"
   assert.deepEqual(gone, [], `remove from electron/package.json build.files: ${gone.join(", ")}`);
 });
 
+test("a shipped module imports only Node's own modules, electron and packages in dependencies", () => {
+  // a dev dependency is there in every run of the tests, and missing in the installed app
+  const { dependencies } = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  const inFolder = (dir) => readdirSync(path.join(ROOT, dir), { recursive: true }).map((name) => path.join(dir, name));
+  const modules = files.flatMap((f) => (f === "backend/**" ? inFolder("backend") : f)).filter((f) => /^[^!*]*\.[mc]js$/.test(f) && existsSync(path.join(ROOT, f)));
+  const importOf = /(?:^(?:import|export)\b[^"';]*\bfrom\s*|^import\s*|\b(?:import|require)\s*\(\s*)["']([^."'][^"']*)["']/gm;
+  const found = modules.flatMap((f) => [...readFileSync(path.join(ROOT, f), "utf8").matchAll(importOf)].map((m) => ({ f, name: /^(@[^/]+\/)?[^/]+/.exec(m[1])[0] })));
+  for (const name of ["electron", "croner", "@microsoft/copilot-sdk"]) assert.ok(found.some((i) => i.name === name), `${name} is imported`);
+  const wrong = found.filter(({ name }) => !isBuiltin(name) && name !== "electron" && !Object.hasOwn(dependencies, name));
+  assert.deepEqual(wrong, []);
+});
+
 test("the SDK is pinned and its platform runtimes are excluded", () => {
   const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
   assert.equal(pkg.dependencies["@microsoft/copilot-sdk"], "2.0.1");
@@ -68,4 +81,16 @@ test("a build writes build-info.json before packaging it", () => {
   const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
   assert.match(pkg.scripts.predist, /node scripts\/build-info\.mjs/);
   assert.ok(files.includes("build-info.json") && files.includes("build-info.mjs"));
+});
+
+test("a start and a build make the file editor's bundle first", () => {
+  const { scripts } = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  assert.equal(scripts["build-editor"], "node scripts/build-editor.mjs");
+  for (const name of ["prestart", "predist"]) assert.match(scripts[name], /npm run build-editor/, name);
+});
+
+test("the file editor's bundle, its licences and its main modules are in build.files", () => {
+  // the page loads the bundle by a script tag, so no import leads the first test to it
+  const needed = ["renderer/vendor/editor.js", "renderer/vendor/editor.LICENSES.txt", "edit-text.mjs", "line-diff.mjs", "merge-text.mjs", "file-write.mjs", "file-edit.mjs"];
+  assert.deepEqual(needed.filter((rel) => !listed(rel) || files.includes(`!${rel}`)), []);
 });

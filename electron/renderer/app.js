@@ -3667,17 +3667,26 @@ class SessionView {
       if (answered.result !== "go") return finish(answered.text || "→ Rejected"); // rejected, or refused by the broker's check
       for (const [, box] of rows.boxes) box.disabled = true;
       const checked = new Set(rows.boxes.filter(([, box]) => box.checked).map(([id]) => id));
+      let discard; // the self-delete's answer about unsaved file changes, asked before the session hears that it is deleted
       if (ends) {
         // the session must see its tool's answer before it goes: after its turn, and told first (its relay connection
         // goes with it; the broker tells a session that ended itself nothing anyway)
         opts.replaceChildren(h("span", {}, op === "close" ? "Closes when this turn has ended…" : "Is deleted when this turn has ended…"));
         await this.whenIdle();
         if (views.get(this.sessionId) !== this) return; // you closed it meanwhile
+        if (op === "delete") {
+          discard = askDiscardEdits([targetSessionId, ...checked]);
+          if (!discard) {
+            finish(KEPT_TEXT);
+            reportAction(this.sessionId, requestId, false, KEPT_TEXT);
+            return;
+          }
+        }
         await reportAction(this.sessionId, requestId, true, ActionCard.doneText(op, targetName));
       }
       let out;
       try {
-        out = await runAction(op, targetSessionId, targetName, checked);
+        out = await runAction(op, targetSessionId, targetName, checked, discard);
       } catch (e) {
         // the card must not stay at "Approving…" with no outcome
         out = { ok: false, text: `Could not ${op} "${targetName}": ${e.message}` };
@@ -5142,6 +5151,7 @@ async function refresh() {
       const gone = [...ui.moved.keys()].filter((id) => !known.has(id));
       for (const id of gone) ui.moved.delete(id);
       if (gone.length) saveUi();
+      filePreview.setLive([...known, ...deleting]);
     }
     setStatus(`${sessions.length} sessions`);
   } catch (e) {
@@ -5386,6 +5396,15 @@ const sessionById = (id) => {
   return sessions.find((x) => x.sessionId === id) ?? { sessionId: id, cwd: v?.cwd, title: v?.title || tree.link.get(id)?.name };
 };
 
+/** Asks before unsaved changes made only in these sessions go with them. The paths to discard, null for a No. */
+function askDiscardEdits(ids) {
+  const paths = filePreview.unsavedOnlyIn(ids);
+  const names = () => FileEdits.listOf(FileEdits.names(paths, PLATFORM));
+  const ok = !paths.length || confirm(`These files have unsaved changes made only in the sessions you are deleting:\n${names()}\n\nDelete and discard the changes?`);
+  return ok ? paths : null;
+}
+const KEPT_TEXT = "Kept: it has unsaved file changes.";
+
 /** Delete a whole session from disk after asking; closes its view first. A session with sub-sessions asks in
  *  #delete-tree which of them go too. */
 async function deleteSessionFlow(s) {
@@ -5402,8 +5421,9 @@ async function deleteSessionFlow(s) {
         (v?.working ? "Copilot is still working in it and will be stopped.\n\n" : "") +
         DELETE_WARNING,
     );
-    if (!ok) return;
-    const r = await deleteOne(s);
+    const discard = ok && askDiscardEdits([s.sessionId]);
+    if (!discard) return;
+    const r = await deleteOne(s, discard);
     const forgot = r.deleted ? await forgetDeleted(idx, [s.sessionId]) : null;
     setStatus(forgot ? `${r.text}; ${forgot}` : r.text, r.isError || !!forgot);
     if (r.deleted && r.clean && !forgot) scheduleRefresh(); // a refresh would replace a warning with the session count
@@ -5415,16 +5435,20 @@ async function deleteSessionFlow(s) {
 
 /** Delete `s` and the sub-sessions in `checked` (the "Delete too" boxes of the delete-tree dialog or of an action
  *  card), close the unchecked ones (kept, resumable) and say on the status line how it went. ask: false closes a kept
- *  sub-session that is working without asking (the card was the question). Returns { deleted (ids, `s` first),
- *  failed ({ t, r } of the first one not deleted, or null), warnings }. */
-async function deleteChosen(s, idx, checked, { ask = true } = {}) {
+ *  sub-session that is working without asking (the card was the question); unsaved file changes are asked about
+ *  unless `discard` has the paths of an earlier yes (askDiscardEdits).
+ *  Returns { deleted (ids, `s` first), failed ({ t, r } of the first one not deleted, or null), warnings }, or null when
+ *  the user keeps those changes: nothing is deleted then. */
+async function deleteChosen(s, idx, checked, { ask = true, discard } = {}) {
   // the chosen session first, then the checked sub-sessions deepest first; the first one not deleted stops the rest
   const order = [s, ...SessionTree.closeOrder(idx, s.sessionId, (c) => checked.has(c)).map(sessionById)];
+  discard ??= askDiscardEdits(order.map((t) => t.sessionId));
+  if (!discard) return null;
   const deleted = [];
   const warnings = [];
   let failed = null;
   for (const t of order) {
-    const r = await deleteOne(t);
+    const r = await deleteOne(t, discard);
     if (!r.deleted) {
       failed = { t, r };
       break;
@@ -5489,9 +5513,9 @@ function pinRefusal(op, id, name) {
 const sessionKnown = (id) => views.has(id) || sessions.some((s) => s.sessionId === id);
 
 /** Does what an approved action card asked on session `id` (`name`: the name the session that asked knows it by),
- *  without asking again: the card was the question. checked: the delete card's "Delete too" ids. Returns { ok, text }
- *  for the session that asked. */
-async function runAction(op, id, name, checked) {
+ *  without asking again: the card was the question. checked: the delete card's "Delete too" ids; discard: as for
+ *  deleteChosen. Returns { ok, text } for the session that asked. */
+async function runAction(op, id, name, checked, discard) {
   if (deletedIds.has(id) || !sessionKnown(id)) return { ok: false, text: ActionCard.goneText(name) };
   if (op === "pin" || op === "unpin") {
     const refused = pinRefusal(op, id, name); // it may have become a child while the card waited
@@ -5508,7 +5532,9 @@ async function runAction(op, id, name, checked) {
   }
   const refusal = deleteRefusal(id);
   if (refusal) return { ok: false, text: `Could not delete "${name}": ${refusal}` };
-  const { deleted, failed, warnings } = await deleteChosen(sessionById(id), tree, checked, { ask: false });
+  const done = await deleteChosen(sessionById(id), tree, checked, { ask: false, discard });
+  if (!done) return { ok: false, text: KEPT_TEXT };
+  const { deleted, failed, warnings } = done;
   const reason = (r) => r.text.replace(/^Could not delete the session: /, "");
   if (!deleted.includes(id)) return { ok: false, text: `Could not delete "${name}": ${reason(failed.r)}` };
   const subs = deleted.length - 1;
@@ -5517,9 +5543,10 @@ async function runAction(op, id, name, checked) {
   return { ok: true, text: problems.length ? `${head} Problems: ${problems.join("; ")}` : head };
 }
 
-/** Delete one session through main, closing its view; returns { deleted, clean, text, isError } for the status line
+/** Delete one session through main, closing its view; of the unsaved changes made only in it those of the paths `discard`
+ *  go too. Returns { deleted, clean, text, isError } for the status line
  *  (deleted with problems: isError, not clean). */
-async function deleteOne(s) {
+async function deleteOne(s, discard) {
   const refusal = deleteRefusal(s.sessionId);
   if (refusal) return { deleted: false, text: refusal, isError: true };
   const v = views.get(s.sessionId);
@@ -5544,7 +5571,7 @@ async function deleteOne(s) {
     forgetSessionUi(s.sessionId);
     const dropped = v && views.get(s.sessionId) === v ? v.unsentCount() : 0; // queued and held typed messages it never got
     dropView(s.sessionId); // only now: on a failure the session stays visible
-    filePreview.forget(s.sessionId);
+    filePreview.forget(s.sessionId, discard);
     if (panelMemory.delete(s.sessionId)) savePanelMemory(); // after forget: detaching saved its state there
     sessions = sessions.filter((x) => x.sessionId !== s.sessionId);
     return dropped

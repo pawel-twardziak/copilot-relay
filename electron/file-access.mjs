@@ -6,6 +6,7 @@ import { lstat, open, readlink, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { notEditable } from "./edit-text.mjs";
 import { isInside, lexicalPath } from "./paths.mjs";
 
 const LINUX_NETWORK_TYPES = new Set("nfs nfs4 cifs smb3 smbfs ncpfs 9p ceph glusterfs lustre afs autofs".split(" "));
@@ -82,11 +83,13 @@ const WIN_DRIVES_COMMAND = "Get-CimInstance Win32_LogicalDisk | Select-Object De
 /**
  * Cached view of the network locations. readFile(path) and exec(file, args) return text asynchronously.
  * get() resolves null when the source cannot be read, the platform is unknown or it takes longer than timeoutMs
- * (a `mount` stuck on a dead server may never return, whatever the process is told).
+ * (a `mount` stuck on a dead server may never return, whatever the process is told). latest() does not wait for a new
+ * view while there is an older one: it resolves the last that could be read, and an old one is read again meanwhile.
  */
 export function createLocationTable({ platform, readFile, exec, powershell = "powershell.exe", ttlMs = 30000, now = Date.now, timeoutMs = 5000 }) {
   let cached = null;
   let at = 0;
+  let last = null; // the last table that could be read
   const load = () => {
     let timer;
     const deadline = new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs, null)));
@@ -102,13 +105,21 @@ export function createLocationTable({ platform, readFile, exec, powershell = "po
     } catch {}
     return null;
   };
+  const get = () => {
+    if (!cached || now() - at >= ttlMs) {
+      cached = load().then((table) => {
+        if (table) last = table;
+        return table;
+      });
+      at = now();
+    }
+    return cached;
+  };
   return {
-    get() {
-      if (!cached || now() - at >= ttlMs) {
-        cached = load();
-        at = now();
-      }
-      return cached;
+    get,
+    async latest() {
+      const newest = get(); // never rejects
+      return last ?? newest;
     },
   };
 }
@@ -245,7 +256,10 @@ export async function checkCandidates(candidates, { base, home, allow, platform 
   return candidates.filter((_, i) => accepted[i]);
 }
 
-/** Read a file for the preview pane. Binary (a NUL in the first 64 KB) is decided before size, and a too-large file is never read whole. */
+/**
+ * Read a file for the preview pane. Binary (a NUL in the first 64 KB) is decided before size, and a too-large file is
+ * never read whole. A file shown as text also says why it cannot be edited (notEditable, null when it can).
+ */
 export async function readPreview(realPath) {
   const fh = await open(realPath, "r");
   try {
@@ -256,7 +270,8 @@ export async function readPreview(realPath) {
     if (size > PLAIN_MAX) return { tier: "too-large", size, mtimeMs };
     const buf = await fh.readFile();
     // TextDecoder replaces invalid UTF-8 and drops a leading BOM
-    return { tier: size > HIGHLIGHT_MAX ? "plain" : "highlight", text: new TextDecoder("utf-8").decode(buf), size, mtimeMs };
+    const tier = size > HIGHLIGHT_MAX ? "plain" : "highlight";
+    return { tier, text: new TextDecoder("utf-8").decode(buf), size, mtimeMs, notEditable: notEditable(buf, size) };
   } finally {
     await fh.close();
   }

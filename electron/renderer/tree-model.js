@@ -92,13 +92,27 @@ function relIn(tree, cwd, abs, platform) {
   return null;
 }
 
+/** Whether the tree has a place for the file `rel`: each folder on its way holds the next one. What was not read yet counts
+ *  as holding it; a folder that cannot be read shows nothing. */
+function lists(tree, rel, platform) {
+  if (tree.network) return false;
+  const cmp = (name) => (platform === "win32" ? name.toLowerCase() : name);
+  for (const at of [...parents(rel), rel]) {
+    const cut = at.lastIndexOf("/");
+    const folder = tree.folders.get(at.slice(0, Math.max(cut, 0)));
+    if (!folder?.entries) return !folder?.error;
+    if (!folder.entries.some((e) => cmp(e.name) === cmp(at.slice(cut + 1)))) return false;
+  }
+  return true;
+}
+
 /** The rels of the files the agent edited: of the listed repositories' files, and those in no repository. */
 function touchedRels(data, tree, cwd, platform) {
   const paths = (data?.repos ?? []).flatMap((r) => r.files.filter((f) => f.touched).map((f) => Changes.abs(r.root, f.path, platform)));
   return new Set([...paths, ...(data?.loose ?? [])].map((p) => relIn(tree, cwd, p, platform)).filter((rel) => rel != null));
 }
 
-const TreeModel = { rows, parents, relIn, touchedRels };
+const TreeModel = { rows, parents, relIn, lists, touchedRels };
 globalThis.TreeModel = TreeModel;
 if (typeof module !== "undefined") module.exports = TreeModel;
 })();

@@ -273,6 +273,15 @@
           <div class="fp-actions">
             <button data-act="scale" hidden title="Text size: click for 100 % (Left Ctrl + 0)"></button>
             <button data-act="md" hidden></button>
+            <button data-act="edit" hidden>Edit</button>
+            <div class="fp-conflicts" role="group" aria-label="Conflicts">
+              <span role="status"></span>
+              <button data-act="conflict-prev" hidden title="Previous conflict" aria-label="Previous conflict">‹</button>
+              <button data-act="conflict-next" hidden title="Next conflict" aria-label="Next conflict">›</button>
+            </div>
+            <button data-act="save" hidden title="Save (Ctrl+S, on a Mac Cmd+S)">Save</button>
+            <button data-act="edit-refresh" hidden title="Take the changes on disk into your text">Refresh</button>
+            <button data-act="cancel" hidden title="Stop editing">Cancel</button>
             <div class="fp-view" role="group" aria-label="View" hidden>
               <button data-view="diff">Diff</button>
               <button data-view="file">File</button>
@@ -283,6 +292,13 @@
             <button data-act="close" title="Hide the files panel (Esc)">»</button>
           </div>
         </header>
+        <div class="fp-edit-bar" hidden>
+          <span class="fp-edit-disk" role="status"></span>
+          <button data-act="edit-refresh">Refresh</button>
+          <span class="fp-edit-note" role="status"></span>
+          <button data-act="keep-mine" hidden>Keep mine</button>
+          <button data-act="take-disk" hidden>Take disk</button>
+        </div>
         <div class="fp-panes">
           <div class="fp-diff" tabindex="0" hidden></div>
           <div class="fp-split" hidden title="Drag to resize"></div>
@@ -340,6 +356,7 @@
     <script src="tree-model.js"></script>
     <script src="tree-list.js"></script>
     <script src="pane-find.js"></script>
+    <script src="file-edits.js"></script>
     <script src="file-preview.js"></script>
     <script src="broker-restart.js"></script>
     <script src="cache-keeper.js"></script>

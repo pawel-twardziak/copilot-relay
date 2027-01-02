@@ -68,12 +68,16 @@ export function runProgram(program, args, { cwd, env, timeoutMs, shell = false, 
       child.stdout.destroy();
       child.stderr.destroy();
     };
-    const finish = (code, signal) => {
+    // incomplete: the pipes were still open, so the output may lack its end.
+    const finish = (code, signal, incomplete) => {
       if (settled) return;
       if (!isWin) killTree(child, "SIGKILL"); // sweep stragglers in the group
-      if (code === 0) return settle(null, { stdout, stderr, truncated });
+      const flags = incomplete ? { incomplete: true } : {};
+      if (code === 0) return settle(null, { stdout, stderr, truncated, ...flags });
       const tail = (stderr.trim() ? stderr : stdout).slice(-400).trim();
-      settle(fail(`${name} failed (exit ${code ?? signal}): ${tail}`, "EXIT", stdout, stderr));
+      // exitCode is null after a signal.
+      const failure = fail(`${name} failed (exit ${code ?? signal}): ${tail}`, "EXIT", stdout, stderr);
+      settle(Object.assign(failure, { exitCode: code, truncated, ...flags }));
     };
     child.stdout.setEncoding("utf8").on("data", (d) => { addStdout(d); });
     child.stderr.setEncoding("utf8").on("data", (d) => { stderr = cap(stderr + d); });
@@ -82,9 +86,9 @@ export function runProgram(program, args, { cwd, env, timeoutMs, shell = false, 
     child.on("exit", (code, signal) => {
       if (settled) return;
       clearTimeout(timer); // the program has finished: from here the grace bounds the wait
-      grace = setTimeout(() => { dropPipes(); finish(code, signal); }, CLOSE_GRACE_MS);
+      grace = setTimeout(() => { dropPipes(); finish(code, signal, true); }, CLOSE_GRACE_MS);
     });
-    child.on("close", finish);
+    child.on("close", (code, signal) => finish(code, signal));
     if (timeoutMs != null) {
       timer = setTimeout(() => {
         killTree(child, "SIGKILL");
