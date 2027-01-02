@@ -61,6 +61,24 @@ test("lineDiff: 50000 repeated lines, edited at two places, under 2 s", () => {
   assert.deepEqual(apply(a, b, ranges), b);
 });
 
+test("lineDiff: a range too large for a table is split at the lines that occur once", () => {
+  const a = Array.from({ length: 5000 }, (_, i) => `line ${i}`);
+  // from the end, so that an edit does not move the place of the next one
+  const b = a
+    .with(4990, "last")
+    .toSpliced(3000, 0, "in 1", "in 2", "in 3")
+    .toSpliced(2000, 4)
+    .with(10, "first");
+  const ranges = lineDiff(a, b);
+  assert.deepEqual(ranges, [
+    { fromA: 10, toA: 11, fromB: 10, toB: 11 },
+    { fromA: 2000, toA: 2004, fromB: 2000, toB: 2000 },
+    { fromA: 3000, toA: 3000, fromB: 2996, toB: 2999 },
+    { fromA: 4990, toA: 4991, fromB: 4989, toB: 4990 },
+  ]);
+  assert.deepEqual(apply(a, b, ranges), b);
+});
+
 test("lineDiff: 50000 lines, all changed, under 2 s", () => {
   const a = Array.from({ length: 50000 }, (_, i) => `a${i}`);
   const b = Array.from({ length: 50000 }, (_, i) => `b${i}`);
