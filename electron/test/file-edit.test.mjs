@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { localRealpath } from "../file-access.mjs";
+import { createLocationTable, isNetworkLocation, localRealpath } from "../file-access.mjs";
 import { createFileEdit } from "../file-edit.mjs";
 import { createFileWriter } from "../file-write.mjs";
 import { createMerger } from "../merge-text.mjs";
@@ -399,6 +399,27 @@ test("refused: a network location", async (t) => {
   const { id } = await startEdit(s);
   network = true;
   for (const call of calls(s, id)) await assert.rejects(call(), { message: `Network paths are not opened: ${s.file}` });
+});
+test("a running read of the network locations holds no call up once there is a table", async (t) => {
+  const reads = [];
+  let now = 1000;
+  const exec = () => new Promise((resolve) => reads.push(resolve));
+  const locations = createLocationTable({ platform: "darwin", exec, ttlMs: 500, now: () => now });
+  // as main.mjs does
+  const s = setup(t, { isNetwork: async (p) => isNetworkLocation(p, await locations.latest(), "darwin") });
+  const starting = startEdit(s);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(await Promise.race([starting, "waiting"]), "waiting", "the first table is waited for");
+  reads[0]("");
+  const { id } = await starting;
+
+  now = 2000;
+  assert.equal((await s.fileEdit.save(s.file, MINE, id)).status, "saved");
+  assert.equal(reads.length, 2, "a new table is being read");
+  assert.equal(s.disk(), MINE);
+  reads[1](`//h/x on ${s.dir} (smbfs, nodev)\n`);
+  await locations.get();
+  await assert.rejects(s.fileEdit.peek(s.file, id), { message: `Network paths are not opened: ${s.file}` });
 });
 for (const kind of dirLinkKinds()) test(`refused: a path that leads elsewhere now (${kind})`, async (t) => {
   const s = setup(t, { replaceFile: noWrite });

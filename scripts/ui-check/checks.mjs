@@ -5220,6 +5220,20 @@ export const checks = [
       await app.ev(`${fpBtn("save")}.click()`);
       await app.check(`${editBarText} === "Saved."`, "win.txt created again");
       assert.equal(readFileSync(win, "utf8"), "\ufeffzxyone\r\ntwo\r\n");
+
+      // deleted, the list read again and its row in Git changes clicked, then there again: the bar still follows the disk
+      await fpEdit(app, "b.txt");
+      await fpType(app, "q");
+      rmSync(path.join(work, "b.txt"));
+      await app.check(`${editBarText} === "Deleted on disk|Unsaved changes"`, "the bar of b.txt");
+      await app.ev(`${FP}.querySelector('[data-act="refresh"]').click()`);
+      await fpListed(app);
+      await app.ev(`${fpRow("b.txt")}.click()`);
+      await app.ev("new Promise((r) => setTimeout(r, 500))"); // the pane's own read has failed by now
+      assert.equal(await app.ev(editBarText), "Deleted on disk|Unsaved changes");
+      writeFileSync(path.join(work, "b.txt"), "the agent's\n");
+      await app.check(`${editBarText} === "Changed on disk|Refresh|Unsaved changes"`, "the bar of b.txt created again");
+      assert.ok((await app.ev(edText)).startsWith("qb"), "the text is not replaced");
     },
   },
   {

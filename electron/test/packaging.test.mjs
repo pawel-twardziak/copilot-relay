@@ -88,3 +88,9 @@ test("a start and a build make the file editor's bundle first", () => {
   assert.equal(scripts["build-editor"], "node scripts/build-editor.mjs");
   for (const name of ["prestart", "predist"]) assert.match(scripts[name], /npm run build-editor/, name);
 });
+
+test("the file editor's bundle, its licences and its main modules are in build.files", () => {
+  // the page loads the bundle by a script tag, so no import leads the first test to it
+  const needed = ["renderer/vendor/editor.js", "renderer/vendor/editor.LICENSES.txt", "edit-text.mjs", "line-diff.mjs", "merge-text.mjs", "file-write.mjs", "file-edit.mjs"];
+  assert.deepEqual(needed.filter((rel) => !listed(rel) || files.includes(`!${rel}`)), []);
+});

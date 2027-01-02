@@ -66,6 +66,62 @@ test("table is cached until ttl", async () => {
   await table.get();
   assert.equal(calls, 2);
 });
+// A location table whose every read waits for reads[i].resolve or reads[i].reject, and a clock.
+function heldTable() {
+  const reads = [];
+  const clock = { now: 1000 };
+  const exec = () => new Promise((resolve, reject) => reads.push({ resolve, reject }));
+  return { reads, clock, table: createLocationTable({ platform: "darwin", exec, ttlMs: 500, now: () => clock.now }) };
+}
+const MOUNT = { "/Volumes/a": "//h/a on /Volumes/a (smbfs, nodev)\n", "/Volumes/b": "//h/b on /Volumes/b (smbfs, nodev)\n" };
+// "waiting" when the promise is still open after everything that can settle has
+const stateOf = (promise) => Promise.race([promise, new Promise((r) => setImmediate(r, "waiting"))]);
+
+test("latest: waits for the first table, then answers from the last one while one new read runs", async () => {
+  const { reads, clock, table } = heldTable();
+  const first = table.latest();
+  assert.equal(await stateOf(first), "waiting");
+  reads[0].resolve(MOUNT["/Volumes/a"]);
+  assert.deepEqual(await first, { mounts: ["/Volumes/a"] });
+
+  clock.now = 2000;
+  for (let i = 0; i < 3; i++) assert.deepEqual(await stateOf(table.latest()), { mounts: ["/Volumes/a"] });
+  assert.equal(reads.length, 2, "one read for all calls");
+  assert.equal(await stateOf(table.get()), "waiting", "get waits for the new one");
+  reads[1].resolve(MOUNT["/Volumes/b"]);
+  assert.deepEqual(await table.get(), { mounts: ["/Volumes/b"] });
+  assert.deepEqual(await stateOf(table.latest()), { mounts: ["/Volumes/b"] });
+  assert.equal(reads.length, 2);
+});
+test("latest: a failed read leaves the last table, and the next one comes after the ttl", async () => {
+  const { reads, clock, table } = heldTable();
+  const first = table.latest();
+  reads[0].resolve(MOUNT["/Volumes/a"]);
+  await first;
+  clock.now = 2000;
+  await table.latest();
+  reads[1].reject(new Error("nope")); // an unhandled rejection would fail this test
+  assert.equal(await table.get(), null);
+  assert.deepEqual(await stateOf(table.latest()), { mounts: ["/Volumes/a"] });
+  assert.equal(reads.length, 2, "not read again at once");
+  clock.now = 3000;
+  assert.deepEqual(await stateOf(table.latest()), { mounts: ["/Volumes/a"] });
+  assert.equal(reads.length, 3);
+  reads[2].resolve(MOUNT["/Volumes/b"]);
+  await table.get();
+  assert.deepEqual(await table.latest(), { mounts: ["/Volumes/b"] });
+});
+test("latest: a read that hangs leaves the last table", async () => {
+  let calls = 0;
+  let now = 1000;
+  const exec = () => (calls++ ? new Promise(() => {}) : Promise.resolve(MOUNT["/Volumes/a"]));
+  const table = createLocationTable({ platform: "darwin", exec, ttlMs: 500, now: () => now, timeoutMs: 20 });
+  await table.latest();
+  now = 2000;
+  await table.latest();
+  assert.equal(await table.get(), null);
+  assert.deepEqual(await table.latest(), { mounts: ["/Volumes/a"] });
+});
 test("linux table reads mountinfo", async () => {
   const table = createLocationTable({ platform: "linux", readFile: async () => "36 25 0:32 / /mnt/nfs rw - nfs4 srv:/x rw\n" });
   assert.deepEqual(await table.get(), { mounts: ["/mnt/nfs"] });

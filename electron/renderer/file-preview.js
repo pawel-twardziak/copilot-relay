@@ -767,6 +767,7 @@ function createFilePreview({ api, h, md, onStatus, reveal, hide, memory }) {
     } catch (e) {
       if (my !== seq) return;
       cur.note = readNote(e);
+      watch(cur.path); // it may come back
       syncHead();
       return paintFile();
     }

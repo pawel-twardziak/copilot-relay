@@ -2704,8 +2704,8 @@ const locations = createLocationTable({
   exec: (file, args) =>
     new Promise((resolve, reject) => execFile(file, args, { timeout: 5000, killSignal: "SIGKILL", windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))))),
 });
-const isNetwork = async (real) => {
-  const table = await locations.get();
+const isNetwork = async (real, reading = locations.get()) => {
+  const table = await reading;
   return table ? isNetworkLocation(real, table) : false;
 };
 
@@ -2826,7 +2826,8 @@ handle("files:watch", async (p) => {
 // Editing a file of the preview: main keeps the bytes an edit started from and compares them with the disk.
 const fileEdit = createFileEdit({
   allowed: (p) => readablePaths.has(p),
-  isNetwork,
+  // the editor is locked during a save: it does not wait for PowerShell (files:read did, before the edit could start)
+  isNetwork: (p) => isNetwork(p, locations.latest()),
   merge: createMerger({ run: runProgram, tmpRoot: app.getPath("temp") }),
   replaceFile: createFileWriter({ backupDir: path.join(app.getPath("userData"), "edit-backups") }),
 });
