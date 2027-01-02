@@ -1,7 +1,7 @@
 // Tests for the safe write of one file, on real files; a stub replaces only the call a test is about.
 import assert from "node:assert/strict";
 import * as realFs from "node:fs/promises";
-import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -148,8 +148,8 @@ test("creating fails half way: the new file is removed", async (t) => {
 test("creating fails after another file took the name: that one stays", async (t) => {
   const open = openWith((handle, file) => {
     handle.sync = async () => {
-      writeFileSync(`${file}.agent`, "the agent's");
-      renameSync(`${file}.agent`, file);
+      unlinkSync(file); // Windows refuses a rename over an open file
+      writeFileSync(file, "the agent's");
       throw fail("ENOSPC");
     };
   });
