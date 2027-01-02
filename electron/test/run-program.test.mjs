@@ -68,6 +68,10 @@ test("a program that exits while a descendant holds its pipes settles after the 
   const r = await runProgram(node, ["-e", holdPipes], { timeoutMs: 10_000 });
   assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0} ms`);
   assert.equal(r.stdout, "held\n");
+  assert.equal(r.incomplete, true);
+});
+test("a failure taken after the grace is incomplete too", async () => {
+  await assert.rejects(runProgram(node, ["-e", `${holdPipes} process.exitCode = 3`], { timeoutMs: 10_000 }), { exitCode: 3, incomplete: true });
 });
 test("the timeout rejects at once, also when a descendant holds the pipes", async () => {
   const t0 = Date.now();
@@ -87,6 +91,7 @@ test("keep start: the first characters, truncated", async () => {
 test("a short output is not truncated", async () => {
   const r = await runProgram(node, ["-e", "process.stdout.write('ok')"]);
   assert.deepEqual({ stdout: r.stdout, truncated: r.truncated }, { stdout: "ok", truncated: false });
+  assert.equal(r.incomplete, undefined);
 });
 test("runProgram: a failure has its exit code", async () => {
   await assert.rejects(runProgram(node, ["-e", "process.exit(3)"]), (e) => {

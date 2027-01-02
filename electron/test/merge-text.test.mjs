@@ -88,10 +88,10 @@ test("the temporary files are private and gone, also after a failure", async (t)
   const run = (program, args, opts) => {
     for (const name of readdirSync(opts.cwd)) seen.push({ name, mode: statSync(path.join(opts.cwd, name)).mode & 0o777 });
     if (behaviour === "fail") return Promise.reject(new Error("boom"));
-    if (behaviour === "hang") return isolatedRun(process.execPath, ["-e", "setTimeout(()=>{},60000)"], opts);
+    if (behaviour === "hang") return isolatedRun(process.execPath, ["-e", "setTimeout(()=>{},60000)"], { ...opts, timeoutMs: 500 });
     return isolatedRun(program, args, opts);
   };
-  const { tmpRoot, merge } = merger(t, { run, timeoutMs: 500 });
+  const { tmpRoot, merge } = merger(t, { run });
   await merge("a\n", "b\n", "c\n");
   assert.deepEqual(seen.map((f) => f.name).sort(), ["base", "disk", "mine"]);
   if (process.platform !== "win32") assert.deepEqual(seen.map((f) => f.mode), [0o600, 0o600, 0o600]);
@@ -116,6 +116,27 @@ test("an output that was cut, or an exit 1 without a conflict, throws", async (t
   await assert.rejects(cut.merge("a\n", "b\n", "a\n"), /merge/);
   const silent = merger(t, { run: (_, args, opts) => isolatedRun(process.execPath, ["-e", "process.exit(1)"], opts) });
   await assert.rejects(silent.merge("a\n", "b\n", "c\n"), { code: "EXIT", exitCode: 1 });
+});
+test("an output that is not the whole merge throws", async (t) => {
+  const answers = (run) => merger(t, { run }).merge("a\nb\nc\n", "a\nb\nc\n", "a\nb\nc\n");
+  // Ended without its last newline: the rest of the output is missing.
+  await assert.rejects(answers(async () => ({ stdout: "a\nb", truncated: false })), /merge-file/);
+  // Taken while a descendant still held the pipes.
+  await assert.rejects(answers(async () => ({ stdout: "a\n", truncated: false, incomplete: true })), /merge-file/);
+});
+test("an exit status that disagrees with the conflicts in the output throws", async (t) => {
+  const block = (size) => ["<".repeat(size) + " mine", "X", "|".repeat(size) + " base", "=".repeat(size), "Y", ">".repeat(size) + " disk", ""].join("\n");
+  const exits = (exitCode, stdout) => merger(t, {
+    run: async () => {
+      if (exitCode === 0) return { stdout, truncated: false };
+      throw Object.assign(new Error("exit"), { code: "EXIT", exitCode, stdout, truncated: false });
+    },
+  }).merge("a\n", "b\n", "c\n");
+  await assert.rejects(exits(0, block(7)), /merge-file/);
+  await assert.rejects(exits(2, block(7)), { exitCode: 2 });
+  await assert.rejects(exits(1, block(7) + block(7)), { exitCode: 1 });
+  assert.equal((await exits(1, block(7))).pieces.length, 1);
+  assert.equal((await exits(127, block(7).repeat(130))).pieces.length, 130);
 });
 test("a run of marker characters too long for a marker throws", async (t) => {
   const { merge } = merger(t);

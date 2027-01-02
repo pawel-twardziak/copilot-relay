@@ -105,10 +105,14 @@ export function createMerger({ run, tmpRoot, timeoutMs = 10_000 }) {
         failure = err;
         result = err;
       }
-      if (result.truncated) throw new Error("git merge-file: its output was cut");
-      const { pieces, conflicts } = parsePieces(result.stdout, size);
-      // An exit status that counts conflicts, with none in the output: the output is not the merge.
-      if (failure && conflicts === 0) throw failure;
+      // Every line of the output ends in "\n", as those of the texts do: without the last one, its end is missing.
+      const { stdout, truncated, incomplete } = result;
+      if (truncated || incomplete || (stdout !== "" && !stdout.endsWith("\n"))) throw new Error("git merge-file: its output was cut");
+      const { pieces, conflicts } = parsePieces(stdout, size);
+      // The exit status counts the conflicts: when the output holds another number of them, it is not the merge.
+      if ((failure?.exitCode ?? 0) !== Math.min(conflicts, MAX_CONFLICTS_EXIT)) {
+        throw failure ?? new Error("git merge-file: conflicts without an exit status");
+      }
       return { pieces, endNewline };
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
