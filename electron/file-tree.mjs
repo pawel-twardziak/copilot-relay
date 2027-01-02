@@ -115,19 +115,23 @@ export function createFileTree({ knows, table, git, platform = process.platform 
     return (await realOf(path.resolve(cwd), await table())).real ?? null;
   }
 
-  /** The root of the repository `dir` is in, remembered as one of cwd's; null outside a repository. */
-  async function rootAt(cwd, dir) {
-    const root = (await gitSlot(() => git.where(dir)))?.root ?? null;
-    if (root) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(root);
-    return root;
+  /** The repository `dir` is in, { root, prefix } (createGit's where), its root remembered as one of cwd's; null
+   *  outside a repository. */
+  async function repoAt(cwd, dir) {
+    const repo = await gitSlot(() => git.where(dir));
+    if (repo) (reported.get(cwd) ?? reported.set(cwd, new Set()).get(cwd)).add(repo.root);
+    return repo;
   }
 
-  /** `p` of the repository `root` by its path in the real folder `dir`: "" for the folder itself or one it is in,
-   *  null for what lies beside it. */
-  function relOf(dir, root, p) {
-    const rel = path.relative(dir, path.join(root, p));
-    if (rel === "" || /^\.\.([\\/]\.\.)*$/.test(rel)) return "";
-    return rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? null : rel.split(path.sep).join("/");
+  /** `p`, a path in the repository of the folder `at` (a rel, `prefix` its path there), as a rel: "" for the session
+   *  folder itself or one it is in, null for what lies beside it. By git's prefix, not by the repository's root: on
+   *  Windows git names that with long names, also when the session folder was given with a short one (RUNNER~1). */
+  function relOf({ at, prefix }, p) {
+    const fold = (x) => (platform === "win32" ? x.toLowerCase() : x); // the folder may be given in another case
+    if (p.endsWith("/") && fold(prefix).startsWith(fold(p))) return at; // an ignored folder that holds `at`, or is it
+    if (!fold(p).startsWith(fold(prefix))) return null;
+    const rel = p.slice(prefix.length).replace(/\/$/, "");
+    return at ? `${at}/${rel}` : rel;
   }
 
   return {
@@ -144,29 +148,31 @@ export function createFileTree({ knows, table, git, platform = process.platform 
       const dir = await realFolder(cwd);
       if (!dir) return { files, ignored: [], error };
       const locations = await table();
-      const roots = [];
-      await mapLimited(["", ...rels], async (rel) => {
+      const found = await mapLimited(["", ...rels], async (rel) => {
         try {
           const { real } = rel === "" ? { real: dir } : await realOf(path.join(dir, rel), locations);
-          if (!real || !isInside(real, dir, platform)) return;
-          const root = await rootAt(cwd, real);
-          if (root && !roots.some((r) => sameRoot(r, root, platform))) roots.push(root);
+          if (!real || !isInside(real, dir, platform)) return null;
+          const repo = await repoAt(cwd, real);
+          return repo && { ...repo, at: path.relative(dir, real).split(path.sep).join("/") };
         } catch (e) {
           if (e.code !== "NOCWD") error ??= e.message; // NOCWD: the folder went meanwhile
+          return null;
         }
       });
-      await mapLimited(roots, async (root) => {
+      const asked = found.filter((r, i) => r && found.findIndex((o) => o && sameRoot(o.root, r.root, platform)) === i);
+      await mapLimited(asked, async (repo) => {
+        const { root } = repo;
         const [states, hidden] = await statesOf(root);
         if (states.status === "rejected") error ??= states.reason?.message ?? String(states.reason);
         else {
           for (const f of states.value) {
-            const rel = relOf(dir, root, f.path);
+            const rel = relOf(repo, f.path);
             if (rel) files[rel] = { state: f.state, root, path: f.path };
           }
         }
         // without them nothing is greyed; the colours still show
         for (const p of hidden.status === "fulfilled" ? hidden.value : []) {
-          const rel = relOf(dir, root, p);
+          const rel = relOf(repo, p);
           if (rel != null) ignored.add(rel);
         }
       });
@@ -176,7 +182,7 @@ export function createFileTree({ knows, table, git, platform = process.platform 
     /** The root of the repository the session folder is in; null for none, or for a network folder. */
     async repoOf(cwd) {
       const dir = await realFolder(cwd);
-      return dir ? rootAt(cwd, dir) : null;
+      return dir ? ((await repoAt(cwd, dir))?.root ?? null) : null;
     },
 
     /** Whether status or repoOf gave this root for the folder in this run. */
