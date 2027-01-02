@@ -1,6 +1,6 @@
 # File explorer, stage 2 (editing, saving, conflicts): deferred findings
 
-**Sources:** the task reviews of `feat/file-editor` (Tasks 1 to 8) and the implementers' reports. Spec:
+**Sources:** the task reviews of `feat/file-editor` (Tasks 1 to 9), the final review and the implementers' reports. Spec:
 `docs/superpowers/specs/2027-01-02-file-explorer-design.md` (Stage 2), plan:
 `docs/superpowers/plans/2027-01-02-file-explorer-stage2.md`. The findings fixed on the branch are not listed. Line
 numbers are those of `edc4068`.
@@ -18,7 +18,9 @@ numbers are those of `edc4068`.
      `handle.stat` and `lstat` differ there, the file stays;
    - a save over 30 s after the last one must not wait for PowerShell: the edit calls answer from the last table of
      network drives and a new one is read meanwhile (`latest` of `createLocationTable`, `file-access.mjs`). Accepted: a
-     drive letter that became a network drive since is seen one call late;
+     drive letter that became a network drive since is seen only after the next read that succeeds, and a fixed drive
+     that is new since the last good table is refused for edits while the reads fail. Without any table (PowerShell
+     blocked) an edit call can still wait up to 5 s, with the editor locked and nothing on screen that says so;
    - sign-out and shutdown with unsaved edits: whether the window's `close` comes at all is not known (`confirmLeaving`,
      `main.mjs:3105`);
    - `Ctrl+S`, `Ctrl+F` and the conflict buttons in the real window. `files-edit-reload-late` is skipped there (it needs
@@ -130,6 +132,15 @@ Quit, reload and delete (`main.mjs`, `confirmedReload`, line 3117):
 24. **A file named in the delete question, saved and typed in again before the delete ends, is discarded** (`forget`,
     `file-edits.js:295`). Accepted.
 
+Watching the file on show:
+
+25. **`files:watch` does not check where the folder leads now** (`main.mjs:2820`, it looks only at `readablePaths`).
+    When a folder read earlier is replaced by a link to a network location, a click on the file's row makes main touch
+    that location although `files:read` refused it. Called from `file-preview.js:345`, `680`, `727` and `770`. Proposal:
+    resolve the path in the handler and refuse as `files:read` does.
+26. **A folder that is deleted and created again is not watched** (`fs.watch` fails on a missing folder and is not tried
+    again): the edit bar misses the new file until it is selected again. The next save still compares with the disk.
+
 ## D. Tests and housekeeping
 
 1. **A packaged run by hand.** The Linux AppImage of `edc4068` was built; the unpacked app opened its window under Xvfb
@@ -148,5 +159,5 @@ Quit, reload and delete (`main.mjs`, `confirmedReload`, line 3117):
 7. **A comment line over 130 characters** (`editor/state.mjs:27`).
 8. **Flaky UI checks:** `log-keeps-place` (also alone; on 2027-01-02 it passed 5 of 8 on `main` and 4 of 8 on this
    branch, the same assertion), `baseline-live` and
-   `context-on-load` (parallel runs only: Xvfb did not come up). `action-card`, `comms-narrow` and
+   `context-on-load` (parallel runs only: Xvfb did not come up), `slot-per-session` (once, broker connect timeout). `action-card`, `comms-narrow` and
    `signal-kills-copilots` (in parallel) fail on `main` too, as does the port race of `broker-shutdown.test.mjs`.
