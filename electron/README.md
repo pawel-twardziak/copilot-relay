@@ -54,7 +54,7 @@ It runs on Windows, macOS and Linux.
   "N subagents running", opens the group in the panel. Permission cards stay in the chat. The panel appears with its
   first group and follows its output while you are at its bottom; opening an entry or scrolling up stops that.
   Drag its left edge to resize it, » hides it and **Panel ▾** in the header brings it back; the width is kept for
-  all sessions. The same panel also shows the Communication graph and the changes browser; which of the three it
+  all sessions. The same panel also shows the Communication graph and the file browser; which of the three it
   shows, and whether it is hidden, is remembered per session. A session without its own choice follows the last
   choice made in the **Panel** menu or by hiding. In a view narrower than 760 px the panel is a drawer over the
   chat, opened from the **Panel** menu or by a click on a group's header and closed by ✕, `Esc` inside it, or a
@@ -92,7 +92,7 @@ It runs on Windows, macOS and Linux.
   in Markdown in an answer is never loaded by the app: it shows as a chip that opens it in your browser. An HTML
   `<img>` in an answer is removed.
 - **Text size**: **Left Ctrl + mouse wheel** or **Left Ctrl + `+` / `-`** makes the chat text bigger or smaller
-  (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered. The changes browser has its
+  (70–200 %), **Left Ctrl + `0`** resets it. It applies to all sessions and is remembered. The file browser has its
   own size, see [File links and preview](#file-links-and-preview).
 - Copy anything. Hover a message, code block or tool output to show its **Copy** button; copying a diff gives the
   new file content. **Copy thread** copies the whole conversation as Markdown. Right-click shows Copy / Select All.
@@ -238,18 +238,33 @@ Copilot's permission prompt (the ones that change something are approved on the 
 ## File links and preview
 
 File paths in the chat (`src/app.mjs`, `src/app.mjs:42`, `~/notes.md`, Markdown `file://` links) become links when the file exists.
-A click opens the file in the changes browser, in the panel beside the chat instead of the system app, showing that file alone.
+A click opens the file in the file browser, in the panel beside the chat instead of the system app.
 
 - Text up to 2 MB is shown highlighted, up to 20 MB as plain text, larger files only offer ↗ (open in the system app).
   Markdown can be switched between rendered and source. A `:42` suffix marks that line and scrolls to it.
-- **Panel ▾ → Changes** in the session header shows the browser on the session's changes in the right-hand panel beside the
-  chat (the Activity and Communication tenant's place); the message box and the status bar stay usable. The panel has
-  its own width (drag the handle) and below an 840-px row it is a drawer. Its list is read again each time it opens
-  (with a loader) and with ⟳; it does not refresh in the background.
-- Each session remembers its browser: the selected file or commit, a file opened from a link and the filter text
-  (all across restarts of the app), and the scroll positions (until the app closes).
+- **Panel ▾ → Files** in the session header shows the browser in the right-hand panel beside the chat (the Activity and
+  Communication tenant's place); the message box and the status bar stay usable. The panel has its own width (drag the
+  handle) and below an 840-px row it is a drawer. Everything is read again each time it opens (with a loader), with ⟳,
+  and, without moving what you look at, when a turn of the agent ends. No file is open at first.
+- Its list has three sections; a click on a section's header folds it, for that session:
+  - **Files**: the session folder, one level at a time. A folder is read when you open it, and what was read stays until
+    the app closes, for all sessions of that folder; each session has its own open folders. The first level of every
+    listed session's folder is read in the background when the app starts. A folder shows 2000 entries at first;
+    **Show more** adds as many. A link to a file here opens the folders above it. A link that leads outside the session
+    folder (`↗`) cannot be opened as a folder. A session folder on a network location is not read
+    (`Network folders are not read.`).
+  - **Git changes**: the changed files of the session's repositories and their commits, see below. `+` in its header adds
+    a repository.
+  - **Other files**: files outside the session folder that you opened from links in the chat or the agent edited outside
+    any repository (`●`). It keeps the 200 newest opened ones per session and lists the newest 20; **✕** on a row takes
+    an opened file off. A row whose file now leads elsewhere says so instead of showing it.
+- Colours in **Files**: a file with uncommitted changes, also a new one, is orange and has git's state letter; a folder
+  that holds one is orange with `•`; what git ignores is greyed. `●` marks what the agent edited. This works for every
+  repository at or directly above the folders you have opened.
+- Each session remembers its browser: the selected file or commit, a file opened from a link, the filter text and the folded
+  sections (all across restarts of the app), and the open folders and scroll positions (until the app closes).
 - The head: **☰** folds the 260-px file list (it folds by itself under a 640-px panel and then opens as an
-  overlay); **‹ ›** step through the files while it is folded; **⤢** maximises the browser over the chat (the message
+  overlay); **‹ ›** step through the files of the selected file's section while it is folded; **⤢** maximises the browser over the chat (the message
   box stays; `Esc` or ⤢ goes back, a permission card turns it off); **↗** opens the file in the system app. **Both**
   needs a wide enough panel (720 px of panes); otherwise the diff shows.
 - Keys act only while the focus is in the panel: `Ctrl/Cmd+F` finds in the diff or file there (in the chat
@@ -257,10 +272,10 @@ A click opens the file in the changes browser, in the panel beside the chat inst
 - What starts the tracking: the first file the agent edits in a repository records that repository with a start
   point (its `HEAD` commit and the files that already had uncommitted changes). If the session folder is inside a
   repository, that one is recorded at the agent's first tool call of any kind. Only live tool calls count: an old
-  session that you open records nothing until the agent works again.
-- What is listed, one group per repository: every file with uncommitted changes now, and every file changed by a
-  commit since the start point, whether the agent changed it or not. Files the agent edited outside any repository
-  are under **No repository**. Files that git ignores are not listed.
+  session that you open records nothing until the agent works again. Until then **Git changes** still shows the
+  uncommitted changes of the session folder's repository, without commits.
+- What **Git changes** lists, one group per repository: every file with uncommitted changes now, and every file changed by a
+  commit since the start point, whether the agent changed it or not. Files that git ignores are not listed.
 - Each row has git's state letter (`M` modified, `A` added, `D` deleted, `R` renamed, `?` untracked) and marks:
   `●` edited by the agent, `⏱` changed before the session (its uncommitted diff then also holds those earlier
   changes), `✓` committed, with no uncommitted change now.
@@ -271,23 +286,20 @@ A click opens the file in the changes browser, in the panel beside the chat inst
   file as its whole content added. Commits are read when a file is unfolded, not with the list.
 - **Diff**, **File** and **Both** (the control above the right side) choose what shows: the diff, the file as it is on
   disk (a deleted file shows a message), or the two side by side. Drag the divider in **Both** to resize the panes.
-  The choice and the divider's place are kept for all sessions. A file without a diff (an opened file or a
-  **No repository** file) opens in **File**; **Diff** or **Both** can still be chosen there, and the diff pane then
-  says `No changes.`.
+  The choice and the divider's place are kept for all sessions. A row of **Files** or **Other files** opens in
+  **File**; **Diff** or **Both** can still be chosen there, and the diff pane says `No changes.` for a file without any.
 - **Text size**: **Left Ctrl + mouse wheel**, **Left Ctrl + `+` / `-`** and **Left Ctrl + `0`** work here as in the chat
   (70–200 %), on the text of the diff and the file; the list keeps its size. The size is separate from the chat's, the
   same for all sessions, and remembered. When it is not 100 % the header shows it on a button; a click resets it.
-- **Opened files** is a second list below the repositories: the files you opened from links in the chat that the
-  session has not changed. It keeps the 200 newest per session and lists the newest 20; **✕** on a row takes it
-  off. A row whose file now leads outside the session folder says so instead of showing it.
 - The file on show follows the disk: when it changes, including an atomic save, its content and, with
-  **Uncommitted** selected, its diff are read again in place, keeping the scroll positions. The list does not follow.
-  When a file opened from a link is in the list, its row is selected and its commits are one click away.
+  **Uncommitted** selected, its diff are read again in place, keeping the scroll positions. The list follows at the end of a turn and with ⟳. The
+  selected file's rows in the other sections have a weaker mark, so its commits are one click away.
 - `+` adds a repository through a folder dialog; its start point is where `HEAD` was when the session was created.
   `✕` on a group removes the repository from the list; one recorded automatically comes back, with a new start
-  point, at the agent's next edit there.
-- The field above the list filters it by path and, from 2 characters, finds text in the listed files as they are on
-  disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
+  point, at the agent's next edit there. The session folder's own repository stays listed with its uncommitted changes:
+  only its start point and commits go.
+- The field above the list filters all sections by path (**Files**: only the folders read so far) and, from 2
+  characters, finds text in the files of the other two sections as they are on disk; `Ctrl/Cmd+F` finds text in the diff or the file on show. See [Search](#search).
 - `Esc` steps back, one thing per press: a confirmation, the list overlay, the filter, the find bar, the maximised
   view, and last it hides the panel. `Ctrl/Cmd+A` selects the text of the pane that has the focus.
 - Limits: a diff up to 2 MB (a larger one says so; **File** still works) and at most 20000 lines shown, 2000
@@ -730,10 +742,11 @@ the history and not in the view. Keep-alive prompts and their replies are not se
 In a session, `Ctrl+F` (`Cmd+F` on macOS) opens a find bar over its messages. `Enter` goes to the next match,
 `Shift+Enter` to the previous one, `Esc` closes the bar.
 
-The changes browser, in its panel, has the same two searches. The field above its list keeps the files whose path contains the text,
-and lists under them, as **In files**, the matches in the text of all listed files: up to 3 snippets with their line
+The file browser, in its panel, has the same two searches. The field above its list keeps the files whose path contains the text
+(in **Files** only among the folders read so far), and lists, as **In files** at the end of **Git changes**, the matches in
+the text of the files of **Git changes** and **Other files** and of those the agent edited: up to 3 snippets with their line
 numbers per file, for the first 50 files. Click one to open the file there, with the find bar on the match (a Markdown
-file opens as source). Only the files of the list are searched, not the whole repository, and only as they are on disk
+file opens as source). Only these files are searched, not the whole session folder, and only as they are on disk
 now: removed lines and older commits are not found, and binary files and files over 20 MB are skipped. Paths on a
 network location are not read, nor is a file whose path leads through a link to a file outside its repository (for a
 file outside any repository: to any other file).
